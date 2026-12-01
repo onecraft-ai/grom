@@ -329,11 +329,18 @@ export async function startGromServe(
       onFailure: (error) => reportLogSinkFailure?.(error),
     });
   }
+  const providerOutputSecrets = [
+    process.env.ANTHROPIC_AUTH_TOKEN,
+    process.env.CLAUDE_CODE_OAUTH_TOKEN,
+  ]
+    .map((value) => value?.trim() ?? "")
+    .filter((value) => value.length > 0);
+  const outputKnownSecrets = [privateKeyPem, webhookSecret, ...providerOutputSecrets];
   const logger =
     dependencies.logger ??
     createLogger({
       level: configuration.logLevel ?? "info",
-      knownSecrets: [privateKeyPem, webhookSecret],
+      knownSecrets: outputKnownSecrets,
       instanceId: configuration.instanceId ?? "default",
       ...(logFileSink === undefined
         ? {}
@@ -478,13 +485,7 @@ export async function startGromServe(
             ? {}
             : { gatewayCaPath: configuration.claudeGatewayCaPath }),
           snapshotPath: authSnapshot,
-          forbiddenCredentialValues: [
-            privateKeyPem,
-            webhookSecret,
-            ...[process.env.ANTHROPIC_AUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN]
-              .map((value) => value?.trim() ?? "")
-              .filter((value) => value.length > 0),
-          ],
+          forbiddenCredentialValues: [privateKeyPem, webhookSecret],
         });
       } catch (error) {
         // An unusable provider degrades its own runs; it must not restart-loop the coordinator.
@@ -566,13 +567,9 @@ export async function startGromServe(
       itemCount: recoveredRunStatusComments,
     });
   }
-  const forbiddenCredentialValues = [
-    privateKeyPem,
-    webhookSecret,
-    ...[process.env.ANTHROPIC_AUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN]
-      .map((value) => value?.trim() ?? "")
-      .filter((value) => value.length > 0),
-  ];
+  // Container forbiddenCredentialValues covers only controller/GitHub secrets; Claude gateway
+  // tokens are passed via passthroughNames and scrubbed on coordinator outputs via outputKnownSecrets.
+  const forbiddenCredentialValues = [privateKeyPem, webhookSecret];
   const quotaPolicy = {
     windowMs: instanceDefaults.quota.unreadable.windowMs,
     repositoryLimit: instanceDefaults.quota.unreadable.maxInvocationsPerRepository,
@@ -747,7 +744,7 @@ export async function startGromServe(
     gitReviewSourceFactory: createGitHubGitReviewSourceFactory({
       tokenProvider: reviewSourceTokenProvider,
     }),
-    knownSecrets: [privateKeyPem, webhookSecret],
+    knownSecrets: outputKnownSecrets,
     debounceMs: instanceDefaults.admission.reviewDebounceMs,
     maxDebounceMs: instanceDefaults.admission.maxDebounceMs,
     manualSettleMs: instanceDefaults.admission.manualSettleMs,
@@ -913,7 +910,7 @@ export async function startGromServe(
     gitSnapshotSourceFactory: createGitHubGitSnapshotSourceFactory({
       tokenProvider: reviewSourceTokenProvider,
     }),
-    knownSecrets: [privateKeyPem, webhookSecret],
+    knownSecrets: outputKnownSecrets,
     debounceMs: instanceDefaults.admission.triageDebounceMs,
     maxDebounceMs: instanceDefaults.admission.maxDebounceMs,
     manualSettleMs: instanceDefaults.admission.manualSettleMs,

@@ -4,6 +4,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createAnalysisEnvironment } from "./analysis-process.js";
+import { claudeProviderAccess } from "./engines/claude-agent-turn.js";
 import { EngineExecutionError } from "./engines/contract.js";
 import { codedError } from "./github-run-status-comment.js";
 import {
@@ -492,4 +494,34 @@ test("Claude-only serve configuration does not require Codex env vars", () => {
   assert.equal(claudeOnly.codexImage, undefined);
   assert.equal(claudeOnly.codexHomePath, undefined);
   assert.equal(claudeOnly.claudeImage, `sha256:${"b".repeat(64)}`);
+});
+
+test("Claude gateway passthrough tokens stay out of container forbiddenCredentialValues", () => {
+  const gatewayAccess = claudeProviderAccess("gateway", undefined);
+  const environment = createAnalysisEnvironment(
+    {
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+      ANTHROPIC_AUTH_TOKEN: "gateway-auth-token-value",
+      CLAUDE_CODE_OAUTH_TOKEN: "claude-oauth-token-value",
+    },
+    gatewayAccess.passthroughNames,
+    ["github-private-key-pem", "github-webhook-secret"],
+  );
+  assert.equal(environment.ANTHROPIC_AUTH_TOKEN, "gateway-auth-token-value");
+  assert.equal(environment.CLAUDE_CODE_OAUTH_TOKEN, "claude-oauth-token-value");
+
+  for (const path of ["src/operator.ts", "src/serve.ts"]) {
+    const source = readFileSync(path, "utf8");
+    const forbiddenBlocks = [
+      ...source.matchAll(
+        /(?:const \w*ForbiddenCredentials?\s*=|forbiddenCredentialValues:)[\s\S]{0,200}?[;,]/gu,
+      ),
+    ].map((match) => match[0]);
+    assert.ok(forbiddenBlocks.length > 0, path);
+    assert.doesNotMatch(
+      forbiddenBlocks.join("\n"),
+      /ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|extraCredentials|providerOutputSecrets|outputKnownSecrets/u,
+      path,
+    );
+  }
 });

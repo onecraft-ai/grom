@@ -169,10 +169,9 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
         readonly quotaVisibility: string;
         readonly quota: unknown;
       } = { enabled: false };
-  const extraCredentials = [environment.ANTHROPIC_AUTH_TOKEN, environment.CLAUDE_CODE_OAUTH_TOKEN]
-    .map((value) => value?.trim() ?? "")
-    .filter((value) => value.length > 0);
-  const operatorForbiddenCredentials = [privateKeyPem, ...extraCredentials];
+  // Container forbiddenCredentialValues must contain only GitHub/controller secrets: provider
+  // tokens (ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) pass through to Claude containers.
+  const operatorForbiddenCredentials = [privateKeyPem];
   let claudeAuth: { readonly authenticated: boolean; readonly reasonCode?: string } | null = null;
   try {
     if (resolvedInstance.engine.providers.claude.enabled) {
