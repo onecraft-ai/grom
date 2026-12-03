@@ -5,7 +5,7 @@ GROM is a self-hosted GitHub App: it runs on the operator's own infrastructure a
 Two outbound paths are separate, and only one of them is the operator's to restrict (see [`SECURITY.md`](../SECURITY.md)):
 
 - **Egress from the operator's host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave the operator's host, and the operator configures them. Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
-- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests never leave the operator's host, so its firewall and proxy rules do not constrain which sites the provider reaches.
+- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests originate from the provider's infrastructure, not from the operator's host, so the operator's firewall and proxy rules do not constrain which sites the provider reaches.
 
 ## Disclaimer
 

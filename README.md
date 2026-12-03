@@ -34,7 +34,7 @@ GitHub is the entire user interface — no external SaaS dashboard and no propri
 Two outbound paths are separate, and only one of them is yours to restrict (see [`SECURITY.md`](SECURITY.md)):
 
 - **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
-- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests never leave your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
+- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests originate from the provider's infrastructure, not from your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
 
 > **Independence and trademarks.** GROM is an independent open-source project by OneCraft AI and GROM Contributors. It is not affiliated with, sponsored by, or endorsed by Anthropic PBC, OpenAI, or GitHub, Inc. Claude, Codex, ChatGPT, and GitHub are names or trademarks of their respective owners and appear here only to describe compatibility. Provider credential modes and the maintainers' good-faith understanding of provider terms are summarized in [`docs/compliance.md`](docs/compliance.md); it is not legal advice, and the providers' own terms govern.
 
