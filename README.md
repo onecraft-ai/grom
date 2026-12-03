@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/logo.svg" alt="GROM logo" width="84" height="84" />
   <h1>GROM</h1>
-  <p><strong>GitHub Review &amp; Operations Manager</strong> — Self-hosted AI issue triage, specification, and agentic pull request review built natively on GitHub.</p>
+  <p><strong>GitHub Review &amp; Operations Manager</strong> — An independent, self-hosted GitHub App for issue triage, specification, and code review.</p>
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
@@ -29,7 +29,14 @@
 
 **GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, and **agentic pull request review** inside isolated provider containers on your own infrastructure.
 
-GitHub is the entire user interface — no external SaaS dashboard, no proprietary web portal, and no code leaving your host except to the AI provider you explicitly configure (**Claude** and/or **Codex**).
+GitHub is the entire user interface — no external SaaS dashboard and no proprietary web portal. GROM runs on your own infrastructure and has no external SaaS control plane of its own. For inference, the analysis context is sent to the AI provider or gateway you configure (**Claude** and/or **Codex**); GROM itself runs no model inference.
+
+Two outbound paths are separate, and only one of them is yours to restrict (see [`SECURITY.md`](SECURITY.md)):
+
+- **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
+- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests never leave your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
+
+> **Independence and trademarks.** GROM is an independent open-source project by OneCraft AI and GROM Contributors. It is not affiliated with, sponsored by, or endorsed by Anthropic PBC, OpenAI, or GitHub, Inc. Claude, Codex, ChatGPT, and GitHub are names or trademarks of their respective owners and appear here only to describe compatibility. Provider credential modes and the maintainers' good-faith understanding of provider terms are summarized in [`docs/compliance.md`](docs/compliance.md); it is not legal advice, and the providers' own terms govern.
 
 ## See GROM in Action
 
@@ -90,7 +97,7 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 
 | Capability | GROM (Self-Hosted) | SaaS AI Review Bots | Raw CI Prompt Scripts |
 | :--- | :---: | :---: | :---: |
-| **100% self-hosted on your infra** | Yes | No | Yes |
+| **Self-hosted on your infra (no external SaaS control plane)** | Yes | No | Yes |
 | **GitHub as the sole UI (`/grom`, checks, inline reviews)** | Yes | Partial (web portal) | No |
 | **Repo-owned review policy (`AGENTS.md`, `CLAUDE.md`)** | Yes | Limited | Manual |
 | **Full codebase agentic exploration on exact commit** | Yes | Varies | Diff-only |
@@ -126,7 +133,7 @@ For full trust boundaries, threat assumptions, and container hardening guarantee
 ### Prerequisites
 
 - **Docker.** GROM starts the provider and offline compute containers through the Docker daemon.
-- **A provider credential:** `OPENAI_API_KEY` (Codex) or `ANTHROPIC_API_KEY` (Claude). A Codex subscription `auth.json` works as an alternative.
+- **A provider credential:** `OPENAI_API_KEY` (Codex) or `ANTHROPIC_API_KEY` (Claude). For a personal local `review-local` run only, Codex can instead use your own signed-in Codex `auth.json` (see below); that option is not a recommendation for a shared GitHub App deployment. See [`docs/compliance.md`](docs/compliance.md) before choosing a credential mode.
 - **The images, present locally before the run.** Provider and compute containers start digest-pinned with `--pull never`: GROM resolves each image you name to its local image ID (`sha256:...`) and pulls an absent image only when you pass `--pull`.
 
 > **Prebuilt GHCR images require a published GitHub Release.** `0.17.0` is the first release published to GHCR (see the note under [Quick Start](#quick-start)). Until that release is published, or on any unreleased source checkout, skip the `docker pull` step below, build the `:dev` images from source first, and use `grom:dev` and `--image grom-codex:dev`.
@@ -181,7 +188,7 @@ rm -rf "$state"
 
 Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.17.0` (the image is built locally and never pulled).
 
-Codex with a ChatGPT subscription: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`.
+Codex with your own ChatGPT subscription, for a personal local run on your own machine only: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
 ```bash
   -v "$HOME/.codex/auth.json:/codex/auth.json" \
@@ -207,7 +214,7 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | :--- | :--- | :--- |
 | `--repo-root <path>` | current directory | Local Git repository to review |
 | `--engine codex\|claude` | from the environment | Provider. Without the flag (API-key mode only): Codex when only `OPENAI_API_KEY` is set, Claude when only `ANTHROPIC_API_KEY` is set, an error when neither or both are set |
-| `--credential api_key\|subscription\|gateway` | `api_key` | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: `auth.json` in `$CODEX_HOME` or `~/.codex`. Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`). Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
+| `--credential api_key\|subscription\|gateway` | `api_key` | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: `auth.json` in `$CODEX_HOME` or `~/.codex`. Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` of an operator-controlled Anthropic-compatible gateway plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`); `review-local` also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of it, but that variable is not a substitute for a gateway-issued credential (see [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md)). Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
 | `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
 | `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
 | `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH` |
@@ -257,7 +264,7 @@ How to read the table:
 
 - **The revision ranges and runner commits are exact; model behavior and newer `:dev`/release builds can differ.** Running the same revision range on a newer GROM checkout or provider image exercises the same contract with that build's behavior, and even on the same build model tool calls, tokens, duration, and findings are non-deterministic single observations rather than averages.
 - **Weighted tokens** are uncached input plus output plus reasoning tokens. Cache-read input is shown separately and is not part of the weighted total.
-- **Cost is `unmeasured (subscription)`.** A ChatGPT subscription run emits no dollar billing, and `review-local` reports cost as unmeasured rather than zero: `usage.costMicrounits` is `null` and `usage.costMeasured` is `false` ([Review Invariant 27](docs/product/review-invariants.md)).
+- **Cost is `unmeasured (subscription)`.** GROM reports no monetary cost measurement for these runs, and `review-local` reports cost as unmeasured rather than zero: `usage.costMicrounits` is `null` and `usage.costMeasured` is `false` ([Review Invariant 27](docs/product/review-invariants.md)).
 - **A single-pass local run is not the live GitHub review.** These runs used `gpt-6-sol` for one pass with no pull request description, linked issue, or discussion. The live `grom/review` runs linked in [See GROM in Action](#see-grom-in-action) used `claude-opus-5-5` for two independent passes with the full pull request context. The PR #5 row shows the difference: the single-pass local run came back `CLEAN`, while the live review confirmed the `auth.json` refresh bug with a web search and reported it.
 - **Failed runs are listed, not hidden.** The PR #4 and PR #6 rows ended without a review and without usage figures: the first as a technical `process_failed` when the runtime refused a provider builtin tool item it does not allow, the second before any inference when the secret guard rejected the prepared input.
 
@@ -334,7 +341,7 @@ docker compose up -d
 
 `discover-repos` replaces the placeholder `config/repositories.json` with the repositories the App's installation can access, looked up with only the App ID and private key. Pass `--repo owner/name` to serve a subset (required above 100 repositories) and `--installation-id <id>` when the App has several installations; see [`docs/self-hosting.md`](docs/self-hosting.md#4-configure-env-and-configrepositoriesjson) for all options and the manual format.
 
-The generated `config/grom.yaml` connects both providers with `credential: api_key` (Claude stays disabled until you set `enabled: true`). Keep `.env` at mode `0600` and never commit it. Subscription homes and an Anthropic-compatible gateway remain supported alternatives; see [`docs/providers.md`](docs/providers.md).
+The generated `config/grom.yaml` connects both providers with `credential: api_key` (Claude stays disabled until you set `enabled: true`). Keep `.env` at mode `0600` and never commit it. Keep `credential: api_key` for a GitHub App deployment; for Claude, an operator-controlled Anthropic-compatible `gateway` is the alternative. The other credential modes and their constraints are described in [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md).
 
 See [`docs/self-hosting.md`](docs/self-hosting.md) for GitHub App permissions, webhook events, manual App creation, reverse-proxy setup (`Caddyfile.fragment`), and image provenance verification.
 
@@ -418,6 +425,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/self-hosting.md`](docs/self-hosting.md) | End-to-end Docker deployment, GitHub App setup, and operations |
 | [`docs/configuration.md`](docs/configuration.md) | `.grom/grom.yaml`, repository registry, and environment variables |
 | [`docs/providers.md`](docs/providers.md) | Claude and Codex container engines, models, and auth modes |
+| [`docs/compliance.md`](docs/compliance.md) | Provider credential modes, provider terms, and project independence |
 | [`docs/contributing-providers.md`](docs/contributing-providers.md) | How to add a provider adapter: integration surface, invariants, and verification |
 | [`docs/architecture.md`](docs/architecture.md) | Runtime pipeline, trust boundaries, SQLite outbox, and isolation |
 | [`docs/product/review-invariants.md`](docs/product/review-invariants.md) | Behavioral PR review contract |

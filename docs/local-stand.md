@@ -45,7 +45,7 @@ npm run stand -- <baseSha> <headSha> \
 
 For Claude, pass `GROM_STAND_CLAUDE_IMAGE=sha256:<provider>` instead of `GROM_STAND_CODEX_IMAGE` (Claude is the default `--engine`).
 
-Each engine selects its credential explicitly:
+Each engine selects its credential explicitly. The stand runs on the maintainer's own machine with the maintainer's own credentials; for which credential modes fit which deployment, see [`compliance.md`](compliance.md).
 
 | Variable | Values | Default |
 | --- | --- | --- |
@@ -55,7 +55,7 @@ Each engine selects its credential explicitly:
 - **Codex `api_key`:** requires `OPENAI_API_KEY`; no Codex home is copied.
 - **Codex `subscription`:** copies `auth.json` from `CODEX_HOME` (default `~/.codex`) into a private temporary directory that the stand removes on exit.
 - **Claude `api_key`:** requires `ANTHROPIC_API_KEY`.
-- **Claude `gateway`:** requires `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`. If your gateway sits behind a TLS-intercepting proxy, pass its CA PEM path via `GROM_STAND_CLAUDE_GATEWAY_CA` (mounted as `NODE_EXTRA_CA_CERTS`).
+- **Claude `gateway`:** requires `ANTHROPIC_BASE_URL` pointing at an operator-controlled Anthropic-compatible gateway and a gateway-issued `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_CUSTOM_HEADERS`, when set, is forwarded as well for gateways that expect extra headers, but it supplements the token and does not replace it. The stand's preflight check also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of `ANTHROPIC_AUTH_TOKEN` and forwards it unchanged, but a Claude Code OAuth token is not a gateway-issued credential; see [`compliance.md`](compliance.md). If your gateway sits behind a TLS-intercepting proxy, pass its CA PEM path via `GROM_STAND_CLAUDE_GATEWAY_CA` (mounted as `NODE_EXTRA_CA_CERTS`).
 
 ```bash
 GROM_STAND_CODEX_CREDENTIAL=api_key OPENAI_API_KEY=<key> \

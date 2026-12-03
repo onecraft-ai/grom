@@ -2,6 +2,8 @@
 
 GROM is built as a single durable coordinator backed by SQLite, orchestrating ephemeral Docker containers for untrusted repository computation and provider control-plane inference.
 
+"Self-hosted" means the coordinator, its state, and every container run on the operator's own infrastructure, with no external SaaS control plane. Model inference is not local: the provider control-plane container sends the configured analysis context, including the repository content the model reads through tools, to the AI provider API or the Anthropic-compatible gateway the operator configures. For credential modes and provider terms, see [`compliance.md`](compliance.md).
+
 For non-negotiable product invariants, see [`CONSTITUTION.md`](../CONSTITUTION.md).
 
 ## End-to-End Pipeline
@@ -29,7 +31,7 @@ flowchart TB
         end
         subgraph PROVIDER["2. Provider Control-Plane Container"]
             SDK["Codex App-Server / Claude Agent SDK"]
-            NET["Bridge Network (Provider API / Optional HTTPS_PROXY)"]
+            NET["Bridge Network (Provider API or Gateway / Optional HTTPS_PROXY)"]
             CRED["Provider Credential (API Key via Env Allowlist or Mounted Home)"]
         end
         subgraph COMPUTE["3. Compute Container (per repo_shell call)"]
