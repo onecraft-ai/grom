@@ -8,7 +8,100 @@ The differences that matter:
 
 - **Pull request context.** The stand injects recorded or placeholder pull request context. `review-local` supplies none: it declares intent as missing and records a non-material `github_pull_request_context` omission, so a conclusion that needs the intent becomes `INSUFFICIENT_EVIDENCE`.
 - **Images.** The stand requires digest-pinned `GROM_STAND_*_IMAGE` variables. `review-local` accepts a tag, `<repo>@sha256:<digest>`, or an image ID and resolves it to the local image ID, pulling only with `--pull`.
-- **Output.** The stand prints stage JSON (`source`, `context`, `review`, `eval`, and others). `review-local` prints the rendered Review with a local run footer, or one JSON document with `--format json`.
+- **Output.** The stand prints stage JSON (`source`, `context`, `review`, `eval`, and others). `review-local` prints the rendered Review with a local run footer, or one JSON document with `--format json` (see [`review-local` JSON output](#review-local-json-output)).
+
+### `review-local` JSON output
+
+With `--format json`, `grom review-local` writes a single JSON object to stdout on exit code `0` with these 16 top-level keys in emitter order (`src/review-local.ts`):
+
+1. `verdict`: final review verdict string (for example, `CHANGES_REQUIRED`).
+2. `reasonCodes`: array of verdict reason codes (for example, `rejected_candidate`, which also forces `INSUFFICIENT_EVIDENCE`).
+3. `repository`: `<owner>/<name>` label from `--repository` (default `local/repository`).
+4. `baseSha`, `headSha`, `mergeBaseSha`: resolved Git SHAs for the reviewed range.
+5. `engine`: `{ provider, adapterId, model, effort, credentialMode, providerImage, computeImage }`.
+6. `usage`: engine-reported `EngineUsage` with `weightedTokens`, `toolCalls`, `costMicrounits: null`, and `costMeasured: false` always present. Optional fields (`uncachedInputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens`, `outputTokens`, `reasoningTokens`, `ttftMs`, `providerDurationMs`, `wallDurationMs`, `promptChars`, `stablePrefixChars`) appear only when the provider reports them. Cost is never measured locally; the adapter's zero is never emitted as a measured free run.
+7. `toolCalls`: `{ total, byTool }` counted by the controller across every agentic tool call the run observed (repository, hosted web, and finding/completion protocol tools; distinct from engine-reported `usage.toolCalls`). Zero counts are dropped, and `byTool` entries are sorted by count descending, then by name.
+8. `durationMs`: elapsed run duration in milliseconds.
+9. `passes`: `{ configured, executed }`.
+10. `context`: `{ intent, omissions }`, where `intent` has `{ status: "missing", reason }` and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
+11. `findings`: non-rejected findings from `evaluated.decision.findings` that entered the verdict, with `confidence` removed (`withoutConfidence`). See [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for the finding object shape.
+12. `suppressedFindings`: quarantined `{ reason, finding }` entries (also without `confidence`): first policy-citation rejections (`policy_citation_missing`, `policy_citation_digest_unknown`, `policy_citation_path_mismatch`, `policy_citation_not_verbatim`, `policy_citation_too_short`), then validation rejections with `reason: "rejected_candidate"`. `findings` and `suppressedFindings` never overlap.
+13. `inlineComments`: array of `{ path, line, side, body }`.
+14. `markdown`: the full rendered review text (including `## Inline findings` when `inlineComments` is non-empty and the `## Local run` footer), identical to `--format markdown`.
+
+On exit code `1`, `review-local` writes nothing to stdout and prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value).
+
+**Illustrative example** (placeholder SHAs, image IDs, and counts; `findings[]` element abbreviated — see [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for all finding fields):
+
+```json
+{
+  "verdict": "CHANGES_REQUIRED",
+  "reasonCodes": ["required_finding"],
+  "repository": "acme/service",
+  "baseSha": "0000000000000000000000000000000000000001",
+  "headSha": "0000000000000000000000000000000000000002",
+  "mergeBaseSha": "0000000000000000000000000000000000000001",
+  "engine": {
+    "provider": "codex",
+    "adapterId": "codex-subscription",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "credentialMode": "openai_api_key",
+    "providerImage": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "computeImage": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "usage": {
+    "weightedTokens": 1200,
+    "toolCalls": 1,
+    "outputTokens": 50,
+    "costMicrounits": null,
+    "costMeasured": false
+  },
+  "toolCalls": {
+    "total": 4,
+    "byTool": {
+      "repo_read": 2,
+      "repo_diff": 1,
+      "repo_shell": 1
+    }
+  },
+  "durationMs": 4200,
+  "passes": {
+    "configured": 1,
+    "executed": 1
+  },
+  "context": {
+    "intent": {
+      "status": "missing",
+      "reason": "Local CLI review has no GitHub pull request body or linked issue context."
+    },
+    "omissions": [
+      {
+        "subject": "github_pull_request_context",
+        "reason": "Local CLI review ran without GitHub pull request metadata, linked issues, or conversation threads.",
+        "material": false
+      }
+    ]
+  },
+  "findings": [
+    {
+      "title": "Publishing before the outbox write loses the row",
+      "actionability": "required",
+      "severity": "high"
+    }
+  ],
+  "suppressedFindings": [],
+  "inlineComments": [
+    {
+      "path": "src/publisher.ts",
+      "line": 12,
+      "side": "RIGHT",
+      "body": "Persist the outbox row before publishing."
+    }
+  ],
+  "markdown": "...\n\n## Local run\n\n- Verdict: CHANGES_REQUIRED"
+}
+```
 
 ## Stand Overview
 
