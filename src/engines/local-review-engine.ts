@@ -8,6 +8,8 @@ import {
 } from "../analysis-container.js";
 import { createAnalysisEnvironment } from "../analysis-process.js";
 import { GROM_VERSION } from "../version.js";
+import type { ClaudeRuntimeMode } from "./claude-agent-turn.js";
+import { claudeMessagesGatewayReady, parseAnthropicCustomHeaders } from "./claude-auth-status.js";
 import { ClaudeSubscriptionEngine } from "./claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "./codex-subscription-engine.js";
 import type { AgenticToolEventV1, EngineAdapter } from "./contract.js";
@@ -59,6 +61,7 @@ function assertLocalReviewCredential(
   provider: LocalReviewProvider,
   credential: LocalReviewCredential,
   environment: NodeJS.ProcessEnv,
+  runtime: ClaudeRuntimeMode,
 ): void {
   if (!providers.includes(provider)) {
     throw new LocalReviewSetupError("Unknown engine; use --engine codex|claude.");
@@ -100,6 +103,12 @@ function assertLocalReviewCredential(
     return;
   }
   if (credential === "subscription") {
+    if (runtime === "messages_api") {
+      throw new LocalReviewSetupError(
+        "The Claude messages_api runtime does not support --credential subscription; use " +
+          "api_key or gateway, or set engine.providers.claude.runtime to agent_sdk.",
+      );
+    }
     const home = environment.GROM_CLAUDE_HOME ?? "";
     const stat = home.trim().length === 0 ? undefined : statSync(home, { throwIfNoEntry: false });
     if (stat === undefined || !stat.isDirectory()) {
@@ -116,7 +125,15 @@ function assertLocalReviewCredential(
     }
     return;
   }
-  if (
+  if (runtime === "messages_api") {
+    if (!claudeMessagesGatewayReady(environment)) {
+      throw new LocalReviewSetupError(
+        "Claude messages_api gateway review requires ANTHROPIC_BASE_URL and either " +
+          "ANTHROPIC_AUTH_TOKEN or an x-api-key or authorization header in " +
+          "ANTHROPIC_CUSTOM_HEADERS to be set to non-empty values.",
+      );
+    }
+  } else if (
     !present(environment, "ANTHROPIC_BASE_URL") ||
     (!present(environment, "ANTHROPIC_AUTH_TOKEN") &&
       !present(environment, "CLAUDE_CODE_OAUTH_TOKEN"))
@@ -137,6 +154,7 @@ function assertLocalReviewCredential(
 export function resolveLocalReviewProvider(input: {
   readonly engine?: LocalReviewProvider;
   readonly credential?: LocalReviewCredential;
+  readonly runtime?: ClaudeRuntimeMode;
   readonly environment?: NodeJS.ProcessEnv;
 }): { readonly provider: LocalReviewProvider; readonly credential: LocalReviewCredential } {
   const environment = input.environment ?? process.env;
@@ -164,8 +182,27 @@ export function resolveLocalReviewProvider(input: {
     }
     provider = openai ? "codex" : "claude";
   }
-  assertLocalReviewCredential(provider, credential, environment);
+  assertLocalReviewCredential(provider, credential, environment, input.runtime ?? "agent_sdk");
   return Object.freeze({ provider, credential });
+}
+
+// A gateway may authenticate through an x-api-key or authorization header instead of
+// ANTHROPIC_AUTH_TOKEN. Non-auth headers (for example X-Route: review) are excluded because
+// common words treated as secrets reject valid reviews during secret validation. An authorization
+// value is also listed without its scheme, because a leak usually repeats the bare token.
+export function anthropicGatewayHeaderSecrets(environment: NodeJS.ProcessEnv): string[] {
+  let headers: Record<string, string>;
+  try {
+    headers = parseAnthropicCustomHeaders(environment.ANTHROPIC_CUSTOM_HEADERS);
+  } catch {
+    return [];
+  }
+  return Object.entries(headers).flatMap(([name, value]) => {
+    const lower = name.toLowerCase();
+    if ((lower !== "x-api-key" && lower !== "authorization") || value.length === 0) return [];
+    const credential = lower === "authorization" ? /^\S+\s+(\S.*)$/u.exec(value)?.[1] : undefined;
+    return credential === undefined ? [value] : [value, credential];
+  });
 }
 
 export function localReviewSecrets(environment: NodeJS.ProcessEnv = process.env): {
@@ -173,9 +210,12 @@ export function localReviewSecrets(environment: NodeJS.ProcessEnv = process.env)
   readonly computeForbiddenCredentials: readonly string[];
 } {
   const values = (names: readonly string[]): string[] =>
-    names
-      .map((name) => environment[name])
-      .filter((value): value is string => value !== undefined && value.trim().length > 0);
+    names.flatMap((name) => {
+      const raw = environment[name];
+      if (raw === undefined || raw.trim().length === 0) return [];
+      const trimmed = raw.trim();
+      return trimmed === raw ? [raw] : [raw, trimmed];
+    });
   // Provider keys are handed to the networked provider control plane on purpose, and the container
   // layer rejects a value that is both allowed and forbidden, so only the offline compute side and
   // tool arguments forbid them.
@@ -188,6 +228,7 @@ export function localReviewSecrets(environment: NodeJS.ProcessEnv = process.env)
       "ANTHROPIC_AUTH_TOKEN",
       "CLAUDE_CODE_OAUTH_TOKEN",
     ]),
+    ...anthropicGatewayHeaderSecrets(environment),
   ];
   return Object.freeze({
     controlPlaneForbiddenCredentials: Object.freeze(controlPlane),
@@ -195,11 +236,38 @@ export function localReviewSecrets(environment: NodeJS.ProcessEnv = process.env)
   });
 }
 
-export function defaultLocalReviewImage(provider: LocalReviewProvider): string {
-  // The Claude provider image is never published, so its default is a locally built tag.
-  return provider === "codex"
-    ? `ghcr.io/onecraft-ai/grom-codex:${GROM_VERSION}`
+export function defaultLocalReviewImage(
+  provider: LocalReviewProvider,
+  runtime: ClaudeRuntimeMode = "agent_sdk",
+): string {
+  if (provider === "codex") return `ghcr.io/onecraft-ai/grom-codex:${GROM_VERSION}`;
+  // Only the messages_api image is published; the agent_sdk image bundles a proprietary SDK and
+  // is never published, so its default is a locally built tag.
+  return runtime === "messages_api"
+    ? `ghcr.io/onecraft-ai/grom-claude-messages:${GROM_VERSION}`
     : `grom-claude:${GROM_VERSION}`;
+}
+
+export const claudeRuntimeImageLabel = "org.onecraft-ai.grom.claude-runtime";
+
+// The published messages_api image carries the runtime label; a locally built agent_sdk image has
+// none, so an unlabelled image counts as agent_sdk.
+export function claudeImageRuntimeMismatch(
+  runtime: ClaudeRuntimeMode,
+  label: string | null,
+): string | undefined {
+  if (runtime === "messages_api") {
+    return label === "messages_api"
+      ? undefined
+      : `The Claude messages_api runtime requires an image labelled ${claudeRuntimeImageLabel}=` +
+          `messages_api, such as ghcr.io/onecraft-ai/grom-claude-messages, but the image is ` +
+          `${label === null ? "unlabelled" : `labelled ${JSON.stringify(label)}`}.`;
+  }
+  return label === "messages_api"
+    ? `The Claude agent_sdk runtime cannot run an image labelled ${claudeRuntimeImageLabel}=` +
+        "messages_api; build grom-claude from docker/claude.Dockerfile, or set " +
+        "engine.providers.claude.runtime to messages_api."
+    : undefined;
 }
 
 export interface LocalDockerResult {
@@ -261,6 +329,7 @@ export function resolveDigestPinnedImage(input: {
   readonly image?: string;
   readonly defaultTag: string;
   readonly pull: boolean;
+  readonly runtime?: ClaudeRuntimeMode;
   readonly docker?: (args: readonly string[]) => LocalDockerResult;
 }): string {
   const ref = input.image ?? input.defaultTag;
@@ -279,10 +348,12 @@ export function resolveDigestPinnedImage(input: {
       );
     }
     if (!input.pull) {
-      // Only the Claude provider image is unpublishable; the hint would mislead a Codex operator.
-      const claudeHint = /claude/iu.test(ref)
-        ? " The Claude provider image is never published and must be built from docker/claude.Dockerfile."
-        : "";
+      // Only the agent_sdk Claude image is unpublishable; the hint would mislead a Codex or
+      // messages_api operator, whose images can be pulled.
+      const claudeHint =
+        input.runtime !== "messages_api" && /claude/iu.test(ref)
+          ? " The Claude provider image is never published and must be built from docker/claude.Dockerfile."
+          : "";
       throw new LocalReviewSetupError(
         `Image ${ref} is not present locally; build it or rerun with --pull.${claudeHint}`,
       );
@@ -301,9 +372,48 @@ export function resolveDigestPinnedImage(input: {
   return id;
 }
 
+// Returns the runtime label of a present image, or null when the image has none.
+export function claudeImageRuntimeLabel(
+  image: string,
+  docker: (args: readonly string[]) => LocalDockerResult = runLocalDocker,
+): string | null {
+  assertImageReference(image);
+  const inspected = docker(["image", "inspect", "--format", "{{json .Config.Labels}}", image]);
+  if (inspected.status !== 0) dockerFailure("inspect the labels of", image, inspected);
+  let labels: unknown;
+  try {
+    labels = JSON.parse(inspected.stdout);
+  } catch {
+    labels = undefined;
+  }
+  if (labels === null) return null;
+  if (labels === undefined || typeof labels !== "object" || Array.isArray(labels)) {
+    throw new LocalReviewSetupError(`Docker returned unreadable labels for image ${image}.`);
+  }
+  const value = (labels as Record<string, unknown>)[claudeRuntimeImageLabel];
+  if (value === undefined) return null;
+  if (typeof value !== "string") {
+    throw new LocalReviewSetupError(`Docker returned unreadable labels for image ${image}.`);
+  }
+  return value;
+}
+
+export function assertClaudeImageRuntime(input: {
+  readonly image: string;
+  readonly runtime: ClaudeRuntimeMode;
+  readonly docker?: (args: readonly string[]) => LocalDockerResult;
+}): void {
+  const mismatch = claudeImageRuntimeMismatch(
+    input.runtime,
+    claudeImageRuntimeLabel(input.image, input.docker),
+  );
+  if (mismatch !== undefined) throw new LocalReviewSetupError(`Image ${input.image}: ${mismatch}`);
+}
+
 export function createLocalReviewAdapter(input: {
   readonly provider: LocalReviewProvider;
   readonly credential: LocalReviewCredential;
+  readonly runtime?: ClaudeRuntimeMode;
   readonly providerImage: string;
   readonly computeImage: string;
   readonly model: string;
@@ -319,7 +429,8 @@ export function createLocalReviewAdapter(input: {
   // `environment` drives validation, secret lists, and credential paths only, so passing a custom
   // object does not isolate the engines from the process environment.
   const environment = input.environment ?? process.env;
-  assertLocalReviewCredential(input.provider, input.credential, environment);
+  const runtime = input.runtime ?? "agent_sdk";
+  assertLocalReviewCredential(input.provider, input.credential, environment, runtime);
   for (const [name, image] of [
     ["provider", input.providerImage],
     ["compute", input.computeImage],
@@ -414,6 +525,7 @@ export function createLocalReviewAdapter(input: {
     } else if (input.credential === "subscription") {
       adapter = new ClaudeSubscriptionEngine({
         ...shared,
+        runtime,
         credential: "subscription",
         claudeHomePath: environment.GROM_CLAUDE_HOME ?? "",
       });
@@ -421,11 +533,12 @@ export function createLocalReviewAdapter(input: {
       const gatewayCaPath = environment.GROM_CLAUDE_GATEWAY_CA ?? "";
       adapter = new ClaudeSubscriptionEngine({
         ...shared,
+        runtime,
         credential: "gateway",
         ...(gatewayCaPath.length === 0 ? {} : { gatewayCaPath }),
       });
     } else {
-      adapter = new ClaudeSubscriptionEngine({ ...shared, credential: "api_key" });
+      adapter = new ClaudeSubscriptionEngine({ ...shared, runtime, credential: "api_key" });
     }
     return Object.freeze({ adapter, toolCallCounts, cleanup });
   } catch (error) {

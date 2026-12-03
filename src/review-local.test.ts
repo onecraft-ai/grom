@@ -24,6 +24,11 @@ import {
   reviewSchemaId,
 } from "./engines/contract.js";
 import {
+  assertClaudeImageRuntime,
+  type createLocalReviewAdapter,
+  type resolveDigestPinnedImage,
+} from "./engines/local-review-engine.js";
+import {
   fixtureEngineIdentity,
   fixtureEvidenceId,
   fixtureReviewFinding,
@@ -35,6 +40,7 @@ import {
   type ReviewLocalOptions,
   runReviewLocal,
 } from "./review-local.js";
+import { GROM_VERSION } from "./version.js";
 
 // Git snapshots are created under GROM_HOST_STATE_PATH from the process environment, so the whole
 // file shares one isolated state root that every test asserts is empty afterwards.
@@ -179,6 +185,9 @@ interface Harness {
   readonly stderr: string[];
   readonly stateRoots: string[];
   readonly cleaned: { count: number };
+  readonly imageRequests: Parameters<typeof resolveDigestPinnedImage>[0][];
+  readonly runtimeChecks: Parameters<typeof assertClaudeImageRuntime>[0][];
+  readonly adapterInputs: Parameters<typeof createLocalReviewAdapter>[0][];
   readonly dependencies: ReviewLocalDependencies;
 }
 
@@ -190,6 +199,9 @@ function harness(
   const stderr: string[] = [];
   const stateRoots: string[] = [];
   const cleaned = { count: 0 };
+  const imageRequests: Parameters<typeof resolveDigestPinnedImage>[0][] = [];
+  const runtimeChecks: Parameters<typeof assertClaudeImageRuntime>[0][] = [];
+  const adapterInputs: Parameters<typeof createLocalReviewAdapter>[0][] = [];
   let clock = 1_000;
   return {
     adapter,
@@ -197,6 +209,9 @@ function harness(
     stderr,
     stateRoots,
     cleaned,
+    imageRequests,
+    runtimeChecks,
+    adapterInputs,
     dependencies: {
       environment: {
         GROM_HOST_STATE_PATH: stateRoot,
@@ -208,8 +223,15 @@ function harness(
         clock += 250;
         return clock;
       },
-      resolveImage: () => imageId,
+      resolveImage: (input) => {
+        imageRequests.push(input);
+        return imageId;
+      },
+      assertImageRuntime: (input) => {
+        runtimeChecks.push(input);
+      },
       createAdapter: (input) => {
+        adapterInputs.push(input);
         stateRoots.push(input.stateRoot);
         return {
           adapter,
@@ -734,4 +756,207 @@ test("incomplete coverage yields INSUFFICIENT_EVIDENCE in both formats with exit
   assert.equal(jsonResult.code, 0, jsonResult.stderr);
   assert.equal(JSON.parse(jsonResult.stdout).verdict, "INSUFFICIENT_EVIDENCE");
   assertStateRemoved(json);
+});
+
+const configRoot = mkdtempSync(join(tmpdir(), "grom-review-local-runtime-"));
+test.after(() => rmSync(configRoot, { recursive: true, force: true }));
+let configCount = 0;
+
+function instanceConfigFile(claude: readonly string[]): string {
+  configCount += 1;
+  const path = join(configRoot, `grom-${String(configCount)}.yaml`);
+  writeFileSync(
+    path,
+    [
+      "version: 1",
+      "engine:",
+      "  providers:",
+      "    claude:",
+      ...claude.map((l) => `      ${l}`),
+    ].join("\n"),
+  );
+  return path;
+}
+
+const gatewayEnvironment = {
+  ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+  ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-review-local-gateway-header-0123456789",
+};
+
+test("a messages_api instance config selects the published image, its label check, and its credential", async () => {
+  const config = instanceConfigFile(["credential: gateway", "runtime: messages_api"]);
+  const h = harness(new InProcessReviewAdapter(cleanOutput), gatewayEnvironment);
+  const result = await run(h, { engine: "claude", config });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(
+    h.imageRequests.map(({ defaultTag, runtime }) => ({ defaultTag, runtime })),
+    [
+      {
+        defaultTag: `ghcr.io/onecraft-ai/grom-claude-messages:${GROM_VERSION}`,
+        runtime: "messages_api",
+      },
+    ],
+  );
+  assert.deepEqual(h.runtimeChecks, [{ image: imageId, runtime: "messages_api" }]);
+  assert.deepEqual(
+    h.adapterInputs.map(({ provider, credential, runtime }) => ({ provider, credential, runtime })),
+    [{ provider: "claude", credential: "gateway", runtime: "messages_api" }],
+  );
+  assertStateRemoved(h);
+});
+
+test("--credential overrides the instance config credential", async () => {
+  const config = instanceConfigFile(["credential: gateway", "runtime: messages_api"]);
+  const h = harness(new InProcessReviewAdapter(cleanOutput), {
+    ANTHROPIC_API_KEY: credentialValue,
+  });
+  const result = await run(h, { engine: "claude", credential: "api_key", config });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(
+    h.adapterInputs.map(({ credential, runtime }) => ({ credential, runtime })),
+    [{ credential: "api_key", runtime: "messages_api" }],
+  );
+  assertStateRemoved(h);
+});
+
+test("a messages_api subscription fails before any image is resolved", async () => {
+  const home = join(configRoot, "claude-home");
+  mkdirSync(home, { mode: 0o700 });
+  const configured = harness(new InProcessReviewAdapter(cleanOutput), { GROM_CLAUDE_HOME: home });
+  const fromConfig = await run(configured, {
+    engine: "claude",
+    config: instanceConfigFile(["credential: subscription", "runtime: messages_api"]),
+  });
+  assert.equal(fromConfig.code, 1);
+  assert.match(
+    fromConfig.stderr,
+    /review-local failed: .*\/engine\/providers\/claude\/runtime messages_api does not support the subscription credential/u,
+  );
+  const overridden = harness(new InProcessReviewAdapter(cleanOutput), { GROM_CLAUDE_HOME: home });
+  const fromFlag = await run(overridden, {
+    engine: "claude",
+    credential: "subscription",
+    config: instanceConfigFile(["credential: api_key", "runtime: messages_api"]),
+  });
+  assert.equal(fromFlag.code, 1);
+  assert.match(
+    fromFlag.stderr,
+    /review-local failed: The Claude messages_api runtime does not support --credential subscription/u,
+  );
+  for (const h of [configured, overridden]) {
+    assert.equal(h.stdout.join(""), "");
+    assert.deepEqual(h.imageRequests, []);
+    assert.deepEqual(h.adapterInputs, []);
+    assertStateRemoved(h);
+  }
+});
+
+test("a Claude image whose label does not fit the runtime stops the run before the adapter", async () => {
+  const config = instanceConfigFile(["credential: api_key", "runtime: messages_api"]);
+  const h = harness(new InProcessReviewAdapter(cleanOutput), {
+    ANTHROPIC_API_KEY: credentialValue,
+  });
+  const dockerCalls: (readonly string[])[] = [];
+  const result = await runReviewLocal(
+    {
+      base: "HEAD~1",
+      head: "HEAD",
+      engine: "claude",
+      config,
+      format: "markdown",
+      pull: false,
+      repository: { owner: "acme", name: "service" },
+    },
+    { stdout: (text) => h.stdout.push(text), stderr: (text) => h.stderr.push(text) },
+    {
+      ...h.dependencies,
+      assertImageRuntime: (input) =>
+        assertClaudeImageRuntime({
+          ...input,
+          docker: (args) => {
+            dockerCalls.push(args);
+            return { status: 0, stdout: "null\n", stderr: "" };
+          },
+        }),
+    },
+  );
+  assert.equal(result, 1);
+  assert.equal(h.stdout.join(""), "");
+  assert.match(
+    h.stderr.join(""),
+    /review-local failed: Image sha256:a{64}: The Claude messages_api runtime requires an image labelled org\.onecraft-ai\.grom\.claude-runtime=messages_api/u,
+  );
+  assert.deepEqual(dockerCalls, [
+    ["image", "inspect", "--format", "{{json .Config.Labels}}", imageId],
+  ]);
+  assert.deepEqual(h.adapterInputs, []);
+  assertStateRemoved(h);
+});
+
+test("an agent_sdk Claude run keeps the local image and the API-key default", async () => {
+  const h = harness(new InProcessReviewAdapter(cleanOutput), {
+    ANTHROPIC_API_KEY: credentialValue,
+  });
+  const result = await run(h, { engine: "claude" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(
+    h.imageRequests.map(({ defaultTag, runtime }) => ({ defaultTag, runtime })),
+    [{ defaultTag: `grom-claude:${GROM_VERSION}`, runtime: "agent_sdk" }],
+  );
+  assert.deepEqual(h.runtimeChecks, [{ image: imageId, runtime: "agent_sdk" }]);
+  assert.deepEqual(
+    h.adapterInputs.map(({ credential, runtime }) => ({ credential, runtime })),
+    [{ credential: "api_key", runtime: "agent_sdk" }],
+  );
+  assertStateRemoved(h);
+});
+
+test("a Codex run neither label-checks its image nor passes a Claude runtime to it", async () => {
+  const config = instanceConfigFile(["credential: api_key", "runtime: messages_api"]);
+  const h = harness(new InProcessReviewAdapter(cleanOutput));
+  const result = await run(h, { config, computeImage: `repo@sha256:${"b".repeat(64)}` });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(
+    h.imageRequests.map(({ defaultTag, runtime }) => ({ defaultTag, runtime })),
+    [
+      { defaultTag: `ghcr.io/onecraft-ai/grom-codex:${GROM_VERSION}`, runtime: undefined },
+      { defaultTag: `ghcr.io/onecraft-ai/grom-codex:${GROM_VERSION}`, runtime: undefined },
+    ],
+  );
+  assert.deepEqual(h.runtimeChecks, []);
+  assertStateRemoved(h);
+});
+
+test("review-local ignores subscription credential from --config unless --credential subscription is explicit", async () => {
+  configCount += 1;
+  const codexSubConfig = join(configRoot, `grom-codex-${String(configCount)}.yaml`);
+  writeFileSync(
+    codexSubConfig,
+    "version: 1\nengine:\n  providers:\n    codex:\n      credential: subscription\n",
+  );
+  const hDefault = harness(new InProcessReviewAdapter(cleanOutput));
+  const defaultResult = await run(hDefault, { engine: "codex", config: codexSubConfig });
+  assert.equal(defaultResult.code, 0, defaultResult.stderr);
+  assert.deepEqual(
+    hDefault.adapterInputs.map(({ provider, credential }) => ({ provider, credential })),
+    [{ provider: "codex", credential: "api_key" }],
+  );
+  assertStateRemoved(hDefault);
+
+  const codexHome = join(configRoot, "codex-home");
+  mkdirSync(codexHome, { mode: 0o700 });
+  const hExplicit = harness(new InProcessReviewAdapter(cleanOutput), {
+    GROM_CODEX_HOME: codexHome,
+  });
+  const explicitResult = await run(hExplicit, {
+    engine: "codex",
+    credential: "subscription",
+    config: codexSubConfig,
+  });
+  assert.equal(explicitResult.code, 0, explicitResult.stderr);
+  assert.deepEqual(
+    hExplicit.adapterInputs.map(({ provider, credential }) => ({ provider, credential })),
+    [{ provider: "codex", credential: "subscription" }],
+  );
+  assertStateRemoved(hExplicit);
 });

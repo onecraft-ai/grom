@@ -2,12 +2,14 @@ import { createPrivateKey } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { claudeMessagesGatewayReady } from "./engines/claude-auth-status.js";
 import {
   ClaudeSubscriptionEngine,
   observeClaudeSubscriptionAuth,
 } from "./engines/claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "./engines/codex-subscription-engine.js";
 import { cacheHitRatio, EngineExecutionError } from "./engines/contract.js";
+import { anthropicGatewayHeaderSecrets } from "./engines/local-review-engine.js";
 import { ProviderRoutingEngine } from "./engines/provider-routing-engine.js";
 import {
   createGitHubGitReviewSourceFactory,
@@ -21,7 +23,7 @@ import {
   webhookRepositoryCoordinates,
 } from "./github-run-status-comment.js";
 import { createGitHubWebhookServer } from "./github-webhook-server.js";
-import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
+import { type ClaudeRuntimeMode, loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
 import { LiveIssueTriageProcessor } from "./live-issue-triage-processor.js";
 import { LiveReviewCommandProcessor } from "./live-review-command-processor.js";
 import { LiveReviewProcessor } from "./live-review-processor.js";
@@ -137,14 +139,27 @@ export function claudeProvisioningFailure(
   configuration: Pick<ServeConfiguration, "claudeImage" | "claudeHomePath">,
   credential: "subscription" | "gateway" | "api_key",
   environment: NodeJS.ProcessEnv = process.env,
+  runtime: ClaudeRuntimeMode = "agent_sdk",
 ): string | undefined {
   if (configuration.claudeImage === undefined)
     return "enabled Claude provider requires GROM_CLAUDE_IMAGE";
-  if (credential === "subscription" && configuration.claudeHomePath === undefined) {
-    return "Claude subscription credential requires GROM_CLAUDE_HOME";
-  }
-  if (credential === "gateway" && !environment.ANTHROPIC_BASE_URL) {
-    return "Claude gateway credential requires ANTHROPIC_BASE_URL";
+  if (runtime === "messages_api") {
+    if (credential === "subscription") {
+      return "Claude messages_api runtime does not support the subscription credential";
+    }
+    if (credential === "gateway" && !claudeMessagesGatewayReady(environment)) {
+      return (
+        "Claude messages_api gateway credential requires ANTHROPIC_BASE_URL plus " +
+        "ANTHROPIC_AUTH_TOKEN or an x-api-key or authorization header in ANTHROPIC_CUSTOM_HEADERS"
+      );
+    }
+  } else {
+    if (credential === "subscription" && configuration.claudeHomePath === undefined) {
+      return "Claude subscription credential requires GROM_CLAUDE_HOME";
+    }
+    if (credential === "gateway" && !environment.ANTHROPIC_BASE_URL) {
+      return "Claude gateway credential requires ANTHROPIC_BASE_URL";
+    }
   }
   if (credential === "api_key" && (environment.ANTHROPIC_API_KEY ?? "").trim().length === 0) {
     return "Claude api_key credential requires ANTHROPIC_API_KEY";
@@ -351,6 +366,7 @@ export async function startGromServe(
     process.env.CLAUDE_CODE_OAUTH_TOKEN,
     process.env.ANTHROPIC_API_KEY,
     process.env.OPENAI_API_KEY,
+    ...anthropicGatewayHeaderSecrets(process.env),
   ]
     .map((value) => value?.trim() ?? "")
     .filter((value) => value.length > 0);
@@ -390,7 +406,13 @@ export async function startGromServe(
     });
   }
   const claudeCredential = instanceDefaults.engine.providers.claude.credential;
-  const claudeProvisioning = claudeProvisioningFailure(configuration, claudeCredential);
+  const claudeRuntime = instanceDefaults.engine.providers.claude.runtime;
+  const claudeProvisioning = claudeProvisioningFailure(
+    configuration,
+    claudeCredential,
+    process.env,
+    claudeRuntime,
+  );
   let claudeRoutable = instanceDefaults.engine.providers.claude.enabled;
   if (claudeRoutable && claudeProvisioning !== undefined) {
     // An unprovisioned provider degrades its own runs; it must not restart-loop the coordinator.
@@ -506,6 +528,7 @@ export async function startGromServe(
         await observeClaudeSubscriptionAuth({
           image: configuration.claudeImage,
           credential: claudeCredential,
+          runtime: claudeRuntime,
           ...(configuration.claudeHomePath === undefined
             ? {}
             : { claudeHomePath: configuration.claudeHomePath }),
@@ -720,6 +743,7 @@ export async function startGromServe(
                 delegate: new ClaudeSubscriptionEngine({
                   image: configuration.claudeImage as string,
                   credential: claudeCredential,
+                  runtime: claudeRuntime,
                   ...(configuration.claudeHomePath === undefined
                     ? {}
                     : { claudeHomePath: configuration.claudeHomePath }),

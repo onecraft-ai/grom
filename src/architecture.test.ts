@@ -19,6 +19,26 @@ function sourceFiles(directory: string): string[] {
   });
 }
 
+// Specifiers a module loads at runtime: `import type` and `export type` vanish from the compiled
+// output, every other static, side-effect, dynamic, or re-export form stays.
+function runtimeImportSpecifiers(source: string): string[] {
+  return [
+    ...source.matchAll(/^\s*import\s+(?!type\b)[^;]*?\sfrom\s+["']([^"']+)["']/gmu),
+    ...source.matchAll(/^\s*import\s+["']([^"']+)["']/gmu),
+    ...source.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/gu),
+    ...source.matchAll(/^\s*export\s+(?!type\b)[^;]*?\sfrom\s+["']([^"']+)["']/gmu),
+    ...source.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/gu),
+  ]
+    .map((match) => match[1])
+    .filter((specifier): specifier is string => specifier !== undefined);
+}
+
+const messagesModules = [
+  "src/engines/claude-messages-runner.ts",
+  "src/engines/claude-messages-entry.ts",
+  "src/engines/claude-messages-auth-runner.ts",
+];
+
 test("every maintained source module is reachable from a current executable or test root", () => {
   const modules = sourceFiles("src").filter(
     (path) => !path.endsWith(".test.ts") && !path.endsWith("test-helper.ts"),
@@ -38,10 +58,20 @@ test("every maintained source module is reachable from a current executable or t
     dependencies.set(resolve(path), imported);
   }
 
+  // Provider roots run inside their own image, so each one must be copied by its Dockerfile.
+  const providerRoots: ReadonlyArray<readonly [string, readonly string[]]> = [
+    [
+      "docker/claude.Dockerfile",
+      ["src/engines/claude-auth-runner.ts", "src/engines/claude-review-entry.ts"],
+    ],
+    [
+      "docker/claude-messages.Dockerfile",
+      ["src/engines/claude-messages-auth-runner.ts", "src/engines/claude-messages-entry.ts"],
+    ],
+  ];
   const roots = [
     "src/cli.ts",
-    "src/engines/claude-auth-runner.ts",
-    "src/engines/claude-review-entry.ts",
+    ...providerRoots.flatMap(([, paths]) => paths),
     "src/engines/fixture-engine.ts",
     "src/review-eval.ts",
   ].map((path) => resolve(path));
@@ -61,12 +91,15 @@ test("every maintained source module is reachable from a current executable or t
     [],
   );
   assert.match(readFileSync("package.json", "utf8"), /"grom": "dist\/cli\.js"/u);
-  const claudeDockerfile = readFileSync("docker/claude.Dockerfile", "utf8");
-  for (const root of roots.slice(1, 3)) {
-    assert.match(
-      claudeDockerfile,
-      new RegExp(relative(resolve("src/engines"), root).replace(/\.ts$/u, "\\.js")),
-    );
+  for (const [dockerfilePath, paths] of providerRoots) {
+    const dockerfile = readFileSync(dockerfilePath, "utf8");
+    for (const root of paths) {
+      assert.match(
+        dockerfile,
+        new RegExp(relative("src/engines", root).replace(/\.ts$/u, "\\.js")),
+        `${dockerfilePath} copies ${root}`,
+      );
+    }
   }
   assert.match(readFileSync("src/review-delivery.test-helper.ts", "utf8"), /fixture-engine\.js/u);
   assert.match(readFileSync("scripts/local-stand.mjs", "utf8"), /dist\/review-eval\.js/u);
@@ -83,6 +116,7 @@ test("retired automatic implementation has no active source or packaged contract
     "Dockerfile",
     "docker/codex.Dockerfile",
     "docker/claude.Dockerfile",
+    "docker/claude-messages.Dockerfile",
     "schemas/grom-config.v1.schema.json",
   ]
     .map((path) => readFileSync(path, "utf8"))
@@ -270,11 +304,13 @@ test("issue analysis and specification have one direct typed agentic boundary", 
   const contract = readFileSync("src/engines/contract.ts", "utf8");
   const codexDockerfile = readFileSync("docker/codex.Dockerfile", "utf8");
   const claudeDockerfile = readFileSync("docker/claude.Dockerfile", "utf8");
+  const claudeMessagesDockerfile = readFileSync("docker/claude-messages.Dockerfile", "utf8");
   for (const removed of ["triage_json", "issue_specification_json"]) {
     assert.equal(contract.includes(removed), false, removed);
   }
   assert.doesNotMatch(codexDockerfile, /codex-(triage|issue-specification)-envelope/u);
   assert.doesNotMatch(claudeDockerfile, /codex-(triage|issue-specification)-envelope/u);
+  assert.doesNotMatch(claudeMessagesDockerfile, /codex-(triage|issue-specification)-envelope/u);
   for (const path of [
     "src/engines/codex-subscription-engine.ts",
     "src/engines/claude-subscription-engine.ts",
@@ -438,6 +474,7 @@ test("Claude container build is self-contained inside docker/claude.Dockerfile",
     "claude-output-channel.js",
     "claude-auth-runner.js",
     "claude-auth-status.js",
+    "claude-tool-bridge.js",
     "claude-review-runner.js",
     "claude-review-entry.js",
   ]) {
@@ -446,6 +483,138 @@ test("Claude container build is self-contained inside docker/claude.Dockerfile",
       new RegExp(`COPY --from=build /opt/grom/dist/engines/${requiredFile}`, "u"),
     );
   }
+  assert.doesNotMatch(dockerfile, /org\.onecraft-ai\.grom\.claude-runtime/u);
+});
+
+// The Messages image is published, so it may carry only Apache-2.0 SDK code and the GROM modules
+// that the runner needs; any other module would be missing its imports in that image anyway.
+test("Claude Messages image holds exactly the Messages runtime and the open SDK", () => {
+  const dockerfile = readFileSync("docker/claude-messages.Dockerfile", "utf8");
+  const copied = [
+    ...dockerfile.matchAll(/^COPY --from=build \/opt\/grom\/dist\/engines\/(\S+) (\S+)$/gmu),
+  ].map((match) => [match[1], match[2]]);
+  assert.deepEqual(copied.map(([file]) => file).sort(), [
+    "claude-auth-status.js",
+    "claude-messages-auth-runner.js",
+    "claude-messages-entry.js",
+    "claude-messages-runner.js",
+    "claude-tool-bridge.js",
+  ]);
+  for (const [file, target] of copied) assert.equal(target, `./dist/engines/${file}`);
+  assert.deepEqual(
+    [...dockerfile.matchAll(/^COPY --from=build (\S+)/gmu)].map((match) => match[1]),
+    copied.map(([file]) => `/opt/grom/dist/engines/${file}`),
+  );
+  assert.match(dockerfile, /^LABEL org\.onecraft-ai\.grom\.claude-runtime="messages_api"$/mu);
+  assert.match(dockerfile, /docker\/claude-messages\/package-lock\.json/u);
+  assert.match(dockerfile, /@anthropic-ai\/sdk\/package\.json[^\n]+"1\.16\.0"/u);
+  assert.match(dockerfile, /^COPY LICENSE NOTICE \.\/$/mu);
+  const manifest = JSON.parse(readFileSync("docker/claude-messages/package.json", "utf8")) as {
+    dependencies?: Record<string, string>;
+  };
+  assert.deepEqual(manifest.dependencies, { "@anthropic-ai/sdk": "1.16.0" });
+  for (const path of [
+    "docker/claude-messages.Dockerfile",
+    "docker/claude-messages/package.json",
+    "docker/claude-messages/package-lock.json",
+  ]) {
+    assert.doesNotMatch(
+      readFileSync(path, "utf8"),
+      /claude-agent-sdk|claude-review-|claude-output-channel/u,
+      path,
+    );
+  }
+});
+
+test("coordinator image and npm package keep only the coordinator side of the Claude provider", () => {
+  const dockerfile = readFileSync("Dockerfile", "utf8");
+  const payload = /^FROM build AS runtime-payload\n([\s\S]*?)(?=^FROM )/mu.exec(dockerfile)?.[1];
+  assert.ok(payload);
+  const packageJson = JSON.parse(readFileSync("package.json", "utf8")) as {
+    files: readonly string[];
+  };
+  for (const module of [
+    "claude-auth-runner",
+    "claude-messages-auth-runner",
+    "claude-messages-entry",
+    "claude-messages-runner",
+    "claude-output-channel",
+    "claude-review-entry",
+    "claude-review-runner",
+    "claude-tool-bridge",
+  ]) {
+    assert.match(payload, new RegExp(`-name '${module}\\.\\*'`, "u"), module);
+    assert.ok(packageJson.files.includes(`!dist/engines/${module}.*`), module);
+  }
+  // Coordinator modules import the credential helpers at runtime.
+  assert.doesNotMatch(payload, /claude-auth-status/u);
+  assert.equal(
+    packageJson.files.some((entry) => entry.includes("claude-auth-status")),
+    false,
+  );
+  for (const path of [
+    "src/engines/claude-agent-turn.ts",
+    "src/engines/claude-subscription-engine.ts",
+    "src/serve.ts",
+    "src/operator.ts",
+    "src/engines/local-review-engine.ts",
+    "src/review-local.ts",
+  ]) {
+    for (const specifier of runtimeImportSpecifiers(readFileSync(path, "utf8"))) {
+      assert.doesNotMatch(specifier, /claude-tool-bridge|claude-messages-/u, path);
+    }
+  }
+});
+
+test("Claude Messages runtime stays on the open SDK without a controller network stack", () => {
+  // The image holds only these modules next to the SDK, so nothing else can load at runtime.
+  const allowedImports = new Set([
+    "@anthropic-ai/sdk",
+    "./claude-tool-bridge.js",
+    "./claude-auth-status.js",
+    "./claude-messages-runner.js",
+  ]);
+  for (const path of [...messagesModules, "src/engines/claude-tool-bridge.ts"]) {
+    const source = readFileSync(path, "utf8");
+    for (const specifier of runtimeImportSpecifiers(source)) {
+      assert.ok(allowedImports.has(specifier), `${path} imports ${specifier} at runtime`);
+    }
+    for (const match of source.matchAll(/(?:from\s+|import\s*\()["']([^"']+)["']/gu)) {
+      assert.doesNotMatch(
+        match[1] ?? "",
+        /claude-agent-sdk|claude-review-runner|claude-output-channel|repository-tool-broker|^node:(?:https?|child_process)$/u,
+        path,
+      );
+    }
+  }
+  for (const path of [
+    "src/engines/claude-messages-runner.ts",
+    "src/engines/claude-tool-bridge.ts",
+  ]) {
+    const source = readFileSync(path, "utf8");
+    for (const forbidden of ["process.env", "fetch(", "new Anthropic("]) {
+      assert.equal(source.includes(forbidden), false, `${path}: ${forbidden}`);
+    }
+  }
+  const runner = readFileSync("src/engines/claude-messages-runner.ts", "utf8");
+  assert.match(runner, /maxRetries: 0\b/u);
+  for (const path of messagesModules) {
+    for (const match of readFileSync(path, "utf8").matchAll(/maxRetries\s*:\s*([^,}\s]+)/gu)) {
+      assert.equal(match[1], "0", `${path} sets maxRetries ${match[1]}`);
+    }
+  }
+  const constructors = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => readFileSync(path, "utf8").includes("new Anthropic("))
+    .map((path) => relative(".", path));
+  assert.deepEqual(constructors, ["src/engines/claude-messages-entry.ts"]);
+  const environmentReaders = messagesModules.filter((path) =>
+    readFileSync(path, "utf8").includes("process.env"),
+  );
+  assert.deepEqual(environmentReaders.sort(), [
+    "src/engines/claude-messages-auth-runner.ts",
+    "src/engines/claude-messages-entry.ts",
+  ]);
 });
 
 test("Claude container runner stays blind to network, credentials, and repository broker", () => {
@@ -491,6 +660,31 @@ test("hosted web remains a provider capability without controller network stack"
   assert.match(claude, /\["WebSearch", "WebFetch"\]/u);
   assert.match(claude, /permissionMode: "dontAsk"/u);
   assert.doesNotMatch(claude, /fetch\(|node:https?|duckduckgo|brave\.com/iu);
+
+  // The Messages runtime uses Anthropic's server tools at exactly these versions; a new version
+  // changes the result block shapes the runner pairs and must be adopted deliberately.
+  const messages = readFileSync("src/engines/claude-messages-runner.ts", "utf8");
+  assert.ok(messages.includes('"web_search_20250305"'));
+  assert.ok(messages.includes('"web_fetch_20250910"'));
+  assert.ok(messages.includes('"web_unsupported"'));
+  assert.doesNotMatch(
+    messages,
+    /fetch\(|node:https?|node:dns|duckduckgo|brave\.com|cheerio|ipaddr|BRAVE_API_KEY/iu,
+  );
+  const serverToolVersions = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .flatMap((path) =>
+      [...readFileSync(path, "utf8").matchAll(/\bweb_(?:search|fetch)_\d+\b/gu)].map(
+        (match) => `${relative(".", path)}:${match[0]}`,
+      ),
+    );
+  assert.deepEqual(
+    new Set(serverToolVersions),
+    new Set([
+      "src/engines/claude-messages-runner.ts:web_search_20250305",
+      "src/engines/claude-messages-runner.ts:web_fetch_20250910",
+    ]),
+  );
 });
 
 test("unrecognized hosted web action is journaled without ever calling observeHostedWeb", () => {
@@ -509,6 +703,18 @@ test("agentic review keeps provider control and repository compute in separate c
     assert.match(driver, /providerControlPlane:/u, path);
     assert.doesNotMatch(driver, /writableWorkspace/u, path);
     assert.doesNotMatch(driver, /new RepositoryToolBroker/u, path);
+  }
+
+  // In-container conversation runners reach the repository only through the coordinator bridge.
+  for (const path of [
+    "src/engines/claude-review-runner.ts",
+    "src/engines/claude-messages-runner.ts",
+  ]) {
+    assert.doesNotMatch(
+      readFileSync(path, "utf8"),
+      /new RepositoryToolBroker|openAnalysisContainerSession/u,
+      path,
+    );
   }
 
   const runner = readFileSync("src/engines/agentic-review-runner.ts", "utf8");
@@ -585,6 +791,8 @@ test("every journaled tool name comes strictly from the runtime contract registr
     "src/engines/agentic-review-runner.ts",
     "src/engines/codex-app-server-client.ts",
     "src/engines/claude-review-runner.ts",
+    "src/engines/claude-messages-runner.ts",
+    "src/engines/claude-tool-bridge.ts",
     "src/engines/claude-agent-turn.ts",
   ]
     .map((path) => readFileSync(path, "utf8"))
@@ -658,6 +866,13 @@ test("container network access follows provider conversation control, not creden
   assert.match(turn, /\[stopHookBlockCapEnvironment\]: "0"/u);
   assert.match(turn, /"HTTPS_PROXY"/u);
   assert.match(turn, /"NODE_USE_ENV_PROXY"/u);
+  // The stop-hook cap is an Agent SDK setting: the driver selects it per runtime, and the Messages
+  // runtime never reads a Claude Code variable; its gateway credentials may arrive as headers.
+  assert.match(turn, /"messages_api"/u);
+  assert.match(turn, /"ANTHROPIC_CUSTOM_HEADERS"/u);
+  for (const path of messagesModules) {
+    assert.doesNotMatch(readFileSync(path, "utf8"), /CLAUDE_CODE_/u, path);
+  }
 });
 
 test("current pull request review runtime has no legacy compatibility path", () => {
@@ -730,6 +945,16 @@ test("model prose never becomes a machine output contract", () => {
   assert.match(claudeReview, /outputFormat: \{[\s\S]*input\.request\.outputSchema/u);
   assert.match(claudeReview, /rawOutput: terminal\.structured_output/u);
   assert.doesNotMatch(claudeReview, /submit_review/u);
+
+  // The Messages runtime accepts the terminal output only as the typed StructuredOutput tool input.
+  const messages = readFileSync("src/engines/claude-messages-runner.ts", "utf8");
+  assert.ok(messages.includes('"StructuredOutput"'));
+  assert.ok(messages.includes("reviewCompletionAuthorized()"));
+  assert.ok(messages.includes("completionRefusalMessage"));
+  assert.doesNotMatch(messages, /submit_review|outputFormat|output_config\.format|\bformat:\s*\{/u);
+  assert.equal(messages.includes("```"), false);
+  assert.doesNotMatch(messages, /indexOf\(["']\{["']\)|lastIndexOf\(["']\}["']\)/u);
+  assert.doesNotMatch(messages, /JSON\.parse\([^)]*\.text\b/u);
 });
 
 test("output language is resolved only from input-side context", () => {
@@ -966,6 +1191,16 @@ test("previously missed status requires proven immutability of the point", () =>
     readFileSync("schemas/review.v5.schema.json", "utf8").includes("previously_missed"),
     false,
   );
+});
+
+// The Agent SDK image bundles proprietary code, so only the Messages API image may be published.
+test("release workflow publishes the Claude Messages image and never the Agent SDK image", () => {
+  const workflow = readFileSync(".github/workflows/release-images.yml", "utf8");
+  assert.match(workflow, /^ {10}images: ghcr\.io\/onecraft-ai\/grom-claude-messages$/mu);
+  assert.match(workflow, /^ {10}file: docker\/claude-messages\.Dockerfile$/mu);
+  assert.match(workflow, /^ {10}subject-name: ghcr\.io\/onecraft-ai\/grom-claude-messages$/mu);
+  assert.equal(workflow.includes("docker/claude.Dockerfile"), false);
+  assert.doesNotMatch(workflow, /grom-claude(?!-messages)/u);
 });
 
 const ignoredRepoDirs = new Set([

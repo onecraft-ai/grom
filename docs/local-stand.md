@@ -144,11 +144,13 @@ Each engine selects its credential explicitly. The stand runs on the maintainer'
 | --- | --- | --- |
 | `GROM_STAND_CODEX_CREDENTIAL` | `api_key`, `subscription` | `subscription` |
 | `GROM_STAND_CLAUDE_CREDENTIAL` | `api_key`, `gateway` | `gateway` |
+| `GROM_STAND_CLAUDE_RUNTIME` | `agent_sdk`, `messages_api` | `agent_sdk` |
 
 - **Codex `api_key`:** requires `OPENAI_API_KEY`; no Codex home is copied.
 - **Codex `subscription`:** copies `auth.json` from `CODEX_HOME` (default `~/.codex`) into a private temporary directory that the stand removes on exit.
 - **Claude `api_key`:** requires `ANTHROPIC_API_KEY`.
 - **Claude `gateway`:** requires `ANTHROPIC_BASE_URL` pointing at an operator-controlled Anthropic-compatible gateway and a gateway-issued `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_CUSTOM_HEADERS`, when set, is forwarded as well for gateways that expect extra headers, but it supplements the token and does not replace it. The stand's preflight check also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of `ANTHROPIC_AUTH_TOKEN` and forwards it unchanged, but a Claude Code OAuth token is not a gateway-issued credential; see [`compliance.md`](compliance.md). If your gateway sits behind a TLS-intercepting proxy, pass its CA PEM path via `GROM_STAND_CLAUDE_GATEWAY_CA` (mounted as `NODE_EXTRA_CA_CERTS`).
+- **Claude `runtime`:** `GROM_STAND_CLAUDE_RUNTIME=messages_api` runs the Messages API runner and needs `GROM_STAND_CLAUDE_IMAGE` to be a `grom-claude-messages` image (`docker/claude-messages.Dockerfile`); the default `agent_sdk` needs the locally built `grom-claude` image. With `messages_api`, the gateway is authenticated by `ANTHROPIC_AUTH_TOKEN` or by an `x-api-key`/`authorization` header in `ANTHROPIC_CUSTOM_HEADERS`; `CLAUDE_CODE_OAUTH_TOKEN` is not accepted.
 
 ```bash
 GROM_STAND_CODEX_CREDENTIAL=api_key OPENAI_API_KEY=<key> \

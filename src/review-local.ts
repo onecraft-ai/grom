@@ -14,6 +14,7 @@ import {
   reviewSchemaId,
 } from "./engines/contract.js";
 import {
+  assertClaudeImageRuntime,
   createLocalReviewAdapter,
   defaultLocalReviewImage,
   type LocalReviewCredential,
@@ -25,7 +26,7 @@ import {
 import { createLocalGitReviewSource, localGitEnvironment } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
 import { buildLocalReviewContext } from "./github-review-context.js";
-import { type GromConfig, parseGromConfig } from "./grom-config.js";
+import { type GromConfig, parseGromConfig, resolveGromConfig } from "./grom-config.js";
 import {
   evaluateValidatedReview,
   priorStatusRefusal,
@@ -61,15 +62,22 @@ Options:
   --credential <mode>        api_key (default; OPENAI_API_KEY or ANTHROPIC_API_KEY),
                              subscription (Codex auth.json in $CODEX_HOME or ~/.codex — rotated
                              tokens are written back when writable, keep host mounts read-write;
-                             Claude GROM_CLAUDE_HOME), gateway (Claude only;
-                             ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN or
-                             CLAUDE_CODE_OAUTH_TOKEN)
+                             Claude GROM_CLAUDE_HOME, agent_sdk runtime only), gateway (Claude
+                             only; ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN, or with the
+                             agent_sdk runtime CLAUDE_CODE_OAUTH_TOKEN, or with the messages_api
+                             runtime an x-api-key or authorization header in
+                             ANTHROPIC_CUSTOM_HEADERS); with --engine and --config, an omitted
+                             --credential inherits gateway or api_key from the config, while
+                             subscription always requires explicit --credential subscription
   --model <id>               Model (default: engine.providers.<provider>.models.review)
   --effort <level>           medium, high, or xhigh (default: .effort.review)
   --config <path>            Instance configuration YAML (default: built-in defaults); the
-                             repository's exact-base .grom/grom.yaml always applies
+                             repository's exact-base .grom/grom.yaml always applies, and
+                             engine.providers.claude.runtime selects agent_sdk (default) or
+                             messages_api
   --format markdown|json     Output format (default: markdown)
-  --image <ref>              Provider image (default: the release image of this version)
+  --image <ref>              Provider image (default: the release image of this version; for
+                             the Claude agent_sdk runtime the locally built grom-claude tag)
   --compute-image <ref>      Offline repository-tool image (default: the provider image)
   --pull                     Pull an image that is absent locally
   --repository <owner/name>  Label for the review identity (default: local/repository)
@@ -197,6 +205,7 @@ export interface ReviewLocalDependencies {
   readonly cwd?: string;
   readonly now?: () => number;
   readonly resolveImage?: typeof resolveDigestPinnedImage;
+  readonly assertImageRuntime?: typeof assertClaudeImageRuntime;
   readonly createAdapter?: typeof createLocalReviewAdapter;
 }
 
@@ -308,6 +317,7 @@ export async function runReviewLocal(
   const environment = dependencies.environment ?? process.env;
   const now = dependencies.now ?? Date.now;
   const resolveImage = dependencies.resolveImage ?? resolveDigestPinnedImage;
+  const assertImageRuntime = dependencies.assertImageRuntime ?? assertClaudeImageRuntime;
   const createAdapter = dependencies.createAdapter ?? createLocalReviewAdapter;
   const startedAtMs = now();
   const progress = (line: string): void => io.stderr(`review-local: ${line}\n`);
@@ -327,32 +337,47 @@ export async function runReviewLocal(
     progress(`resolving ${options.base} and ${options.head} in ${repositoryPath}`);
     const baseSha = resolveCommit(repositoryPath, options.base);
     const headSha = resolveCommit(repositoryPath, options.head);
-    const { provider, credential } = resolveLocalReviewProvider({
-      ...(options.engine === undefined ? {} : { engine: options.engine }),
-      ...(options.credential === undefined ? {} : { credential: options.credential }),
-      environment,
-    });
-    progress("resolving images");
-    const providerImage = resolveImage({
-      ...(options.image === undefined ? {} : { image: options.image }),
-      defaultTag: defaultLocalReviewImage(provider),
-      pull: options.pull,
-    });
-    const computeImage =
-      options.computeImage === undefined
-        ? providerImage
-        : resolveImage({
-            image: options.computeImage,
-            defaultTag: defaultLocalReviewImage(provider),
-            pull: options.pull,
-          });
-
     const instanceConfig: Partial<GromConfig> =
       options.config === undefined
         ? { version: 1 }
         : parseGromConfig(
             readFileSync(resolve(dependencies.cwd ?? process.cwd(), options.config), "utf8"),
           );
+    // Runtime and credential are instance-only settings, so the instance alone decides them.
+    const instanceProviders = resolveGromConfig(instanceConfig, undefined).config.engine.providers;
+    const runtime = instanceProviders.claude.runtime;
+    // An inferred provider keeps the API-key default, and subscription always requires an
+    // explicit --credential subscription flag so server configs cannot accidentally consume
+    // a personal subscription home.
+    const configuredCredential =
+      options.engine === undefined ? undefined : instanceProviders[options.engine].credential;
+    const credentialOption =
+      options.credential ??
+      (configuredCredential === "subscription" ? undefined : configuredCredential);
+    const { provider, credential } = resolveLocalReviewProvider({
+      ...(options.engine === undefined ? {} : { engine: options.engine }),
+      ...(credentialOption === undefined ? {} : { credential: credentialOption }),
+      runtime,
+      environment,
+    });
+    const imageRuntime = provider === "claude" ? { runtime } : {};
+    progress("resolving images");
+    const providerImage = resolveImage({
+      ...(options.image === undefined ? {} : { image: options.image }),
+      defaultTag: defaultLocalReviewImage(provider, runtime),
+      pull: options.pull,
+      ...imageRuntime,
+    });
+    if (provider === "claude") assertImageRuntime({ image: providerImage, runtime });
+    const computeImage =
+      options.computeImage === undefined
+        ? providerImage
+        : resolveImage({
+            image: options.computeImage,
+            defaultTag: defaultLocalReviewImage(provider, runtime),
+            pull: options.pull,
+            ...imageRuntime,
+          });
 
     progress("materializing the exact-head snapshot");
     const source = await createLocalGitReviewSource({
@@ -426,6 +451,7 @@ export async function runReviewLocal(
     const local = createAdapter({
       provider,
       credential,
+      runtime,
       providerImage,
       computeImage,
       model,

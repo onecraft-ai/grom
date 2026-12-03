@@ -10,6 +10,8 @@ const schemaV1 = JSON.parse(
 const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
 const validateConfig = ajv.compile(schemaV1);
 
+export type ClaudeRuntimeMode = "agent_sdk" | "messages_api";
+
 export interface GromConfig {
   readonly version: 1;
   readonly engine: {
@@ -39,6 +41,7 @@ export interface GromConfig {
       readonly claude: {
         readonly enabled: boolean;
         readonly credential: "subscription" | "gateway" | "api_key";
+        readonly runtime: ClaudeRuntimeMode;
         readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
         readonly effort: Readonly<
           Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
@@ -155,6 +158,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
       claude: Object.freeze({
         enabled: false,
         credential: "api_key",
+        runtime: "agent_sdk",
         models: Object.freeze({
           triage: "claude-opus-5-5",
           specification: "claude-opus-5-5",
@@ -385,6 +389,23 @@ export function resolveGromConfig(
       "/engine/providers/claude/credential repository credential cannot override instance",
     ]);
   }
+  const claudeRuntime = String(
+    record(instanceProviders.claude).runtime ?? defaultGromConfig.engine.providers.claude.runtime,
+  );
+  if (claudeRuntime !== "agent_sdk" && claudeRuntime !== "messages_api") {
+    throw new GromConfigError(["/engine/providers/claude/runtime is invalid"]);
+  }
+  const repositoryRuntime = record(repositoryProviders.claude).runtime;
+  if (repositoryRuntime !== undefined && String(repositoryRuntime) !== claudeRuntime) {
+    throw new GromConfigError([
+      "/engine/providers/claude/runtime repository runtime cannot override instance",
+    ]);
+  }
+  if (claudeRuntime === "messages_api" && claudeCredential === "subscription") {
+    throw new GromConfigError([
+      "/engine/providers/claude/runtime messages_api does not support the subscription credential",
+    ]);
+  }
   const codexCredential = String(
     record(instanceProviders.codex).credential ??
       defaultGromConfig.engine.providers.codex.credential,
@@ -409,6 +430,7 @@ export function resolveGromConfig(
     claude: {
       ...resolveProvider("claude", ["triage", "specification", "review"]),
       credential: claudeCredential,
+      runtime: claudeRuntime,
     },
   } as GromConfig["engine"]["providers"];
   const instanceFallbackProvider = String(
@@ -732,7 +754,21 @@ export function resolveGromConfig(
     );
   }
   const config = freeze(structuredClone(merged));
-  return { config, digest: digestJson(config) };
+  const { runtime: _defaultRuntime, ...claudeWithoutRuntime } = config.engine.providers.claude;
+  const digestTarget =
+    config.engine.providers.claude.runtime === "agent_sdk"
+      ? {
+          ...config,
+          engine: {
+            ...config.engine,
+            providers: {
+              ...config.engine.providers,
+              claude: claudeWithoutRuntime,
+            },
+          },
+        }
+      : config;
+  return { config, digest: digestJson(digestTarget) };
 }
 
 export function loadInstanceConfig(

@@ -206,6 +206,7 @@ interface WorkflowStep {
 
 const gromImage = "ghcr.io/onecraft-ai/grom";
 const codexImage = "ghcr.io/onecraft-ai/grom-codex";
+const claudeMessagesImage = "ghcr.io/onecraft-ai/grom-claude-messages";
 const publishEvent = "github.event_name == 'push'";
 const publishRef = "startsWith(github.ref, 'refs/tags/v')";
 
@@ -339,7 +340,7 @@ test("release workflow publishes only on v* tag pushes with least-privilege jobs
   }
 });
 
-test("release workflow builds, pushes, and attests exactly the two published images", () => {
+test("release workflow builds, pushes, and attests exactly the three published images", () => {
   const { workflow } = readWorkflow(releaseWorkflowPath);
   const steps = workflowSteps(workflow);
 
@@ -350,15 +351,28 @@ test("release workflow builds, pushes, and attests exactly the two published ima
     assert.ok(images !== undefined && step.id !== undefined);
     metadataImages.set(step.id, images.trim());
   }
-  assert.deepEqual([...metadataImages.values()].sort(), [gromImage, codexImage]);
+  assert.deepEqual([...metadataImages.values()].sort(), [
+    gromImage,
+    claudeMessagesImage,
+    codexImage,
+  ]);
 
   const builds = stepsUsing(steps, "docker/build-push-action");
-  assert.equal(builds.length, 2);
+  assert.equal(builds.length, 3);
   const expectedBuilds = [
     { id: "build-grom", file: "Dockerfile", image: gromImage },
     { id: "build-codex", file: "docker/codex.Dockerfile", image: codexImage },
+    {
+      id: "build-claude-messages",
+      file: "docker/claude-messages.Dockerfile",
+      image: claudeMessagesImage,
+    },
   ];
-  assert.deepEqual(builds.map((step) => step.id).sort(), ["build-codex", "build-grom"]);
+  assert.deepEqual(builds.map((step) => step.id).sort(), [
+    "build-claude-messages",
+    "build-codex",
+    "build-grom",
+  ]);
   for (const expected of expectedBuilds) {
     const step = builds.find((candidate) => candidate.id === expected.id);
     assert.ok(step);
@@ -388,7 +402,7 @@ test("release workflow builds, pushes, and attests exactly the two published ima
   }
 
   const attestations = stepsUsing(steps, "actions/attest-build-provenance");
-  assert.equal(attestations.length, 2);
+  assert.equal(attestations.length, 3);
   for (const expected of expectedBuilds) {
     const step = attestations.find(
       (candidate) => candidate.with["subject-name"] === expected.image,
@@ -409,9 +423,12 @@ test("release workflow builds, pushes, and attests exactly the two published ima
   );
   assert.ok(String(outputs.grom_digest).includes("steps.build-grom.outputs.digest"));
   assert.ok(String(outputs.codex_digest).includes("steps.build-codex.outputs.digest"));
+  assert.ok(
+    String(outputs.claude_messages_digest).includes("steps.build-claude-messages.outputs.digest"),
+  );
 });
 
-test("release workflow pins every action and builder image and never builds the Claude image", () => {
+test("release workflow pins every action and builder image and never builds the Agent SDK image", () => {
   assertActionsPinnedToCommits(releaseWorkflowPath);
   assertActionsPinnedToCommits(".github/workflows/ci.yml");
   const { text, workflow } = readWorkflow(releaseWorkflowPath);
@@ -426,8 +443,9 @@ test("release workflow pins every action and builder image and never builds the 
   for (const step of buildx) {
     assert.match(String(step.with["driver-opts"]), /image=\S+@sha256:[0-9a-f]{64}\b/);
   }
-  // The Claude provider image bundles a proprietary SDK and must never be published.
-  assert.doesNotMatch(text, /claude/i);
+  // The agent_sdk Claude image bundles a proprietary SDK and must never be published; only the
+  // Messages API image is.
+  assert.doesNotMatch(text, /grom-claude(?!-messages)|docker\/claude\.Dockerfile/i);
   for (const step of steps) {
     assert.doesNotMatch(step.run ?? "", /\bdocker\s+(?:image\s+)?(?:build|buildx|push)\b/);
   }
@@ -482,6 +500,7 @@ test("release workflow proves anonymous pulls before it touches the GitHub Relea
   );
   assert.ok(verify.includes(`"${gromImage}@\${GROM_DIGEST}"`));
   assert.ok(verify.includes(`"${codexImage}@\${CODEX_DIGEST}"`));
+  assert.ok(verify.includes(`"${claudeMessagesImage}@\${CLAUDE_MESSAGES_DIGEST}"`));
   assert.doesNotMatch(verify, /\bgh\b|GH_TOKEN|docker login/);
   for (const login of stepsUsing(allSteps, "docker/login-action")) {
     assert.equal(login.job, "build-and-push");
@@ -490,7 +509,10 @@ test("release workflow proves anonymous pulls before it touches the GitHub Relea
     verify,
   )?.[1];
   assert.ok(failure, "a failed anonymous pull is reported as a workflow error");
-  assert.match(failure, /visibility of the grom and grom-codex packages to Public/);
+  assert.match(
+    failure,
+    /visibility of the grom, grom-codex, and grom-claude-messages packages to Public/,
+  );
   assert.match(failure, /re-run the publish-release-digests job/);
   assert.match(verify, /^exit "\$\{failed\}"$/m);
 });
@@ -541,6 +563,10 @@ test("published images ship LICENSE and NOTICE and the test stage sees release i
     finalStage(readFileSync("docker/codex.Dockerfile", "utf8")),
     "Codex provider image",
   );
+  assertLicenseCopiedIntoOptGrom(
+    finalStage(readFileSync("docker/claude-messages.Dockerfile", "utf8")),
+    "Claude Messages provider image",
+  );
 });
 
 test("NOTICE names the published images and keeps the Claude image local-build-only", () => {
@@ -548,10 +574,12 @@ test("NOTICE names the published images and keeps the Claude image local-build-o
   // The coordinator name is a prefix of the Codex image name, so match it as a whole word.
   assert.match(notice, /ghcr\.io\/onecraft-ai\/grom(?![\w-])/);
   assert.ok(notice.includes(codexImage));
+  assert.ok(notice.includes(claudeMessagesImage));
+  assert.ok(notice.includes("docker/claude-messages.Dockerfile"));
   assert.ok(notice.includes("is NOT distributed as a prebuilt image"));
   assert.ok(notice.includes("docker/claude.Dockerfile"));
   assert.ok(notice.includes("@anthropic-ai/claude-agent-sdk"));
-  assert.equal(notice.includes("ghcr.io/onecraft-ai/grom-claude"), false);
+  assert.doesNotMatch(notice, /ghcr\.io\/onecraft-ai\/grom-claude(?!-messages)/);
   assert.equal(notice.includes("Prebuilt container images are NOT distributed"), false);
 });
 
@@ -588,6 +616,7 @@ test("reference runbook pulls pinned release images and builds Claude only local
   const runbook = readFileSync("deploy/reference/README.md", "utf8");
   assert.ok(runbook.includes(`docker pull ${gromImage}@sha256:`));
   assert.ok(runbook.includes(`docker pull ${codexImage}@sha256:`));
+  assert.ok(runbook.includes(`docker pull ${claudeMessagesImage}@sha256:`));
   assert.ok(
     runbook.includes("docker compose -f compose.claude.yaml --profile claude build claude-image"),
   );

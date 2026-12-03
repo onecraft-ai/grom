@@ -711,7 +711,7 @@ test("packed v1 CLI rejects code mutation commands without changing existing sta
     assert.doesNotMatch(entries.stdout, /(?:\.test|test-helper)\.(?:js|d\.ts)$/mu);
     assert.doesNotMatch(
       entries.stdout,
-      /package\/dist\/(?:engines\/(?:claude-(?:auth-runner|auth-status|output-channel|review-entry|review-runner|runner)|fixture-engine)|review-eval)\./mu,
+      /package\/dist\/(?:engines\/(?:claude-(?:auth-runner|messages-auth-runner|messages-entry|messages-runner|output-channel|review-entry|review-runner|runner|tool-bridge)|fixture-engine)|review-eval)\./mu,
     );
     const consumer = join(directory, "consumer");
     mkdirSync(consumer);

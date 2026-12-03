@@ -667,3 +667,172 @@ test("repository compute guards the compute secret list and falls back to the co
   );
   assert.deepEqual(await brokerSecrets({ forbiddenCredentialValues: controlPlane }), controlPlane);
 });
+
+test("the Messages runtime names its own adapter while agent_sdk keeps the default descriptor", () => {
+  const base = {
+    image: `sha256:${"d".repeat(64)}`,
+    claudeHomePath: "/operator/claude-home",
+    model: "claude-opus-4-7",
+    effort: "high" as const,
+    forbiddenCredentialValues: [],
+  };
+  const cases = [
+    {
+      engine: new ClaudeSubscriptionEngine({ ...base, runtime: "messages_api" }),
+      credentialMode: "claude_api_key",
+      required: ["ANTHROPIC_API_KEY"],
+    },
+    {
+      engine: new ClaudeSubscriptionEngine({
+        ...base,
+        credential: "gateway",
+        runtime: "messages_api",
+      }),
+      credentialMode: "claude_gateway",
+      required: ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN"],
+    },
+  ];
+  for (const { engine, credentialMode, required } of cases) {
+    assert.equal(engine.descriptor.adapterId, "claude-messages");
+    assert.equal(engine.descriptor.adapterVersion, "1.16.0");
+    assert.equal(engine.descriptor.credentialMode, credentialMode);
+    assert.deepEqual(engine.descriptor.requiredEnvironmentNames, required);
+    assert.equal(engine.descriptor.quotaVisibility, "unreadable");
+    assert.equal(engine.descriptor.reviewProtocol, "repo_tools_v1");
+  }
+  for (const credential of ["api_key", "gateway", "subscription"] as const) {
+    const implicit = new ClaudeSubscriptionEngine({ ...base, credential });
+    const explicit = new ClaudeSubscriptionEngine({ ...base, credential, runtime: "agent_sdk" });
+    assert.equal(implicit.descriptor.adapterId, "claude-subscription");
+    assert.equal(implicit.descriptor.adapterVersion, "0.3.281");
+    assert.deepEqual(explicit.descriptor, implicit.descriptor);
+  }
+});
+
+test("the Messages runtime refuses the subscription before anything starts", async () => {
+  const refusal = /Claude messages_api runtime does not support the subscription credential/u;
+  for (const claudeHomePath of ["/operator/claude-home", undefined]) {
+    assert.throws(
+      () =>
+        new ClaudeSubscriptionEngine({
+          image: `sha256:${"d".repeat(64)}`,
+          ...(claudeHomePath === undefined ? {} : { claudeHomePath }),
+          credential: "subscription",
+          runtime: "messages_api",
+          model: "claude-opus-4-7",
+          effort: "high",
+          forbiddenCredentialValues: [],
+          turnDriver: {
+            cacheSemantics: "claude" as const,
+            runTurn: async () => assert.fail("no turn may start"),
+          },
+        }),
+      refusal,
+    );
+    await assert.rejects(
+      observeClaudeSubscriptionAuth({
+        image: `sha256:${"d".repeat(64)}`,
+        ...(claudeHomePath === undefined ? {} : { claudeHomePath }),
+        credential: "subscription",
+        runtime: "messages_api",
+        snapshotPath: "/workspace",
+        forbiddenCredentialValues: [],
+        runner: {
+          async run() {
+            return assert.fail("the probe must not start for the subscription");
+          },
+        },
+      }),
+      refusal,
+    );
+  }
+});
+
+test("the Messages auth probe runs its own runner with the Messages access", async () => {
+  const proxies = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NODE_USE_ENV_PROXY"];
+  const cases = [
+    {
+      credential: undefined,
+      argument: "api_key",
+      names: ["ANTHROPIC_API_KEY", ...proxies],
+      controlPlane: { kind: "claude_api_key" },
+    },
+    {
+      credential: "api_key",
+      argument: "api_key",
+      names: ["ANTHROPIC_API_KEY", ...proxies],
+      controlPlane: { kind: "claude_api_key" },
+    },
+    {
+      credential: "gateway",
+      argument: "gateway",
+      names: ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN", ...proxies],
+      controlPlane: { kind: "claude_gateway", caCertificatePath: "/operator/gateway-ca.pem" },
+    },
+  ] as const;
+  for (const { credential, argument, names, controlPlane } of cases) {
+    let captured: AnalysisContainerRequest | undefined;
+    await observeClaudeSubscriptionAuth({
+      image: `sha256:${"d".repeat(64)}`,
+      claudeHomePath: "/operator/claude-home",
+      ...(credential === undefined ? {} : { credential }),
+      runtime: "messages_api",
+      gatewayCaPath: "/operator/gateway-ca.pem",
+      snapshotPath: "/workspace",
+      forbiddenCredentialValues: [],
+      runner: {
+        async run(input) {
+          captured = input;
+          return result({ authenticated: true });
+        },
+      },
+    });
+    assert.deepEqual(captured?.command, [
+      "node",
+      "/opt/grom/dist/engines/claude-messages-auth-runner.js",
+      argument,
+    ]);
+    assert.equal(captured?.environmentSource, process.env);
+    assert.deepEqual(captured?.allowedEnvironmentNames, names);
+    assert.deepEqual(captured?.providerControlPlane, controlPlane);
+    assert.equal(captured?.timeoutMs, 10_000);
+    assert.equal(captured?.maxOutputBytes, 4_096);
+  }
+
+  let agentSdk: AnalysisContainerRequest | undefined;
+  await observeClaudeSubscriptionAuth({
+    image: `sha256:${"d".repeat(64)}`,
+    credential: "gateway",
+    runtime: "agent_sdk",
+    snapshotPath: "/workspace",
+    forbiddenCredentialValues: [],
+    runner: {
+      async run(input) {
+        agentSdk = input;
+        return result({ authenticated: true });
+      },
+    },
+  });
+  assert.deepEqual(agentSdk?.command, [
+    "node",
+    "/opt/grom/dist/engines/claude-auth-runner.js",
+    "gateway",
+  ]);
+  assert.equal(agentSdk?.allowedEnvironmentNames.includes("CLAUDE_CODE_OAUTH_TOKEN"), true);
+
+  await assert.rejects(
+    observeClaudeSubscriptionAuth({
+      image: `sha256:${"d".repeat(64)}`,
+      runtime: "messages_api",
+      snapshotPath: "/workspace",
+      forbiddenCredentialValues: [],
+      runner: {
+        async run() {
+          return result({ authenticated: false }, 1);
+        },
+      },
+    }),
+    (error: unknown) =>
+      error instanceof EngineExecutionError && error.code === "provider_unavailable",
+  );
+});

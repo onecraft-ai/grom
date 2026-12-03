@@ -12,6 +12,7 @@ export const RELEASE_IMAGES_END = "<!-- grom:release-images:end -->";
 
 const COORDINATOR_IMAGE = "ghcr.io/onecraft-ai/grom";
 const CODEX_IMAGE = "ghcr.io/onecraft-ai/grom-codex";
+const CLAUDE_MESSAGES_IMAGE = "ghcr.io/onecraft-ai/grom-claude-messages";
 const SOURCE_REPOSITORY = "https://github.com/onecraft-ai/grom.git";
 
 const TAG_PATTERN = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u;
@@ -33,9 +34,10 @@ function occurrences(text, needle) {
   return positions;
 }
 
-function renderSection({ version, sourceSha, gromDigest, codexDigest }) {
+function renderSection({ version, sourceSha, gromDigest, codexDigest, claudeMessagesDigest }) {
   const coordinator = `${COORDINATOR_IMAGE}@${gromDigest}`;
   const codex = `${CODEX_IMAGE}@${codexDigest}`;
+  const claudeMessages = `${CLAUDE_MESSAGES_IMAGE}@${claudeMessagesDigest}`;
   return [
     RELEASE_IMAGES_START,
     "## Container images",
@@ -46,21 +48,27 @@ function renderSection({ version, sourceSha, gromDigest, codexDigest }) {
     "",
     `- Coordinator: \`${coordinator}\``,
     `- Codex provider: \`${codex}\``,
+    `- Claude Messages provider: \`${claudeMessages}\``,
     "",
-    "The coordinator starts provider and compute containers with `--pull never`, so pull both",
-    "images before use and set `GROM_CODEX_IMAGE` to the pinned Codex reference:",
+    "The coordinator starts provider and compute containers with `--pull never`, so pull the",
+    "images you run beforehand. Set `GROM_CODEX_IMAGE` to the pinned Codex reference and, when",
+    "`engine.providers.claude.runtime: messages_api` is configured, set `GROM_CLAUDE_IMAGE` to the",
+    "pinned Claude Messages reference:",
     "",
     "```sh",
     `docker pull ${coordinator}`,
     `docker pull ${codex}`,
+    `docker pull ${claudeMessages}`,
     "```",
     "",
-    "### Claude provider image",
+    "### Claude provider images",
     "",
-    "`grom-claude` is not published: `docker/claude.Dockerfile` installs",
-    "`@anthropic-ai/claude-agent-sdk`, which Anthropic PBC distributes under proprietary terms",
-    "(see `NOTICE`). Build it locally from this exact commit and set `GROM_CLAUDE_IMAGE` to the",
-    "printed image ID:",
+    "The Claude provider has two runtimes, and `GROM_CLAUDE_IMAGE` must match the configured one.",
+    "`messages_api` runs in the published `grom-claude-messages` image above, which installs the",
+    "Apache-2.0 `@anthropic-ai/sdk`. `agent_sdk`, the default, runs in `grom-claude`, which is not",
+    "published: `docker/claude.Dockerfile` installs `@anthropic-ai/claude-agent-sdk`, which",
+    "Anthropic PBC distributes under proprietary terms (see `NOTICE`). For `agent_sdk`, build it",
+    "locally from this exact commit and set `GROM_CLAUDE_IMAGE` to the printed image ID:",
     "",
     "```sh",
     `GROM_CLAUDE_CONTEXT=${SOURCE_REPOSITORY}#${sourceSha} \\`,
@@ -83,7 +91,10 @@ export function parseReleaseTag(tag) {
  * Returns `body` with the managed image section inserted or replaced. Malformed markers throw
  * instead of guessing which text the operator meant to keep.
  */
-export function renderReleaseImageNotes(body, { tag, sourceSha, gromDigest, codexDigest }) {
+export function renderReleaseImageNotes(
+  body,
+  { tag, sourceSha, gromDigest, codexDigest, claudeMessagesDigest },
+) {
   if (typeof body !== "string") throw new Error("release body must be a string");
   const version = parseReleaseTag(tag);
   const section = renderSection({
@@ -91,6 +102,12 @@ export function renderReleaseImageNotes(body, { tag, sourceSha, gromDigest, code
     sourceSha: requireMatch("source commit", sourceSha, COMMIT_PATTERN, "40 lowercase hex"),
     gromDigest: requireMatch("grom digest", gromDigest, DIGEST_PATTERN, "sha256:<64 hex>"),
     codexDigest: requireMatch("codex digest", codexDigest, DIGEST_PATTERN, "sha256:<64 hex>"),
+    claudeMessagesDigest: requireMatch(
+      "claude messages digest",
+      claudeMessagesDigest,
+      DIGEST_PATTERN,
+      "sha256:<64 hex>",
+    ),
   });
 
   const starts = occurrences(body, RELEASE_IMAGES_START);
@@ -124,6 +141,7 @@ function main(argv) {
       sourceSha: process.env.SOURCE_SHA,
       gromDigest: process.env.GROM_DIGEST,
       codexDigest: process.env.CODEX_DIGEST,
+      claudeMessagesDigest: process.env.CLAUDE_MESSAGES_DIGEST,
     }),
   );
 }

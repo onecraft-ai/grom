@@ -33,8 +33,8 @@ GitHub is the entire user interface — no external SaaS dashboard and no propri
 
 Two outbound paths are separate, and only one of them is yours to restrict (see [`SECURITY.md`](SECURITY.md)):
 
-- **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
-- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests originate from the provider's infrastructure, not from your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
+- **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. With the default Claude `agent_sdk` runtime, Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
+- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side, and so are both server tools of the Claude `messages_api` runtime, `web_search_20250305` and `web_fetch_20250910`. Those requests originate from the provider's infrastructure, not from your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
 
 > **Independence and trademarks.** GROM is an independent open-source project by OneCraft AI and GROM Contributors. It is not affiliated with, sponsored by, or endorsed by Anthropic PBC, OpenAI, or GitHub, Inc. Claude, Codex, ChatGPT, and GitHub are names or trademarks of their respective owners and appear here only to describe compatibility. Provider credential modes and the maintainers' good-faith understanding of provider terms are summarized in [`docs/compliance.md`](docs/compliance.md); it is not legal advice, and the providers' own terms govern.
 
@@ -58,7 +58,7 @@ GROM is designed around strict engineering and security invariants codified in [
 
 - **Your repository owns the policy.** Review rules, acceptance criteria, and conventions come from your repository's `AGENTS.md`, `CLAUDE.md`, `.grom/sources.md`, and `.grom/grom.yaml` — not hardcoded prompt opinions in GROM.
 - **Evidence-first, agentic exploration.** Reviewers read the exact PR commit in a detached snapshot worktree with full codebase navigation — never raw diff guesswork, arbitrary candidate caps, or controller-paraphrased summaries.
-- **Neutral multi-provider engine contract.** Configure **Claude** (`claude-opus-5-5`), **Codex** (`gpt-6.2-sol`), or both with fixed or weighted routing (`triage`, `specification`, `review`). Codex is enabled by default; for Claude-only setups set `engine.routing.provider: claude` and `engine.providers.codex.enabled: false` in `config/grom.yaml`.
+- **Neutral multi-provider engine contract.** Configure **Claude** (`claude-opus-5-5`), **Codex** (`gpt-6.2-sol`), or both with fixed or weighted routing (`triage`, `specification`, `review`). Codex is enabled by default; for Claude-only setups set `engine.routing.provider: claude` and `engine.providers.codex.enabled: false` in `config/grom.yaml`. Claude runs either on the default `agent_sdk` runtime or on the `messages_api` runtime built on the Apache-2.0 `@anthropic-ai/sdk` (`engine.providers.claude.runtime`).
 - **Exact-head & delta-aware re-reviews.** Findings stay anchored to the exact commit SHA. When a PR updates, `/grom review` tracks resolved vs. remaining findings and prevents duplicate inline spam.
 - **Container-isolated execution.** `repo_shell` compute runs in `--network none` containers with a read-only exact-head checkout, `--cap-drop=ALL`, `no-new-privileges`, `pids-limit`, bounded ephemeral tmpfs, and zero secrets. Provider control planes run on Docker `bridge` networks (supporting operator-configured `HTTPS_PROXY` allowlists) with secrets scrubbed from snapshots and outputs.
 - **Crash-safe GitHub publication.** SQLite-backed durable outbox (`migrations/0001_initial.sql`) guarantees exactly-once delivery and honest terminal states without shadow schedulers.
@@ -152,12 +152,14 @@ docker pull ghcr.io/onecraft-ai/grom:0.17.0
 docker pull ghcr.io/onecraft-ai/grom-codex:0.17.0   # or pass --pull to review-local
 ```
 
-The Claude provider image is never published. Build `grom-claude:0.17.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.17.0`:
+Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.17.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.17.0`:
 
 ```bash
 GROM_CLAUDE_CONTEXT="$PWD" \
   docker compose -f deploy/reference/compose.claude.yaml --profile claude build claude-image
 ```
+
+For the `messages_api` runtime, set `engine.providers.claude.runtime: messages_api` in the file you pass with `--config`. `review-local` then defaults to the published `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (in releases after `0.17.0`; add `--pull` to fetch it), or build it from a checkout with `docker build -t grom-claude-messages:dev -f docker/claude-messages.Dockerfile .` and pass `--image grom-claude-messages:dev`.
 
 ### Run from the Container (no Node.js on the host)
 
@@ -186,7 +188,7 @@ rm -rf "$state"
 - `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
 - `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
 
-Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.17.0` (the image is built locally and never pulled).
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.17.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
 
 Codex with your own ChatGPT subscription, for a personal local run on your own machine only: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
@@ -214,12 +216,12 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | :--- | :--- | :--- |
 | `--repo-root <path>` | current directory | Local Git repository to review |
 | `--engine codex\|claude` | from the environment | Provider. Without the flag (API-key mode only): Codex when only `OPENAI_API_KEY` is set, Claude when only `ANTHROPIC_API_KEY` is set, an error when neither or both are set |
-| `--credential api_key\|subscription\|gateway` | `api_key` | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: `auth.json` in `$CODEX_HOME` or `~/.codex`. Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` of an operator-controlled Anthropic-compatible gateway plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`); `review-local` also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of it, but that variable is not a substitute for a gateway-issued credential (see [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md)). Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
+| `--credential api_key\|subscription\|gateway` | `api_key` | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: `auth.json` in `$CODEX_HOME` or `~/.codex`. Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` of an operator-controlled Anthropic-compatible gateway plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`); with the `agent_sdk` runtime `review-local` also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of it, but that variable is not a substitute for a gateway-issued credential (see [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md)), and with the `messages_api` runtime an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the token's place. The `messages_api` runtime has no `subscription`. Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
 | `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
 | `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
-| `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH` |
+| `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH`; also the source of the Claude `runtime` |
 | `--format markdown\|json` | `markdown` | Output format on stdout |
-| `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>` |
+| `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` (Claude `agent_sdk`) / `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (Claude `messages_api`) | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>`. A Claude image must fit the configured runtime by its `org.onecraft-ai.grom.claude-runtime` label |
 | `--compute-image <ref>` | the provider image | Offline image for repository tools |
 | `--pull` | off | Pull an image that is absent locally instead of failing |
 | `--repository <owner/name>` | `local/repository` | Label in the review identity; never triggers a GitHub request |
@@ -272,7 +274,7 @@ How to read the table:
 
 To try a review on your own repository before installing the GitHub App, see [5-Minute Local Test-Drive](#5-minute-local-test-drive).
 
-> **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: the coordinator `ghcr.io/onecraft-ai/grom:0.17.0` and the Codex provider `ghcr.io/onecraft-ai/grom-codex:0.17.0`. Each GitHub Release from `0.17.0` on lists the pinned `sha256` digests of both images in its notes; `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, follow [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) in place of steps 1 and 2.
+> **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: the coordinator `ghcr.io/onecraft-ai/grom:0.17.0` and the Codex provider `ghcr.io/onecraft-ai/grom-codex:0.17.0`. Releases after `0.17.0` also publish the Claude Messages provider `ghcr.io/onecraft-ai/grom-claude-messages`. Each GitHub Release from `0.17.0` on lists the pinned `sha256` digests of its images in its notes; `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, follow [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) in place of steps 1 and 2.
 
 ### 1. Scaffold an Instance Directory
 
@@ -306,15 +308,16 @@ Inside the container `init` sees the instance only as the bind mount `/out`, so 
 
 ### 2. Pull the Pinned Images
 
-The GitHub Release notes of each version list the pinned multi-arch references `ghcr.io/onecraft-ai/grom@sha256:<digest>` and `ghcr.io/onecraft-ai/grom-codex@sha256:<digest>`. Pull both explicitly: the coordinator starts provider and compute containers with `--pull never`, so nothing pulls the Codex image for you.
+The GitHub Release notes of each version list the pinned multi-arch references `ghcr.io/onecraft-ai/grom@sha256:<digest>` and `ghcr.io/onecraft-ai/grom-codex@sha256:<digest>`, and in releases after `0.17.0` also `ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest>`. Pull the ones you use explicitly: the coordinator starts provider and compute containers with `--pull never`, so nothing pulls a provider image for you.
 
 ```bash
 cd grom-instance
 docker pull ghcr.io/onecraft-ai/grom@sha256:<digest>
 docker pull ghcr.io/onecraft-ai/grom-codex@sha256:<digest>
+docker pull ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest>   # Claude messages_api only
 ```
 
-The optional Claude provider image is the one image you build yourself: it installs the proprietary `@anthropic-ai/claude-agent-sdk`, so GROM does not distribute it (see [`NOTICE`](NOTICE)). Point `GROM_CLAUDE_CONTEXT` at the release commit (the Release notes give the exact SHA) or at an absolute path to a local checkout, build with the generated `compose.claude.yaml`, and keep the printed `sha256:...` image ID for `GROM_CLAUDE_IMAGE`:
+The optional Claude provider runs in one of two images, and `GROM_CLAUDE_IMAGE` must match `engine.providers.claude.runtime`. With `runtime: messages_api`, use the pulled `grom-claude-messages` reference. The default `agent_sdk` runtime needs `grom-claude`, the one image you build yourself: it installs the proprietary `@anthropic-ai/claude-agent-sdk`, so GROM does not distribute it (see [`NOTICE`](NOTICE)). Point `GROM_CLAUDE_CONTEXT` at the release commit (the Release notes give the exact SHA) or at an absolute path to a local checkout, build with the generated `compose.claude.yaml`, and keep the printed `sha256:...` image ID for `GROM_CLAUDE_IMAGE`:
 
 ```bash
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
@@ -330,7 +333,8 @@ docker image inspect --format '{{.Id}}' grom-claude:0.17.0
 # GROM_UID=$(id -u), GROM_GID=$(id -g), DOCKER_GID, GROM_GITHUB_APP_ID (set by --github-app),
 # GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:<digest> (digest required),
 # GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:<digest> (required: compose.yaml has no default image),
-# uncomment GROM_CLAUDE_IMAGE=sha256:<image-id> if you built the Claude image,
+# uncomment GROM_CLAUDE_IMAGE=sha256:<image-id> if you built the Claude image (agent_sdk)
+# or set it to ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest> (messages_api),
 # and, for a manually created App, place its private key & webhook secret in ./secrets/.
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$PWD:/out" \
@@ -341,7 +345,7 @@ docker compose up -d
 
 `discover-repos` replaces the placeholder `config/repositories.json` with the repositories the App's installation can access, looked up with only the App ID and private key. Pass `--repo owner/name` to serve a subset (required above 100 repositories) and `--installation-id <id>` when the App has several installations; see [`docs/self-hosting.md`](docs/self-hosting.md#4-configure-env-and-configrepositoriesjson) for all options and the manual format.
 
-The generated `config/grom.yaml` connects both providers with `credential: api_key` (Claude stays disabled until you set `enabled: true`). Keep `.env` at mode `0600` and never commit it. Keep `credential: api_key` for a GitHub App deployment; for Claude, an operator-controlled Anthropic-compatible `gateway` is the alternative. The other credential modes and their constraints are described in [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md).
+The generated `config/grom.yaml` connects both providers with `credential: api_key` (Claude stays disabled until you set `enabled: true`, and runs on the default `agent_sdk` runtime unless you set `runtime: messages_api`). Keep `.env` at mode `0600` and never commit it. Keep `credential: api_key` for a GitHub App deployment; for Claude, an operator-controlled Anthropic-compatible `gateway` is the alternative. The other credential modes and their constraints are described in [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md).
 
 See [`docs/self-hosting.md`](docs/self-hosting.md) for GitHub App permissions, webhook events, manual App creation, reverse-proxy setup (`Caddyfile.fragment`), and image provenance verification.
 
@@ -375,7 +379,7 @@ docker compose run --rm --no-deps grom doctor
 
 ### 5. Evaluate Review Quality Locally
 
-This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 24 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`):
+This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 24 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`; `GROM_STAND_CLAUDE_RUNTIME=messages_api` selects the Claude Messages runtime instead of the default `agent_sdk`):
 
 ```bash
 npm run stand -- <base-sha> <head-sha> --repo-root=/path/to/repo --stage=source

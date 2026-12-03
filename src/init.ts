@@ -25,6 +25,9 @@ engine:
     claude:
       enabled: false
       credential: api_key # api_key | subscription | gateway
+      # agent_sdk (default): locally built grom-claude image; api_key | subscription | gateway
+      # messages_api: published ghcr.io/onecraft-ai/grom-claude-messages image; api_key | gateway
+      runtime: agent_sdk
       # models:
       #   triage: claude-opus-5-5
       #   specification: claude-opus-5-5
@@ -98,11 +101,15 @@ GROM_GITHUB_REPOSITORIES_PATH=/etc/grom/repositories.json
 # from the GitHub Release notes and docker pull it first. Provider containers start with
 # --pull never, so the image must already be present locally.
 GROM_CODEX_IMAGE=
-# Optional: required only when engine.providers.claude.enabled is true. The Claude provider image
-# is never published; build it locally with GROM_CLAUDE_CONTEXT set (see compose.claude.yaml):
+# Optional: required only when engine.providers.claude.enabled is true. The image must match
+# engine.providers.claude.runtime. The agent_sdk image is never published; build it locally with
+# GROM_CLAUDE_CONTEXT set (see compose.claude.yaml):
 #   docker compose -f compose.claude.yaml --profile claude build claude-image
 # then use the sha256:... ID printed by
 #   docker image inspect --format '{{.Id}}' grom-claude:${GROM_VERSION}
+# For runtime: messages_api, copy the pinned
+# ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest> reference from the GitHub Release notes
+# and docker pull it first.
 # GROM_CLAUDE_IMAGE=
 # Needed only for credential: subscription (a pre-authenticated provider home)
 # GROM_CODEX_HOME=${hostStatePath}/codex-home

@@ -13,9 +13,10 @@ FROM build AS runtime-payload
 RUN find dist -type f \( \
       -name '*.test.js' -o -name '*.test.d.ts' -o \
       -name '*test-helper.js' -o -name '*test-helper.d.ts' -o \
-      -name 'claude-auth-runner.*' -o -name 'claude-auth-status.*' -o \
+      -name 'claude-auth-runner.*' -o -name 'claude-messages-auth-runner.*' -o \
+      -name 'claude-messages-entry.*' -o -name 'claude-messages-runner.*' -o \
       -name 'claude-output-channel.*' -o -name 'claude-review-entry.*' -o \
-      -name 'claude-review-runner.*' -o \
+      -name 'claude-review-runner.*' -o -name 'claude-tool-bridge.*' -o \
       -name 'fixture-engine.*' -o -name 'review-eval.*' \
     \) -delete
 

@@ -613,7 +613,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
       result.usage.inputTokens -
       Math.min(result.usage.inputTokens, result.usage.cachedInputTokens) +
       result.usage.outputTokens +
-      result.usage.reasoningTokens;
+      (result.usage.reasoningTokens ?? 0);
     const budgetExhausted = weightedTokens > request.budgets.maxWeightedTokens;
     return {
       protocolVersion: engineAdapterProtocolVersion,
@@ -648,7 +648,9 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
         cacheReadInputTokens: Math.min(result.usage.inputTokens, result.usage.cachedInputTokens),
         cacheWriteInputTokens: result.usage.cacheWriteInputTokens,
         outputTokens: result.usage.outputTokens,
-        reasoningTokens: result.usage.reasoningTokens,
+        ...(result.usage.reasoningTokens === undefined
+          ? {}
+          : { reasoningTokens: result.usage.reasoningTokens }),
         wallDurationMs: Math.max(0, this.#now() - startedAtMs),
         promptChars: prompt.length,
         stablePrefixChars,

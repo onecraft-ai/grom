@@ -31,6 +31,7 @@ const inputs = {
   sourceSha: "0123456789abcdef0123456789abcdef01234567",
   gromDigest: `sha256:${"a".repeat(64)}`,
   codexDigest: `sha256:${"b".repeat(64)}`,
+  claudeMessagesDigest: `sha256:${"c".repeat(64)}`,
 };
 
 const sectionOf = (body) =>
@@ -51,7 +52,15 @@ test("section names the commit, pinned images, pulls, and the local Claude build
   assert.match(section, /0123456789abcdef0123456789abcdef01234567/);
   assert.match(section, /^docker pull ghcr\.io\/onecraft-ai\/grom@sha256:a{64}$/m);
   assert.match(section, /^docker pull ghcr\.io\/onecraft-ai\/grom-codex@sha256:b{64}$/m);
+  assert.match(
+    section,
+    /^- Claude Messages provider: `ghcr\.io\/onecraft-ai\/grom-claude-messages@sha256:c{64}`$/m,
+  );
+  assert.match(section, /^docker pull ghcr\.io\/onecraft-ai\/grom-claude-messages@sha256:c{64}$/m);
   assert.match(section, /`--pull never`/);
+  assert.match(section, /`engine\.providers\.claude\.runtime: messages_api`/);
+  assert.match(section, /`GROM_CLAUDE_IMAGE` must match the configured one/);
+  assert.match(section, /`@anthropic-ai\/sdk`/);
   assert.match(section, /@anthropic-ai\/claude-agent-sdk/);
   assert.match(section, /`NOTICE`/);
   assert.ok(
@@ -63,7 +72,8 @@ test("section names the commit, pinned images, pulls, and the local Claude build
       ].join("\n"),
     ),
   );
-  assert.doesNotMatch(section, /ghcr\.io\/onecraft-ai\/grom-claude/);
+  // The agent_sdk image bundles a proprietary SDK: only the Messages image has a registry name.
+  assert.doesNotMatch(section, /ghcr\.io\/onecraft-ai\/grom-claude(?!-messages@)/);
 });
 
 test("body without a section gets a blank line and the section appended", () => {
@@ -133,6 +143,12 @@ test("malformed pins and tags are rejected", () => {
     sourceSha: ["0123456", "0123456789ABCDEF0123456789ABCDEF01234567", `${"0".repeat(40)}\n`, ""],
     gromDigest: ["a".repeat(64), `sha256:${"A".repeat(64)}`, `sha256:${"a".repeat(63)}`, ""],
     codexDigest: [`sha512:${"b".repeat(64)}`, `sha256:${"b".repeat(65)}`, undefined],
+    claudeMessagesDigest: [
+      "latest",
+      `sha256:${"c".repeat(63)}`,
+      `sha256:${"C".repeat(64)}`,
+      undefined,
+    ],
   };
   for (const [name, values] of Object.entries(invalid)) {
     for (const value of values) {
@@ -179,6 +195,7 @@ test("CLI reads the body from stdin and inputs from the environment", () => {
     SOURCE_SHA: inputs.sourceSha,
     GROM_DIGEST: inputs.gromDigest,
     CODEX_DIGEST: inputs.codexDigest,
+    CLAUDE_MESSAGES_DIGEST: inputs.claudeMessagesDigest,
   };
   const ok = spawnSync(process.execPath, [script], { input: "Notes.\n", env, encoding: "utf8" });
   assert.equal(ok.status, 0, ok.stderr);
@@ -192,4 +209,17 @@ test("CLI reads the body from stdin and inputs from the environment", () => {
   assert.equal(bad.status, 1);
   assert.equal(bad.stdout, "");
   assert.match(bad.stderr, /^release-image-notes: codex digest must be sha256:<64 hex>/);
+
+  const { CLAUDE_MESSAGES_DIGEST: _omitted, ...withoutMessages } = env;
+  const missing = spawnSync(process.execPath, [script], {
+    input: "",
+    env: withoutMessages,
+    encoding: "utf8",
+  });
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  assert.match(
+    missing.stderr,
+    /^release-image-notes: claude messages digest must be sha256:<64 hex>, got undefined/,
+  );
 });

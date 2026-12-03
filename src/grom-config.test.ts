@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { digestJson } from "./engines/contract.js";
 import {
   defaultGromConfig,
   type GromConfig,
@@ -709,6 +710,104 @@ test("credential defaults to an API key and only instance configuration can chan
   assert.throws(
     () => resolveGromConfig(undefined, parseGromConfig(providerYaml("claude", "gateway"))),
     /\/engine\/providers\/claude\/credential repository credential cannot/u,
+  );
+});
+
+test("Claude runtime defaults to agent_sdk and only instance configuration can change it", () => {
+  const claudeYaml = (fields: Readonly<Record<string, string>>) =>
+    `version: 1\nengine:\n  providers:\n    claude:\n${Object.entries(fields)
+      .map(([key, value]) => `      ${key}: ${value}\n`)
+      .join("")}`;
+  const resolve = (instance?: string, repository?: string) =>
+    resolveGromConfig(
+      instance === undefined ? undefined : parseGromConfig(instance),
+      repository === undefined ? undefined : parseGromConfig(repository),
+    );
+  const overrideError = /\/engine\/providers\/claude\/runtime repository runtime cannot override/u;
+
+  const defaults = resolve("version: 1\n");
+  assert.equal(defaults.config.engine.providers.claude.runtime, "agent_sdk");
+  assert.equal(defaultGromConfig.engine.providers.claude.runtime, "agent_sdk");
+  assert.equal(resolve().config.engine.providers.claude.runtime, "agent_sdk");
+
+  const explicitAgentSdk = resolve(claudeYaml({ runtime: "agent_sdk" }));
+  assert.deepEqual(explicitAgentSdk.config, defaults.config);
+  assert.equal(explicitAgentSdk.digest, defaults.digest);
+  const { runtime: _omittedRuntime, ...claudeWithoutRuntime } =
+    defaults.config.engine.providers.claude;
+  const legacyDigestInput = {
+    ...defaults.config,
+    engine: {
+      ...defaults.config.engine,
+      providers: {
+        ...defaults.config.engine.providers,
+        claude: claudeWithoutRuntime,
+      },
+    },
+  };
+  assert.equal(defaults.digest, digestJson(legacyDigestInput));
+
+  const messages = resolve(claudeYaml({ runtime: "messages_api" }));
+  assert.equal(messages.config.engine.providers.claude.runtime, "messages_api");
+  assert.equal(messages.config.engine.providers.claude.credential, "api_key");
+  assert.notEqual(messages.digest, defaults.digest);
+  for (const credential of ["api_key", "gateway"] as const) {
+    const accepted = resolve(claudeYaml({ credential, runtime: "messages_api" }));
+    assert.equal(accepted.config.engine.providers.claude.runtime, "messages_api");
+    assert.equal(accepted.config.engine.providers.claude.credential, credential);
+  }
+  assert.equal(
+    resolve(claudeYaml({ credential: "subscription", runtime: "agent_sdk" })).config.engine
+      .providers.claude.runtime,
+    "agent_sdk",
+  );
+  assert.throws(
+    () => resolve(claudeYaml({ credential: "subscription", runtime: "messages_api" })),
+    (error: unknown) =>
+      error instanceof GromConfigError &&
+      error.issues.length === 1 &&
+      error.issues[0] ===
+        "/engine/providers/claude/runtime messages_api does not support the subscription credential",
+  );
+
+  assert.throws(() => parseGromConfig(claudeYaml({ runtime: "messages" })), GromConfigError);
+  assert.throws(
+    () =>
+      resolveGromConfig(
+        {
+          engine: { providers: { claude: { runtime: "messages" } } },
+        } as unknown as Partial<GromConfig>,
+        undefined,
+      ),
+    /\/engine\/providers\/claude\/runtime is invalid/u,
+  );
+
+  assert.equal(
+    resolve(claudeYaml({ runtime: "messages_api" }), claudeYaml({ runtime: "messages_api" })).config
+      .engine.providers.claude.runtime,
+    "messages_api",
+  );
+  assert.equal(
+    resolve(undefined, claudeYaml({ runtime: "agent_sdk" })).config.engine.providers.claude.runtime,
+    "agent_sdk",
+  );
+  assert.equal(
+    resolve("version: 1\n", claudeYaml({ runtime: "agent_sdk" })).config.engine.providers.claude
+      .runtime,
+    "agent_sdk",
+  );
+  assert.throws(
+    () => resolve(claudeYaml({ runtime: "messages_api" }), claudeYaml({ runtime: "agent_sdk" })),
+    overrideError,
+  );
+  assert.throws(
+    () => resolve(claudeYaml({ runtime: "agent_sdk" }), claudeYaml({ runtime: "messages_api" })),
+    overrideError,
+  );
+  assert.throws(() => resolve(undefined, claudeYaml({ runtime: "messages_api" })), overrideError);
+  assert.throws(
+    () => resolve("version: 1\n", claudeYaml({ runtime: "messages_api" })),
+    overrideError,
   );
 });
 

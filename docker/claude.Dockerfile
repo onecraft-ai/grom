@@ -18,5 +18,6 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 COPY --from=build /opt/grom/dist/engines/claude-output-channel.js ./dist/engines/claude-output-channel.js
 COPY --from=build /opt/grom/dist/engines/claude-auth-runner.js ./dist/engines/claude-auth-runner.js
 COPY --from=build /opt/grom/dist/engines/claude-auth-status.js ./dist/engines/claude-auth-status.js
+COPY --from=build /opt/grom/dist/engines/claude-tool-bridge.js ./dist/engines/claude-tool-bridge.js
 COPY --from=build /opt/grom/dist/engines/claude-review-runner.js ./dist/engines/claude-review-runner.js
 COPY --from=build /opt/grom/dist/engines/claude-review-entry.js ./dist/engines/claude-review-entry.js

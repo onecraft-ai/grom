@@ -658,6 +658,8 @@ test("both serve engines guard compute with every known provider secret", () => 
   ]) {
     assert.match(knownSecrets, new RegExp(`process\\.env\\.${name},`, "u"), name);
   }
+  // A Messages gateway may carry its credential in ANTHROPIC_CUSTOM_HEADERS instead of a token.
+  assert.match(knownSecrets, /\.\.\.anthropicGatewayHeaderSecrets\(process\.env\),/u);
   assert.match(
     source,
     /const outputKnownSecrets = \[privateKeyPem, webhookSecret, \.\.\.providerOutputSecrets\];/u,
@@ -899,4 +901,133 @@ test("a serve with an omitted Codex credential requires OPENAI_API_KEY, not GROM
       },
     ],
   );
+});
+
+// The Messages client authenticates a gateway only through ANTHROPIC_AUTH_TOKEN or an x-api-key or
+// authorization header; it never reads CLAUDE_CODE_OAUTH_TOKEN.
+test("Claude provisioning applies the Messages gateway rule only to the messages_api runtime", () => {
+  const image = `sha256:${"a".repeat(64)}`;
+  const baseUrl = "https://gateway.example.invalid";
+  const messagesGateway =
+    "Claude messages_api gateway credential requires ANTHROPIC_BASE_URL plus " +
+    "ANTHROPIC_AUTH_TOKEN or an x-api-key or authorization header in ANTHROPIC_CUSTOM_HEADERS";
+  const cases: readonly {
+    readonly environment: NodeJS.ProcessEnv;
+    readonly agentSdk: string | undefined;
+    readonly messagesApi: string | undefined;
+  }[] = [
+    {
+      environment: {
+        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_AUTH_TOKEN: "gateway-token-placeholder",
+      },
+      agentSdk: undefined,
+      messagesApi: undefined,
+    },
+    {
+      environment: {
+        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_CUSTOM_HEADERS: "x-api-key: gateway-key-placeholder",
+      },
+      agentSdk: undefined,
+      messagesApi: undefined,
+    },
+    {
+      environment: {
+        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_CUSTOM_HEADERS:
+          "X-Route: review\nAuthorization: Bearer gateway-token-placeholder",
+      },
+      agentSdk: undefined,
+      messagesApi: undefined,
+    },
+    {
+      environment: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_CUSTOM_HEADERS: "x-route: review" },
+      agentSdk: undefined,
+      messagesApi: messagesGateway,
+    },
+    {
+      environment: { ANTHROPIC_BASE_URL: baseUrl, CLAUDE_CODE_OAUTH_TOKEN: "oauth-placeholder" },
+      agentSdk: undefined,
+      messagesApi: messagesGateway,
+    },
+    {
+      environment: { ANTHROPIC_BASE_URL: baseUrl },
+      agentSdk: undefined,
+      messagesApi: messagesGateway,
+    },
+    {
+      environment: { ANTHROPIC_AUTH_TOKEN: "gateway-token-placeholder" },
+      agentSdk: "Claude gateway credential requires ANTHROPIC_BASE_URL",
+      messagesApi: messagesGateway,
+    },
+    {
+      environment: { ANTHROPIC_BASE_URL: " ", ANTHROPIC_AUTH_TOKEN: "gateway-token-placeholder" },
+      agentSdk: undefined,
+      messagesApi: messagesGateway,
+    },
+  ];
+  for (const { environment, agentSdk, messagesApi } of cases) {
+    const label = JSON.stringify(environment);
+    assert.equal(
+      claudeProvisioningFailure({ claudeImage: image }, "gateway", environment),
+      agentSdk,
+      label,
+    );
+    assert.equal(
+      claudeProvisioningFailure({ claudeImage: image }, "gateway", environment, "agent_sdk"),
+      agentSdk,
+      label,
+    );
+    assert.equal(
+      claudeProvisioningFailure({ claudeImage: image }, "gateway", environment, "messages_api"),
+      messagesApi,
+      label,
+    );
+  }
+
+  assert.equal(
+    claudeProvisioningFailure(
+      { claudeImage: image, claudeHomePath: "/var/lib/grom/claude-home" },
+      "subscription",
+      {},
+      "messages_api",
+    ),
+    "Claude messages_api runtime does not support the subscription credential",
+  );
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: image }, "api_key", {}, "messages_api"),
+    "Claude api_key credential requires ANTHROPIC_API_KEY",
+  );
+  assert.equal(
+    claudeProvisioningFailure(
+      { claudeImage: image },
+      "api_key",
+      { ANTHROPIC_API_KEY: "sk-ant-fake" },
+      "messages_api",
+    ),
+    undefined,
+  );
+  assert.equal(
+    claudeProvisioningFailure({}, "api_key", { ANTHROPIC_API_KEY: "sk-ant-fake" }, "messages_api"),
+    "enabled Claude provider requires GROM_CLAUDE_IMAGE",
+  );
+});
+
+test("serve hands the resolved Claude runtime to provisioning, the probe, and the engine", () => {
+  const source = readFileSync("src/serve.ts", "utf8");
+  assert.match(
+    source,
+    /const claudeRuntime = instanceDefaults\.engine\.providers\.claude\.runtime;/u,
+  );
+  assert.match(
+    source,
+    /claudeProvisioningFailure\(\s*configuration,\s*claudeCredential,\s*process\.env,\s*claudeRuntime,\s*\)/u,
+  );
+  const probe = /await observeClaudeSubscriptionAuth\(\{([\s\S]*?)\n\s*\}\);/u.exec(source)?.[1];
+  assert.ok(probe !== undefined);
+  assert.match(probe, /\n\s*credential: claudeCredential,\n\s*runtime: claudeRuntime,\n/u);
+  const engine = /new ClaudeSubscriptionEngine\(\{([\s\S]*?)\n\s*\}\),/u.exec(source)?.[1];
+  assert.ok(engine !== undefined);
+  assert.match(engine, /\n\s*credential: claudeCredential,\n\s*runtime: claudeRuntime,\n/u);
 });

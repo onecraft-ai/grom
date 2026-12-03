@@ -30,7 +30,7 @@ flowchart TB
             BROKER["Repository Tool Broker"]
         end
         subgraph PROVIDER["2. Provider Control-Plane Container"]
-            SDK["Codex App-Server / Claude Agent SDK"]
+            SDK["Codex App-Server / Claude Agent SDK or Messages API"]
             NET["Bridge Network (Provider API or Gateway / Optional HTTPS_PROXY)"]
             CRED["Provider Credential (API Key via Env Allowlist or Mounted Home)"]
         end

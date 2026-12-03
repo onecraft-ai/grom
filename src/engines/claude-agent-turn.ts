@@ -1,5 +1,9 @@
 import { rmSync } from "node:fs";
+import Ajv2020Module, { type ValidateFunction } from "ajv/dist/2020.js";
 import {
+  AnalysisContainerNotStartedError,
+  type AnalysisContainerResult,
+  type AnalysisContainerSession,
   type AnalysisContainerSessionRequest,
   openAnalysisContainerSession,
 } from "../analysis-container.js";
@@ -23,6 +27,7 @@ interface ClaudeAgentTurnOptions {
   readonly providerImage: string;
   readonly claudeHomePath?: string;
   readonly credential?: ClaudeCredentialMode;
+  readonly runtime?: ClaudeRuntimeMode;
   readonly gatewayCaPath?: string;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
@@ -31,10 +36,15 @@ interface ClaudeAgentTurnOptions {
   readonly now?: () => number;
 }
 
-const gatewayEnvironmentNames: readonly string[] = Object.freeze([
+// The Messages client reads only these three; the other two names configure the Claude Code CLI.
+const messagesGatewayEnvironmentNames: readonly string[] = Object.freeze([
   "ANTHROPIC_BASE_URL",
   "ANTHROPIC_CUSTOM_HEADERS",
   "ANTHROPIC_AUTH_TOKEN",
+]);
+
+const gatewayEnvironmentNames: readonly string[] = Object.freeze([
+  ...messagesGatewayEnvironmentNames,
   "CLAUDE_CODE_OAUTH_TOKEN",
   "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
 ]);
@@ -52,6 +62,11 @@ const gatewayPassthroughNames: readonly string[] = Object.freeze([
   ...providerProxyEnvironmentNames,
 ]);
 
+const messagesGatewayPassthroughNames: readonly string[] = Object.freeze([
+  ...messagesGatewayEnvironmentNames,
+  ...providerProxyEnvironmentNames,
+]);
+
 const apiKeyEnvironmentNames: readonly string[] = Object.freeze(["ANTHROPIC_API_KEY"]);
 
 const apiKeyPassthroughNames: readonly string[] = Object.freeze([
@@ -60,6 +75,8 @@ const apiKeyPassthroughNames: readonly string[] = Object.freeze([
 ]);
 
 export type ClaudeCredentialMode = "subscription" | "gateway" | "api_key";
+
+export type ClaudeRuntimeMode = "agent_sdk" | "messages_api";
 
 export interface ClaudeProviderAccess {
   readonly credentialMode: string;
@@ -74,7 +91,11 @@ export function claudeProviderAccess(
   credential: ClaudeCredentialMode | undefined,
   claudeHomePath: string | undefined,
   gatewayCaPath?: string,
+  runtime: ClaudeRuntimeMode = "agent_sdk",
 ): ClaudeProviderAccess {
+  if (runtime === "messages_api" && credential === "subscription") {
+    throw new Error("Claude messages_api runtime does not support the subscription credential");
+  }
   if (credential === "subscription") {
     if (claudeHomePath === undefined) {
       throw new Error("Claude subscription mode requires a credential directory");
@@ -87,10 +108,13 @@ export function claudeProviderAccess(
     });
   }
   if (credential === "gateway") {
+    const messages = runtime === "messages_api";
     return Object.freeze({
       credentialMode: "claude_gateway",
-      passthroughNames: gatewayPassthroughNames,
-      requiredEnvironmentNames: gatewayEnvironmentNames,
+      passthroughNames: messages ? messagesGatewayPassthroughNames : gatewayPassthroughNames,
+      requiredEnvironmentNames: messages
+        ? messagesGatewayEnvironmentNames
+        : gatewayEnvironmentNames,
       controlPlane: {
         kind: "claude_gateway" as const,
         ...(gatewayCaPath === undefined ? {} : { caCertificatePath: gatewayCaPath }),
@@ -120,9 +144,14 @@ function completedUsage(value: unknown): AgenticTurnResult["usage"] | null {
     "cachedInputTokens",
     "cacheWriteInputTokens",
     "outputTokens",
-    "reasoningTokens",
   ] as const;
   if (fields.some((field) => !Number.isSafeInteger(usage[field]) || Number(usage[field]) < 0)) {
+    return null;
+  }
+  if (
+    usage.reasoningTokens !== undefined &&
+    (!Number.isSafeInteger(usage.reasoningTokens) || Number(usage.reasoningTokens) < 0)
+  ) {
     return null;
   }
   return {
@@ -130,7 +159,9 @@ function completedUsage(value: unknown): AgenticTurnResult["usage"] | null {
     cachedInputTokens: Number(usage.cachedInputTokens),
     cacheWriteInputTokens: Number(usage.cacheWriteInputTokens),
     outputTokens: Number(usage.outputTokens),
-    reasoningTokens: Number(usage.reasoningTokens),
+    ...(usage.reasoningTokens === undefined
+      ? {}
+      : { reasoningTokens: Number(usage.reasoningTokens) }),
   };
 }
 
@@ -142,21 +173,84 @@ function containerDiagnostics(outcome: string, exitCode: number | null, stderr: 
   );
 }
 
+type MeasuredClaudeUsage = NonNullable<ReturnType<typeof completedUsage>>;
+
+function hasNonZeroTokens(usage: MeasuredClaudeUsage): boolean {
+  return (
+    usage.inputTokens > 0 ||
+    usage.cachedInputTokens > 0 ||
+    usage.cacheWriteInputTokens > 0 ||
+    usage.outputTokens > 0 ||
+    (usage.reasoningTokens ?? 0) > 0
+  );
+}
+
+// The request line is already out when the container stops, so an unknown share of inference may
+// have run: an interrupted Messages turn stays unmeasured unless prior responses measured every
+// dispatched request, and never reports zero so retry cannot re-run inference.
+function messagesInterruption(
+  completion: AnalysisContainerResult | undefined,
+  toolCalls = 0,
+  usage: MeasuredClaudeUsage | undefined = undefined,
+  requestInFlight = false,
+): EngineExecutionError | undefined {
+  if (completion?.outcome !== "timed_out" && completion?.outcome !== "cancelled") return undefined;
+  const timedOut = completion.outcome === "timed_out";
+  const fullMeasured = !requestInFlight && usage !== undefined && hasNonZeroTokens(usage);
+  const partialSuffix =
+    requestInFlight && usage !== undefined
+      ? `; partial_measured_input_tokens=${String(usage.inputTokens)}; partial_measured_output_tokens=${String(usage.outputTokens)}`
+      : "";
+  return new EngineExecutionError(
+    timedOut ? "Claude review turn deadline elapsed" : "Claude review turn was cancelled",
+    timedOut ? "timeout" : "cancelled",
+    null,
+    `${containerDiagnostics(completion.outcome, completion.exitCode, completion.stderr)}${partialSuffix}`,
+    fullMeasured ? measuredAgenticUsage(usage, toolCalls, "claude") : null,
+  );
+}
+
+const outputValidators = new WeakMap<object, ValidateFunction>();
+
+// The agent_sdk channel enforces the schema inside the provider; the Messages runner receives the
+// terminal object as plain tool input, so the coordinator checks it before assembly. One validator
+// per schema object, each in its own Ajv instance so schemas sharing an $id never collide.
+function outputValidator(schema: JsonValue): ValidateFunction {
+  const key = record(schema, "Claude output schema");
+  const cached = outputValidators.get(key);
+  if (cached !== undefined) return cached;
+  const validate = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(key);
+  outputValidators.set(key, validate);
+  return validate;
+}
+
+function messagesTimeoutReserveMs(timeoutMs: number): number {
+  // Leave a short margin before the outer review deadline so the runner can flush its terminal
+  // diagnostic and any pending web_unsupported events before the coordinator aborts the turn.
+  if (timeoutMs <= 1) return 0;
+  return Math.min(2_000, Math.floor(timeoutMs / 4));
+}
+
 export class ClaudeTurnDriver implements AgenticTurnDriver {
   readonly cacheSemantics = "claude" as const;
   readonly #options: ClaudeAgentTurnOptions;
   readonly #openSession: typeof openAnalysisContainerSession;
   readonly #now: () => number;
   readonly #access: ClaudeProviderAccess;
+  readonly #credential: ClaudeCredentialMode;
+  readonly #runtime: ClaudeRuntimeMode;
 
   constructor(options: ClaudeAgentTurnOptions) {
     this.#options = options;
     this.#openSession = options.openSession ?? openAnalysisContainerSession;
     this.#now = options.now ?? Date.now;
+    this.#credential = options.credential ?? "api_key";
+    this.#runtime = options.runtime ?? "agent_sdk";
     this.#access = claudeProviderAccess(
-      options.credential ?? "api_key",
+      this.#credential,
       options.claudeHomePath,
       options.gatewayCaPath,
+      this.#runtime,
     );
   }
 
@@ -173,22 +267,77 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
     input: Parameters<AgenticTurnDriver["runTurn"]>[0],
     providerSnapshot: string,
   ): Promise<AgenticTurnResult> {
+    const messages = this.#runtime === "messages_api";
+    const validateOutput = messages ? outputValidator(input.outputSchema) : undefined;
+    const timeoutMs = input.budgets.deadlineAtMs - this.#now();
+    const runtimeSession: Pick<
+      AnalysisContainerSessionRequest,
+      "command" | "environmentSource" | "allowedEnvironmentNames"
+    > = messages
+      ? {
+          command: [
+            "node",
+            "--use-env-proxy",
+            "/opt/grom/dist/engines/claude-messages-entry.js",
+            this.#credential,
+          ],
+          environmentSource: process.env,
+          allowedEnvironmentNames: [...this.#access.passthroughNames],
+        }
+      : {
+          command: ["node", "/opt/grom/dist/engines/claude-review-entry.js"],
+          environmentSource: { ...process.env, [stopHookBlockCapEnvironment]: "0" },
+          allowedEnvironmentNames: [...this.#access.passthroughNames, stopHookBlockCapEnvironment],
+        };
     const sessionRequest: AnalysisContainerSessionRequest = {
       image: this.#options.providerImage,
       snapshotPath: providerSnapshot,
-      command: ["node", "/opt/grom/dist/engines/claude-review-entry.js"],
-      environmentSource: { ...process.env, [stopHookBlockCapEnvironment]: "0" },
-      allowedEnvironmentNames: [...this.#access.passthroughNames, stopHookBlockCapEnvironment],
+      ...runtimeSession,
       forbiddenCredentialValues: this.#options.forbiddenCredentialValues,
-      timeoutMs: input.budgets.deadlineAtMs - this.#now(),
+      timeoutMs,
       maxOutputBytes: Math.max(4 * 1024 * 1024, input.budgets.maxOutputBytes * 4),
       maxInputBytes: 16 * 1024 * 1024,
       signal: input.signal,
       providerControlPlane: this.#access.controlPlane,
     };
-    const session = this.#openSession(sessionRequest);
+    let session: AnalysisContainerSession;
+    try {
+      session = this.#openSession(sessionRequest);
+    } catch (error) {
+      if (
+        messages &&
+        error instanceof AnalysisContainerNotStartedError &&
+        error.reason === "image_missing"
+      ) {
+        throw new EngineExecutionError(
+          "Claude container image is missing",
+          "provider_unavailable",
+          null,
+          error.message,
+          measuredAgenticUsage(
+            {
+              inputTokens: 0,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 0,
+              reasoningTokens: 0,
+            },
+            0,
+            "claude",
+          ),
+        );
+      }
+      throw error;
+    }
+    const afterOpenMs = this.#now();
+    const requestDeadlineAtMs = input.budgets.deadlineAtMs - messagesTimeoutReserveMs(timeoutMs);
+    const requestTimeoutMs = Math.max(1, requestDeadlineAtMs - afterOpenMs);
     const trace: CodexDynamicToolTrace[] = [];
+    const hostedWebChunks = new Map<string, string[]>();
+    let hostedWebOrdinal = 0;
     let terminal: Record<string, unknown> | undefined;
+    let latestUsage: MeasuredClaudeUsage | undefined;
+    let requestInFlight = false;
     try {
       session.send(
         JSON.stringify({
@@ -200,6 +349,12 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
           outputSchema: input.outputSchema,
           tools: input.tools,
           review_completion_authorized: input.canCompleteReview(),
+          ...(messages
+            ? {
+                requestTimeoutMs,
+                requestDeadlineAtMs,
+              }
+            : {}),
         }),
       );
       for await (const line of session.lines) {
@@ -209,17 +364,62 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
           terminal = message;
           break;
         }
-        if (message.type === "hosted_web_event") {
+        if (message.type === "request_dispatched") {
+          requestInFlight = true;
+          continue;
+        }
+        if (message.type === "usage_update") {
+          const parsed = completedUsage(message.usage);
+          if (parsed !== null) {
+            latestUsage = parsed;
+            requestInFlight = false;
+          }
+          continue;
+        }
+        if (message.type === "hosted_web_chunk") {
           const callId = String(message.id ?? "");
-          const tool = message.tool;
+          const index = message.index;
+          const total = message.total;
+          const chunk = message.chunk;
           if (
             callId.length === 0 ||
+            typeof index !== "number" ||
+            !Number.isSafeInteger(index) ||
+            index < 0 ||
+            typeof total !== "number" ||
+            !Number.isSafeInteger(total) ||
+            total < 1 ||
+            index >= total ||
+            typeof chunk !== "string"
+          ) {
+            throw new Error("Claude hosted web chunk is invalid");
+          }
+          const parts = hostedWebChunks.get(callId) ?? [];
+          parts[index] = chunk;
+          hostedWebChunks.set(callId, parts);
+          continue;
+        }
+        if (message.type === "hosted_web_event") {
+          const providerEventId = String(message.id ?? "");
+          const tool = message.tool;
+          if (
+            providerEventId.length === 0 ||
             (tool !== "web_search" && tool !== "web_open" && tool !== "web_unsupported") ||
             (message.success !== true && message.success !== false)
           ) {
             throw new Error("Claude hosted web event is invalid");
           }
-          const argumentsValue = (message.arguments ?? null) as JsonValue;
+          let argumentsValue = (message.arguments ?? null) as JsonValue;
+          if (message.chunked === true) {
+            const parts = hostedWebChunks.get(providerEventId);
+            hostedWebChunks.delete(providerEventId);
+            if (parts === undefined || parts.some((part) => typeof part !== "string")) {
+              throw new Error("Claude hosted web event chunks are incomplete");
+            }
+            argumentsValue = JSON.parse(parts.join("")) as JsonValue;
+          }
+          hostedWebOrdinal += 1;
+          const callId = `hosted-web:${String(hostedWebOrdinal)}`;
           const startedAtMs = this.#now();
           if (tool === "web_unsupported") {
             // An unsupported signal never passes through observeHostedWeb (the only path to a
@@ -307,11 +507,29 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
           }),
         );
       }
+    } catch (error) {
+      // A deadline or cancellation kills the container mid-loop; the loop then fails on a closed
+      // session, so the container's own outcome names the cause.
+      if (messages && !(error instanceof EngineExecutionError)) {
+        session.stop();
+        const interruption = messagesInterruption(
+          await session.completion.catch(() => undefined),
+          trace.length,
+          latestUsage,
+          requestInFlight,
+        );
+        if (interruption !== undefined) throw interruption;
+      }
+      throw error;
     } finally {
       session.stop();
     }
     const completion = await session.completion;
     if (completion.outcome !== "completed") {
+      const interruption = messages
+        ? messagesInterruption(completion, trace.length, latestUsage, requestInFlight)
+        : undefined;
+      if (interruption !== undefined) throw interruption;
       throw new Error(
         containerDiagnostics(completion.outcome, completion.exitCode, completion.stderr),
       );
@@ -339,8 +557,21 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
         "invalid_output",
       );
     }
+    const rawOutput = (terminal.rawOutput ?? null) as JsonValue;
+    if (validateOutput !== undefined && !validateOutput(rawOutput)) {
+      // Instance paths and keywords locate the violation without echoing model-authored values.
+      throw new EngineExecutionError(
+        "Claude output does not match the requested schema",
+        "invalid_output",
+        null,
+        `schema_violations=${(validateOutput.errors ?? [])
+          .map(({ instancePath, keyword }) => `${instancePath || "/"}:${keyword}`)
+          .join(",")}`,
+        measuredAgenticUsage(completed, trace.length, "claude"),
+      );
+    }
     return Object.freeze({
-      rawOutput: (terminal.rawOutput ?? null) as JsonValue,
+      rawOutput,
       toolTrace: Object.freeze(trace),
       usage: completed,
     });

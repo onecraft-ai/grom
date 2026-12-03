@@ -5,6 +5,7 @@ import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { claudeMessagesGatewayReady } from "../dist/engines/claude-auth-status.js";
 import { ClaudeSubscriptionEngine } from "../dist/engines/claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "../dist/engines/codex-subscription-engine.js";
 import {
@@ -15,6 +16,7 @@ import {
   triageContractVersion,
   triageSchemaId,
 } from "../dist/engines/contract.js";
+import { anthropicGatewayHeaderSecrets } from "../dist/engines/local-review-engine.js";
 import { createLocalGitReviewSource } from "../dist/git-review-source.js";
 import {
   addDuplicateEvidenceToGitHubTriageContext,
@@ -99,9 +101,13 @@ if (!["source", "context", "review", "analysis", "specification"].includes(stage
 if (!["faulty", "fixed"].includes(evalVariant)) fail("--eval-variant must be faulty or fixed");
 if (!["codex", "claude"].includes(engineKind)) fail("--engine must be codex or claude");
 const claudeCredential = process.env.GROM_STAND_CLAUDE_CREDENTIAL || "gateway";
+const claudeRuntime = process.env.GROM_STAND_CLAUDE_RUNTIME || "agent_sdk";
 const codexCredential = process.env.GROM_STAND_CODEX_CREDENTIAL || "subscription";
 if (!["gateway", "api_key"].includes(claudeCredential)) {
   fail("GROM_STAND_CLAUDE_CREDENTIAL must be gateway or api_key");
+}
+if (!["agent_sdk", "messages_api"].includes(claudeRuntime)) {
+  fail("GROM_STAND_CLAUDE_RUNTIME must be agent_sdk or messages_api");
 }
 if (!["subscription", "api_key"].includes(codexCredential)) {
   fail("GROM_STAND_CODEX_CREDENTIAL must be subscription or api_key");
@@ -1442,6 +1448,13 @@ function createStandEngine(environment, profile) {
     if (!(process.env.ANTHROPIC_API_KEY ?? "").trim()) {
       fail("Claude api_key stand requires ANTHROPIC_API_KEY");
     }
+  } else if (engineKind === "claude" && claudeRuntime === "messages_api") {
+    if (!claudeMessagesGatewayReady(process.env)) {
+      fail(
+        "Claude messages_api gateway stand requires ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN " +
+          "or an x-api-key or authorization header in ANTHROPIC_CUSTOM_HEADERS",
+      );
+    }
   } else if (
     engineKind === "claude" &&
     (!(process.env.ANTHROPIC_BASE_URL ?? "") ||
@@ -1482,6 +1495,7 @@ function createStandEngine(environment, profile) {
           image: providerImage,
           computeImage,
           credential: claudeCredential,
+          runtime: claudeRuntime,
           ...(claudeCredential === "gateway" && process.env.GROM_STAND_CLAUDE_GATEWAY_CA
             ? { gatewayCaPath: process.env.GROM_STAND_CLAUDE_GATEWAY_CA }
             : {}),
@@ -1640,24 +1654,33 @@ function localContextApi({
   };
 }
 
+function withTrimmedVariants(values) {
+  const unique = new Set();
+  for (const value of values) {
+    if (typeof value !== "string" || value.trim().length === 0) continue;
+    unique.add(value);
+    unique.add(value.trim());
+  }
+  return [...unique];
+}
+
 // Provider keys and tokens are deliberately handed to the provider control-plane container, so
 // they must stay out of its forbidden list; the container layer rejects allowed forbidden values.
 function controlPlaneForbiddenCredentials() {
-  return [process.env.GITHUB_TOKEN, process.env.GH_TOKEN].filter(
-    (value) => typeof value === "string" && value.length > 0,
-  );
+  return withTrimmedVariants([process.env.GITHUB_TOKEN, process.env.GH_TOKEN]);
 }
 
 // Every secret the stand knows: forbidden in offline compute containers and tool arguments, and
 // rejected wherever the stand checks checkouts or outputs for known secrets.
 function forbiddenCredentials() {
-  return [
+  return withTrimmedVariants([
     ...controlPlaneForbiddenCredentials(),
     process.env.OPENAI_API_KEY,
     process.env.ANTHROPIC_API_KEY,
     process.env.ANTHROPIC_AUTH_TOKEN,
     process.env.CLAUDE_CODE_OAUTH_TOKEN,
-  ].filter((value) => typeof value === "string" && value.length > 0);
+    ...anthropicGatewayHeaderSecrets(process.env),
+  ]);
 }
 
 function say(value) {

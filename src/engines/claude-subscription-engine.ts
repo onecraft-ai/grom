@@ -13,6 +13,7 @@ import {
 } from "./agentic-review-runner.js";
 import {
   type ClaudeCredentialMode,
+  type ClaudeRuntimeMode,
   ClaudeTurnDriver,
   claudeProviderAccess,
 } from "./claude-agent-turn.js";
@@ -44,6 +45,7 @@ interface ClaudeSubscriptionEngineOptions {
   readonly computeImage?: string;
   readonly claudeHomePath?: string;
   readonly credential?: ClaudeCredentialMode;
+  readonly runtime?: ClaudeRuntimeMode;
   readonly gatewayCaPath?: string;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
@@ -60,6 +62,7 @@ export async function observeClaudeSubscriptionAuth(options: {
   readonly image: string;
   readonly claudeHomePath?: string;
   readonly credential?: ClaudeCredentialMode;
+  readonly runtime?: ClaudeRuntimeMode;
   readonly gatewayCaPath?: string;
   readonly snapshotPath: string;
   readonly forbiddenCredentialValues: readonly string[];
@@ -68,11 +71,23 @@ export async function observeClaudeSubscriptionAuth(options: {
   const runner = options.runner ?? { run: runAnalysisContainer };
   // The mounted control plane and the mode the probe checks must name the same credential.
   const credential = options.credential ?? "api_key";
-  const access = claudeProviderAccess(credential, options.claudeHomePath, options.gatewayCaPath);
+  const runtime = options.runtime ?? "agent_sdk";
+  const access = claudeProviderAccess(
+    credential,
+    options.claudeHomePath,
+    options.gatewayCaPath,
+    runtime,
+  );
   const result = await runner.run({
     image: options.image,
     snapshotPath: options.snapshotPath,
-    command: ["node", "/opt/grom/dist/engines/claude-auth-runner.js", credential],
+    command: [
+      "node",
+      runtime === "messages_api"
+        ? "/opt/grom/dist/engines/claude-messages-auth-runner.js"
+        : "/opt/grom/dist/engines/claude-auth-runner.js",
+      credential,
+    ],
     environmentSource: process.env,
     allowedEnvironmentNames: access.passthroughNames,
     forbiddenCredentialValues: options.forbiddenCredentialValues,
@@ -111,13 +126,21 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
 
   constructor(options: ClaudeSubscriptionEngineOptions) {
     const credential = options.credential ?? "api_key";
-    const access = claudeProviderAccess(credential, options.claudeHomePath, options.gatewayCaPath);
+    const runtime = options.runtime ?? "agent_sdk";
+    const access = claudeProviderAccess(
+      credential,
+      options.claudeHomePath,
+      options.gatewayCaPath,
+      runtime,
+    );
     this.#now = options.now ?? Date.now;
     this.#effort = options.effort;
     this.descriptor = Object.freeze({
       protocolVersion: engineAdapterProtocolVersion,
-      adapterId: "claude-subscription",
-      adapterVersion: "0.3.281",
+      // The version names the provider package the runtime's container is built on.
+      ...(runtime === "messages_api"
+        ? { adapterId: "claude-messages", adapterVersion: "1.16.0" }
+        : { adapterId: "claude-subscription", adapterVersion: "0.3.281" }),
       model: options.model,
       credentialMode: access.credentialMode,
       quotaVisibility: "unreadable",
@@ -147,6 +170,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
               ? {}
               : { claudeHomePath: options.claudeHomePath }),
             credential,
+            runtime,
             ...(options.gatewayCaPath === undefined
               ? {}
               : { gatewayCaPath: options.gatewayCaPath }),
@@ -207,7 +231,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
     const weightedTokens =
       billedInputTokens("claude", result.usage.inputTokens, result.usage.cacheWriteInputTokens) +
       result.usage.outputTokens +
-      result.usage.reasoningTokens;
+      (result.usage.reasoningTokens ?? 0);
     const budgetExhausted = weightedTokens > request.budgets.maxWeightedTokens;
     return {
       protocolVersion: engineAdapterProtocolVersion,
@@ -240,7 +264,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
         cacheReadInputTokens,
         cacheWriteInputTokens: result.usage.cacheWriteInputTokens,
         outputTokens: result.usage.outputTokens,
-        reasoningTokens: result.usage.reasoningTokens,
+        ...(result.usage.reasoningTokens === undefined
+          ? {}
+          : { reasoningTokens: result.usage.reasoningTokens }),
         wallDurationMs: Math.max(0, this.#now() - startedAtMs),
         promptChars: prompt.length,
       },

@@ -6,11 +6,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { z } from "zod";
 import { repositoryDynamicTools } from "../repository-tool-broker.js";
 import { toolInputShape } from "./claude-output-channel.js";
-import {
-  runClaudeReviewTurn,
-  serveClaudeReviewSession,
-  ToolBridge,
-} from "./claude-review-runner.js";
+import { runClaudeReviewTurn, serveClaudeReviewSession } from "./claude-review-runner.js";
+import { ToolBridge } from "./claude-tool-bridge.js";
 
 function shapeOf(name: string) {
   const spec = repositoryDynamicTools.find((tool) => tool.name === name);

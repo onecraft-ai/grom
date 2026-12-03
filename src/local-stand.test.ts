@@ -603,6 +603,34 @@ test("analysis stand builds the production triage context and keeps its case clo
     assert.equal(claudeWithoutKey.status, 2);
     assert.match(claudeWithoutKey.stderr, /Claude api_key stand requires ANTHROPIC_API_KEY/);
 
+    const unknownRuntime = run(sealed, "context", { GROM_STAND_CLAUDE_RUNTIME: "claude_code" });
+    assert.equal(unknownRuntime.status, 2);
+    assert.match(
+      unknownRuntime.stderr,
+      /GROM_STAND_CLAUDE_RUNTIME must be agent_sdk or messages_api/,
+    );
+
+    // The Messages client never reads CLAUDE_CODE_OAUTH_TOKEN, and a header that carries no
+    // credential does not authenticate it either.
+    const messagesGateway = {
+      ...images,
+      GROM_STAND_CLAUDE_RUNTIME: "messages_api",
+      GROM_STAND_CLAUDE_CREDENTIAL: "gateway",
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+      ANTHROPIC_AUTH_TOKEN: "",
+    };
+    for (const credentials of [
+      { CLAUDE_CODE_OAUTH_TOKEN: "stand-oauth-token-placeholder", ANTHROPIC_CUSTOM_HEADERS: "" },
+      { CLAUDE_CODE_OAUTH_TOKEN: "", ANTHROPIC_CUSTOM_HEADERS: "x-gateway-route: review" },
+    ]) {
+      const unauthenticated = run(sealed, "analysis", { ...messagesGateway, ...credentials });
+      assert.equal(unauthenticated.status, 2);
+      assert.match(
+        unauthenticated.stderr,
+        /Claude messages_api gateway stand requires ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN or an x-api-key or authorization header in ANTHROPIC_CUSTOM_HEADERS/,
+      );
+    }
+
     const codexWithoutKey = run(
       sealed,
       "analysis",
@@ -627,4 +655,28 @@ test("analysis stand builds the production triage context and keeps its case clo
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("the stand hands the Claude runtime to the engine and scrubs gateway header credentials", () => {
+  const source = readFileSync(resolve("scripts/local-stand.mjs"), "utf8");
+  assert.match(
+    source,
+    /const claudeRuntime = process\.env\.GROM_STAND_CLAUDE_RUNTIME \|\| "agent_sdk";/u,
+  );
+  assert.match(
+    source,
+    /import \{ claudeMessagesGatewayReady \} from "\.\.\/dist\/engines\/claude-auth-status\.js";/u,
+  );
+  const construction = /new ClaudeSubscriptionEngine\(\{([\s\S]*?)\n\s*\}\)/u.exec(source)?.[1];
+  assert.ok(construction !== undefined);
+  assert.match(construction, /\n\s*runtime: claudeRuntime,\n/u);
+  // The agent_sdk gateway check stays as it was; only messages_api uses the Messages rule.
+  assert.match(
+    source,
+    /claudeRuntime === "messages_api"\) \{\n\s*if \(!claudeMessagesGatewayReady\(process\.env\)\)/u,
+  );
+  assert.match(source, /!\(process\.env\.CLAUDE_CODE_OAUTH_TOKEN \?\? ""\)/u);
+  const forbidden = /function forbiddenCredentials\(\) \{([\s\S]*?)\n\}/u.exec(source)?.[1];
+  assert.ok(forbidden !== undefined);
+  assert.match(forbidden, /\.\.\.anthropicGatewayHeaderSecrets\(process\.env\),/u);
 });
