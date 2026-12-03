@@ -220,6 +220,17 @@ test("serve persists its lifecycle log to the durable state directory", async (t
   chmodSync(privateKeyPath, 0o600);
   chmodSync(webhookSecretPath, 0o600);
   const logDirectory = join(directory, "logs");
+  const configPath = join(directory, "grom.yaml");
+  writeFileSync(
+    configPath,
+    "version: 1\nengine:\n  providers:\n    codex:\n      credential: subscription\n",
+  );
+  const previousConfigPath = process.env.GROM_CONFIG_PATH;
+  process.env.GROM_CONFIG_PATH = configPath;
+  t.after(() => {
+    if (previousConfigPath === undefined) delete process.env.GROM_CONFIG_PATH;
+    else process.env.GROM_CONFIG_PATH = previousConfigPath;
+  });
 
   const running = await startGromServe(
     {
@@ -509,7 +520,17 @@ test("an unusable snapshot parent degrades the Claude probe instead of the start
   const configPath = join(directory, "grom.yaml");
   writeFileSync(
     configPath,
-    "version: 1\nengine:\n  providers:\n    claude:\n      enabled: true\n",
+    [
+      "version: 1",
+      "engine:",
+      "  providers:",
+      "    codex:",
+      "      credential: subscription",
+      "    claude:",
+      "      enabled: true",
+      "      credential: subscription",
+      "",
+    ].join("\n"),
   );
   writeFileSync(join(directory, "snapshots"), "not a directory");
   const logDirectory = join(directory, "logs");
@@ -654,7 +675,7 @@ test("both serve engines guard compute with every known provider secret", () => 
 test("provider provisioning names the missing input for every credential mode", () => {
   const image = `sha256:${"a".repeat(64)}`;
   assert.equal(
-    codexProvisioningFailure({ codexHomePath: "/var/lib/grom/codex-home" }),
+    codexProvisioningFailure({ codexHomePath: "/var/lib/grom/codex-home" }, "subscription", {}),
     "enabled Codex provider requires GROM_CODEX_IMAGE",
   );
   assert.equal(
@@ -666,12 +687,24 @@ test("provider provisioning names the missing input for every credential mode", 
     "enabled Codex provider requires GROM_CODEX_IMAGE",
   );
   assert.equal(
-    codexProvisioningFailure({ codexImage: image }),
+    codexProvisioningFailure({ codexImage: image }, "subscription", {}),
     "enabled Codex provider requires GROM_CODEX_HOME",
   );
   assert.equal(
-    codexProvisioningFailure({ codexImage: image, codexHomePath: "/var/lib/grom/codex-home" }),
+    codexProvisioningFailure(
+      { codexImage: image, codexHomePath: "/var/lib/grom/codex-home" },
+      "subscription",
+      {},
+    ),
     undefined,
+  );
+  assert.equal(
+    codexProvisioningFailure(
+      { codexImage: image, codexHomePath: "/var/lib/grom/codex-home" },
+      "api_key",
+      {},
+    ),
+    "Codex api_key credential requires OPENAI_API_KEY",
   );
   assert.equal(
     codexProvisioningFailure({ codexImage: image }, "subscription", { OPENAI_API_KEY: "sk-fake" }),
@@ -735,10 +768,17 @@ test("provider provisioning names the missing input for every credential mode", 
   }
 });
 
+type ServeLogRecord = {
+  readonly event: string;
+  readonly reasonCode?: string;
+  readonly error?: { readonly message: string };
+};
+
 async function startCodexApiKeyServe(
   t: import("node:test").TestContext,
   openAiApiKey: string | undefined,
-): Promise<readonly { readonly event: string; readonly reasonCode?: string }[]> {
+  instanceConfig = "version: 1\nengine:\n  providers:\n    codex:\n      credential: api_key\n",
+): Promise<readonly ServeLogRecord[]> {
   const directory = mkdtempSync(join(tmpdir(), "grom-serve-codex-api-key-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const privateKeyPath = join(directory, "github-key.pem");
@@ -749,10 +789,7 @@ async function startCodexApiKeyServe(
   chmodSync(privateKeyPath, 0o600);
   chmodSync(webhookSecretPath, 0o600);
   const configPath = join(directory, "grom.yaml");
-  writeFileSync(
-    configPath,
-    "version: 1\nengine:\n  providers:\n    codex:\n      credential: api_key\n",
-  );
+  writeFileSync(configPath, instanceConfig);
   const logDirectory = join(directory, "logs");
   const previous = {
     GROM_HOST_STATE_PATH: process.env.GROM_HOST_STATE_PATH,
@@ -807,7 +844,7 @@ async function startCodexApiKeyServe(
   return log
     .trimEnd()
     .split("\n")
-    .map((line) => JSON.parse(line) as { event: string; reasonCode?: string });
+    .map((line) => JSON.parse(line) as ServeLogRecord);
 }
 
 // An API-key Codex has no credential home: requiring GROM_CODEX_HOME would silently drop the
@@ -829,5 +866,37 @@ test("a Codex API-key serve without OPENAI_API_KEY degrades Codex instead of the
   assert.deepEqual(
     records.filter(({ event }) => event.startsWith("server.")).map(({ event }) => event),
     ["server.start", "server.stop"],
+  );
+});
+
+// An instance config without a credential selects the API key: Codex needs OPENAI_API_KEY and
+// never a credential home.
+const omittedCodexCredential =
+  "version: 1\nengine:\n  providers:\n    codex:\n      enabled: true\n";
+
+test("a serve with an omitted Codex credential routes the API key without GROM_CODEX_HOME", async (t) => {
+  const records = await startCodexApiKeyServe(
+    t,
+    "sk-fake-openai-key-for-tests",
+    omittedCodexCredential,
+  );
+  assert.deepEqual(
+    records.map(({ event }) => event),
+    ["server.start", "server.stop"],
+  );
+});
+
+test("a serve with an omitted Codex credential requires OPENAI_API_KEY, not GROM_CODEX_HOME", async (t) => {
+  const records = await startCodexApiKeyServe(t, undefined, omittedCodexCredential);
+  assert.deepEqual(
+    records
+      .filter(({ reasonCode }) => reasonCode !== undefined)
+      .map(({ reasonCode, error }) => ({ reasonCode, message: error?.message })),
+    [
+      {
+        reasonCode: "provider_unavailable",
+        message: "Codex api_key credential requires OPENAI_API_KEY",
+      },
+    ],
   );
 });

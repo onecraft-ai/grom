@@ -12,7 +12,7 @@ Use a dedicated host root (for example `/srv/grom`):
 
 ## Setup & Verification
 
-1. Copy this directory to `/srv/grom`, create `config`, `secrets`, `state/backups`, and `state/logs` (plus `state/codex-home` / `state/claude-home` only for providers using `credential: subscription`).
+1. Copy this directory to `/srv/grom`, create `config`, `secrets`, `state/backups`, and `state/logs` (plus `state/codex-home` / `state/claude-home` only for providers explicitly set to `credential: subscription`).
 2. Pull the pinned release images. Starting with `v0.17.0`, the first release published to GHCR, the GitHub Release notes of each version list the digest of each published image (for an unreleased checkout, or a version whose GitHub Release is not published yet, [build the images from source](../../docs/self-hosting.md#building-from-source-or-pre-release-checkout) instead); pull both explicitly, because the coordinator starts provider containers with `--pull never` and only uses images that are already present locally:
 
    ```sh
@@ -20,7 +20,7 @@ Use a dedicated host root (for example `/srv/grom`):
    docker pull ghcr.io/onecraft-ai/grom-codex@sha256:<digest>
    ```
 
-3. Copy `.env.example` to `.env`, set `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`, `DOCKER_GID` (group ID of `/var/run/docker.sock`), `GROM_GITHUB_APP_ID`, `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:<digest>`, and `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:<digest>` (provider images must be pinned by digest; tags are rejected). `grom.example.yaml` enables both providers with `credential: api_key`, so also set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`; `api_key` is the recommended mode for this shared GitHub App deployment. For Claude, the alternative is an operator-controlled Anthropic-compatible gateway: switch Claude to `credential: gateway` and set `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN`. `ANTHROPIC_CUSTOM_HEADERS` can add gateway-specific headers on top of the token but does not replace it: without a token the startup auth probe fails and `grom serve` leaves Claude out of routing. `credential: subscription` (with `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME`) remains an existing option, but here pull request events from collaborators trigger inference against the mounted provider profile; read [`docs/compliance.md`](../../docs/compliance.md) and the provider's current terms before configuring it. Disable an unused provider in `config/grom.yaml`.
+3. Copy `.env.example` to `.env`, set `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`, `DOCKER_GID` (group ID of `/var/run/docker.sock`), `GROM_GITHUB_APP_ID`, `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:<digest>`, and `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:<digest>` (provider images must be pinned by digest; tags are rejected). `grom.example.yaml` enables both providers with `credential: api_key`, so also set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`; `api_key` is the recommended mode for this shared GitHub App deployment. For Claude, the alternative is an operator-controlled Anthropic-compatible gateway: switch Claude to `credential: gateway` and set `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN`. `ANTHROPIC_CUSTOM_HEADERS` can add gateway-specific headers on top of the token but does not replace it: without a token the startup auth probe fails and `grom serve` leaves Claude out of routing. `credential: subscription` (with `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME`) remains an existing option that must be set explicitly, because an omitted `credential` resolves to `api_key`, but here pull request events from collaborators trigger inference against the mounted provider profile; read [`docs/compliance.md`](../../docs/compliance.md) and the provider's current terms before configuring it. Disable an unused provider in `config/grom.yaml`.
 4. Optional, Claude provider only: build the `grom-claude` image locally. It is never published as a prebuilt image because it installs the proprietary `@anthropic-ai/claude-agent-sdk` (see `NOTICE`). Point `GROM_CLAUDE_CONTEXT` at an absolute path to a local GROM checkout or at the pinned source commit named in the Release notes, then put the printed `sha256:...` image ID into `GROM_CLAUDE_IMAGE`:
 
    ```sh
@@ -69,6 +69,26 @@ docker compose up -d
 ```
 
 When tightening configuration schema keys for a new release, validate a staged config against the new image first (`-e GROM_CONFIG_PATH=/etc/grom/grom.yaml.next`), stop the coordinator, swap `config/grom.yaml`, and start again.
+
+### Upgrading from `0.17.0` or Earlier (`credential` Default Change)
+
+Up to and including `0.17.0`, an omitted `engine.providers.<provider>.credential` resolved to `subscription`; later releases resolve it to `api_key`. An instance is affected when a provider runs from `GROM_CODEX_HOME` or `GROM_CLAUDE_HOME` and either `config/grom.yaml` omits `credential` for it or `.env` leaves `GROM_CONFIG_PATH` unset. With `GROM_CONFIG_PATH` unset the coordinator runs on built-in defaults and does not read `config/grom.yaml` at all: such an instance must also create an instance YAML (`version: 1` with `engine.providers.<provider>.credential: subscription`) and point `GROM_CONFIG_PATH` to that file inside the coordinator container (`/etc/grom/grom.yaml` in this layout); otherwise the new image stays on `api_key`.
+
+Do not add `credential` to the live `config/grom.yaml` while the old image is still running: `0.16.0` validates it against a closed schema that rejects `engine.providers.codex.credential`. Stage the change and switch the configuration together with the image:
+
+1. Write the updated configuration, with `credential: subscription` set explicitly for each affected provider, to `config/grom.yaml.next`.
+2. Pull the new coordinator image and validate the staged copy against it while the old coordinator keeps running:
+
+   ```sh
+   docker pull ghcr.io/onecraft-ai/grom@sha256:<new-digest>
+   GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:<new-digest> \
+     docker compose run --rm --no-deps -e GROM_CONFIG_PATH=/etc/grom/grom.yaml.next coordinator validate
+   ```
+
+3. Wait for zero active runs and stop the coordinator, as in [Graceful Upgrades & Config Changes](#graceful-upgrades--config-changes).
+4. Swap the staged copy in (`mv config/grom.yaml.next config/grom.yaml`), set `GROM_IMAGE` to the new image in `.env` and, if it was unset, `GROM_CONFIG_PATH=/etc/grom/grom.yaml`, then run `docker compose up -d`.
+
+Without the explicit value, or with `GROM_CONFIG_PATH` still unset, the new image treats the provider as `api_key`: without the key in `.env`, `validate` fails and `grom serve` keeps `/healthz` up but leaves the provider out of routing; with the key already in `.env`, the provider switches to billed API-key calls, and Codex becomes subject to the `quota.unreadable.*` limits (by default `12` invocations per repository and per instance in 24 hours). Also remove `credential` from any target repository's `.grom/grom.yaml` that repeats `credential: subscription` without a matching instance value: `validate` does not see repository files, and such a file is rejected when a run resolves it. Details: [`docs/self-hosting.md`](../../docs/self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change).
 
 ### Backups & Restore
 

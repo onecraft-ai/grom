@@ -615,7 +615,7 @@ test("one configured login with two identifiers is rejected instead of silently 
 
 test("only instance configuration can select the Claude authentication mode", () => {
   const defaults = resolveGromConfig(parseGromConfig("version: 1\n"), undefined).config.engine;
-  assert.equal(defaults.providers.claude.credential, "subscription");
+  assert.equal(defaults.providers.claude.credential, "api_key");
   const instance = parseGromConfig(
     "version: 1\nengine:\n  providers:\n    claude:\n      credential: gateway\n",
   );
@@ -635,30 +635,58 @@ test("only instance configuration can select the Claude authentication mode", ()
   );
 });
 
-test("only instance configuration can select a direct API key for either provider", () => {
+test("credential defaults to an API key and only instance configuration can change it", () => {
   const providerYaml = (provider: "codex" | "claude", credential: string) =>
     `version: 1\nengine:\n  providers:\n    ${provider}:\n      credential: ${credential}\n`;
-  const defaults = resolveGromConfig(parseGromConfig("version: 1\n"), undefined).config.engine;
-  assert.equal(defaults.providers.codex.credential, "subscription");
-  assert.equal(defaultGromConfig.engine.providers.codex.credential, "subscription");
+  const defaults = resolveGromConfig(parseGromConfig("version: 1\n"), undefined);
+  assert.equal(defaults.config.engine.providers.codex.credential, "api_key");
+  assert.equal(defaults.config.engine.providers.claude.credential, "api_key");
+  assert.equal(defaultGromConfig.engine.providers.codex.credential, "api_key");
+  assert.equal(defaultGromConfig.engine.providers.claude.credential, "api_key");
 
+  // Claude is disabled by default, so its iteration also proves the rule holds for a disabled
+  // provider.
   for (const provider of ["codex", "claude"] as const) {
-    const instance = parseGromConfig(providerYaml(provider, "api_key"));
-    const resolved = resolveGromConfig(instance, undefined);
-    assert.equal(resolved.config.engine.providers[provider].credential, "api_key");
-    assert.notEqual(resolved.digest, resolveGromConfig(undefined, undefined).digest);
+    const overrideError = new RegExp(
+      `/engine/providers/${provider}/credential repository credential cannot`,
+      "u",
+    );
+    const apiKey = parseGromConfig(providerYaml(provider, "api_key"));
+    const explicitApiKey = resolveGromConfig(apiKey, undefined);
+    assert.equal(explicitApiKey.config.engine.providers[provider].credential, "api_key");
+    assert.equal(explicitApiKey.digest, defaults.digest);
+
+    const subscription = parseGromConfig(providerYaml(provider, "subscription"));
+    const explicitSubscription = resolveGromConfig(subscription, undefined);
+    assert.equal(explicitSubscription.config.engine.providers[provider].credential, "subscription");
+    assert.notEqual(explicitSubscription.digest, defaults.digest);
+
     assert.equal(
-      resolveGromConfig(instance, parseGromConfig(providerYaml(provider, "api_key"))).config.engine
+      resolveGromConfig(apiKey, parseGromConfig(providerYaml(provider, "api_key"))).config.engine
         .providers[provider].credential,
       "api_key",
     );
-    assert.throws(
-      () => resolveGromConfig(instance, parseGromConfig(providerYaml(provider, "subscription"))),
-      new RegExp(`/engine/providers/${provider}/credential repository credential cannot`, "u"),
+    assert.equal(
+      resolveGromConfig(undefined, parseGromConfig(providerYaml(provider, "api_key"))).config.engine
+        .providers[provider].credential,
+      "api_key",
+    );
+    assert.equal(
+      resolveGromConfig(subscription, parseGromConfig(providerYaml(provider, "subscription")))
+        .config.engine.providers[provider].credential,
+      "subscription",
     );
     assert.throws(
-      () => resolveGromConfig(undefined, parseGromConfig(providerYaml(provider, "api_key"))),
-      new RegExp(`/engine/providers/${provider}/credential repository credential cannot`, "u"),
+      () => resolveGromConfig(apiKey, parseGromConfig(providerYaml(provider, "subscription"))),
+      overrideError,
+    );
+    assert.throws(
+      () => resolveGromConfig(undefined, parseGromConfig(providerYaml(provider, "subscription"))),
+      overrideError,
+    );
+    assert.throws(
+      () => resolveGromConfig(subscription, parseGromConfig(providerYaml(provider, "api_key"))),
+      overrideError,
     );
     assert.throws(() => parseGromConfig(providerYaml(provider, "token")), GromConfigError);
     assert.throws(
@@ -677,6 +705,10 @@ test("only instance configuration can select a direct API key for either provide
     resolveGromConfig(parseGromConfig(providerYaml("claude", "gateway")), undefined).config.engine
       .providers.claude.credential,
     "gateway",
+  );
+  assert.throws(
+    () => resolveGromConfig(undefined, parseGromConfig(providerYaml("claude", "gateway"))),
+    /\/engine\/providers\/claude\/credential repository credential cannot/u,
   );
 });
 

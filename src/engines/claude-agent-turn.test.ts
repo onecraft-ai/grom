@@ -103,6 +103,7 @@ test("the controller opens the Claude container and sends the request on the fir
   let sessionRequest: Record<string, unknown> | undefined;
 
   const turn = await driver({
+    credential: "subscription",
     session: (request) => {
       sessionRequest = request as Record<string, unknown>;
       return {
@@ -664,9 +665,44 @@ test("only API-key mode passes the Anthropic API key into the control plane", ()
   for (const access of [
     claudeProviderAccess("gateway", undefined),
     claudeProviderAccess("subscription", "/state/claude-home"),
-    claudeProviderAccess(undefined, "/state/claude-home"),
   ]) {
     assert.equal(access.passthroughNames.includes("ANTHROPIC_API_KEY"), false);
     assert.equal(access.requiredEnvironmentNames.includes("ANTHROPIC_API_KEY"), false);
   }
+});
+
+// The driver fixture names a Claude home: an omitted credential must not mount it.
+test("an omitted credential selects the API-key control plane", async () => {
+  const inbox = new Lines();
+  let request: Record<string, unknown> | undefined;
+  await driver({
+    session: (sessionRequest: unknown) => {
+      request = sessionRequest as Record<string, unknown>;
+      return {
+        lines: inbox,
+        completion: Promise.resolve(completed),
+        send: () => inbox.push(terminalLine),
+        stop: () => inbox.end(),
+      };
+    },
+  }).runTurn(turnInput());
+
+  assert.deepEqual(request?.providerControlPlane, { kind: "claude_api_key" });
+  assert.deepEqual(request?.allowedEnvironmentNames, [
+    "ANTHROPIC_API_KEY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "NODE_USE_ENV_PROXY",
+    "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP",
+  ]);
+  const access = claudeProviderAccess(undefined, "/state/claude-home");
+  assert.equal(access.credentialMode, "claude_api_key");
+  assert.deepEqual(access.requiredEnvironmentNames, ["ANTHROPIC_API_KEY"]);
+  assert.deepEqual(access.controlPlane, { kind: "claude_api_key" });
+  assert.throws(
+    () => claudeProviderAccess("subscription", undefined),
+    /Claude subscription mode requires a credential directory/u,
+  );
 });

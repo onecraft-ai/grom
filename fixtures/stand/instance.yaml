@@ -50,6 +50,8 @@ engine:
   fallback:
     enabled: false
   providers:
+    codex:
+      credential: subscription
     claude:
       enabled: true
       credential: gateway

@@ -430,6 +430,7 @@ test("Codex issue analysis is agentic, repository-aware, and directly typed", as
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: ["github-secret-value"],
@@ -500,6 +501,7 @@ test("Codex agentic review preserves an over-budget turn as incomplete evidence"
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -564,6 +566,7 @@ test("Codex preserves a shared completion-protocol failure as invalid output", a
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -603,6 +606,7 @@ test("Codex input projection removes duplicate review context before the provide
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -646,6 +650,7 @@ test("agentic review rejects the removed embedded full-diff input", () => {
   const engine = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -670,6 +675,7 @@ test("agentic review prompt carries one self-contained review schema and evidenc
   const engine = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -701,6 +707,7 @@ test("Codex rejects an oversized first prompt before starting the provider", asy
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -777,6 +784,7 @@ test("Codex subscription adapter selects the triage contract and envelope", asyn
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -864,6 +872,7 @@ test("Codex subscription adapter selects the issue specification contract and en
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -908,6 +917,7 @@ test("Codex subscription mode keeps the readable quota contract and a credential
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -955,6 +965,28 @@ test("Codex API-key mode declares unreadable quota and exposes no quota observer
   // The quota-aware wrapper treats any defined observeQuota as readable quota.
   assert.equal("observeQuota" in adapter, false);
   assert.equal(adapter.observeQuota, undefined);
+  assert.equal(quotaRunnerCalled, false);
+});
+
+test("an omitted Codex credential is the API key even when a Codex home is supplied", () => {
+  let quotaRunnerCalled = false;
+  const adapter = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    codexHomePath: "/operator/codex-home",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: [],
+    runner: {
+      async run() {
+        quotaRunnerCalled = true;
+        throw new Error("API-key mode has no quota observer");
+      },
+    },
+  });
+  assert.equal(adapter.descriptor.credentialMode, "openai_api_key");
+  assert.equal(adapter.descriptor.quotaVisibility, "unreadable");
+  assert.deepEqual(adapter.descriptor.requiredEnvironmentNames, ["OPENAI_API_KEY"]);
+  assert.equal("observeQuota" in adapter, false);
   assert.equal(quotaRunnerCalled, false);
 });
 

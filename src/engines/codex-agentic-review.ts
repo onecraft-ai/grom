@@ -158,16 +158,16 @@ type ControlPlaneSession = {
 };
 
 function controlPlaneSession(
-  options: Pick<CodexAgenticReviewOptions, "codexHomePath" | "credential">,
+  credential: CodexCredentialMode,
+  codexHomePath: string | undefined,
 ): ControlPlaneSession {
-  if (options.credential === "api_key") {
+  if (credential === "api_key") {
     return {
       command: codexApiKeyBootstrapCommand(),
       allowedEnvironmentNames: codexApiKeyEnvironmentNames,
       providerControlPlane: { kind: "codex_api_key" },
     };
   }
-  const codexHomePath = options.codexHomePath;
   if (codexHomePath === undefined) {
     throw new Error("Codex subscription mode requires a credential directory");
   }
@@ -181,13 +181,17 @@ function controlPlaneSession(
 export class CodexTurnDriver implements AgenticTurnDriver {
   readonly cacheSemantics = "codex" as const;
   readonly #options: CodexAgenticReviewOptions;
+  // Resolved once: the session choice and the bootstrap-failure classification must agree, or an
+  // omitted credential would start an API-key session whose zero-usage failure goes unrecognized.
+  readonly #credential: CodexCredentialMode;
   readonly #session: ControlPlaneSession;
   readonly #openSession: typeof openAnalysisContainerSession;
   readonly #now: () => number;
 
   constructor(options: CodexAgenticReviewOptions) {
     this.#options = options;
-    this.#session = controlPlaneSession(options);
+    this.#credential = options.credential ?? "api_key";
+    this.#session = controlPlaneSession(this.#credential, options.codexHomePath);
     this.#openSession = options.openSession ?? openAnalysisContainerSession;
     this.#now = options.now ?? Date.now;
   }
@@ -240,7 +244,7 @@ export class CodexTurnDriver implements AgenticTurnDriver {
         // A failed bootstrap ends before the app-server exists, which proves inference never
         // started: the confirmed zero usage is what lets routing hand the run to another provider.
         if (
-          this.#options.credential === "api_key" &&
+          this.#credential === "api_key" &&
           completion.exitCode === codexApiKeyBootstrapExitCode &&
           completion.stderr.includes(codexApiKeyBootstrapFailureMarker) &&
           usage === null &&
@@ -306,7 +310,7 @@ export async function observeCodexApiKeyAuth(options: {
   const session = openSession({
     image: options.image,
     snapshotPath: options.snapshotPath,
-    ...controlPlaneSession({ credential: "api_key" }),
+    ...controlPlaneSession("api_key", undefined),
     environmentSource: process.env,
     forbiddenCredentialValues: options.forbiddenCredentialValues,
     timeoutMs: 20_000,

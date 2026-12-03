@@ -185,7 +185,11 @@ test("validateConfiguration accepts Claude-only setups without Codex variables a
   }
 });
 
-function apiKeyInstanceEnvironment(directory: string): NodeJS.ProcessEnv {
+// Both providers are enabled; a credential left undefined is omitted from the instance config.
+function instanceEnvironment(
+  directory: string,
+  credentials: { readonly codex?: string; readonly claude?: string },
+): NodeJS.ProcessEnv {
   const configPath = join(directory, "grom.yaml");
   writeFileSync(
     configPath,
@@ -197,10 +201,10 @@ function apiKeyInstanceEnvironment(directory: string): NodeJS.ProcessEnv {
       "  providers:",
       "    codex:",
       "      enabled: true",
-      "      credential: api_key",
+      ...(credentials.codex === undefined ? [] : [`      credential: ${credentials.codex}`]),
       "    claude:",
       "      enabled: true",
-      "      credential: api_key",
+      ...(credentials.claude === undefined ? [] : [`      credential: ${credentials.claude}`]),
     ].join("\n"),
   );
   return {
@@ -216,6 +220,10 @@ function apiKeyInstanceEnvironment(directory: string): NodeJS.ProcessEnv {
     GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
     GROM_CLAUDE_IMAGE: `sha256:${"b".repeat(64)}`,
   };
+}
+
+function apiKeyInstanceEnvironment(directory: string): NodeJS.ProcessEnv {
+  return instanceEnvironment(directory, { codex: "api_key", claude: "api_key" });
 }
 
 test("validateConfiguration accepts API-key providers without credential homes", () => {
@@ -240,6 +248,86 @@ test("validateConfiguration accepts API-key providers without credential homes",
           ANTHROPIC_API_KEY: " ",
         }),
       /^Error: Claude api_key credential requires ANTHROPIC_API_KEY$/u,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Each mode names only its own inputs: an API key never stands in for a credential home, and a
+// credential home never stands in for an API key.
+test("validateConfiguration requires the inputs of each resolved credential mode", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-credential-"));
+  try {
+    const keys = {
+      OPENAI_API_KEY: "sk-fake-openai-key-for-tests",
+      ANTHROPIC_API_KEY: "sk-ant-fake-key-for-tests",
+    };
+    const homes = {
+      GROM_CODEX_HOME: join(directory, "codex-home"),
+      GROM_CLAUDE_HOME: join(directory, "claude-home"),
+    };
+
+    const omitted = instanceEnvironment(directory, {});
+    assert.equal(
+      (validateConfiguration({ ...omitted, ...keys }) as { valid: boolean }).valid,
+      true,
+    );
+    assert.throws(
+      () =>
+        validateConfiguration({
+          ...omitted,
+          ...homes,
+          ANTHROPIC_API_KEY: keys.ANTHROPIC_API_KEY,
+        }),
+      /^Error: Codex api_key credential requires OPENAI_API_KEY$/u,
+    );
+    assert.throws(
+      () => validateConfiguration({ ...omitted, ...homes, OPENAI_API_KEY: keys.OPENAI_API_KEY }),
+      /^Error: Claude api_key credential requires ANTHROPIC_API_KEY$/u,
+    );
+
+    const subscription = instanceEnvironment(directory, {
+      codex: "subscription",
+      claude: "subscription",
+    });
+    assert.equal(
+      (validateConfiguration({ ...subscription, ...homes }) as { valid: boolean }).valid,
+      true,
+    );
+    assert.throws(
+      () =>
+        validateConfiguration({
+          ...subscription,
+          ...keys,
+          GROM_CLAUDE_HOME: homes.GROM_CLAUDE_HOME,
+        }),
+      /^Error: enabled Codex provider requires GROM_CODEX_HOME$/u,
+    );
+    assert.throws(
+      () =>
+        validateConfiguration({
+          ...subscription,
+          ...keys,
+          GROM_CODEX_HOME: homes.GROM_CODEX_HOME,
+        }),
+      /^Error: Claude subscription credential requires GROM_CLAUDE_HOME$/u,
+    );
+
+    const gateway = instanceEnvironment(directory, { codex: "subscription", claude: "gateway" });
+    assert.equal(
+      (
+        validateConfiguration({
+          ...gateway,
+          GROM_CODEX_HOME: homes.GROM_CODEX_HOME,
+          ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+        }) as { valid: boolean }
+      ).valid,
+      true,
+    );
+    assert.throws(
+      () => validateConfiguration({ ...gateway, ...homes, ...keys }),
+      /^Error: Claude gateway credential requires ANTHROPIC_BASE_URL$/u,
     );
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -447,6 +535,118 @@ test("doctor reports a loaded API key as a local configuration check, not as aut
     authenticated: false,
     reasonCode: "claude_auth_unavailable",
   });
+});
+
+// An instance config without a credential runs the API-key probes and needs no credential home.
+test("doctor probes API keys when the instance config omits the credential", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const environment = {
+    ...instanceEnvironment(directory, {}),
+    OPENAI_API_KEY: "sk-fake-openai-key-for-tests",
+    ANTHROPIC_API_KEY: "sk-ant-fake-key-for-tests",
+  };
+  const codexControlPlanes: unknown[] = [];
+  const claudeCommands: (readonly string[])[] = [];
+
+  const report = (await runDoctor(environment, {
+    imagePresence: () => "present",
+    openSession: (request) => {
+      codexControlPlanes.push(request.providerControlPlane);
+      return apiKeyAccountSession();
+    },
+    claudeRunner: {
+      run: async (request) => {
+        claudeCommands.push(request.command);
+        return {
+          containerName: "grom-analysis-fixture",
+          outcome: "completed",
+          exitCode: 0,
+          stdout: JSON.stringify({ authenticated: true }),
+          stderr: "",
+        };
+      },
+    },
+  })) as DoctorReport;
+
+  assert.equal(report.ready, true);
+  assert.deepEqual(report.providers.codex, {
+    enabled: true,
+    authenticated: null,
+    credentialConfigured: true,
+    verification: "local_configuration",
+    quotaVisibility: "unreadable",
+    quota: null,
+  });
+  assert.deepEqual(report.providers.claude, {
+    enabled: true,
+    authenticated: null,
+    credentialConfigured: true,
+    verification: "local_configuration",
+  });
+  assert.deepEqual(codexControlPlanes, [{ kind: "codex_api_key" }]);
+  assert.deepEqual(claudeCommands, [
+    ["node", "/opt/grom/dist/engines/claude-auth-runner.js", "api_key"],
+  ]);
+});
+
+// An explicit subscription is provisioned by its credential home alone; a missing API key must not
+// turn it into a quota observation failure. An absent image stops each probe before any container,
+// so the reported reason shows whether provisioning passed.
+test("doctor provisions explicit subscriptions from credential homes without API keys", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const codexHome = join(directory, "codex-home");
+  const claudeHome = join(directory, "claude-home");
+  mkdirSync(codexHome, { mode: 0o700 });
+  mkdirSync(claudeHome, { mode: 0o700 });
+  const homeless = instanceEnvironment(directory, {
+    codex: "subscription",
+    claude: "subscription",
+  });
+  const apiKeyProbes: unknown[] = [];
+  const doctor = async (environment: NodeJS.ProcessEnv): Promise<DoctorReport> =>
+    (await runDoctor(environment, {
+      imagePresence: () => "absent",
+      openSession: (request) => {
+        apiKeyProbes.push(request.providerControlPlane);
+        return apiKeyAccountSession();
+      },
+    })) as DoctorReport;
+
+  const report = await doctor({
+    ...homeless,
+    GROM_CODEX_HOME: codexHome,
+    GROM_CLAUDE_HOME: claudeHome,
+  });
+  assert.equal(report.ready, true);
+  const imageMissing = { visibility: "unreadable", reasonCode: "codex_image_missing" };
+  assert.deepEqual(report.providers.codex, {
+    enabled: true,
+    authenticated: null,
+    quotaVisibility: "unreadable",
+    quota: imageMissing,
+  });
+  assert.deepEqual(report.providers.claude, {
+    enabled: true,
+    authenticated: false,
+    reasonCode: "claude_image_missing",
+  });
+  assert.deepEqual(report.quota, imageMissing);
+
+  const unprovisioned = await doctor(homeless);
+  assert.deepEqual(unprovisioned.quota, {
+    visibility: "unreadable",
+    reasonCode: "quota_observation_failed",
+  });
+  assert.deepEqual(unprovisioned.providers.claude, {
+    enabled: true,
+    authenticated: false,
+    reasonCode: "claude_auth_unavailable",
+  });
+  assert.deepEqual(apiKeyProbes, []);
 });
 
 // A credential home is read only by an enabled subscription provider. A path left in the

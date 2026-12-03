@@ -113,6 +113,7 @@ test("Codex turn driver preserves invalid_output and measured usage", async () =
   const driver = new CodexTurnDriver({
     providerImage: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-5.6-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -193,6 +194,7 @@ test("Codex turn failure without provider counters keeps usage unknown", async (
   const adapter = new CodexTurnDriver({
     providerImage: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-5.6-sol",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -272,6 +274,7 @@ test("Codex exposes the same repository tools to all agentic workflows", async (
   const runner = new CodexAgenticReviewRunner({
     providerImage: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/codex-home",
+    credential: "subscription",
     model: "gpt-5",
     effort: "high",
     forbiddenCredentialValues: [],
@@ -461,6 +464,7 @@ test("Codex turn driver keeps the subscription control plane unchanged", async (
   const driver = new CodexTurnDriver({
     providerImage,
     codexHomePath: "/operator/codex-home",
+    credential: "subscription",
     model: "gpt-5.6-sol",
     effort: "high",
     forbiddenCredentialValues: ["github-secret-value"],
@@ -486,6 +490,7 @@ test("Codex turn driver keeps the subscription control plane unchanged", async (
     () =>
       new CodexTurnDriver({
         providerImage,
+        credential: "subscription",
         model: "gpt-5.6-sol",
         effort: "high",
         forbiddenCredentialValues: [],
@@ -553,6 +558,43 @@ test("a confirmed API-key bootstrap failure reports measured zero usage", async 
     );
     return true;
   });
+});
+
+// The session choice and the bootstrap-failure classification must read the same resolved
+// credential: an omitted one starts the API-key session even when a Codex home is supplied, and
+// its failed bootstrap must still prove zero usage so routing may hand the run over.
+test("an omitted credential runs the API-key control plane and keeps its failover proof", async () => {
+  let captured: AnalysisContainerSessionRequest | undefined;
+  const driver = new CodexTurnDriver({
+    providerImage,
+    codexHomePath: "/operator/codex-home",
+    model: "gpt-5.6-sol",
+    effort: "high",
+    forbiddenCredentialValues: [],
+    outputSchema: { type: "object" },
+    openSession: (request) => {
+      captured = request;
+      return exitedSession(codexApiKeyBootstrapExitCode, bootstrapFailureStderr);
+    },
+    now: () => 1_000,
+  });
+  await assert.rejects(driver.runTurn(turnInput()), (error: unknown) => {
+    assert.ok(error instanceof EngineExecutionError);
+    assert.equal(error.code, "provider_unavailable");
+    assert.deepEqual(error.measuredUsage, {
+      weightedTokens: 0,
+      toolCalls: 0,
+      costMicrounits: 0,
+      cacheWriteInputTokens: 0,
+      cacheReadInputTokens: 0,
+    });
+    assert.equal(isZeroMeasuredUsage(error), true);
+    return true;
+  });
+  assert.ok(captured);
+  assert.deepEqual(captured.command, codexApiKeyBootstrapCommand());
+  assert.deepEqual(captured.allowedEnvironmentNames, apiKeyEnvironmentNames);
+  assert.deepEqual(captured.providerControlPlane, { kind: "codex_api_key" });
 });
 
 // The sentinel exit code alone proves nothing: an app-server that died after `exec` can return it

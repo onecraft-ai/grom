@@ -66,19 +66,13 @@ export async function observeClaudeSubscriptionAuth(options: {
   readonly runner?: AnalysisContainerRunner;
 }): Promise<{ readonly authenticated: true }> {
   const runner = options.runner ?? { run: runAnalysisContainer };
-  const access = claudeProviderAccess(
-    options.credential,
-    options.claudeHomePath,
-    options.gatewayCaPath,
-  );
+  // The mounted control plane and the mode the probe checks must name the same credential.
+  const credential = options.credential ?? "api_key";
+  const access = claudeProviderAccess(credential, options.claudeHomePath, options.gatewayCaPath);
   const result = await runner.run({
     image: options.image,
     snapshotPath: options.snapshotPath,
-    command: [
-      "node",
-      "/opt/grom/dist/engines/claude-auth-runner.js",
-      options.credential ?? "subscription",
-    ],
+    command: ["node", "/opt/grom/dist/engines/claude-auth-runner.js", credential],
     environmentSource: process.env,
     allowedEnvironmentNames: access.passthroughNames,
     forbiddenCredentialValues: options.forbiddenCredentialValues,
@@ -116,11 +110,8 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
   readonly #effort: "medium" | "high" | "xhigh";
 
   constructor(options: ClaudeSubscriptionEngineOptions) {
-    const access = claudeProviderAccess(
-      options.credential,
-      options.claudeHomePath,
-      options.gatewayCaPath,
-    );
+    const credential = options.credential ?? "api_key";
+    const access = claudeProviderAccess(credential, options.claudeHomePath, options.gatewayCaPath);
     this.#now = options.now ?? Date.now;
     this.#effort = options.effort;
     this.descriptor = Object.freeze({
@@ -155,7 +146,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
             ...(options.claudeHomePath === undefined
               ? {}
               : { claudeHomePath: options.claudeHomePath }),
-            ...(options.credential === undefined ? {} : { credential: options.credential }),
+            credential,
             ...(options.gatewayCaPath === undefined
               ? {}
               : { gatewayCaPath: options.gatewayCaPath }),
