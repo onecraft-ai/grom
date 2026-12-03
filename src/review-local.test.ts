@@ -945,8 +945,9 @@ test("review-local ignores subscription credential from --config unless --creden
 
   const codexHome = join(configRoot, "codex-home");
   mkdirSync(codexHome, { mode: 0o700 });
+  writeFileSync(join(codexHome, "auth.json"), "{}\n", { mode: 0o600 });
   const hExplicit = harness(new InProcessReviewAdapter(cleanOutput), {
-    GROM_CODEX_HOME: codexHome,
+    CODEX_HOME: codexHome,
   });
   const explicitResult = await run(hExplicit, {
     engine: "codex",
