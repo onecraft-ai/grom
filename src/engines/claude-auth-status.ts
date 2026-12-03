@@ -32,3 +32,76 @@ export function claudeAuthenticated(
     status.subscriptionType.length > 0
   );
 }
+
+const headerNameToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
+
+export function isValidAnthropicBaseUrl(raw: string | undefined): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed.length === 0 || trimmed.includes("?") || trimmed.includes("#")) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.username.length === 0 &&
+      parsed.password.length === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+// The gateway variable carries one `Name: Value` header per line. Values are credentials, so a
+// malformed line is reported without echoing it.
+export function parseAnthropicCustomHeaders(raw: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const line of (raw ?? "").split(/\r?\n/u)) {
+    if (line.trim().length === 0) continue;
+    const separator = line.indexOf(":");
+    const name = separator < 0 ? "" : line.slice(0, separator).trim();
+    if (!headerNameToken.test(name)) {
+      throw new Error(
+        "ANTHROPIC_CUSTOM_HEADERS must hold one valid `Name: Value` HTTP header per line",
+      );
+    }
+    const value = line.slice(separator + 1).trim();
+    const lower = name.toLowerCase();
+    if ((lower === "authorization" || lower === "x-api-key") && value.length === 0) {
+      throw new Error("ANTHROPIC_CUSTOM_HEADERS authentication headers must be non-empty");
+    }
+    try {
+      new Headers([[name, value]]);
+    } catch {
+      throw new Error("ANTHROPIC_CUSTOM_HEADERS contains an invalid HTTP header name or value");
+    }
+    headers[name] = value;
+  }
+  return headers;
+}
+
+// The Messages client authenticates a gateway request only through these two headers.
+export function hasMessagesGatewayAuthHeader(raw: string | undefined): boolean {
+  let headers: Record<string, string>;
+  try {
+    headers = parseAnthropicCustomHeaders(raw);
+  } catch {
+    return false;
+  }
+  return Object.entries(headers).some(
+    ([name, value]) =>
+      (name.toLowerCase() === "x-api-key" || name.toLowerCase() === "authorization") &&
+      value.length > 0,
+  );
+}
+
+export function claudeMessagesGatewayReady(environment: NodeJS.ProcessEnv): boolean {
+  if (!isValidAnthropicBaseUrl(environment.ANTHROPIC_BASE_URL)) return false;
+  try {
+    parseAnthropicCustomHeaders(environment.ANTHROPIC_CUSTOM_HEADERS);
+  } catch {
+    return false;
+  }
+  return (
+    (environment.ANTHROPIC_AUTH_TOKEN ?? "").trim().length > 0 ||
+    hasMessagesGatewayAuthHeader(environment.ANTHROPIC_CUSTOM_HEADERS)
+  );
+}

@@ -21,6 +21,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `engine.providers.*.models/effort` | `gpt-6.2-sol` / `claude-opus-5-5`, `high` | Instance-only (cannot be overridden by repository) |
 | `engine.providers.codex.credential` | `api_key` when omitted (see [`compliance.md`](compliance.md)) | Instance-only (`api_key` or `subscription`); a different repository value is rejected |
 | `engine.providers.claude.credential` | `api_key` when omitted (see [`compliance.md`](compliance.md)) | Instance-only (`api_key`, `subscription`, or `gateway`); a different repository value is rejected |
+| `engine.providers.claude.runtime` | `agent_sdk` | Instance-only (`agent_sdk` or `messages_api`); a different repository value is rejected |
 | `output.language` | `en` | `en`, `ru`, or `auto` (per-subject Cyrillic/Latin detection) |
 | `output.visualStyle` | `expressive` | `plain`, `restrained`, or `expressive` |
 | `output.acknowledgementReaction` | `eyes` | Instance or repository can set `none` |
@@ -39,6 +40,8 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min` |
 
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
+
+`engine.providers.claude.runtime` selects how the Claude provider runs: `agent_sdk` (the default when omitted) uses `@anthropic-ai/claude-agent-sdk` in the locally built `grom-claude` image, and `messages_api` uses the Apache-2.0 `@anthropic-ai/sdk` Messages API in the published `ghcr.io/onecraft-ai/grom-claude-messages` image. `GROM_CLAUDE_IMAGE` must point to the image of the configured runtime. `messages_api` supports only `credential: api_key` and `credential: gateway`; a configuration that combines it with `credential: subscription` is rejected when it is loaded. Like `credential`, `runtime` belongs to the instance configuration, and a repository `.grom/grom.yaml` should leave it out. See [`providers.md`](providers.md) for the differences between the runtimes.
 
 ## Repository `.grom/grom.yaml` Examples
 

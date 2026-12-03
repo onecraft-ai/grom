@@ -6,17 +6,17 @@ GROM runs on your own infrastructure and has no external SaaS control plane of i
 
 Two outbound paths are separate, and only one of them is yours to restrict (see [`SECURITY.md`](../SECURITY.md)):
 
-- **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
-- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests originate from the provider's infrastructure, not from your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
+- **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. With the default Claude `agent_sdk` runtime, Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
+- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side, and so are both server tools of the Claude `messages_api` runtime, `web_search_20250305` and `web_fetch_20250910`. Those requests originate from the provider's infrastructure, not from your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
 
-> **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: each GitHub Release from `0.17.0` on publishes the coordinator and Codex provider images and lists their pinned `sha256` digests in its notes. `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, build the images first as described in [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) and use `grom:local` wherever this guide names `ghcr.io/onecraft-ai/grom@sha256:<digest>`.
+> **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: each GitHub Release from `0.17.0` on publishes the coordinator and Codex provider images, releases after `0.17.0` also the Claude Messages provider image, and the notes list their pinned `sha256` digests. `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, build the images first as described in [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) and use `grom:local` wherever this guide names `ghcr.io/onecraft-ai/grom@sha256:<digest>`.
 
 ## Prerequisites
 
 - **OS:** Linux host (Docker Engine / Docker Compose v2)
 - **Node.js:** not needed to run GROM; `24.x` (`>=24.18.1 <25`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
 - **Public HTTPS endpoint:** Reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) forwarding `POST /webhooks/github` to `127.0.0.1:8787`
-- **Provider credentials:** An OpenAI API key (`OPENAI_API_KEY`, Codex) and/or an Anthropic API key (`ANTHROPIC_API_KEY`, Claude). For Claude, an operator-controlled Anthropic-compatible gateway (`credential: gateway`) is the alternative. Read [`compliance.md`](compliance.md) before choosing a credential mode; all modes are described in [`providers.md`](providers.md).
+- **Provider credentials:** An OpenAI API key (`OPENAI_API_KEY`, Codex) and/or an Anthropic API key (`ANTHROPIC_API_KEY`, Claude). For Claude, an operator-controlled Anthropic-compatible gateway (`credential: gateway`) is the alternative, and `engine.providers.claude.runtime` selects between the default `agent_sdk` runtime and the `messages_api` runtime. Read [`compliance.md`](compliance.md) before choosing a credential mode; all modes are described in [`providers.md`](providers.md).
 
 ## 1. Create the GitHub App
 
@@ -130,11 +130,12 @@ For a manually created App, place its `.pem` key at `./secrets/github-app.pem` a
 
 ## 3. Pull the Container Images
 
-Starting with `0.17.0`, each release publishes two multi-arch images (`linux/amd64`, `linux/arm64`) to GHCR, each with an SBOM and provenance attestations: the coordinator `ghcr.io/onecraft-ai/grom` and the Codex provider `ghcr.io/onecraft-ai/grom-codex` (if using Codex; it also executes compute runs when Codex is selected). The GitHub Release notes of the version list both pinned digests. Pull them explicitly: the coordinator starts provider and compute containers with `--pull never`, so these images must already be present on the host.
+Each release publishes multi-arch images (`linux/amd64`, `linux/arm64`) to GHCR, each with an SBOM and provenance attestations: the coordinator `ghcr.io/onecraft-ai/grom`, the Codex provider `ghcr.io/onecraft-ai/grom-codex` (if using Codex; it also executes compute runs when Codex is selected), and, in releases after `0.17.0`, the Claude Messages provider `ghcr.io/onecraft-ai/grom-claude-messages` (if using Claude with `engine.providers.claude.runtime: messages_api`; it also executes compute runs when Claude is selected). The GitHub Release notes of the version list the pinned digests. Pull the images you use explicitly: the coordinator starts provider and compute containers with `--pull never`, so these images must already be present on the host.
 
 ```sh
 docker pull ghcr.io/onecraft-ai/grom@sha256:<digest>
 docker pull ghcr.io/onecraft-ai/grom-codex@sha256:<digest>
+docker pull ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest>
 ```
 
 Optionally verify the provenance attestations with the GitHub CLI:
@@ -142,11 +143,12 @@ Optionally verify the provenance attestations with the GitHub CLI:
 ```sh
 gh attestation verify oci://ghcr.io/onecraft-ai/grom@sha256:<digest> --repo onecraft-ai/grom
 gh attestation verify oci://ghcr.io/onecraft-ai/grom-codex@sha256:<digest> --repo onecraft-ai/grom
+gh attestation verify oci://ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest> --repo onecraft-ai/grom
 ```
 
 ### Claude Provider Image (local build)
 
-GROM does not distribute a Claude provider image: `docker/claude.Dockerfile` installs `@anthropic-ai/claude-agent-sdk`, which Anthropic distributes under proprietary terms (see [`NOTICE`](../NOTICE)). If you use Claude, build the image on the host with the `compose.claude.yaml` generated by `init`. `GROM_CLAUDE_CONTEXT` has no default: set it to the pinned Git URL of the release source commit (named in the Release notes) or to an absolute path to a local GROM checkout.
+The Claude provider has two runtimes, and `GROM_CLAUDE_IMAGE` must point to the image of the configured one. With `runtime: messages_api`, use the published `grom-claude-messages` image above and skip this section. The default `agent_sdk` runtime needs `grom-claude`, which GROM does not distribute: `docker/claude.Dockerfile` installs `@anthropic-ai/claude-agent-sdk`, which Anthropic distributes under proprietary terms (see [`NOTICE`](../NOTICE)). If you use Claude with `agent_sdk`, build the image on the host with the `compose.claude.yaml` generated by `init`. `GROM_CLAUDE_CONTEXT` has no default: set it to the pinned Git URL of the release source commit (named in the Release notes) or to an absolute path to a local GROM checkout.
 
 ```sh
 cd /srv/grom
@@ -171,8 +173,11 @@ docker build -t grom:local .
 # 2. Codex provider image (if using Codex)
 docker build -f docker/codex.Dockerfile -t grom-codex:local .
 
-# 3. Claude provider image (if using Claude)
+# 3. Claude provider image (if using Claude with the default agent_sdk runtime)
 docker build -f docker/claude.Dockerfile -t grom-claude:0.17.0 .
+
+# 3b. Claude Messages provider image (if using Claude with runtime: messages_api)
+docker build -f docker/claude-messages.Dockerfile -t grom-claude-messages:local .
 ```
 
 Run `init` from the local coordinator image (add the `--github-app` options and `-p 127.0.0.1:8788:8788` from step 1 to register the App the same way) and set `GROM_IMAGE=grom:local` in `.env`:
@@ -202,8 +207,8 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 - `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
-- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.17.0` (optional; leave commented if running Codex-only)
-- `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider explicitly set to `credential: subscription`, or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optionally supplemented by `ANTHROPIC_CUSTOM_HEADERS`, which does not replace the token) for Claude `credential: gateway`
+- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.17.0` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
+- `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider explicitly set to `credential: subscription` (not available with `runtime: messages_api`), or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optionally supplemented by `ANTHROPIC_CUSTOM_HEADERS`, which does not replace the token) for Claude `credential: gateway`; with `runtime: messages_api`, an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the place of the token, and `CLAUDE_CODE_OAUTH_TOKEN` does not authenticate that runtime
 
 `config/repositories.json` lists the repositories GROM serves: 1–100 repositories of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
 
@@ -258,7 +263,8 @@ A healthy `doctor` check confirms:
 - GitHub App identity and required installation permissions (`issues:write`, `pull_requests:write`, `checks:write`, `contents:write`, `metadata:read`)
 - Repository authority and default branch resolution
 - SQLite quick check and zero foreign-key violations
-- Enabled provider image availability and auth/quota status; for `credential: api_key`, only that the provider CLI inside the image loaded the key (`verification: "local_configuration"`, `authenticated: null`), not that the key is valid or has credit or model access
+- Enabled provider image availability and auth/quota status; for `credential: api_key`, and for both credentials of the Claude `messages_api` runtime, only that the provider inside the image loaded the credential (`verification: "local_configuration"`, `authenticated: null`), not that it is valid or has credit or model access
+- That `GROM_CLAUDE_IMAGE` fits `engine.providers.claude.runtime`, by its `org.onecraft-ai.grom.claude-runtime` label: a failure names `claude_image_missing`, `claude_image_inspect_failed`, `claude_runtime_mismatch`, or `claude_auth_unavailable`
 
 Open a test PR in a registered repository: GROM should react with `👀` (when `acknowledgementReaction: eyes`), publish a Review and `grom/review` Check on the exact head SHA, and update them on a subsequent push.
 

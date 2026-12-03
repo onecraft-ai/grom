@@ -424,7 +424,8 @@
         "enabled": { "type": "boolean" },
         "models": { "$ref": "#/$defs/engineWorkflowModels" },
         "effort": { "$ref": "#/$defs/engineWorkflowEffort" },
-        "credential": { "enum": ["subscription", "gateway", "api_key"] }
+        "credential": { "enum": ["subscription", "gateway", "api_key"] },
+        "runtime": { "enum": ["agent_sdk", "messages_api"] }
       }
     },
 

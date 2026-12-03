@@ -6,6 +6,10 @@ import { observeCodexApiKeyAuth } from "./engines/codex-agentic-review.js";
 import { CodexQuotaObserver } from "./engines/codex-quota-observer.js";
 import type { AnalysisContainerRunner } from "./engines/codex-subscription-engine.js";
 import { observeClaudeSubscriptionAuth } from "./engines/claude-subscription-engine.js";
+import {
+  claudeImageRuntimeLabel,
+  claudeImageRuntimeMismatch,
+} from "./engines/local-review-engine.js";
 import { GitHubInstallationTokenProvider, observeGitHubAppIdentity } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
@@ -38,6 +42,8 @@ function protectedFile(path: string, label: string): string {
 }
 
 class AbsentEngineImageError extends Error {}
+class ClaudeImageInspectionError extends Error {}
+class ClaudeRuntimeMismatchError extends Error {}
 
 export function validateConfiguration(environment: NodeJS.ProcessEnv = process.env): unknown {
   const configuration = loadServeConfiguration(environment);
@@ -55,6 +61,7 @@ export function validateConfiguration(environment: NodeJS.ProcessEnv = process.e
       configuration,
       resolved.config.engine.providers.claude.credential,
       environment,
+      resolved.config.engine.providers.claude.runtime,
     );
     if (failure !== undefined) throw new Error(failure);
   }
@@ -82,8 +89,9 @@ export function explainConfiguration(environment: NodeJS.ProcessEnv = process.en
 }
 
 // The API-key probes only show that the provider CLI inside the image loaded the key from the
-// environment. Neither calls the provider API, so the report states a local configuration check
-// and leaves `authenticated` unknown instead of claiming a verified key.
+// environment, and the Claude messages_api probe only checks the credential variables of either
+// mode. None calls the provider API, so the report states a local configuration check and leaves
+// `authenticated` unknown instead of claiming a verified credential.
 const locallyConfiguredCredential = {
   authenticated: null,
   credentialConfigured: true,
@@ -94,6 +102,10 @@ export interface DoctorDependencies {
   readonly imagePresence?: typeof analysisImagePresence;
   readonly openSession?: typeof openAnalysisContainerSession;
   readonly claudeRunner?: AnalysisContainerRunner;
+  // Returns the Claude runtime label of a present image, or null when it has none; throws when
+  // the image cannot be inspected.
+  readonly claudeImageRuntimeLabel?: (image: string) => string | null;
+  readonly observeClaudeAuth?: typeof observeClaudeSubscriptionAuth;
 }
 
 export async function runDoctor(
@@ -101,6 +113,9 @@ export async function runDoctor(
   dependencies: DoctorDependencies = {},
 ): Promise<unknown> {
   const imagePresence = dependencies.imagePresence ?? analysisImagePresence;
+  const imageRuntimeLabel =
+    dependencies.claudeImageRuntimeLabel ?? ((image: string) => claudeImageRuntimeLabel(image));
+  const observeClaudeAuth = dependencies.observeClaudeAuth ?? observeClaudeSubscriptionAuth;
   const configuration = loadServeConfiguration(environment);
   const instanceConfig = loadInstanceConfig(environment);
   const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
@@ -216,19 +231,31 @@ export async function runDoctor(
   try {
     if (resolvedInstance.engine.providers.claude.enabled) {
       try {
+        const claudeCredential = resolvedInstance.engine.providers.claude.credential;
+        const claudeRuntime = resolvedInstance.engine.providers.claude.runtime;
         const failure = claudeProvisioningFailure(
           configuration,
-          resolvedInstance.engine.providers.claude.credential,
+          claudeCredential,
           environment,
+          claudeRuntime,
         );
         if (failure !== undefined) throw new Error(failure);
         if (imagePresence(configuration.claudeImage as string) === "absent") {
           throw new AbsentEngineImageError();
         }
-        const claudeCredential = resolvedInstance.engine.providers.claude.credential;
-        const observed = await observeClaudeSubscriptionAuth({
+        let label: string | null;
+        try {
+          label = imageRuntimeLabel(configuration.claudeImage as string);
+        } catch {
+          throw new ClaudeImageInspectionError();
+        }
+        if (claudeImageRuntimeMismatch(claudeRuntime, label) !== undefined) {
+          throw new ClaudeRuntimeMismatchError();
+        }
+        const observed = await observeClaudeAuth({
           image: configuration.claudeImage as string,
           credential: claudeCredential,
+          runtime: claudeRuntime,
           ...(configuration.claudeHomePath === undefined
             ? {}
             : { claudeHomePath: configuration.claudeHomePath }),
@@ -239,7 +266,10 @@ export async function runDoctor(
           forbiddenCredentialValues: operatorForbiddenCredentials,
           ...(dependencies.claudeRunner === undefined ? {} : { runner: dependencies.claudeRunner }),
         });
-        claudeAuth = claudeCredential === "api_key" ? locallyConfiguredCredential : observed;
+        claudeAuth =
+          claudeRuntime === "messages_api" || claudeCredential === "api_key"
+            ? locallyConfiguredCredential
+            : observed;
       } catch (error) {
         // Diagnostics must survive the very failure they exist to report.
         claudeAuth = {
@@ -247,7 +277,11 @@ export async function runDoctor(
           reasonCode:
             error instanceof AbsentEngineImageError
               ? "claude_image_missing"
-              : "claude_auth_unavailable",
+              : error instanceof ClaudeImageInspectionError
+                ? "claude_image_inspect_failed"
+                : error instanceof ClaudeRuntimeMismatchError
+                  ? "claude_runtime_mismatch"
+                  : "claude_auth_unavailable",
         };
       }
     }

@@ -14,19 +14,25 @@ releases, with pinned digests in the GitHub Release notes of each tag:
 - `ghcr.io/onecraft-ai/grom`: the coordinator, built from `Dockerfile`;
 - `ghcr.io/onecraft-ai/grom-codex`: the Codex provider, built from
   `docker/codex.Dockerfile`; installs `@openai/codex` (Apache License,
-  Version 2.0).
+  Version 2.0);
+- `ghcr.io/onecraft-ai/grom-claude-messages`: the Claude provider for the
+  `messages_api` runtime, built from `docker/claude-messages.Dockerfile`;
+  installs `@anthropic-ai/sdk` (Apache License, Version 2.0) and does NOT
+  contain `@anthropic-ai/claude-agent-sdk`.
 
-The Claude provider image (`grom-claude`, `docker/claude.Dockerfile`)
+The Claude provider has two images, and only the Messages API image above is
+published. The Claude provider image for the default `agent_sdk` runtime
+(`grom-claude`, `docker/claude.Dockerfile`)
 is NOT distributed as a prebuilt image, because
 `@anthropic-ai/claude-agent-sdk` is distributed by Anthropic PBC under
-proprietary terms. Operators who use Claude build that image locally from
-`docker/claude.Dockerfile`.
+proprietary terms. Operators who use the `agent_sdk` runtime build that image
+locally from `docker/claude.Dockerfile`.
 
 The published images also contain third-party software under its own licenses:
-the Debian-based Node.js base image in both images, Git and the Docker CLI in
-the coordinator image, and the npm packages each image installs (including the
-dependencies listed below) together with their license files. Each published
-image carries an SBOM attestation that lists its contents.
+the Debian-based Node.js base image in all three images, Git and the Docker CLI
+in the coordinator image, and the npm packages each image installs (including
+the dependencies listed below) together with their license files. Each
+published image carries an SBOM attestation that lists its contents.
 
 ### Coordinator Runtime Dependencies (`package.json`)
 - `ajv` (MIT License)
@@ -36,11 +42,44 @@ image carries an SBOM attestation that lists its contents.
 ### Provider Control-Plane Images (`docker/`)
 - **Codex provider (`docker/codex.Dockerfile`)**: installs `@openai/codex`
   (Apache License, Version 2.0).
-- **Claude provider (`docker/claude.Dockerfile`)**: installs
-  `@anthropic-ai/claude-agent-sdk`, which is distributed by Anthropic PBC under
-  proprietary terms ("© Anthropic PBC. All rights reserved", non-OSI license).
-  It is listed under `devDependencies` / optional provider image build only and
-  is not bundled into the coordinator runtime image.
+- **Claude Messages API provider (`docker/claude-messages.Dockerfile`,
+  published as `grom-claude-messages`)**: installs `@anthropic-ai/sdk`
+  (Apache License, Version 2.0) and its dependencies from
+  `docker/claude-messages/package-lock.json`, listed below. It is listed under
+  `devDependencies` for compiling the provider modules and is not bundled into
+  the coordinator runtime image.
+- **Claude Agent SDK provider (`docker/claude.Dockerfile`, local-build-only
+  `grom-claude`)**: installs `@anthropic-ai/claude-agent-sdk`, which is
+  distributed by Anthropic PBC under proprietary terms ("© Anthropic PBC. All
+  rights reserved", non-OSI license). It is listed under `devDependencies` /
+  optional provider image build only and is not bundled into the coordinator
+  runtime image or into any published image.
+
+### Claude Messages API Provider Image Packages (`grom-claude-messages`)
+Every npm package installed in the image, with the license each package
+declares in its own `package.json`:
+- `@anthropic-ai/sdk` 1.16.0 (Apache License, Version 2.0). The package also
+  ships `LICENSE-MIT`, which covers versions and contributions that predate its
+  change to the Apache License, and a vendored copy of `qs` (through `neoqs`)
+  with its BSD 3-Clause License file.
+- `@opentelemetry/api` 1.10.0 (Apache License, Version 2.0)
+- `@babel/runtime` 7.29.17 (MIT License)
+- `@stablelib/base64` 1.0.1 (MIT License)
+- `@stablelib/binary` 1.0.1 (MIT License)
+- `@stablelib/ed25519` 1.0.3 (MIT License)
+- `@stablelib/hash` 1.0.1 (MIT License)
+- `@stablelib/int` 1.0.1 (MIT License)
+- `@stablelib/random` 1.0.2 (MIT License)
+- `@stablelib/sha512` 1.0.1 (MIT License)
+- `@stablelib/wipe` 1.0.1 (MIT License)
+- `fast-sha256` 1.3.0 (The Unlicense)
+- `json-schema-to-ts` 3.1.1 (MIT License)
+- `standardwebhooks` 1.4.1 (the npm package metadata declares MIT and ships no
+  separate license file; the upstream repository root `LICENSE` at commit
+  `1b26acab` is standard Apache License, Version 2.0 with no separate `NOTICE`
+  file, covered by the Apache License, Version 2.0 text in `LICENSE` alongside
+  this `NOTICE` in the image)
+- `ts-algebra` 2.0.0 (MIT License)
 
 Usage of OpenAI/Codex or Anthropic/Claude services is governed by the terms
 between the self-hosting operator and the respective provider.

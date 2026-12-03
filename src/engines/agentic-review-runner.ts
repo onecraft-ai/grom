@@ -33,7 +33,7 @@ export interface AgenticTurnResult {
     readonly cachedInputTokens: number;
     readonly cacheWriteInputTokens: number;
     readonly outputTokens: number;
-    readonly reasoningTokens: number;
+    readonly reasoningTokens?: number;
   };
 }
 
@@ -53,7 +53,7 @@ export function measuredAgenticUsage(
     weightedTokens:
       billedInputTokens(cacheSemantics, uncachedInputTokens, usage.cacheWriteInputTokens) +
       usage.outputTokens +
-      usage.reasoningTokens,
+      (usage.reasoningTokens ?? 0),
     toolCalls,
     costMicrounits: 0,
     cacheWriteInputTokens: usage.cacheWriteInputTokens,
@@ -122,6 +122,45 @@ function visibleToolArguments(
       visibleText(value, knownSecrets).slice(0, MAX_VISIBLE_ARGUMENT_CHARS),
     ]);
   return entries.length === 0 ? undefined : Object.freeze(Object.fromEntries(entries));
+}
+
+function scrubUnsupportedWebText(value: string, knownSecrets: readonly string[]): string {
+  let result = visibleText(value, knownSecrets);
+  const secrets = [...new Set(knownSecrets.filter((secret) => secret.length > 0))].sort(
+    (left, right) => right.length - left.length,
+  );
+  for (const secret of secrets) {
+    result = result.replaceAll(secret, "[REDACTED]");
+  }
+  return result;
+}
+
+function scrubUnsupportedWebJson(value: JsonValue, knownSecrets: readonly string[]): JsonValue {
+  if (typeof value === "string") return scrubUnsupportedWebText(value, knownSecrets);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubUnsupportedWebJson(item, knownSecrets));
+  }
+  const scrubbed: Record<string, JsonValue> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    scrubbed[scrubUnsupportedWebText(key, knownSecrets)] = scrubUnsupportedWebJson(
+      entry,
+      knownSecrets,
+    );
+  }
+  return scrubbed;
+}
+
+function visibleUnsupportedWebArguments(
+  argumentsValue: JsonValue,
+  knownSecrets: readonly string[],
+): Readonly<Record<string, string>> {
+  return Object.freeze({
+    raw_payload: scrubUnsupportedWebText(
+      JSON.stringify(scrubUnsupportedWebJson(argumentsValue, knownSecrets)),
+      knownSecrets,
+    ),
+  });
 }
 
 const TOOL_FAILURE_CORRECTION =
@@ -730,9 +769,11 @@ export async function runAgenticReview(
       }
       const observation = result.observation as TrustedEvidenceObservation | undefined;
       const visibleArguments =
-        VISIBLE_ARGUMENT_TOOLS.has(tool) || !result.success
-          ? visibleToolArguments(argumentsValue, options.forbiddenCredentialValues)
-          : undefined;
+        tool === "web_unsupported"
+          ? visibleUnsupportedWebArguments(argumentsValue, options.forbiddenCredentialValues)
+          : VISIBLE_ARGUMENT_TOOLS.has(tool) || !result.success
+            ? visibleToolArguments(argumentsValue, options.forbiddenCredentialValues)
+            : undefined;
       const event: AgenticToolEventV1 = {
         version: "agentic-tool-event.v1",
         invocationId: request.invocationId,

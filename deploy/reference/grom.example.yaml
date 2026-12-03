@@ -26,6 +26,9 @@ engine:
     claude:
       enabled: true
       credential: api_key # api_key | subscription | gateway
+      # agent_sdk: locally built grom-claude image (any credential).
+      # messages_api: published grom-claude-messages image (api_key | gateway only).
+      runtime: agent_sdk # agent_sdk | messages_api
       models:
         triage: claude-opus-5-5
         specification: claude-opus-5-5

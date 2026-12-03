@@ -1,5 +1,16 @@
 import { query, SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from "@anthropic-ai/claude-agent-sdk";
 import { createClaudeMcpServer } from "./claude-output-channel.js";
+import {
+  type ClaudeReviewRequest,
+  type ClaudeReviewTerminal,
+  type ClaudeTurnUsage,
+  completionRefusalMessage,
+  parsedRequest,
+  redact,
+  ToolBridge,
+  type ToolResultMessage,
+  zeroTurnUsage,
+} from "./claude-tool-bridge.js";
 import type { JsonValue } from "./contract.js";
 
 function jsonValue(value: unknown): JsonValue {
@@ -13,116 +24,6 @@ function schemaRecord(value: unknown, what: string): Record<string, unknown> {
     throw new Error(`${what} must be a JSON object`);
   }
   return value as Record<string, unknown>;
-}
-
-interface ToolBridgeResult {
-  readonly content: string;
-  readonly success: boolean;
-  readonly review_completion_authorized: boolean;
-}
-
-interface ToolResultMessage extends ToolBridgeResult {
-  readonly type: "tool_result";
-  readonly id: string;
-}
-
-// The broker lives in the controller, while SDK handlers run inside the container. A call goes out
-// as a line and awaits its response by identifier: each side owns its end of the protocol.
-export class ToolBridge {
-  readonly #send: (line: string) => void;
-  readonly #pending = new Map<string, (result: ToolBridgeResult) => void>();
-  #ordinal = 0;
-  #reviewCompletionAuthorized: boolean;
-
-  constructor(send: (line: string) => void, reviewCompletionAuthorized = false) {
-    this.#send = send;
-    this.#reviewCompletionAuthorized = reviewCompletionAuthorized;
-  }
-
-  async call(tool: string, argumentsValue: JsonValue): Promise<ToolBridgeResult> {
-    this.#ordinal += 1;
-    const id = `call-${String(this.#ordinal)}`;
-    const settled = new Promise<ToolBridgeResult>((resolve) => this.#pending.set(id, resolve));
-    this.#send(JSON.stringify({ type: "tool_call", id, tool, arguments: argumentsValue }));
-    return await settled;
-  }
-
-  observeHostedWeb(input: {
-    readonly id: string;
-    readonly tool: "web_search" | "web_open" | "web_unsupported";
-    readonly arguments: JsonValue;
-    readonly success: boolean;
-  }): void {
-    this.#send(JSON.stringify({ type: "hosted_web_event", ...input }));
-  }
-
-  reviewCompletionAuthorized(): boolean {
-    return this.#reviewCompletionAuthorized;
-  }
-
-  settle(message: ToolResultMessage): void {
-    const resolve = this.#pending.get(message.id);
-    if (resolve === undefined) return;
-    if (typeof message.review_completion_authorized !== "boolean") {
-      throw new Error("tool result completion authority must be boolean");
-    }
-    this.#pending.delete(message.id);
-    this.#reviewCompletionAuthorized = message.review_completion_authorized;
-    resolve({
-      content: message.content,
-      success: message.success,
-      review_completion_authorized: message.review_completion_authorized,
-    });
-  }
-}
-
-interface ClaudeReviewToolSpec {
-  readonly name: string;
-  readonly description: string;
-  readonly inputSchema: JsonValue;
-}
-
-interface ClaudeReviewRequest {
-  readonly type: "request";
-  readonly prompt: string;
-  readonly baseInstructions: string;
-  readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
-  readonly outputSchema: JsonValue;
-  readonly tools: readonly ClaudeReviewToolSpec[];
-  readonly review_completion_authorized: boolean;
-}
-
-interface ClaudeTurnUsage {
-  readonly inputTokens: number;
-  readonly cachedInputTokens: number;
-  readonly cacheWriteInputTokens: number;
-  readonly outputTokens: number;
-  readonly reasoningTokens: number;
-}
-
-interface ClaudeReviewTerminal {
-  readonly type: "terminal";
-  readonly outcome: "completed" | "failed";
-  readonly rawOutput?: JsonValue;
-  readonly usage?: ClaudeTurnUsage;
-  readonly failureCode?: string;
-  readonly diagnostic?: string;
-  readonly stablePrefixChars: number;
-}
-
-const zeroTurnUsage: ClaudeTurnUsage = Object.freeze({
-  inputTokens: 0,
-  cachedInputTokens: 0,
-  cacheWriteInputTokens: 0,
-  outputTokens: 0,
-  reasoningTokens: 0,
-});
-
-// Diagnostics leave the container, so long opaque strings are stripped.
-function redact(value: string): string {
-  const text = value.replace(/[A-Za-z0-9_=-]{40,}/gu, "[opaque]").slice(0, 512);
-  return text.length === 0 ? "no provider diagnostic" : text;
 }
 
 function terminalDiagnostic(terminal: Record<string, unknown>): string {
@@ -313,8 +214,7 @@ export async function runClaudeReviewTurn(input: {
                   ? {}
                   : {
                       decision: "block" as const,
-                      reason:
-                        "GROM has not authorized completion. Call request_review_completion, follow its residual challenge with the required fresh repository evidence, evaluate that evidence, and only then return the typed Review.",
+                      reason: completionRefusalMessage,
                       hookSpecificOutput: {
                         hookEventName: "Stop" as const,
                         additionalContext:
@@ -508,25 +408,6 @@ type ClaudeReviewTurn = (input: {
   readonly executable: string;
   readonly query?: ClaudeQuery;
 }) => Promise<ClaudeReviewTerminal>;
-
-function parsedRequest(line: string): ClaudeReviewRequest | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const message = parsed as Record<string, unknown>;
-  if (
-    message.type !== "request" ||
-    typeof message.prompt !== "string" ||
-    typeof message.review_completion_authorized !== "boolean"
-  )
-    return undefined;
-  if (!Array.isArray(message.tools) || message.tools.length === 0) return undefined;
-  return message as unknown as ClaudeReviewRequest;
-}
 
 export async function serveClaudeReviewSession(input: {
   readonly lines: AsyncIterable<string>;

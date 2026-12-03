@@ -14,6 +14,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { GROM_VERSION } from "../version.js";
 import {
+  anthropicGatewayHeaderSecrets,
+  assertClaudeImageRuntime,
+  claudeImageRuntimeLabel,
   createLocalReviewAdapter,
   defaultLocalReviewImage,
   type LocalDockerResult,
@@ -241,6 +244,143 @@ test("Claude gateway requires a base URL and one token", () => {
   );
 });
 
+test("gateway header credentials are listed as secrets and a malformed variable is tolerated", () => {
+  assert.deepEqual(
+    anthropicGatewayHeaderSecrets({
+      ANTHROPIC_CUSTOM_HEADERS:
+        "X-Route: review\n\nX-Api-Key: gateway-key-placeholder\r\nAUTHORIZATION: Bearer token-placeholder",
+    }),
+    ["gateway-key-placeholder", "Bearer token-placeholder", "token-placeholder"],
+  );
+  assert.deepEqual(
+    anthropicGatewayHeaderSecrets({ ANTHROPIC_CUSTOM_HEADERS: "authorization: token-placeholder" }),
+    ["token-placeholder"],
+  );
+  for (const raw of [undefined, "", "x-route: review", "x-api-key:", "not a header line"]) {
+    assert.deepEqual(anthropicGatewayHeaderSecrets({ ANTHROPIC_CUSTOM_HEADERS: raw }), [], raw);
+  }
+  assert.deepEqual(
+    localReviewSecrets({
+      ANTHROPIC_AUTH_TOKEN: "  auth  ",
+      ANTHROPIC_CUSTOM_HEADERS: "x-api-key: header-key",
+      GH_TOKEN: "gh",
+    }),
+    {
+      controlPlaneForbiddenCredentials: ["gh"],
+      computeForbiddenCredentials: ["gh", "  auth  ", "auth", "header-key"],
+    },
+  );
+});
+
+test("the messages_api runtime refuses a subscription before any container starts", () => {
+  const home = directory();
+  assert.throws(
+    () =>
+      resolveLocalReviewProvider({
+        engine: "claude",
+        credential: "subscription",
+        runtime: "messages_api",
+        environment: { GROM_CLAUDE_HOME: home },
+      }),
+    setupError(/messages_api runtime does not support --credential subscription/u),
+  );
+  const stateRoot = directory();
+  assert.throws(
+    () =>
+      createLocalReviewAdapter({
+        provider: "claude",
+        credential: "subscription",
+        runtime: "messages_api",
+        providerImage: imageA,
+        computeImage: imageB,
+        model: "claude-model",
+        effort: "high",
+        environment: { GROM_CLAUDE_HOME: home },
+        stateRoot,
+      }),
+    setupError(/messages_api runtime does not support --credential subscription/u),
+  );
+  assert.deepEqual(readdirSync(stateRoot), []);
+  // The runtime of a Codex review is irrelevant and never rejects its subscription.
+  assert.deepEqual(
+    resolveLocalReviewProvider({
+      engine: "codex",
+      credential: "subscription",
+      runtime: "messages_api",
+      environment: { CODEX_HOME: codexHome() },
+    }),
+    { provider: "codex", credential: "subscription" },
+  );
+});
+
+// The Messages client authenticates a gateway only through ANTHROPIC_AUTH_TOKEN or an x-api-key
+// or authorization header, never through CLAUDE_CODE_OAUTH_TOKEN.
+test("Claude messages_api gateway requires a base URL and a Messages credential", () => {
+  const baseUrl = "https://gateway.example";
+  for (const environment of [
+    { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: "token" },
+    { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_CUSTOM_HEADERS: "x-api-key: key" },
+    {
+      ANTHROPIC_BASE_URL: baseUrl,
+      ANTHROPIC_CUSTOM_HEADERS: "X-Route: a\nAuthorization: Bearer t",
+    },
+  ]) {
+    assert.deepEqual(
+      resolveLocalReviewProvider({
+        engine: "claude",
+        credential: "gateway",
+        runtime: "messages_api",
+        environment,
+      }),
+      { provider: "claude", credential: "gateway" },
+      JSON.stringify(environment),
+    );
+  }
+  for (const environment of [
+    { ANTHROPIC_BASE_URL: baseUrl, CLAUDE_CODE_OAUTH_TOKEN: "token" },
+    { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_CUSTOM_HEADERS: "x-route: review" },
+    { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_CUSTOM_HEADERS: "x-api-key: key\nmalformed" },
+    { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: " " },
+    { ANTHROPIC_BASE_URL: baseUrl },
+    { ANTHROPIC_AUTH_TOKEN: "token" },
+    { ANTHROPIC_BASE_URL: " ", ANTHROPIC_CUSTOM_HEADERS: "x-api-key: key" },
+  ]) {
+    assert.throws(
+      () =>
+        resolveLocalReviewProvider({
+          engine: "claude",
+          credential: "gateway",
+          runtime: "messages_api",
+          environment,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof LocalReviewSetupError, String(error));
+        assert.match(
+          error.message,
+          /ANTHROPIC_BASE_URL.*ANTHROPIC_AUTH_TOKEN.*x-api-key or authorization header in ANTHROPIC_CUSTOM_HEADERS/su,
+        );
+        assert.doesNotMatch(error.message, /CLAUDE_CODE_OAUTH_TOKEN/u);
+        return true;
+      },
+      JSON.stringify(environment),
+    );
+  }
+  assert.throws(
+    () =>
+      resolveLocalReviewProvider({
+        engine: "claude",
+        credential: "gateway",
+        runtime: "messages_api",
+        environment: {
+          ANTHROPIC_BASE_URL: baseUrl,
+          ANTHROPIC_AUTH_TOKEN: "token",
+          GROM_CLAUDE_GATEWAY_CA: join(scratch, "missing.pem"),
+        },
+      }),
+    setupError(/GROM_CLAUDE_GATEWAY_CA/u),
+  );
+});
+
 test("local review secrets split control-plane and compute lists in a fixed order", () => {
   assert.deepEqual(
     localReviewSecrets({
@@ -272,9 +412,18 @@ test("local review secrets split control-plane and compute lists in a fixed orde
   });
 });
 
-test("default images use the package version and a local Claude tag", () => {
+test("default images use the package version and a local tag only for the agent_sdk Claude image", () => {
   assert.equal(defaultLocalReviewImage("codex"), `ghcr.io/onecraft-ai/grom-codex:${GROM_VERSION}`);
+  assert.equal(
+    defaultLocalReviewImage("codex", "messages_api"),
+    `ghcr.io/onecraft-ai/grom-codex:${GROM_VERSION}`,
+  );
   assert.equal(defaultLocalReviewImage("claude"), `grom-claude:${GROM_VERSION}`);
+  assert.equal(defaultLocalReviewImage("claude", "agent_sdk"), `grom-claude:${GROM_VERSION}`);
+  assert.equal(
+    defaultLocalReviewImage("claude", "messages_api"),
+    `ghcr.io/onecraft-ai/grom-claude-messages:${GROM_VERSION}`,
+  );
 });
 
 function fakeDocker(results: readonly LocalDockerResult[]): {
@@ -341,6 +490,55 @@ test("an absent image without --pull is an actionable error", () => {
       /rerun with --pull\.$/u.test(error.message) &&
       !error.message.includes("docker/claude.Dockerfile"),
   );
+});
+
+// The messages_api image is published, so telling its operator to build it locally would mislead.
+test("only the agent_sdk Claude image gets the local-build hint", () => {
+  const dockerfileHint = /docker\/claude\.Dockerfile/u;
+  for (const runtime of [undefined, "agent_sdk"] as const) {
+    const { docker } = fakeDocker([absent]);
+    assert.throws(
+      () =>
+        resolveDigestPinnedImage({
+          defaultTag: "grom-claude:0.16.0",
+          pull: false,
+          docker,
+          ...(runtime === undefined ? {} : { runtime }),
+        }),
+      setupError(dockerfileHint),
+    );
+  }
+  for (const ref of ["ghcr.io/onecraft-ai/grom-claude-messages:0.16.0", "grom-claude:local"]) {
+    const { docker } = fakeDocker([absent]);
+    assert.throws(
+      () =>
+        resolveDigestPinnedImage({ defaultTag: ref, pull: false, runtime: "messages_api", docker }),
+      (error: unknown) =>
+        error instanceof LocalReviewSetupError &&
+        /rerun with --pull\.$/u.test(error.message) &&
+        !dockerfileHint.test(error.message),
+    );
+  }
+  const messages = "ghcr.io/onecraft-ai/grom-claude-messages:0.16.0";
+  const pulled = fakeDocker([
+    absent,
+    { status: 0, stdout: "pulled\n", stderr: "" },
+    { status: 0, stdout: `${imageB}\n`, stderr: "" },
+  ]);
+  assert.equal(
+    resolveDigestPinnedImage({
+      defaultTag: messages,
+      pull: true,
+      runtime: "messages_api",
+      docker: pulled.docker,
+    }),
+    imageB,
+  );
+  assert.deepEqual(pulled.calls, [
+    inspectArgs(messages),
+    ["pull", messages],
+    inspectArgs(messages),
+  ]);
 });
 
 test("an absent image with --pull is pulled and inspected again", () => {
@@ -614,5 +812,101 @@ test("adapter construction re-validates credentials and pinned images", () => {
       }),
     setupError(/compute image must be pinned/u),
   );
+  assert.deepEqual(readdirSync(stateRoot), []);
+});
+
+const labelArgs = (ref: string) => ["image", "inspect", "--format", "{{json .Config.Labels}}", ref];
+
+test("the Claude image runtime label is read from Docker's JSON label map", () => {
+  for (const [stdout, expected] of [
+    ["null\n", null],
+    ["{}\n", null],
+    ['{"org.opencontainers.image.version":"0.16.0"}\n', null],
+    ['{"org.onecraft-ai.grom.claude-runtime":"messages_api"}\n', "messages_api"],
+    ['{"org.onecraft-ai.grom.claude-runtime":"agent_sdk"}', "agent_sdk"],
+  ] as const) {
+    const { docker, calls } = fakeDocker([{ status: 0, stdout, stderr: "" }]);
+    assert.equal(claudeImageRuntimeLabel(imageA, docker), expected, stdout);
+    assert.deepEqual(calls, [labelArgs(imageA)]);
+  }
+  for (const stdout of [
+    "",
+    "<no value>",
+    "[]",
+    '"messages_api"',
+    '{"org.onecraft-ai.grom.claude-runtime":1}',
+  ]) {
+    const { docker } = fakeDocker([{ status: 0, stdout, stderr: "" }]);
+    assert.throws(() => claudeImageRuntimeLabel(imageA, docker), setupError(/unreadable labels/u));
+  }
+  const daemon = fakeDocker([
+    { status: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" },
+  ]);
+  assert.throws(
+    () => claudeImageRuntimeLabel(imageA, daemon.docker),
+    setupError(/failed to inspect the labels of image .*Cannot connect to the Docker daemon/su),
+  );
+  const { docker, calls } = fakeDocker([]);
+  assert.throws(() => claudeImageRuntimeLabel("--help", docker), setupError(/Image reference/u));
+  assert.deepEqual(calls, []);
+});
+
+test("a local Claude review accepts only an image whose label fits the runtime", () => {
+  const labels = {
+    unlabelled: "null",
+    messages: '{"org.onecraft-ai.grom.claude-runtime":"messages_api"}',
+    agentSdk: '{"org.onecraft-ai.grom.claude-runtime":"agent_sdk"}',
+  };
+  const cases = [
+    { runtime: "agent_sdk", stdout: labels.unlabelled, mismatch: null },
+    { runtime: "agent_sdk", stdout: labels.agentSdk, mismatch: null },
+    { runtime: "agent_sdk", stdout: labels.messages, mismatch: /agent_sdk runtime cannot run/u },
+    { runtime: "messages_api", stdout: labels.messages, mismatch: null },
+    { runtime: "messages_api", stdout: labels.unlabelled, mismatch: /image is unlabelled/u },
+    { runtime: "messages_api", stdout: labels.agentSdk, mismatch: /labelled "agent_sdk"/u },
+  ] as const;
+  for (const { runtime, stdout, mismatch } of cases) {
+    const { docker, calls } = fakeDocker([{ status: 0, stdout, stderr: "" }]);
+    const check = () => assertClaudeImageRuntime({ image: imageA, runtime, docker });
+    if (mismatch === null) check();
+    else assert.throws(check, setupError(mismatch));
+    assert.deepEqual(calls, [labelArgs(imageA)], `${runtime} ${stdout}`);
+  }
+  const { docker } = fakeDocker([{ status: 0, stdout: labels.unlabelled, stderr: "" }]);
+  assert.throws(
+    () => assertClaudeImageRuntime({ image: imageA, runtime: "messages_api", docker }),
+    setupError(
+      /^Image sha256:a{64}: The Claude messages_api runtime requires an image labelled org\.onecraft-ai\.grom\.claude-runtime=messages_api, such as ghcr\.io\/onecraft-ai\/grom-claude-messages/u,
+    ),
+  );
+});
+
+test("every local Claude engine receives the selected runtime", () => {
+  const source = readFileSync("src/engines/local-review-engine.ts", "utf8");
+  const constructions = [...source.matchAll(/new ClaudeSubscriptionEngine\(\{([\s\S]*?)\}\)/gu)];
+  assert.equal(constructions.length, 3);
+  for (const [, body] of constructions) assert.match(body ?? "", /\bruntime,/u);
+  const stateRoot = directory();
+  for (const [credential, environment] of [
+    ["api_key", { ANTHROPIC_API_KEY: "sk-anthropic" }],
+    [
+      "gateway",
+      { ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_CUSTOM_HEADERS: "x-api-key: k" },
+    ],
+  ] as const) {
+    const created = createLocalReviewAdapter({
+      provider: "claude",
+      credential,
+      runtime: "messages_api",
+      providerImage: imageA,
+      computeImage: imageB,
+      model: "claude-model",
+      effort: "high",
+      environment,
+      stateRoot,
+    });
+    assert.equal(created.adapter.descriptor.model, "claude-model");
+    created.cleanup();
+  }
   assert.deepEqual(readdirSync(stateRoot), []);
 });

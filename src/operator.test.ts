@@ -6,7 +6,13 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import type { AnalysisContainerSession } from "./analysis-container.js";
-import { backupDatabase, restoreDatabase, runDoctor, validateConfiguration } from "./operator.js";
+import {
+  backupDatabase,
+  type DoctorDependencies,
+  restoreDatabase,
+  runDoctor,
+  validateConfiguration,
+} from "./operator.js";
 import { runFixtureReviewFlow } from "./review-delivery.test-helper.js";
 import {
   backupDatabasePath,
@@ -461,6 +467,7 @@ test("doctor reports a loaded API key as a local configuration check, not as aut
       inspected.push(image);
       return "present";
     },
+    claudeImageRuntimeLabel: () => null,
     openSession: (request) => {
       codexControlPlanes.push(request.providerControlPlane);
       return apiKeyAccountSession();
@@ -505,6 +512,7 @@ test("doctor reports a loaded API key as a local configuration check, not as aut
   // A probe that fails keeps the explicit negative answer.
   const rejected = (await runDoctor(environment, {
     imagePresence: () => "present",
+    claudeImageRuntimeLabel: () => null,
     openSession: () => {
       const session = apiKeyAccountSession();
       return {
@@ -552,6 +560,7 @@ test("doctor probes API keys when the instance config omits the credential", asy
 
   const report = (await runDoctor(environment, {
     imagePresence: () => "present",
+    claudeImageRuntimeLabel: () => null,
     openSession: (request) => {
       codexControlPlanes.push(request.providerControlPlane);
       return apiKeyAccountSession();
@@ -706,4 +715,238 @@ test("doctor ignores credential homes of providers that do not use a subscriptio
     runDoctor({ ...apiKeyEnvironment, GROM_CONFIG_PATH: subscriptionConfigPath }),
     /^Error: Codex home must be inside GROM_HOST_STATE_PATH$/u,
   );
+});
+
+// Codex is disabled so each case exercises only the Claude probe.
+function claudeEnvironment(
+  directory: string,
+  claude: { readonly credential: string; readonly runtime?: string },
+): NodeJS.ProcessEnv {
+  const configPath = join(
+    directory,
+    `claude-${claude.credential}-${claude.runtime ?? "default"}.yaml`,
+  );
+  writeFileSync(
+    configPath,
+    [
+      "version: 1",
+      "engine:",
+      "  routing:",
+      "    mode: fixed",
+      "    provider: claude",
+      "  providers:",
+      "    codex:",
+      "      enabled: false",
+      "    claude:",
+      "      enabled: true",
+      `      credential: ${claude.credential}`,
+      ...(claude.runtime === undefined ? [] : [`      runtime: ${claude.runtime}`]),
+    ].join("\n"),
+  );
+  return { ...instanceEnvironment(directory, {}), GROM_CONFIG_PATH: configPath };
+}
+
+type ClaudeProbeOptions = Parameters<NonNullable<DoctorDependencies["observeClaudeAuth"]>>[0];
+
+function claudeDoctor(options: {
+  readonly presence?: "present" | "absent" | "unknown";
+  readonly label?: () => string | null;
+  readonly probe?: () => void;
+}): {
+  readonly dependencies: DoctorDependencies;
+  readonly labelled: string[];
+  readonly probed: ClaudeProbeOptions[];
+} {
+  const labelled: string[] = [];
+  const probed: ClaudeProbeOptions[] = [];
+  return {
+    labelled,
+    probed,
+    dependencies: {
+      imagePresence: () => options.presence ?? "present",
+      claudeImageRuntimeLabel: (image) => {
+        labelled.push(image);
+        return (options.label ?? (() => null))();
+      },
+      observeClaudeAuth: async (probe) => {
+        probed.push(probe);
+        options.probe?.();
+        return { authenticated: true };
+      },
+    },
+  };
+}
+
+const anthropicKey = { ANTHROPIC_API_KEY: "sk-ant-fake-key-for-tests" };
+
+test("doctor separates a missing image, an uninspectable image, a runtime mismatch, and an unusable credential", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const environment = {
+    ...claudeEnvironment(directory, { credential: "api_key", runtime: "messages_api" }),
+    ...anthropicKey,
+  };
+  const claudeImage = `sha256:${"b".repeat(64)}`;
+  const failure = (reasonCode: string) => ({ enabled: true, authenticated: false, reasonCode });
+
+  const missing = claudeDoctor({ presence: "absent" });
+  const missingReport = (await runDoctor(environment, missing.dependencies)) as DoctorReport;
+  assert.deepEqual(missingReport.providers.claude, failure("claude_image_missing"));
+  assert.deepEqual(missing.labelled, []);
+  assert.deepEqual(missing.probed, []);
+
+  const uninspectable = claudeDoctor({
+    label: () => {
+      throw new Error("Cannot connect to the Docker daemon");
+    },
+  });
+  const uninspectableReport = (await runDoctor(
+    environment,
+    uninspectable.dependencies,
+  )) as DoctorReport;
+  assert.deepEqual(uninspectableReport.providers.claude, failure("claude_image_inspect_failed"));
+  assert.deepEqual(uninspectable.labelled, [claudeImage]);
+  assert.deepEqual(uninspectable.probed, []);
+
+  const mismatched = claudeDoctor({ label: () => null });
+  const mismatchedReport = (await runDoctor(environment, mismatched.dependencies)) as DoctorReport;
+  assert.deepEqual(mismatchedReport.providers.claude, failure("claude_runtime_mismatch"));
+  assert.deepEqual(mismatched.probed, []);
+
+  const rejected = claudeDoctor({
+    label: () => "messages_api",
+    probe: () => {
+      throw new Error("Claude credential is unavailable");
+    },
+  });
+  const rejectedReport = (await runDoctor(environment, rejected.dependencies)) as DoctorReport;
+  assert.deepEqual(rejectedReport.providers.claude, failure("claude_auth_unavailable"));
+  assert.equal(rejected.probed.length, 1);
+
+  // Provisioning fails before Docker is asked anything.
+  const unprovisioned = claudeDoctor({ label: () => "messages_api" });
+  const unprovisionedReport = (await runDoctor(
+    claudeEnvironment(directory, { credential: "api_key", runtime: "messages_api" }),
+    unprovisioned.dependencies,
+  )) as DoctorReport;
+  assert.deepEqual(unprovisionedReport.providers.claude, failure("claude_auth_unavailable"));
+  assert.deepEqual(unprovisioned.labelled, []);
+  assert.deepEqual(unprovisioned.probed, []);
+});
+
+// A locally built grom-claude image carries no runtime label, so an unlabelled image is the
+// agent_sdk image; only the published Messages image is labelled.
+test("doctor accepts an unlabelled agent_sdk image and rejects a messages_api image for agent_sdk", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const apiKey = { ...claudeEnvironment(directory, { credential: "api_key" }), ...anthropicKey };
+
+  const legacy = claudeDoctor({ label: () => null });
+  const legacyReport = (await runDoctor(apiKey, legacy.dependencies)) as DoctorReport;
+  assert.deepEqual(legacyReport.providers.claude, {
+    enabled: true,
+    authenticated: null,
+    credentialConfigured: true,
+    verification: "local_configuration",
+  });
+  assert.deepEqual(
+    legacy.probed.map(({ credential, runtime }) => ({ credential, runtime })),
+    [{ credential: "api_key", runtime: "agent_sdk" }],
+  );
+
+  const messagesImage = claudeDoctor({ label: () => "messages_api" });
+  const messagesReport = (await runDoctor(apiKey, messagesImage.dependencies)) as DoctorReport;
+  assert.deepEqual(messagesReport.providers.claude, {
+    enabled: true,
+    authenticated: false,
+    reasonCode: "claude_runtime_mismatch",
+  });
+  assert.deepEqual(messagesImage.probed, []);
+
+  // agent_sdk keeps reporting an observed gateway login rather than a local configuration check.
+  const gateway = claudeDoctor({ label: () => null });
+  const gatewayReport = (await runDoctor(
+    {
+      ...claudeEnvironment(directory, { credential: "gateway", runtime: "agent_sdk" }),
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+    },
+    gateway.dependencies,
+  )) as DoctorReport;
+  assert.deepEqual(gatewayReport.providers.claude, { enabled: true, authenticated: true });
+  assert.deepEqual(
+    gateway.probed.map(({ credential, runtime }) => ({ credential, runtime })),
+    [{ credential: "gateway", runtime: "agent_sdk" }],
+  );
+});
+
+// The Messages probe checks only the credential variables inside the image and calls no API, so
+// neither of its credentials may read as a verified login.
+test("doctor reports both messages_api credentials as a local configuration check", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const gatewayEnvironment = {
+    ...claudeEnvironment(directory, { credential: "gateway", runtime: "messages_api" }),
+    ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+  };
+  for (const environment of [
+    {
+      ...claudeEnvironment(directory, { credential: "api_key", runtime: "messages_api" }),
+      ...anthropicKey,
+    },
+    { ...gatewayEnvironment, ANTHROPIC_AUTH_TOKEN: "gateway-token-placeholder" },
+    { ...gatewayEnvironment, ANTHROPIC_CUSTOM_HEADERS: "x-api-key: gateway-key-placeholder" },
+  ]) {
+    const doctor = claudeDoctor({ label: () => "messages_api" });
+    const report = (await runDoctor(environment, doctor.dependencies)) as DoctorReport;
+    assert.deepEqual(report.providers.claude, {
+      enabled: true,
+      authenticated: null,
+      credentialConfigured: true,
+      verification: "local_configuration",
+    });
+    assert.equal(doctor.probed.length, 1);
+    assert.equal(doctor.probed[0]?.runtime, "messages_api");
+    assert.equal(doctor.probed[0]?.image, `sha256:${"b".repeat(64)}`);
+  }
+
+  // CLAUDE_CODE_OAUTH_TOKEN authenticates only the agent_sdk runtime.
+  const oauthOnly = claudeDoctor({ label: () => "messages_api" });
+  const oauthReport = (await runDoctor(
+    { ...gatewayEnvironment, CLAUDE_CODE_OAUTH_TOKEN: "oauth-placeholder" },
+    oauthOnly.dependencies,
+  )) as DoctorReport;
+  assert.deepEqual(oauthReport.providers.claude, {
+    enabled: true,
+    authenticated: false,
+    reasonCode: "claude_auth_unavailable",
+  });
+  assert.deepEqual(oauthOnly.probed, []);
+});
+
+test("validateConfiguration applies the messages_api gateway rule", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-validate-"));
+  try {
+    const environment = {
+      ...claudeEnvironment(directory, { credential: "gateway", runtime: "messages_api" }),
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+    };
+    assert.throws(
+      () => validateConfiguration({ ...environment, CLAUDE_CODE_OAUTH_TOKEN: "oauth-placeholder" }),
+      /^Error: Claude messages_api gateway credential requires ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN or an x-api-key or authorization header in ANTHROPIC_CUSTOM_HEADERS$/u,
+    );
+    assert.equal(
+      (
+        validateConfiguration({
+          ...environment,
+          ANTHROPIC_CUSTOM_HEADERS: "Authorization: Bearer gateway-token-placeholder",
+        }) as { valid: boolean }
+      ).valid,
+      true,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

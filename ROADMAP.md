@@ -8,11 +8,10 @@ Contributions toward any of these directions are welcome. Start with [`CONTRIBUT
 
 ### 1. Open, Permissively Licensed Provider Adapters
 
-GROM runs inference behind one provider-neutral `EngineAdapter` boundary, and today that boundary has two implementations: Codex and Claude. From `0.17.0` on, the Codex provider image is published as a prebuilt multi-arch image. The Claude provider image is not, because it installs a proprietary SDK, so operators who want Claude build that image themselves (see [`NOTICE`](NOTICE)).
+GROM runs inference behind one provider-neutral `EngineAdapter` boundary, and today that boundary has two providers: Codex and Claude. From `0.17.0` on, the Codex provider image is published as a prebuilt multi-arch image. Claude has two runtimes: the `messages_api` runtime is built on the Apache-2.0 `@anthropic-ai/sdk` and ships as the prebuilt `grom-claude-messages` image, while the default `agent_sdk` runtime installs the proprietary Agent SDK, so operators who choose it build that image themselves (see [`NOTICE`](NOTICE)).
 
 The direction is more adapters whose runtime dependencies carry permissive licenses, so that every provider GROM supports can ship as a prebuilt multi-arch GHCR image:
 
-- **A Claude Messages API adapter built on a permissively licensed SDK** (such as `@anthropic-ai/sdk`, Apache-2.0), as an alternative to the current adapter that depends on the proprietary agent SDK.
 - **Gemini** through the Google GenAI API.
 - **OpenAI-compatible endpoints**, including aggregators such as OpenRouter.
 - **Cloud-hosted model platforms** such as Amazon Bedrock and Google Cloud Vertex AI.

@@ -1422,6 +1422,68 @@ test("visible arguments are length-bounded and limited to string values", async 
   assert.equal(events[1]?.visibleArguments, undefined);
 });
 
+test("web_unsupported records full secret-scrubbed raw payload without 4096-char truncation", async () => {
+  const events: AgenticToolEventV1[] = [];
+  const longSecret = "controller-secret-value-123456";
+  const escapedSecret = 'secret"with\\slash\nline';
+  const shortSecret = "tok42";
+  const oversizedPayload = {
+    type: "web_fetch_tool_result",
+    tool_use_id: "srv_fetch_big",
+    nested: {
+      prefix: "a".repeat(4_500),
+      leaked: longSecret,
+      escaped: escapedSecret,
+      short: shortSecret,
+      [`key_${escapedSecret}`]: "key-secret-value",
+      suffix: "z".repeat(300),
+    },
+  };
+  await runAgenticReview({
+    request: commonWorkflowRequest(),
+    prompt: "provider prompt",
+    signal: new AbortController().signal,
+    driver: {
+      cacheSemantics: "claude" as const,
+      async runTurn(input) {
+        await input.onToolResult?.({
+          ordinal: 1,
+          callId: "srv_fetch_big",
+          tool: "web_unsupported",
+          arguments: oversizedPayload,
+          result: { content: "", success: false },
+          startedAtMs: 10,
+          finishedAtMs: 20,
+        });
+        return { rawOutput: null, toolTrace: [], usage: turnUsage };
+      },
+    },
+    tools: [],
+    baseInstructions: "controller owns policy",
+    outputSchema: { type: "object" },
+    computeImage: `sha256:${"6".repeat(64)}`,
+    forbiddenCredentialValues: [longSecret, escapedSecret, shortSecret],
+    brokerFactory: () => ({ execute: async () => ({ content: "", success: true }) }) as never,
+    onToolEvent: async (event) => {
+      events.push(event);
+    },
+    now: () => 1_000,
+  });
+
+  const rawPayload = events[0]?.visibleArguments?.raw_payload;
+  assert.equal(typeof rawPayload, "string");
+  assert.ok((rawPayload?.length ?? 0) > 4_096);
+  const serializedEvent = JSON.stringify(events[0]);
+  for (const secret of [longSecret, escapedSecret, shortSecret]) {
+    const jsonEscapedInner = JSON.stringify(secret).slice(1, -1);
+    assert.equal(rawPayload?.includes(secret), false);
+    assert.equal(rawPayload?.includes(jsonEscapedInner), false);
+    assert.equal(serializedEvent.includes(secret), false);
+    assert.equal(serializedEvent.includes(jsonEscapedInner), false);
+  }
+  assert.equal(rawPayload?.includes("z".repeat(300)), true);
+});
+
 test("provider call IDs are bounded for the broker without collapsing their identity", () => {
   const first = `${"stage:".repeat(40)}call-a`;
   const second = `${"stage:".repeat(40)}call-b`;

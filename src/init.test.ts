@@ -61,6 +61,26 @@ test("init config selects API-key credentials for both providers and resolves", 
     assert.equal(config.engine.providers.codex.credential, "api_key");
     assert.equal(config.engine.providers.claude.enabled, false);
     assert.equal(config.engine.providers.claude.credential, "api_key");
+    assert.equal(config.engine.providers.claude.runtime, "agent_sdk");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("init config shows the Claude runtime next to the credential and both runtimes resolve", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root);
+    const text = readFileSync(resolve(root, "config/grom.yaml"), "utf8");
+    assert.match(
+      text,
+      /^ {6}credential: api_key # api_key \| subscription \| gateway\n {6}# agent_sdk \(default\): locally built grom-claude image; api_key \| subscription \| gateway\n {6}# messages_api: published ghcr\.io\/onecraft-ai\/grom-claude-messages image; api_key \| gateway\n {6}runtime: agent_sdk\n/mu,
+    );
+    const messages = text.replace(/^ {6}runtime: agent_sdk$/mu, "      runtime: messages_api");
+    assert.notEqual(messages, text);
+    const { config } = resolveGromConfig(parseGromConfig(messages), undefined);
+    assert.equal(config.engine.providers.claude.runtime, "messages_api");
+    assert.equal(config.engine.providers.claude.credential, "api_key");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -327,7 +347,10 @@ test("init environment example leaves the coordinator and Codex images for the o
     assert.match(example, /^# GROM_CLAUDE_IMAGE=$/mu);
     assert.match(example, /ghcr\.io\/onecraft-ai\/grom-codex@sha256:<digest>/u);
     assert.match(example, /docker compose -f compose\.claude\.yaml --profile claude build/u);
-    assert.doesNotMatch(example, /ghcr\.io\/onecraft-ai\/grom-claude/u);
+    // Only the messages_api image is published; the agent_sdk grom-claude image never is.
+    assert.match(example, /ghcr\.io\/onecraft-ai\/grom-claude-messages@sha256:<digest>/u);
+    assert.doesNotMatch(example, /ghcr\.io\/onecraft-ai\/grom-claude[:@]/u);
+    assert.doesNotMatch(example, /ghcr\.io\/onecraft-ai\/grom-claude-messages:/u);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
