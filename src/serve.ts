@@ -119,7 +119,7 @@ export interface RunningGromServe {
 
 export function codexProvisioningFailure(
   configuration: Pick<ServeConfiguration, "codexImage" | "codexHomePath">,
-  credential: "subscription" | "api_key" = "subscription",
+  credential: "subscription" | "api_key",
   environment: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (configuration.codexImage === undefined)

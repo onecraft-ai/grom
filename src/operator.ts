@@ -261,7 +261,11 @@ export async function runDoctor(
         readonly reasonCode: string;
       } | null = null;
       try {
-        const failure = codexProvisioningFailure(configuration, "api_key", environment);
+        const failure = codexProvisioningFailure(
+          configuration,
+          resolvedInstance.engine.providers.codex.credential,
+          environment,
+        );
         if (failure !== undefined) throw new Error(failure);
         if (imagePresence(configuration.codexImage as string) === "absent") {
           throw new AbsentEngineImageError();
@@ -303,7 +307,11 @@ export async function runDoctor(
     } else if (resolvedInstance.engine.providers.codex.enabled) {
       let codexAuthenticated: boolean | null = null;
       try {
-        const failure = codexProvisioningFailure(configuration);
+        const failure = codexProvisioningFailure(
+          configuration,
+          resolvedInstance.engine.providers.codex.credential,
+          environment,
+        );
         if (failure !== undefined) throw new Error(failure);
         if (imagePresence(configuration.codexImage as string) === "absent") {
           throw new AbsentEngineImageError();

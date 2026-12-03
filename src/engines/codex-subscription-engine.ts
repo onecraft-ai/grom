@@ -500,7 +500,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
   readonly #agenticReview: Pick<CodexAgenticReviewRunner, "run">;
 
   constructor(options: CodexSubscriptionEngineOptions) {
-    const credential = options.credential ?? "subscription";
+    const credential = options.credential ?? "api_key";
     const codexHomePath = options.codexHomePath;
     if (credential === "subscription" && codexHomePath === undefined) {
       throw new Error("Codex subscription mode requires a credential directory");

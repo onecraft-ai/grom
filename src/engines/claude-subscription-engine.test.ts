@@ -150,6 +150,7 @@ test("Claude issue analysis is one repository-aware directly typed agentic sessi
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     model: "claude-opus-4-7",
     effort: "xhigh",
     forbiddenCredentialValues: [],
@@ -192,6 +193,7 @@ test("Claude usage counts cache writes and treats cache reads separately from in
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     model: "claude-opus-4-7",
     effort: "xhigh",
     forbiddenCredentialValues: [],
@@ -215,6 +217,7 @@ test("a Claude triage run that exceeds its budget fails terminally", async () =>
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     model: "claude-opus-4-7",
     effort: "xhigh",
     forbiddenCredentialValues: [],
@@ -291,6 +294,7 @@ test("Claude issue specification receives the assembled canonical schema", async
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     model: "claude-opus-4-7",
     effort: "xhigh",
     forbiddenCredentialValues: [],
@@ -366,6 +370,7 @@ test("Claude adapter serves pull request review through one model-owned agentic 
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     model: "claude-opus-4-7",
     effort: "xhigh",
     forbiddenCredentialValues: [],
@@ -415,6 +420,7 @@ test("Claude control-plane auth probe is bounded and exposes no account data", a
   const authenticated = await observeClaudeSubscriptionAuth({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     snapshotPath: "/workspace",
     forbiddenCredentialValues: [],
     runner: {
@@ -439,6 +445,7 @@ test("a missing Claude credential is a provider outage, not an unclassified cras
     observeClaudeSubscriptionAuth({
       image: `sha256:${"d".repeat(64)}`,
       claudeHomePath: "/operator/claude-home",
+      credential: "subscription",
       snapshotPath: "/workspace",
       forbiddenCredentialValues: [],
       runner: {
@@ -484,6 +491,64 @@ test("the API-key auth probe names its mode and forwards only the key and proxie
   assert.deepEqual(captured?.forbiddenCredentialValues, controlPlaneSecrets);
 });
 
+test("an auth probe without a credential checks the API key and mounts no Claude home", async () => {
+  let captured: AnalysisContainerRequest | undefined;
+  await observeClaudeSubscriptionAuth({
+    image: `sha256:${"d".repeat(64)}`,
+    claudeHomePath: "/operator/claude-home",
+    snapshotPath: "/workspace",
+    forbiddenCredentialValues: [],
+    runner: {
+      async run(input) {
+        captured = input;
+        return result({ authenticated: true });
+      },
+    },
+  });
+  assert.deepEqual(captured?.command, [
+    "node",
+    "/opt/grom/dist/engines/claude-auth-runner.js",
+    "api_key",
+  ]);
+  assert.deepEqual(captured?.allowedEnvironmentNames, [
+    "ANTHROPIC_API_KEY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "NODE_USE_ENV_PROXY",
+  ]);
+  assert.deepEqual(captured?.providerControlPlane, { kind: "claude_api_key" });
+});
+
+test("explicit subscription mode without a Claude home is refused", async () => {
+  assert.throws(
+    () =>
+      new ClaudeSubscriptionEngine({
+        image: `sha256:${"d".repeat(64)}`,
+        credential: "subscription",
+        model: "claude-opus-4-7",
+        effort: "high",
+        forbiddenCredentialValues: [],
+      }),
+    /Claude subscription mode requires a credential directory/u,
+  );
+  await assert.rejects(
+    observeClaudeSubscriptionAuth({
+      image: `sha256:${"d".repeat(64)}`,
+      credential: "subscription",
+      snapshotPath: "/workspace",
+      forbiddenCredentialValues: [],
+      runner: {
+        async run() {
+          return assert.fail("the probe must not start without a Claude home");
+        },
+      },
+    }),
+    /Claude subscription mode requires a credential directory/u,
+  );
+});
+
 test("the gateway auth probe names its mode", async () => {
   let captured: AnalysisContainerRequest | undefined;
   await observeClaudeSubscriptionAuth({
@@ -511,9 +576,19 @@ test("the Claude descriptor reports the configured credential", () => {
   };
   const cases = [
     {
-      engine: new ClaudeSubscriptionEngine({ ...base, claudeHomePath: "/operator/claude-home" }),
+      engine: new ClaudeSubscriptionEngine({
+        ...base,
+        credential: "subscription",
+        claudeHomePath: "/operator/claude-home",
+      }),
       credentialMode: "claude_subscription_oauth",
       required: ["CLAUDE_CONFIG_DIR"],
+    },
+    // An omitted credential is the API key even when a Claude home is supplied.
+    {
+      engine: new ClaudeSubscriptionEngine({ ...base, claudeHomePath: "/operator/claude-home" }),
+      credentialMode: "claude_api_key",
+      required: ["ANTHROPIC_API_KEY"],
     },
     {
       engine: new ClaudeSubscriptionEngine({ ...base, credential: "gateway" }),
@@ -549,6 +624,7 @@ async function brokerSecrets(options: {
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
     model: "claude-opus-4-7",
     effort: "high",
     ...options,

@@ -68,11 +68,24 @@ export interface ClaudeProviderAccess {
   readonly controlPlane: NonNullable<AnalysisContainerSessionRequest["providerControlPlane"]>;
 }
 
+// An omitted credential is the API key: the subscription home is required and mounted only when
+// the subscription is named explicitly.
 export function claudeProviderAccess(
   credential: ClaudeCredentialMode | undefined,
   claudeHomePath: string | undefined,
   gatewayCaPath?: string,
 ): ClaudeProviderAccess {
+  if (credential === "subscription") {
+    if (claudeHomePath === undefined) {
+      throw new Error("Claude subscription mode requires a credential directory");
+    }
+    return Object.freeze({
+      credentialMode: "claude_subscription_oauth",
+      passthroughNames: Object.freeze([]),
+      requiredEnvironmentNames: Object.freeze(["CLAUDE_CONFIG_DIR"]),
+      controlPlane: { kind: "claude" as const, credentialDirectory: claudeHomePath },
+    });
+  }
   if (credential === "gateway") {
     return Object.freeze({
       credentialMode: "claude_gateway",
@@ -84,22 +97,11 @@ export function claudeProviderAccess(
       },
     });
   }
-  if (credential === "api_key") {
-    return Object.freeze({
-      credentialMode: "claude_api_key",
-      passthroughNames: apiKeyPassthroughNames,
-      requiredEnvironmentNames: apiKeyEnvironmentNames,
-      controlPlane: { kind: "claude_api_key" as const },
-    });
-  }
-  if (claudeHomePath === undefined) {
-    throw new Error("Claude subscription mode requires a credential directory");
-  }
   return Object.freeze({
-    credentialMode: "claude_subscription_oauth",
-    passthroughNames: Object.freeze([]),
-    requiredEnvironmentNames: Object.freeze(["CLAUDE_CONFIG_DIR"]),
-    controlPlane: { kind: "claude" as const, credentialDirectory: claudeHomePath },
+    credentialMode: "claude_api_key",
+    passthroughNames: apiKeyPassthroughNames,
+    requiredEnvironmentNames: apiKeyEnvironmentNames,
+    controlPlane: { kind: "claude_api_key" as const },
   });
 }
 
@@ -152,7 +154,7 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
     this.#openSession = options.openSession ?? openAnalysisContainerSession;
     this.#now = options.now ?? Date.now;
     this.#access = claudeProviderAccess(
-      options.credential,
+      options.credential ?? "api_key",
       options.claudeHomePath,
       options.gatewayCaPath,
     );

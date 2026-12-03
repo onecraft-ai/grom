@@ -140,7 +140,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     providers: Object.freeze({
       codex: Object.freeze({
         enabled: true,
-        credential: "subscription",
+        credential: "api_key",
         models: Object.freeze({
           triage: "gpt-6.2-sol",
           specification: "gpt-6.2-sol",
@@ -154,7 +154,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
       }),
       claude: Object.freeze({
         enabled: false,
-        credential: "subscription",
+        credential: "api_key",
         models: Object.freeze({
           triage: "claude-opus-5-5",
           specification: "claude-opus-5-5",

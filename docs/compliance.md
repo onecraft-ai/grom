@@ -15,7 +15,7 @@ This page is the maintainers' good-faith understanding, **not legal advice**. Ea
 
 Credentials are instance-owned: `engine.providers.codex.credential` and `engine.providers.claude.credential` are set in the operator's instance configuration, and a repository `.grom/grom.yaml` that names a different value is rejected. Codex supports `api_key` and `subscription`; Claude supports `api_key`, `gateway`, and `subscription`. See [`providers.md`](providers.md) and [`configuration.md`](configuration.md) for the full setup.
 
-An omitted `credential` currently falls back to `subscription` in code. `grom init` and [`deploy/reference/grom.example.yaml`](../deploy/reference/grom.example.yaml) set `credential: api_key` explicitly for both providers, so a scaffolded instance starts in `api_key` mode. Set the value explicitly rather than relying on the code fallback.
+An omitted `credential` resolves to `api_key` for both providers, and `grom init` and [`deploy/reference/grom.example.yaml`](../deploy/reference/grom.example.yaml) also write `credential: api_key` explicitly, so a scaffolded instance starts in `api_key` mode. `subscription`, and for Claude `gateway`, are used only when the operator sets `credential: subscription` or `credential: gateway` explicitly in the instance configuration.
 
 - **`api_key` (recommended for shared and team deployments):** For a GitHub App served with `grom serve`, where pull request and issue events from collaborators trigger inference, the standard and recommended mode is a provider API key: `OPENAI_API_KEY` for Codex and `ANTHROPIC_API_KEY` for Claude, kept in the coordinator environment. The provider bills API-key usage to the account that issued the key under that provider's API terms.
 - **`gateway` (Claude only, operator-controlled):** For Claude, `gateway` connects GROM to an Anthropic-compatible LLM gateway that the operator controls, configured with `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN`. `ANTHROPIC_CUSTOM_HEADERS` can add gateway-specific headers on top of the token but does not replace it: without a token `grom serve` leaves Claude out of routing (see [`providers.md`](providers.md)). This mode fits organizations that already route model traffic through a gateway with authorized upstream API access and clear billing and authorization. A gateway-issued credential is not the same thing as a consumer OAuth token: the gateway environment allowlist also passes `CLAUDE_CODE_OAUTH_TOKEN` through if it is set, but a Claude Code or Claude.ai subscription OAuth token is not a gateway credential, and this page does not recommend using one in its place.
@@ -24,7 +24,7 @@ In `api_key` and `gateway` modes the credential variables reach only the network
 
 ## Subscription mode by provider
 
-`subscription` is an existing configuration option for both providers. The maintainers do not recommend it for a shared GitHub App, and it is not the default that `grom init` writes. The notes below describe what the mode does so that operators can judge it against their own provider terms.
+`subscription` is an existing configuration option for both providers. The maintainers do not recommend it for a shared GitHub App. It is neither the default for an omitted `credential` nor what `grom init` writes: it takes effect only when the instance configuration sets `credential: subscription` explicitly. The notes below describe what the mode does so that operators can judge it against their own provider terms.
 
 ### Codex
 
