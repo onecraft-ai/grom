@@ -2,6 +2,13 @@
 
 This guide walks through setting up GROM from the released container images to your first live GitHub pull request review. The host needs Docker only: no repository clone and no Node.js.
 
+GROM runs on your own infrastructure and has no external SaaS control plane of its own. For inference, the analysis context is sent to the AI provider or gateway you configure; GROM itself runs no model inference.
+
+Two outbound paths are separate, and only one of them is yours to restrict (see [`SECURITY.md`](../SECURITY.md)):
+
+- **Egress from your host.** The provider control-plane container runs on a Docker `bridge` network, and GROM does not confine its outbound connections to the provider's address. Host firewall rules and an outbound proxy allowlist (`HTTPS_PROXY`) govern the connections that leave your host, and you configure them. Claude's `WebFetch` belongs here: the Claude CLI retrieves the page from inside the provider container.
+- **Provider-side web search.** Codex's `web_search: "live"` and Claude's `WebSearch` are executed by the AI provider on the provider's side. Those requests originate from the provider's infrastructure, not from your host, so your firewall and proxy rules do not constrain which sites the provider reaches.
+
 > **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: each GitHub Release from `0.17.0` on publishes the coordinator and Codex provider images and lists their pinned `sha256` digests in its notes. `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, build the images first as described in [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) and use `grom:local` wherever this guide names `ghcr.io/onecraft-ai/grom@sha256:<digest>`.
 
 ## Prerequisites
@@ -9,7 +16,7 @@ This guide walks through setting up GROM from the released container images to y
 - **OS:** Linux host (Docker Engine / Docker Compose v2)
 - **Node.js:** not needed to run GROM; `24.x` (`>=24.18.1 <25`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
 - **Public HTTPS endpoint:** Reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) forwarding `POST /webhooks/github` to `127.0.0.1:8787`
-- **Provider credentials:** An OpenAI API key (Codex) and/or an Anthropic API key (Claude). Subscription homes and the Claude gateway remain supported alternatives (see [`providers.md`](providers.md)).
+- **Provider credentials:** An OpenAI API key (`OPENAI_API_KEY`, Codex) and/or an Anthropic API key (`ANTHROPIC_API_KEY`, Claude). For Claude, an operator-controlled Anthropic-compatible gateway (`credential: gateway`) is the alternative. Read [`compliance.md`](compliance.md) before choosing a credential mode; all modes are described in [`providers.md`](providers.md).
 
 ## 1. Create the GitHub App
 
@@ -115,7 +122,7 @@ chmod 0700 config secrets data data/codex-home data/claude-home data/backups dat
 chmod 0600 .env config/repositories.json
 ```
 
-`data/codex-home` and `data/claude-home` stay empty unless a provider uses `credential: subscription`.
+`data/codex-home` and `data/claude-home` stay empty unless a provider uses `credential: subscription`, either set explicitly or reached by omitting `credential`, which currently falls back to `subscription` in code (`init` writes `credential: api_key`). `subscription` is not recommended for a shared GitHub App; see [`compliance.md`](compliance.md).
 
 For a manually created App, place its `.pem` key at `./secrets/github-app.pem` and the webhook secret at `./secrets/github-webhook-secret` with mode `0600`.
 
@@ -196,7 +203,7 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
 - `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.17.0` (optional; leave commented if running Codex-only)
-- `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider switched to `credential: subscription`, or `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN` for Claude `credential: gateway`
+- `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider switched to `credential: subscription`, or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optionally supplemented by `ANTHROPIC_CUSTOM_HEADERS`, which does not replace the token) for Claude `credential: gateway`
 
 `config/repositories.json` lists the repositories GROM serves: 1–100 repositories of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
 

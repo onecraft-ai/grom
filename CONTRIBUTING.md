@@ -7,6 +7,25 @@ Thank you for considering a contribution to GROM! Please read [`CONSTITUTION.md`
 - [`ROADMAP.md`](ROADMAP.md) lists the directions GROM is growing in and the non-goals that a contribution must not cross.
 - [`docs/contributing-providers.md`](docs/contributing-providers.md) is the guide for adding an inference provider adapter: the integration surface, the invariants, and the verification checklist.
 
+## Scope and Out of Scope
+
+A contribution's purpose decides whether it can be merged. [`docs/compliance.md`](docs/compliance.md) describes how GROM uses provider credentials and the boundaries that follow from it.
+
+**In scope:**
+
+- Repository-owned review quality, trust boundaries, self-hosting operations, and diagnostics.
+- Provider integrations that use API keys or an operator-authorized gateway, and permissively licensed provider adapters (see [`ROADMAP.md`](ROADMAP.md) and [`docs/contributing-providers.md`](docs/contributing-providers.md)).
+- Legitimate protocol features, such as operator-configured gateway auth headers (`ANTHROPIC_CUSTOM_HEADERS`), single-session Codex token refresh write-back, and the one pre-inference provider failover allowed by Principles 12 and 14 of [`CONSTITUTION.md`](CONSTITUTION.md).
+
+**Out of scope** (declined regardless of implementation quality):
+
+- Spoofing HTTP headers, user agents, or client identities to impersonate another client or harness.
+- Bypassing OAuth flows, authentication checks, rate limits, or provider quota enforcement.
+- Pooling, rotating, or sharing consumer subscriptions across multiple people or teams, or building multi-tenant SaaS subscription resale features.
+- Distributing proprietary or non-OSI provider SDKs in prebuilt GROM container images.
+
+If you are unsure which side an idea falls on, open an issue describing the use case before writing code.
+
 ## Developer Certificate of Origin (DCO)
 
 Every commit **must** include a `Signed-off-by` trailer certifying the [Developer Certificate of Origin](https://developercertificate.org/):

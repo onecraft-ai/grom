@@ -19,8 +19,8 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `engine.fallback.enabled` | `false` | Repository can disable (`false`), never enable |
 | `engine.providers.*.enabled` | `codex: true`, `claude: false` | Repository can disable (`false`), never enable |
 | `engine.providers.*.models/effort` | `gpt-6.2-sol` / `claude-opus-5-5`, `high` | Instance-only (cannot be overridden by repository) |
-| `engine.providers.codex.credential` | `subscription` | Instance-only (`api_key` or `subscription`); a different repository value is rejected |
-| `engine.providers.claude.credential` | `subscription` | Instance-only (`api_key`, `subscription`, or `gateway`); a different repository value is rejected |
+| `engine.providers.codex.credential` | `subscription` when omitted (see [`compliance.md`](compliance.md)) | Instance-only (`api_key` or `subscription`); a different repository value is rejected |
+| `engine.providers.claude.credential` | `subscription` when omitted (see [`compliance.md`](compliance.md)) | Instance-only (`api_key`, `subscription`, or `gateway`); a different repository value is rejected |
 | `output.language` | `en` | `en`, `ru`, or `auto` (per-subject Cyrillic/Latin detection) |
 | `output.visualStyle` | `expressive` | `plain`, `restrained`, or `expressive` |
 | `output.acknowledgementReaction` | `eyes` | Instance or repository can set `none` |
@@ -38,7 +38,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `admission.filters` | `[]` | Concatenation of instance + repository filters |
 | `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min` |
 
-`grom init` and `deploy/reference/grom.example.yaml` set `credential: api_key` for both providers; the API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
+An omitted `credential` currently resolves to the built-in `subscription` default, while `grom init` and `deploy/reference/grom.example.yaml` set `credential: api_key` for both providers explicitly. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 
 ## Repository `.grom/grom.yaml` Examples
 
