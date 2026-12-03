@@ -649,18 +649,37 @@ test("an authorized StructuredOutput call alone completes with its input as the 
   });
 });
 
-test("an authorized StructuredOutput call mixed with another client tool is invalid output", async () => {
-  const { terminal, sent } = await run(
+test("an authorized StructuredOutput call mixed with another client tool runs the sibling and retries solo", async () => {
+  const { terminal, calls, sent } = await run(
     [
       message("tool_use", [
-        toolUse("repo_read", { path: "a.ts" }),
-        toolUse("StructuredOutput", finalOutput),
+        toolUse("repo_read", { path: "a.ts" }, "toolu_read_1"),
+        toolUse("StructuredOutput", finalOutput, "toolu_struct_1"),
       ]),
+      message("tool_use", [toolUse("StructuredOutput", finalOutput, "toolu_struct_2")]),
     ],
     { authorized: true },
   );
-  assert.equal(terminal.failureCode, "invalid_output");
-  assert.equal(sent.filter(({ type }) => type === "tool_call").length, 0);
+  assert.equal(terminal.outcome, "completed");
+  assert.deepEqual(terminal.rawOutput, finalOutput);
+  assert.equal(sent.filter(({ type }) => type === "tool_call").length, 1);
+  assert.equal(calls.length, 2);
+  const continuation = withoutCacheControl(calls[1]?.params.messages.at(-1)?.content);
+  assert.deepEqual(continuation, [
+    {
+      type: "tool_result",
+      tool_use_id: "toolu_read_1",
+      content: "repo_read result",
+      is_error: false,
+    },
+    {
+      type: "tool_result",
+      tool_use_id: "toolu_struct_1",
+      content:
+        "StructuredOutput must be called alone after all other client tools finish; call StructuredOutput by itself in the next step.",
+      is_error: true,
+    },
+  ]);
 });
 
 test("an authorized StructuredOutput input that is not a JSON object is invalid output", async () => {

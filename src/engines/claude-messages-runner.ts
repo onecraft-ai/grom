@@ -1223,25 +1223,31 @@ export async function runClaudeMessagesTurn(input: {
       }
       const structured = uses.filter(({ name }) => name === structuredOutputTool);
       if (structured.length > 0 && bridge.reviewCompletionAuthorized()) {
-        if (uses.length !== 1 || hostedWeb.hasPendingIn(content)) {
-          return failed("invalid_output", "StructuredOutput mixed with other tool calls");
+        if (hostedWeb.hasPendingIn(content)) {
+          return failed("invalid_output", "StructuredOutput mixed with unfinished hosted web call");
         }
-        const output = structured[0]?.input;
-        if (!isRecord(output)) {
-          return failed("invalid_output", "StructuredOutput input is not a JSON object");
+        if (uses.length === 1) {
+          const output = structured[0]?.input;
+          if (!isRecord(output)) {
+            return failed("invalid_output", "StructuredOutput input is not a JSON object");
+          }
+          return terminal("completed", {
+            rawOutput: rawBlock(output),
+            facts: "completed through StructuredOutput",
+          });
         }
-        return terminal("completed", {
-          rawOutput: rawBlock(output),
-          facts: "completed through StructuredOutput",
-        });
       }
+      const mixedStructuredOutputMessage =
+        "StructuredOutput must be called alone after all other client tools finish; call StructuredOutput by itself in the next step.";
       const results: Anthropic.ToolResultBlockParam[] = [];
       for (const use of uses) {
         if (use.name === structuredOutputTool) {
           results.push({
             type: "tool_result",
             tool_use_id: use.id,
-            content: completionRefusalMessage,
+            content: bridge.reviewCompletionAuthorized()
+              ? mixedStructuredOutputMessage
+              : completionRefusalMessage,
             is_error: true,
           });
           continue;
