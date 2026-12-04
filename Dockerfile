@@ -42,7 +42,7 @@ RUN npm run format:check
 FROM docker:29.1.3-cli@sha256:4fa0ee1f3a7e4354c4ea34558b6d4ee32859baf4973d4c8ccc8e7fe3dd730c04 AS docker-cli
 
 FROM node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446
-LABEL org.opencontainers.image.title="GROM" org.opencontainers.image.version="0.17.0" org.opencontainers.image.source="https://github.com/onecraft-ai/grom" org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.title="GROM" org.opencontainers.image.version="0.18.0" org.opencontainers.image.source="https://github.com/onecraft-ai/grom" org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker

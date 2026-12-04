@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: GROM Version / Commit SHA
-      placeholder: "e.g. 0.17.0 or git rev-parse HEAD"
+      placeholder: "e.g. 0.18.0 or git rev-parse HEAD"
     validations:
       required: true
   - type: dropdown
