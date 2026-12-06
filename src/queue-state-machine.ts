@@ -224,16 +224,28 @@ export interface BatchAssemblyStartedPayload {
   readonly authorDateMs: number;
 }
 
+export const shadowQueueAttemptKind = "shadow_ort";
+
+const assemblyStepOutcomes = ["clean", "conflict", "technical_error"] as const;
+
+export interface QueueAssemblyStep {
+  readonly outcome: (typeof assemblyStepOutcomes)[number];
+  readonly ortDurationMs: number;
+  readonly conflictPaths?: readonly string[];
+}
+
 export interface BatchBuiltPayload {
   readonly batchId: string;
   readonly treeSha: string;
   readonly batchSha: string;
   readonly ortDurationMs: number;
+  readonly steps?: readonly QueueAssemblyStep[];
 }
 
 export interface BatchAssemblyEndedPayload {
   readonly batchId: string;
   readonly ortDurationMs: number | null;
+  readonly steps?: readonly QueueAssemblyStep[];
 }
 
 export interface BatchCancelledPayload {
@@ -481,9 +493,7 @@ class QueueStep {
     // SQLite loads by ID while replay inserts in event order.
     return [...this.#allBatches()]
       .filter(
-        (batch) =>
-          batch.repositoryId === this.#event.repositoryId &&
-          !terminalQueueBatchStates.has(batch.state),
+        (batch) => batch.repositoryId === this.#event.repositoryId && batch.finishedAtMs === null,
       )
       .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   }
@@ -555,15 +565,21 @@ class QueueStep {
     to: QueueBatchState,
     reason: QueueReason | null,
     patch: Partial<Pick<QueueBatchRecord, "treeSha" | "batchSha" | "ortDurationMs">> = {},
+    steps?: readonly QueueAssemblyStep[],
   ): void {
-    const terminal = terminalQueueBatchStates.has(to);
+    const terminal =
+      terminalQueueBatchStates.has(to) ||
+      (to === "built" && batch.simulated && batch.attemptKind === shadowQueueAttemptKind);
     const next: QueueBatchRecord = {
       ...batch,
       ...patch,
       state: to,
       stateVersion: batch.stateVersion + 1,
       members: terminal
-        ? batch.members.map((member) => ({ ...member, stepOutcome: to }))
+        ? batch.members.map((member) => ({
+            ...member,
+            stepOutcome: steps === undefined ? to : (steps[member.position]?.outcome ?? "not_run"),
+          }))
         : batch.members,
       finishedAtMs: terminal ? this.#atMs : null,
       failureReason: terminal ? reason : null,
@@ -839,6 +855,7 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
   }
   const batch = step.batch(event.payload.batchId);
   if (batch === undefined) return step.ignore("unknown_batch");
+  if (batch.finishedAtMs !== null) return step.ignore("invalid_transition");
   const rule = batchProgress[event.kind];
   const allowed =
     rule.from === "unfinished"
@@ -846,13 +863,25 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
       : rule.from.includes(batch.state);
   if (!allowed) return step.ignore("invalid_transition");
   if (event.kind === "batch_built") {
-    step.moveBatch(batch, rule.to, null, {
-      treeSha: event.payload.treeSha,
-      batchSha: event.payload.batchSha,
-      ortDurationMs: event.payload.ortDurationMs,
-    });
+    step.moveBatch(
+      batch,
+      rule.to,
+      null,
+      {
+        treeSha: event.payload.treeSha,
+        batchSha: event.payload.batchSha,
+        ortDurationMs: event.payload.ortDurationMs,
+      },
+      event.payload.steps,
+    );
   } else if (event.kind === "batch_conflicted" || event.kind === "batch_assembly_failed") {
-    step.moveBatch(batch, rule.to, null, { ortDurationMs: event.payload.ortDurationMs });
+    step.moveBatch(
+      batch,
+      rule.to,
+      null,
+      { ortDurationMs: event.payload.ortDurationMs },
+      event.payload.steps,
+    );
   } else if (event.kind === "batch_cancelled") {
     step.moveBatch(batch, rule.to, event.payload.reason);
   } else {
@@ -1059,14 +1088,26 @@ class PayloadReader {
   readonly #record: JsonRecord;
   readonly #kind: string;
 
-  constructor(kind: string, value: unknown, keys: readonly string[]) {
+  constructor(
+    kind: string,
+    value: unknown,
+    keys: readonly string[],
+    optional: readonly string[] = [],
+  ) {
     this.#kind = kind;
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
       throw new Error(`queue event payload ${kind} is invalid`);
     }
     this.#record = value as JsonRecord;
     // Payloads are closed: an unexpected key would change the digest without changing the fact.
-    if (!isDeepStrictEqual(Object.keys(this.#record).sort(), [...keys].sort())) {
+    if (
+      !isDeepStrictEqual(
+        Object.keys(this.#record)
+          .filter((key) => !optional.includes(key))
+          .sort(),
+        [...keys].sort(),
+      )
+    ) {
       throw new Error(`queue event payload ${kind} is invalid`);
     }
   }
@@ -1119,9 +1160,9 @@ class PayloadReader {
     return this.#record[key] === null ? null : this.reason(key);
   }
 
-  textList(key: string): readonly string[] {
+  textList(key: string, allowEmpty = false): readonly string[] {
     const value = this.#record[key];
-    if (!Array.isArray(value) || value.length === 0) return this.fail();
+    if (!Array.isArray(value) || (!allowEmpty && value.length === 0)) return this.fail();
     return value.map((entry: unknown) =>
       typeof entry === "string" && entry.length > 0 ? entry : this.fail(),
     );
@@ -1130,6 +1171,36 @@ class PayloadReader {
   readiness(key: string): QueueReadinessClass {
     const value = this.#record[key];
     return isQueueReadinessClass(value) ? value : this.fail();
+  }
+
+  assemblySteps(): Pick<BatchBuiltPayload, "steps"> {
+    const value = this.#record.steps;
+    if (value === undefined) return {};
+    if (!Array.isArray(value)) return this.fail();
+    return {
+      steps: value.map((step: unknown) => {
+        const reader = new PayloadReader(
+          this.#kind,
+          step,
+          ["outcome", "ortDurationMs"],
+          ["conflictPaths"],
+        );
+        const outcome = reader.text("outcome");
+        if (
+          !includes(assemblyStepOutcomes, outcome) ||
+          (outcome !== "conflict" && Object.hasOwn(reader.#record, "conflictPaths"))
+        ) {
+          return reader.fail();
+        }
+        return {
+          outcome,
+          ortDurationMs: reader.integer("ortDurationMs", 0),
+          ...(outcome === "conflict"
+            ? { conflictPaths: reader.textList("conflictPaths", true) }
+            : {}),
+        };
+      }),
+    };
   }
 
   nullableText(key: string): string | null {
@@ -1223,12 +1294,12 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
       };
     }
     case "batch_built": {
-      const reader = new PayloadReader(kind, payload, [
-        "batchId",
-        "treeSha",
-        "batchSha",
-        "ortDurationMs",
-      ]);
+      const reader = new PayloadReader(
+        kind,
+        payload,
+        ["batchId", "treeSha", "batchSha", "ortDurationMs"],
+        ["steps"],
+      );
       return {
         kind,
         payload: {
@@ -1236,17 +1307,19 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
           treeSha: reader.sha("treeSha"),
           batchSha: reader.sha("batchSha"),
           ortDurationMs: reader.integer("ortDurationMs", 0),
+          ...reader.assemblySteps(),
         },
       };
     }
     case "batch_conflicted":
     case "batch_assembly_failed": {
-      const reader = new PayloadReader(kind, payload, ["batchId", "ortDurationMs"]);
+      const reader = new PayloadReader(kind, payload, ["batchId", "ortDurationMs"], ["steps"]);
       return {
         kind,
         payload: {
           batchId: reader.text("batchId"),
           ortDurationMs: reader.nullableInteger("ortDurationMs", 0),
+          ...reader.assemblySteps(),
         },
       };
     }

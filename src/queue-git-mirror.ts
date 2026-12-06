@@ -96,9 +96,13 @@ export class QueueGitMirror {
     return mirror;
   }
 
-  static async open(statePath: string, repositoryId: number): Promise<QueueGitMirror> {
+  static async open(
+    statePath: string,
+    repositoryId: number,
+    mirrorDirectory = resolve(statePath, "queue", "mirrors"),
+  ): Promise<QueueGitMirror> {
     requirePositiveId(repositoryId);
-    const root = resolve(statePath, "queue", "mirrors");
+    const root = mirrorDirectory;
     await mkdir(root, { mode: 0o700, recursive: true });
     const mirror = new QueueGitMirror(join(await realpath(root), `${repositoryId}.git`));
     await mirror.#serialize(async () => {

@@ -7,7 +7,7 @@ import type {
 } from "../queue-state-machine.js";
 
 export type QueueAppendResult =
-  | { readonly status: "appended"; readonly seq: number }
+  | { readonly status: "appended"; readonly seq: number; readonly plan: QueueStepPlan }
   // The event id was already recorded with the same payload: nothing was written.
   | { readonly status: "duplicate"; readonly seq: number };
 
@@ -63,10 +63,14 @@ export interface QueueCiObservationRecord {
 // The GROM Queue ledger. Events are the source of truth; item and batch rows are their
 // materialization and must always equal a replay of the events (`verifyQueueReplay`).
 export interface QueueRepository extends QueueReplaySource {
-  // Atomically records the event and applies its plan with compare-and-set on every entity
-  // version. The plan must come from `planRecordedQueueStep` over the current snapshot.
-  appendEvent(event: QueueEvent, plan: QueueStepPlan): QueueAppendResult;
-  // Raw observations are insert-once by id; the result tells whether this call inserted the row.
+  // Atomically plans, records and applies the event. An expected plan must match the plan
+  // computed under the writer lock.
+  appendEvent(event: QueueEvent, expectedPlan?: QueueStepPlan): QueueAppendResult;
+  latestPrObservation(
+    repositoryId: string,
+    prNumber: number,
+  ): { seq: number; eventId: string } | undefined;
+  // Observations retain first and last sighting times. The result tells whether a row was inserted.
   recordPollCycle(cycle: QueuePollCycleRecord): boolean;
   recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean;
   recordCiObservation(observation: QueueCiObservationRecord): boolean;
