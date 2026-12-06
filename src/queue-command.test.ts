@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+import { gitEnvironment } from "./git-process.js";
+import { planRecordedQueueStep, type QueueEvent } from "./queue-state-machine.js";
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+
+const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
+
+function runCli(state: string, ...args: string[]) {
+  const result = spawnSync(process.execPath, [cli, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, GROM_HOST_STATE_PATH: state },
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+function temporaryDirectory(t: TestContext): string {
+  const path = mkdtempSync(join(tmpdir(), "grom-queue-command-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  return path;
+}
+
+test("queue replay verifies a new ledger, then reports drift in a populated ledger", async (t) => {
+  const state = join(temporaryDirectory(t), "state");
+  const empty = runCli(state, "queue", "replay", "--verify");
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.match(empty.stdout, /0 events, 0 transitions, 0 mismatches/u);
+
+  const path = join(state, "queue", "grom-queue.sqlite");
+  const repository = await openQueueRepository(path);
+  const event: QueueEvent = {
+    eventId: "observed-1",
+    repositoryId: "1",
+    kind: "pr_observed",
+    observedAtMs: 1,
+    simulated: true,
+    payload: {
+      prNumber: 1,
+      headSha: "a".repeat(40),
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "src",
+      priority: 0,
+    },
+  };
+  try {
+    repository.appendEvent(event, planRecordedQueueStep(repository.loadSnapshot(), event));
+  } finally {
+    await repository.close();
+  }
+  const valid = runCli(state, "queue", "replay", "--verify");
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.match(valid.stdout, /1 events, 2 transitions, 0 mismatches/u);
+
+  const db = new Database(path);
+  try {
+    db.exec(`INSERT INTO queue_transitions (event_seq, entity_type, entity_id, to_state, at_ms)
+      SELECT event_seq, entity_type, entity_id, to_state, at_ms FROM queue_transitions LIMIT 1`);
+  } finally {
+    db.close();
+  }
+  const drift = runCli(state, "queue", "replay", "--verify");
+  assert.equal(drift.status, 1, drift.stderr);
+  assert.match(drift.stdout, /1 events, 3 transitions, 1 mismatches/u);
+  assert.match(drift.stderr, /"schema_version":"grom-queue-flight.v1"/u);
+});
+
+test("queue plan reads real mirror paths and applies lane and barrier policy without writes", (t) => {
+  const root = temporaryDirectory(t);
+  const work = join(root, "work");
+  const mirror = join(root, "mirror.git");
+  const state = join(root, "unused-state");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "--initial-branch=main", work);
+  git("-C", work, "commit", "--allow-empty", "-m", "Base");
+  const base = git("-C", work, "rev-parse", "HEAD");
+  const commit = (file: string) => {
+    writeFileSync(join(work, file), "fixture\n");
+    git("-C", work, "add", file);
+    git("-C", work, "commit", "-m", "Change");
+    return git("-C", work, "rev-parse", "HEAD");
+  };
+  const ordinary = commit("feature.txt");
+  const barrier = commit(".toolrc");
+  git("clone", "--bare", work, mirror);
+  const mirrorConfig = readFileSync(join(mirror, "config"), "utf8");
+  const refs = git(`--git-dir=${mirror}`, "show-ref");
+  const objects = git(`--git-dir=${mirror}`, "count-objects", "-v");
+
+  const result = runCli(
+    state,
+    "queue",
+    "plan",
+    mirror,
+    base,
+    `4=${ordinary}`,
+    `3=${barrier}`,
+    `2=${ordinary}`,
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    baseSha: base,
+    lanes: [
+      { key: "/", barrier: false, members: [2, 4] },
+      { key: "global", barrier: true, members: [3] },
+    ],
+    unavailablePaths: [],
+    scenarios: [
+      { size: 1, members: [2] },
+      { size: 3, members: [2] },
+    ],
+  });
+  assert.equal(existsSync(state), false);
+  assert.equal(readFileSync(join(mirror, "config"), "utf8"), mirrorConfig);
+  assert.equal(git(`--git-dir=${mirror}`, "show-ref"), refs);
+  assert.equal(git(`--git-dir=${mirror}`, "count-objects", "-v"), objects);
+});
+
+test("queue validates its arguments and top-level mutation verbs still exit 3", (t) => {
+  const state = join(temporaryDirectory(t), "unused-state");
+  assert.equal(runCli(state, "queue", "replay").status, 2);
+  assert.equal(runCli(state, "queue", "plan", "missing", "a".repeat(40), "wrong").status, 2);
+  for (const verb of ["merge", "push"]) {
+    assert.equal(runCli(state, verb).status, 3);
+  }
+  assert.equal(existsSync(state), false);
+});

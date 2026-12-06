@@ -1,0 +1,732 @@
+import { createHash } from "node:crypto";
+import { lstatSync, statSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import Database from "better-sqlite3";
+import {
+  canonicalQueuePayloadJson,
+  isQueueBatchState,
+  isQueueItemState,
+  isQueueReason,
+  parseQueueEvent,
+  planRecordedQueueStep,
+  type QueueBatchMemberRecord,
+  type QueueBatchRecord,
+  type QueueEvent,
+  type QueueItemRecord,
+  type QueueReason,
+  type QueueSnapshot,
+  type QueueStepPlan,
+  type QueueTransition,
+  type StoredQueueEvent,
+  type StoredQueueTransition,
+  validateQueueEvent,
+} from "../queue-state-machine.js";
+import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
+import type {
+  QueueAppendResult,
+  QueueCiObservationRecord,
+  QueuePollCycleRecord,
+  QueuePrSnapshotRecord,
+  QueueRepository,
+} from "./queue-repository.js";
+import { acquireWriterLock, canonicalDatabasePath, type WriterLock } from "./sqlite-repository.js";
+
+export const queueMigrationStream = "queue";
+const queueProduct = "grom-queue";
+
+// The stored entity no longer has the version or state the plan was computed against.
+export class QueueStateConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QueueStateConflictError";
+  }
+}
+
+// One event id was offered with two different observations: the coordinator's identity scheme is
+// broken, and silently keeping either one would corrupt the ledger.
+export class QueueEventConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QueueEventConflictError";
+  }
+}
+
+interface EventRow {
+  readonly seq: number;
+  readonly eventId: string;
+  readonly repositoryId: string;
+  readonly kind: string;
+  readonly payloadJson: string;
+  readonly payloadDigest: string;
+  readonly observedAtMs: number;
+  readonly simulated: number;
+}
+
+interface ItemRow {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly prNumber: number;
+  readonly generation: number;
+  readonly headSha: string;
+  readonly baseRef: string;
+  readonly state: string;
+  readonly laneKey: string;
+  readonly priority: number;
+  readonly eligibleAtMs: number | null;
+  readonly enqueuedAtMs: number;
+  readonly bypassCount: number;
+  readonly stateVersion: number;
+  readonly terminalReason: string | null;
+  readonly terminalAtMs: number | null;
+  readonly simulated: number;
+}
+
+interface BatchRow {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly targetRef: string;
+  readonly scenarioId: string;
+  readonly attemptKind: string;
+  readonly laneKey: string;
+  readonly parentBatchId: string | null;
+  readonly baseSha: string;
+  readonly treeSha: string | null;
+  readonly batchSha: string | null;
+  readonly state: string;
+  readonly stateVersion: number;
+  readonly memberCount: number;
+  readonly depth: number;
+  readonly authorDateMs: number;
+  readonly ortDurationMs: number | null;
+  readonly createdAtMs: number;
+  readonly finishedAtMs: number | null;
+  readonly failureReason: string | null;
+  readonly simulated: number;
+}
+
+interface MemberRow {
+  readonly batchId: string;
+  readonly itemId: string;
+  readonly position: number;
+  readonly prHeadSha: string;
+  readonly stepOutcome: string;
+}
+
+interface TransitionRow {
+  readonly eventSeq: number;
+  readonly entityType: string;
+  readonly entityId: string;
+  readonly fromState: string | null;
+  readonly toState: string;
+  readonly reason: string | null;
+  readonly atMs: number;
+}
+
+function payloadDigest(payloadJson: string): string {
+  return `sha256:${createHash("sha256").update(payloadJson).digest("hex")}`;
+}
+
+function flag(value: boolean): number {
+  return value ? 1 : 0;
+}
+
+function storedReason(value: string | null, label: string): QueueReason | null {
+  if (value === null) return null;
+  if (!isQueueReason(value)) throw new Error(`${label} ${value} is not a registered queue reason`);
+  return value;
+}
+
+function itemFromRow(row: ItemRow): QueueItemRecord {
+  if (!isQueueItemState(row.state)) {
+    throw new Error(`queue item ${row.id} has unregistered state ${row.state}`);
+  }
+  return {
+    id: row.id,
+    repositoryId: row.repositoryId,
+    prNumber: row.prNumber,
+    generation: row.generation,
+    headSha: row.headSha,
+    baseRef: row.baseRef,
+    state: row.state,
+    laneKey: row.laneKey,
+    priority: row.priority,
+    eligibleAtMs: row.eligibleAtMs,
+    enqueuedAtMs: row.enqueuedAtMs,
+    bypassCount: row.bypassCount,
+    stateVersion: row.stateVersion,
+    terminalReason: storedReason(row.terminalReason, `queue item ${row.id} terminal reason`),
+    terminalAtMs: row.terminalAtMs,
+    simulated: row.simulated === 1,
+  };
+}
+
+function batchFromRow(row: BatchRow, members: readonly QueueBatchMemberRecord[]): QueueBatchRecord {
+  if (!isQueueBatchState(row.state)) {
+    throw new Error(`queue batch ${row.id} has unregistered state ${row.state}`);
+  }
+  if (members.length !== row.memberCount) {
+    throw new Error(`queue batch ${row.id} member count does not match its members`);
+  }
+  return {
+    id: row.id,
+    repositoryId: row.repositoryId,
+    targetRef: row.targetRef,
+    scenarioId: row.scenarioId,
+    attemptKind: row.attemptKind,
+    laneKey: row.laneKey,
+    parentBatchId: row.parentBatchId,
+    baseSha: row.baseSha,
+    treeSha: row.treeSha,
+    batchSha: row.batchSha,
+    state: row.state,
+    stateVersion: row.stateVersion,
+    members,
+    depth: row.depth,
+    authorDateMs: row.authorDateMs,
+    ortDurationMs: row.ortDurationMs,
+    createdAtMs: row.createdAtMs,
+    finishedAtMs: row.finishedAtMs,
+    failureReason: storedReason(row.failureReason, `queue batch ${row.id} failure reason`),
+    simulated: row.simulated === 1,
+  };
+}
+
+// A plan is only valid for the event it was planned from: replay re-plans every event with its
+// observation time as the clock, so any other clock or entity identity would break parity.
+function assertPlanBelongsToEvent(event: QueueEvent, plan: QueueStepPlan): void {
+  for (const transition of plan.transitions) {
+    const { next } = transition;
+    if (
+      transition.atMs !== event.observedAtMs ||
+      next.id !== transition.entityId ||
+      next.repositoryId !== event.repositoryId ||
+      next.state !== transition.toState ||
+      next.simulated !== event.simulated ||
+      next.stateVersion !== (transition.expectedVersion ?? 0) + 1 ||
+      (transition.expectedVersion === null) !== (transition.fromState === null)
+    ) {
+      throw new Error(`queue step plan does not belong to event ${event.eventId}`);
+    }
+  }
+}
+
+function releaseWriterLock(lock: WriterLock): void {
+  if (!lock.holder.open) return;
+  if (lock.holder.inTransaction) lock.holder.exec("ROLLBACK");
+  lock.holder.close();
+}
+
+export class SqliteQueueRepository implements QueueRepository {
+  readonly #database: Database.Database;
+  readonly #writerLock: WriterLock;
+  #closed = false;
+
+  constructor(database: Database.Database, writerLock: WriterLock) {
+    this.#database = database;
+    this.#writerLock = writerLock;
+  }
+
+  #assertWritable(): void {
+    if (this.#closed) throw new Error("the queue repository is closed");
+    if (!this.#writerLock.holder.open || !this.#writerLock.holder.inTransaction) {
+      throw new Error("queue writer lock is no longer held");
+    }
+  }
+
+  appendEvent(event: QueueEvent, plan: QueueStepPlan): QueueAppendResult {
+    this.#assertWritable();
+    const checked = validateQueueEvent(event);
+    const payloadJson = canonicalQueuePayloadJson(checked);
+    const digest = payloadDigest(payloadJson);
+    // `immediate` takes the write lock at BEGIN, so the duplicate check, every compare-and-set, and
+    // the transition rows commit or roll back as one unit.
+    const append = this.#database.transaction((): QueueAppendResult => {
+      const inserted = this.#database
+        .prepare(
+          `INSERT INTO queue_events (
+            event_id, repository_id, kind, payload_json, payload_digest, observed_at_ms, simulated
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (event_id) DO NOTHING`,
+        )
+        .run(
+          checked.eventId,
+          checked.repositoryId,
+          checked.kind,
+          payloadJson,
+          digest,
+          checked.observedAtMs,
+          flag(checked.simulated),
+        );
+      if (inserted.changes === 0) return this.#duplicate(checked, digest);
+      assertPlanBelongsToEvent(checked, plan);
+      // Row-level CAS cannot detect rows a stale plan omitted altogether.
+      if (!isDeepStrictEqual(plan, planRecordedQueueStep(this.loadSnapshot(), checked))) {
+        throw new QueueStateConflictError(
+          `queue step plan for event ${checked.eventId} is stale or invalid`,
+        );
+      }
+      const seq = Number(inserted.lastInsertRowid);
+      for (const transition of plan.transitions) this.#applyTransition(seq, transition);
+      return { status: "appended", seq };
+    });
+    return append.immediate();
+  }
+
+  #duplicate(event: QueueEvent, digest: string): QueueAppendResult {
+    const existing = this.#database
+      .prepare(
+        `SELECT seq, repository_id AS repositoryId, kind, payload_digest AS payloadDigest,
+          observed_at_ms AS observedAtMs, simulated
+        FROM queue_events WHERE event_id = ?`,
+      )
+      .get(event.eventId) as Omit<EventRow, "eventId" | "payloadJson"> | undefined;
+    if (
+      existing === undefined ||
+      existing.repositoryId !== event.repositoryId ||
+      existing.kind !== event.kind ||
+      existing.payloadDigest !== digest ||
+      existing.observedAtMs !== event.observedAtMs ||
+      existing.simulated !== flag(event.simulated)
+    ) {
+      throw new QueueEventConflictError(
+        `queue event ${event.eventId} was already recorded with a different observation`,
+      );
+    }
+    return { status: "duplicate", seq: existing.seq };
+  }
+
+  #applyTransition(eventSeq: number, transition: QueueTransition): void {
+    if (transition.entityType === "item") this.#writeItem(transition.next, transition);
+    else this.#writeBatch(transition.next, transition);
+    this.#database
+      .prepare(
+        `INSERT INTO queue_transitions (
+          event_seq, entity_type, entity_id, from_state, to_state, reason, at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        eventSeq,
+        transition.entityType,
+        transition.entityId,
+        transition.fromState,
+        transition.toState,
+        transition.reason,
+        transition.atMs,
+      );
+  }
+
+  #writeItem(item: QueueItemRecord, transition: QueueTransition): void {
+    if (transition.expectedVersion === null) {
+      const inserted = this.#database
+        .prepare(
+          `INSERT INTO queue_items (
+            id, repository_id, pr_number, generation, head_sha, base_ref, state, lane_key,
+            priority, eligible_at_ms, enqueued_at_ms, bypass_count, state_version,
+            terminal_reason, terminal_at_ms, simulated
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT DO NOTHING`,
+        )
+        .run(
+          item.id,
+          item.repositoryId,
+          item.prNumber,
+          item.generation,
+          item.headSha,
+          item.baseRef,
+          item.state,
+          item.laneKey,
+          item.priority,
+          item.eligibleAtMs,
+          item.enqueuedAtMs,
+          item.bypassCount,
+          item.stateVersion,
+          item.terminalReason,
+          item.terminalAtMs,
+          flag(item.simulated),
+        );
+      if (inserted.changes !== 1) {
+        throw new QueueStateConflictError(`queue item ${item.id} or its active generation exists`);
+      }
+      return;
+    }
+    const updated = this.#database
+      .prepare(
+        `UPDATE queue_items SET
+          state = ?,
+          state_version = state_version + 1,
+          eligible_at_ms = ?,
+          bypass_count = ?,
+          terminal_reason = ?,
+          terminal_at_ms = ?
+        WHERE id = ? AND state = ? AND state_version = ?`,
+      )
+      .run(
+        item.state,
+        item.eligibleAtMs,
+        item.bypassCount,
+        item.terminalReason,
+        item.terminalAtMs,
+        item.id,
+        transition.fromState,
+        transition.expectedVersion,
+      );
+    if (updated.changes !== 1) {
+      throw new QueueStateConflictError(
+        `queue item ${item.id} is no longer at version ${String(transition.expectedVersion)}`,
+      );
+    }
+  }
+
+  #writeBatch(batch: QueueBatchRecord, transition: QueueTransition): void {
+    if (transition.expectedVersion === null) {
+      const inserted = this.#database
+        .prepare(
+          `INSERT INTO queue_batches (
+            id, repository_id, target_ref, scenario_id, attempt_kind, lane_key, parent_batch_id,
+            base_sha, tree_sha, batch_sha, state, state_version, member_count, depth,
+            author_date_ms, ort_duration_ms, created_at_ms, finished_at_ms, failure_reason,
+            simulated
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT DO NOTHING`,
+        )
+        .run(
+          batch.id,
+          batch.repositoryId,
+          batch.targetRef,
+          batch.scenarioId,
+          batch.attemptKind,
+          batch.laneKey,
+          batch.parentBatchId,
+          batch.baseSha,
+          batch.treeSha,
+          batch.batchSha,
+          batch.state,
+          batch.stateVersion,
+          batch.members.length,
+          batch.depth,
+          batch.authorDateMs,
+          batch.ortDurationMs,
+          batch.createdAtMs,
+          batch.finishedAtMs,
+          batch.failureReason,
+          flag(batch.simulated),
+        );
+      if (inserted.changes !== 1) {
+        throw new QueueStateConflictError(`queue batch ${batch.id} already exists`);
+      }
+      const member = this.#database.prepare(
+        `INSERT INTO queue_batch_members (batch_id, item_id, position, pr_head_sha, step_outcome)
+        VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const entry of batch.members) {
+        member.run(batch.id, entry.itemId, entry.position, entry.prHeadSha, entry.stepOutcome);
+      }
+      return;
+    }
+    const updated = this.#database
+      .prepare(
+        `UPDATE queue_batches SET
+          state = ?,
+          state_version = state_version + 1,
+          tree_sha = ?,
+          batch_sha = ?,
+          ort_duration_ms = ?,
+          finished_at_ms = ?,
+          failure_reason = ?
+        WHERE id = ? AND state = ? AND state_version = ?`,
+      )
+      .run(
+        batch.state,
+        batch.treeSha,
+        batch.batchSha,
+        batch.ortDurationMs,
+        batch.finishedAtMs,
+        batch.failureReason,
+        batch.id,
+        transition.fromState,
+        transition.expectedVersion,
+      );
+    if (updated.changes !== 1) {
+      throw new QueueStateConflictError(
+        `queue batch ${batch.id} is no longer at version ${String(transition.expectedVersion)}`,
+      );
+    }
+    const outcome = this.#database.prepare(
+      `UPDATE queue_batch_members SET step_outcome = ?
+      WHERE batch_id = ? AND position = ? AND item_id = ?`,
+    );
+    for (const entry of batch.members) {
+      if (outcome.run(entry.stepOutcome, batch.id, entry.position, entry.itemId).changes !== 1) {
+        throw new QueueStateConflictError(`queue batch ${batch.id} members changed`);
+      }
+    }
+  }
+
+  loadSnapshot(): QueueSnapshot {
+    const read = this.#database.transaction((): QueueSnapshot => {
+      const itemRows = this.#database
+        .prepare(
+          `SELECT id, repository_id AS repositoryId, pr_number AS prNumber, generation,
+            head_sha AS headSha, base_ref AS baseRef, state, lane_key AS laneKey, priority,
+            eligible_at_ms AS eligibleAtMs, enqueued_at_ms AS enqueuedAtMs,
+            bypass_count AS bypassCount, state_version AS stateVersion,
+            terminal_reason AS terminalReason, terminal_at_ms AS terminalAtMs, simulated
+          FROM queue_items ORDER BY id`,
+        )
+        .all() as ItemRow[];
+      const batchRows = this.#database
+        .prepare(
+          `SELECT id, repository_id AS repositoryId, target_ref AS targetRef,
+            scenario_id AS scenarioId, attempt_kind AS attemptKind, lane_key AS laneKey,
+            parent_batch_id AS parentBatchId, base_sha AS baseSha, tree_sha AS treeSha,
+            batch_sha AS batchSha, state, state_version AS stateVersion,
+            member_count AS memberCount, depth, author_date_ms AS authorDateMs,
+            ort_duration_ms AS ortDurationMs, created_at_ms AS createdAtMs,
+            finished_at_ms AS finishedAtMs, failure_reason AS failureReason, simulated
+          FROM queue_batches ORDER BY id`,
+        )
+        .all() as BatchRow[];
+      const memberRows = this.#database
+        .prepare(
+          `SELECT batch_id AS batchId, item_id AS itemId, position, pr_head_sha AS prHeadSha,
+            step_outcome AS stepOutcome
+          FROM queue_batch_members ORDER BY batch_id, position`,
+        )
+        .all() as MemberRow[];
+      const members = new Map<string, QueueBatchMemberRecord[]>();
+      for (const row of memberRows) {
+        const group = members.get(row.batchId) ?? [];
+        group.push({
+          itemId: row.itemId,
+          position: row.position,
+          prHeadSha: row.prHeadSha,
+          stepOutcome: row.stepOutcome,
+        });
+        members.set(row.batchId, group);
+      }
+      return {
+        items: new Map(itemRows.map((row) => [row.id, itemFromRow(row)])),
+        batches: new Map(
+          batchRows.map((row) => [row.id, batchFromRow(row, members.get(row.id) ?? [])]),
+        ),
+      };
+    });
+    return read.deferred();
+  }
+
+  listEvents(): readonly StoredQueueEvent[] {
+    const rows = this.#database
+      .prepare(
+        `SELECT seq, event_id AS eventId, repository_id AS repositoryId, kind,
+          payload_json AS payloadJson, payload_digest AS payloadDigest,
+          observed_at_ms AS observedAtMs, simulated
+        FROM queue_events ORDER BY seq`,
+      )
+      .all() as EventRow[];
+    return rows.map((row) => {
+      if (payloadDigest(row.payloadJson) !== row.payloadDigest) {
+        throw new Error(`queue event ${row.eventId} payload does not match its digest`);
+      }
+      return {
+        seq: row.seq,
+        event: parseQueueEvent({
+          eventId: row.eventId,
+          repositoryId: row.repositoryId,
+          kind: row.kind,
+          payloadJson: row.payloadJson,
+          observedAtMs: row.observedAtMs,
+          simulated: row.simulated === 1,
+        }),
+      };
+    });
+  }
+
+  listTransitions(): readonly StoredQueueTransition[] {
+    const rows = this.#database
+      .prepare(
+        `SELECT event_seq AS eventSeq, entity_type AS entityType, entity_id AS entityId,
+          from_state AS fromState, to_state AS toState, reason, at_ms AS atMs
+        FROM queue_transitions ORDER BY seq`,
+      )
+      .all() as TransitionRow[];
+    return rows.map((row) => ({
+      eventSeq: row.eventSeq,
+      entityType: row.entityType,
+      entityId: row.entityId,
+      fromState: row.fromState,
+      toState: row.toState,
+      reason: row.reason,
+      atMs: row.atMs,
+    }));
+  }
+
+  recordPollCycle(cycle: QueuePollCycleRecord): boolean {
+    this.#assertWritable();
+    return (
+      this.#database
+        .prepare(
+          `INSERT INTO poll_cycles (
+            id, repository_id, target_ref, scope, started_at_ms, finished_at_ms, outcome,
+            http_200, http_304, http_err, partial, detail_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+        )
+        .run(
+          cycle.id,
+          cycle.repositoryId,
+          cycle.targetRef,
+          cycle.scope,
+          cycle.startedAtMs,
+          cycle.finishedAtMs,
+          cycle.outcome,
+          cycle.http200,
+          cycle.http304,
+          cycle.httpErr,
+          flag(cycle.partial),
+          cycle.detail === null ? null : JSON.stringify(cycle.detail),
+        ).changes === 1
+    );
+  }
+
+  recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean {
+    this.#assertWritable();
+    return (
+      this.#database
+        .prepare(
+          `INSERT INTO pr_snapshots (
+            id, repository_id, pr_number, head_sha, base_ref, draft, mergeable_state, readiness,
+            readiness_reason, merged_at_ms, merge_commit_sha, observed_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+        )
+        .run(
+          snapshot.id,
+          snapshot.repositoryId,
+          snapshot.prNumber,
+          snapshot.headSha,
+          snapshot.baseRef,
+          flag(snapshot.draft),
+          snapshot.mergeableState,
+          snapshot.readiness,
+          snapshot.readinessReason,
+          snapshot.mergedAtMs,
+          snapshot.mergeCommitSha,
+          snapshot.observedAtMs,
+        ).changes === 1
+    );
+  }
+
+  recordCiObservation(observation: QueueCiObservationRecord): boolean {
+    this.#assertWritable();
+    return (
+      this.#database
+        .prepare(
+          `INSERT INTO ci_observations (
+            id, repository_id, sha, check_run_id, workflow_run_id, run_attempt, name, app_id,
+            event_name, status, conclusion, head_sha, merge_sha, started_at_ms, completed_at_ms,
+            observed_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+        )
+        .run(
+          observation.id,
+          observation.repositoryId,
+          observation.sha,
+          observation.checkRunId,
+          observation.workflowRunId,
+          observation.runAttempt,
+          observation.name,
+          observation.appId,
+          observation.eventName,
+          observation.status,
+          observation.conclusion,
+          observation.headSha,
+          observation.mergeSha,
+          observation.startedAtMs,
+          observation.completedAtMs,
+          observation.observedAtMs,
+        ).changes === 1
+    );
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    try {
+      try {
+        this.#database
+          .prepare("DELETE FROM queue_ownership WHERE singleton_id = 1 AND owner_token = ?")
+          .run(this.#writerLock.ownerToken);
+      } finally {
+        this.#database.close();
+      }
+    } finally {
+      releaseWriterLock(this.#writerLock);
+    }
+  }
+}
+
+function assertSingleLink(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false }) !== undefined && statSync(path).nlink !== 1) {
+    throw new Error("the queue database must not have filesystem hard links");
+  }
+}
+
+// The queue ledger lives in its own database file with its own writer lock and migration stream,
+// so the Review coordinator and GROM Queue never share a failure domain.
+export async function openQueueRepository(databasePath: string): Promise<SqliteQueueRepository> {
+  if (databasePath === ":memory:") {
+    throw new Error("the queue repository requires a durable database path");
+  }
+  const writerPath = canonicalDatabasePath(databasePath);
+  assertSingleLink(writerPath);
+  let writerLock: WriterLock | undefined;
+  let database: Database.Database | undefined;
+  try {
+    writerLock = await acquireWriterLock(writerPath);
+    database = new Database(writerPath);
+    assertSingleLink(writerPath);
+    database.pragma("foreign_keys = ON");
+    database.pragma("busy_timeout = 5000");
+    applyMigrations(database, loadMigrationStream(migrationStreamDirectory(queueMigrationStream)));
+    const journalMode = database.pragma("journal_mode = WAL", { simple: true });
+    if (journalMode !== "wal") throw new Error(`SQLite WAL mode is required, got ${journalMode}`);
+    database
+      .prepare(
+        `INSERT INTO queue_ownership (singleton_id, product, owner_token, acquired_at_ms)
+        VALUES (1, ?, ?, ?)
+        ON CONFLICT (singleton_id) DO UPDATE SET
+          owner_token = excluded.owner_token,
+          acquired_at_ms = excluded.acquired_at_ms`,
+      )
+      .run(queueProduct, writerLock.ownerToken, Date.now());
+    const claimedToken = database
+      .prepare("SELECT owner_token FROM queue_ownership WHERE singleton_id = 1")
+      .pluck()
+      .get();
+    if (claimedToken !== writerLock.ownerToken) {
+      throw new Error("queue writer ownership changed during startup");
+    }
+    return new SqliteQueueRepository(database, writerLock);
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    if (database !== undefined) {
+      try {
+        database.close();
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+    if (writerLock !== undefined) {
+      try {
+        releaseWriterLock(writerLock);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], "queue repository startup failed");
+    }
+    throw error;
+  }
+}
