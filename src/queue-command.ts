@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
@@ -6,10 +7,16 @@ import { partitionQueueLanes } from "./queue-lanes.js";
 import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
 import { verifyQueueReplay } from "./queue-state-machine.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
+import {
+  buildQueueReport,
+  formatQueueReportJson,
+  formatQueueReportText,
+} from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const usage = `Usage:
   grom queue replay --verify
+  grom queue report --since <duration> [--json]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
 `;
 
@@ -100,6 +107,37 @@ async function plan({ path, baseSha, pulls }: NonNullable<ReturnType<typeof pars
   );
 }
 
+function parseReportArguments(args: readonly string[]) {
+  let since: string | undefined;
+  let json = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const value = args[index + 1];
+    if (arg === "--json" && !json) {
+      json = true;
+    } else if (arg === "--since" && since === undefined && value && !value.startsWith("-")) {
+      since = value;
+      index += 1;
+    } else {
+      return null;
+    }
+  }
+  return since === undefined ? null : { since, json };
+}
+
+// The report only reads the ledger: a state directory that does not exist yet is an empty ledger.
+function printReport({ since, json }: NonNullable<ReturnType<typeof parseReportArguments>>): void {
+  const configured = process.env.GROM_HOST_STATE_PATH;
+  if (!configured || !isAbsolute(configured)) {
+    throw new Error("GROM_HOST_STATE_PATH must be set to an absolute path");
+  }
+  const database = join(configured, "queue", "grom-queue.sqlite");
+  const statePath = statSync(configured, { throwIfNoEntry: false }) ? resolveHostStatePath() : null;
+  assertHostVisiblePath(database, statePath, "Queue database");
+  const result = buildQueueReport({ databasePath: database, since });
+  process.stdout.write(json ? formatQueueReportJson(result) : formatQueueReportText(result));
+}
+
 export async function runQueueCommand(args: readonly string[]): Promise<number> {
   const [command, ...options] = args;
   if (args.length === 1 && (command === "--help" || command === "-h")) {
@@ -109,6 +147,13 @@ export async function runQueueCommand(args: readonly string[]): Promise<number> 
   try {
     if (command === "replay" && options.length === 1 && options[0] === "--verify") {
       return await replay();
+    }
+    if (command === "report") {
+      const input = parseReportArguments(options);
+      if (input !== null) {
+        printReport(input);
+        return 0;
+      }
     }
     if (command === "plan") {
       const input = parsePlanArguments(options);
