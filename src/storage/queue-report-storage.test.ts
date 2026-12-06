@@ -105,12 +105,13 @@ function prClosed(
   observedAtMs: number,
   prNumber: number,
   merged: boolean,
+  mergedAtMs = observedAtMs,
 ): QueueEvent {
   return queueEvent(repositoryId, observedAtMs, {
     kind: "pr_closed",
     payload: {
       prNumber,
-      mergedAtMs: merged ? observedAtMs : null,
+      mergedAtMs: merged ? mergedAtMs : null,
       mergeCommitSha: merged ? sha("f") : null,
     },
   });
@@ -311,11 +312,19 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
     },
     scenario: {
       assumption_set: {
-        name: "shadow_bounded_v1",
+        name: "shadow_bounded_v2",
         batch_sizes: [1, 3],
         bisection_extra_runs: 2,
-        best_case: { p_speculative_fail: 0, ort_conflict_rate: 0 },
-        worst_case: { p_speculative_fail: null, ort_conflict_rate: null },
+        best_case: {
+          packing: "Greedy shared eligibility by repository and base, earliest end first",
+          p_speculative_fail: 0,
+          ort_conflict_rate: 0,
+        },
+        worst_case: {
+          packing: "One run per episode plus conflict and bisection overhead for shareable groups",
+          p_speculative_fail: null,
+          ort_conflict_rate: null,
+        },
       },
       eligible_episodes: 0,
       ci_minutes_per_run: null,
@@ -435,7 +444,7 @@ test("coverage, episodes, merges, and ORT assembly respect the half-open as-of w
     technical_errors: 1,
     pending: 1,
     conflict_rate: { numerator: 1, denominator: 2, value: 0.5 },
-    ort_duration_ms: { n: 1, p50: 120, p95: 120 },
+    ort_duration_ms: { n: 2, p50: 120, p95: 300 },
   });
   // Only episodes that start inside the window form the cohort; the carried-in PR 1 does not.
   assert.deepEqual(report.observed.latency, {
@@ -450,18 +459,34 @@ test("coverage, episodes, merges, and ORT assembly respect the half-open as-of w
   // Without CI evidence the worst case is unknown, not optimistic.
   assert.equal(report.scenario.eligible_episodes, 3);
   assert.deepEqual(report.scenario.assumption_set.worst_case, {
+    packing: "One run per episode plus conflict and bisection overhead for shareable groups",
     p_speculative_fail: null,
     ort_conflict_rate: null,
   });
-  assert.deepEqual(report.scenario.ci_runs, { b1: 3, b3_best_case: 1, b3_worst_case: null });
-  assert.deepEqual(report.scenario.ci_runs_avoided, { min: null, max: 2 });
+  assert.deepEqual(report.scenario.ci_runs, { b1: 3, b3_best_case: 2, b3_worst_case: null });
+  assert.deepEqual(report.scenario.ci_runs_avoided, { min: null, max: 1 });
   assert.deepEqual(report.scenario.ci_minutes_saved, { min: null, max: null });
 
   const text = formatQueueReportText(report);
   assert.match(text, /\nObserved\n[\s\S]*\nScenario \(/u);
   assert.match(text, /Eligible episodes: 4 \(1 carry-in, 2 right-censored\)/u);
   assert.match(text, /Conflict rate \(conflicts \/ \(clean \+ conflicts\)\): 1\/2 = 0\.5/u);
-  assert.match(text, /CI runs: B=1 3; B=3 best 1, worst N\/A/u);
+  assert.match(text, /Best-case packing: Greedy shared eligibility/u);
+  assert.match(text, /CI runs: B=1 3; B=3 best 2, worst N\/A/u);
+});
+
+test("sequential eligibility yields three singleton runs even when a landing is observed late", async (t) => {
+  const repositoryId = "30003";
+  const path = await ledger(t, (repository) => {
+    commit(repository, prObserved(repositoryId, at(1), 1));
+    commit(repository, prObserved(repositoryId, at(10), 2));
+    commit(repository, prClosed(repositoryId, at(20), 2, false));
+    commit(repository, prObserved(repositoryId, at(20), 3));
+    commit(repository, prClosed(repositoryId, at(25), 1, true, at(10)));
+  });
+  const { scenario } = hourReport(path);
+  assert.deepEqual(scenario.ci_runs, { b1: 3, b3_best_case: 3, b3_worst_case: 3 });
+  assert.deepEqual(scenario.ci_runs_avoided, { min: 0, max: 0 });
 });
 
 test("CI occupancy uses check intervals and scenarios calibrate against earlier observations", async (t) => {
@@ -720,24 +745,32 @@ test("CI occupancy uses check intervals and scenarios calibrate against earlier 
   });
   assert.deepEqual(report.scenario, {
     assumption_set: {
-      name: "shadow_bounded_v1",
+      name: "shadow_bounded_v2",
       batch_sizes: [1, 3],
       bisection_extra_runs: 2,
-      best_case: { p_speculative_fail: 0, ort_conflict_rate: 0 },
-      worst_case: { p_speculative_fail: 0.5, ort_conflict_rate: 0 },
+      best_case: {
+        packing: "Greedy shared eligibility by repository and base, earliest end first",
+        p_speculative_fail: 0,
+        ort_conflict_rate: 0,
+      },
+      worst_case: {
+        packing: "One run per episode plus conflict and bisection overhead for shareable groups",
+        p_speculative_fail: 0.5,
+        ort_conflict_rate: 0,
+      },
     },
     eligible_episodes: 3,
     ci_minutes_per_run: 10,
-    // Worst case: one batch of three, 1 + 2 * (1 - 0.5^3) = 2.75 expected runs.
-    ci_runs: { b1: 3, b3_best_case: 1, b3_worst_case: 2.75 },
-    ci_runs_avoided: { min: 0.25, max: 2 },
-    ci_minutes_saved: { min: 2.5, max: 20 },
+    // Worst case: three singleton runs plus 2 * (1 - 0.5^3) expected bisection runs.
+    ci_runs: { b1: 3, b3_best_case: 1, b3_worst_case: 4.75 },
+    ci_runs_avoided: { min: -1.75, max: 2 },
+    ci_minutes_saved: { min: -17.5, max: 20 },
     speculative_ci_failure_rate: null,
     speculative_ci_failure_rate_status: "not_measured_in_shadow",
   });
   const text = formatQueueReportText(report);
   assert.match(text, /Wall-clock occupancy \(union of intervals\): 1920000 ms/u);
-  assert.match(text, /CI runs avoided: \[0\.25, 2\]/u);
+  assert.match(text, /CI runs avoided: \[-1\.75, 2\]/u);
 });
 
 test("a rerun counts as rebase-triggered only when it follows a head seen behind its base", async (t) => {

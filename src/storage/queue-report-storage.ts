@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import Database from "better-sqlite3";
+import { shadowBatchScenarioIds, shadowBatchSizes } from "../queue-policy.js";
 import type {
   QueueBatchState,
   QueueEntityType,
@@ -7,14 +8,13 @@ import type {
   QueueItemState,
   QueueReason,
 } from "../queue-state-machine.js";
+import { queuePollScopes } from "./queue-repository.js";
 import { parseReportDuration, percentile } from "./report-storage.js";
 
 export const queueReportSchemaVersion = "grom-queue-report.v1" as const;
-// The shadow runner records "reconcile" for a full crawl and "poll" for a regular cycle.
-const queueReconcilePollScope = "reconcile";
-export const queueScenarioAssumptionSet = "shadow_bounded_v1" as const;
+export const queueScenarioAssumptionSet = "shadow_bounded_v2" as const;
 
-const scenarioBatchSize = 3;
+const [, scenarioBatchSize] = shadowBatchSizes;
 // Prefix bisection needs ceil(log2 B) extra runs to isolate a single monotonic defect.
 const bisectionExtraRuns = Math.ceil(Math.log2(scenarioBatchSize));
 const minuteMs = 60_000;
@@ -140,10 +140,12 @@ export interface QueueReport {
       readonly batch_sizes: readonly number[];
       readonly bisection_extra_runs: number;
       readonly best_case: {
+        readonly packing: string;
         readonly p_speculative_fail: number;
         readonly ort_conflict_rate: number;
       };
       readonly worst_case: {
+        readonly packing: string;
         readonly p_speculative_fail: number | null;
         readonly ort_conflict_rate: number | null;
       };
@@ -205,7 +207,6 @@ interface BatchRow {
   readonly ortDurationMs: number | null;
   readonly ortOutcome: string | null;
   readonly ortOutcomeAtMs: number | null;
-  readonly ortSteps: string | null;
 }
 
 interface CiObservationRow {
@@ -261,7 +262,7 @@ function readFacts(
     .prepare(`SELECT MAX(finished_at_ms) FROM poll_cycles
       WHERE scope = ? AND partial = 0 AND finished_at_ms < ?`)
     .pluck()
-    .get(queueReconcilePollScope, untilMs);
+    .get(queuePollScopes.reconcile, untilMs);
   return {
     pollCycles: database
       .prepare(`SELECT repository_id AS repositoryId, target_ref AS targetRef,
@@ -315,7 +316,6 @@ function readFacts(
       .prepare(`SELECT batch.scenario_id AS scenarioId, batch.lane_key AS laneKey,
           batch.member_count AS memberCount, batch.created_at_ms AS createdAtMs,
           json_extract(event.payload_json, '$.ortDurationMs') AS ortDurationMs,
-          json_extract(event.payload_json, '$.steps') AS ortSteps,
           result.to_state AS ortOutcome, result.at_ms AS ortOutcomeAtMs
         FROM queue_batches AS batch
         LEFT JOIN queue_transitions AS result ON result.seq = (
@@ -597,12 +597,53 @@ function syncedHeads(observations: readonly PrObservationRow[]): Map<string, str
   return synced;
 }
 
-// Worst case: a conflicted batch falls back to one run per member, and a built batch fails when
-// any member would have failed individually, paying the bisection runs on top of its own run.
-function worstCaseRuns(batchSize: number, failRate: number, conflictShare: number): number {
+// Extra runs above a successful shared run: ORT conflicts fall back to singleton CI, and a built
+// batch pays for bisection when any member would have failed individually.
+function batchOverheadRuns(batchSize: number, failRate: number, conflictShare: number): number {
   const batchFailure = 1 - (1 - failRate) ** batchSize;
-  const builtBatchRuns = 1 + Math.ceil(Math.log2(batchSize)) * batchFailure;
-  return conflictShare * batchSize + (1 - conflictShare) * builtBatchRuns;
+  return (
+    conflictShare * (batchSize - 1) +
+    (1 - conflictShare) * Math.ceil(Math.log2(batchSize)) * batchFailure
+  );
+}
+
+function packedBatchSizes(cohort: readonly EligibleEpisode[]): number[] {
+  const streams = new Map<string, { startMs: number; endMs: number }[]>();
+  const sizes: number[] = [];
+  for (const { stream, startMs, endMs, mergedAtMs } of cohort) {
+    const end = minimum(endMs, mergedAtMs) ?? Infinity;
+    if (end <= startMs) {
+      sizes.push(1);
+      continue;
+    }
+    const episodes = streams.get(stream) ?? [];
+    episodes.push({ startMs, endMs: end });
+    streams.set(stream, episodes);
+  }
+  for (const episodes of streams.values()) {
+    episodes.sort((left, right) => left.startMs - right.startMs);
+    const byEnd = [...episodes].sort((left, right) => left.endMs - right.endMs);
+    const active = new Set<(typeof episodes)[number]>();
+    const starts = episodes.values();
+    let next = starts.next();
+    for (const ending of byEnd) {
+      // Pack immediately before the first unassigned episode ends. All active episodes
+      // share that instant, and an episode starting at the deadline cannot join.
+      while (!next.done && next.value.startMs < ending.endMs) {
+        active.add(next.value);
+        next = starts.next();
+      }
+      if (!active.delete(ending)) continue;
+      let size = 1;
+      for (const episode of active) {
+        active.delete(episode);
+        size += 1;
+        if (size === scenarioBatchSize) break;
+      }
+      sizes.push(size);
+    }
+  }
+  return sizes;
 }
 
 function minutesSaved(avoided: number | null, minutesPerRun: number | null): number | null {
@@ -662,7 +703,7 @@ function summarizeScenario(
   const minutesPerRun = durationMs === null ? null : durationMs / minuteMs;
   const priorBatches = facts.batches.filter(
     (batch) =>
-      batch.scenarioId === `b${scenarioBatchSize}` &&
+      batch.scenarioId === shadowBatchScenarioIds[scenarioBatchSize] &&
       batch.memberCount > 1 &&
       batch.ortOutcomeAtMs !== null &&
       batch.ortOutcomeAtMs < sinceMs &&
@@ -671,33 +712,31 @@ function summarizeScenario(
   const conflicts = priorBatches.filter((batch) => batch.ortOutcome === conflictOrtState).length;
   const conflictShare = priorBatches.length === 0 ? null : conflicts / priorBatches.length;
 
-  // The optimistic packing assumption applies independently to each repository and base.
-  const groups = tally(cohort.map((episode) => episode.stream));
-  let bestRuns = 0;
-  let worstRuns: number | null = 0;
-  for (const { count } of groups) {
-    const fullBatches = Math.floor(count / scenarioBatchSize);
-    const remainder = count % scenarioBatchSize;
-    bestRuns += fullBatches + Number(remainder > 0);
-    if (worstRuns === null) continue;
-    if (count === 1) {
-      worstRuns += 1;
-    } else if (failRate === null || conflictShare === null) {
+  const packed = packedBatchSizes(cohort);
+  const bestRuns = packed.length;
+  let worstRuns: number | null = cohort.length;
+  for (const size of packed) {
+    if (size === 1) continue;
+    if (failRate === null || conflictShare === null) {
       worstRuns = null;
-    } else {
-      worstRuns += fullBatches * worstCaseRuns(scenarioBatchSize, failRate, conflictShare);
-      if (remainder > 0) worstRuns += worstCaseRuns(remainder, failRate, conflictShare);
+      break;
     }
+    worstRuns += batchOverheadRuns(size, failRate, conflictShare);
   }
   const avoidedMax = cohort.length - bestRuns;
   const avoidedMin = worstRuns === null ? null : rounded(cohort.length - worstRuns, 2);
   return {
     assumption_set: {
       name: queueScenarioAssumptionSet,
-      batch_sizes: [1, scenarioBatchSize],
+      batch_sizes: shadowBatchSizes,
       bisection_extra_runs: bisectionExtraRuns,
-      best_case: { p_speculative_fail: 0, ort_conflict_rate: 0 },
+      best_case: {
+        packing: "Greedy shared eligibility by repository and base, earliest end first",
+        p_speculative_fail: 0,
+        ort_conflict_rate: 0,
+      },
       worst_case: {
+        packing: "One run per episode plus conflict and bisection overhead for shareable groups",
         p_speculative_fail: failRate === null ? null : rounded(failRate, 4),
         ort_conflict_rate: conflictShare === null ? null : rounded(conflictShare, 4),
       },
@@ -717,15 +756,6 @@ function summarizeScenario(
     speculative_ci_failure_rate: null,
     speculative_ci_failure_rate_status: "not_measured_in_shadow",
   };
-}
-
-function ortStepDurations(batch: BatchRow): number[] {
-  if (batch.ortSteps === null) {
-    // The original ledger stored only a total, which identifies a step only for single-member batches.
-    return batch.memberCount === 1 && batch.ortDurationMs !== null ? [batch.ortDurationMs] : [];
-  }
-  const steps: readonly { readonly ortDurationMs: number }[] = JSON.parse(batch.ortSteps);
-  return steps.map((step) => step.ortDurationMs);
 }
 
 function summarizeQueueReport(
@@ -801,7 +831,7 @@ function summarizeQueueReport(
       group.technicalErrors += 1;
     }
     memberGroups.set(batch.memberCount, group);
-    for (const duration of ortStepDurations(batch)) ortDurations.push(duration);
+    if (batch.ortDurationMs !== null) ortDurations.push(batch.ortDurationMs);
   }
   const conflictRate = ratio(conflicts, clean + conflicts);
   const avgMemberCount = batches.length === 0 ? null : rounded(memberTotal / batches.length, 2);
@@ -1000,7 +1030,7 @@ export function formatQueueReportText(report: QueueReport): string {
     `    Average members: ${shown(assembly.avg_member_count)}`,
     `    Outcomes: ${String(assembly.clean)} clean, ${String(assembly.conflicts)} conflicts, ${String(assembly.technical_errors)} technical errors, ${String(assembly.pending)} pending`,
     `    Conflict rate (conflicts / (clean + conflicts)): ${shownRatio(assembly.conflict_rate)}`,
-    `    ORT duration: ${shownDistribution(assembly.ort_duration_ms)}`,
+    `    ORT duration per batch attempt: ${shownDistribution(assembly.ort_duration_ms)}`,
     "  Actual CI",
     `    Attempts: ${String(ci.attempts)} (${String(ci.completed)} completed, ${String(ci.running)} running, ${String(ci.failed)} failed); unkeyed checks: ${String(ci.unkeyed_checks)}`,
     `    Reruns: ${String(ci.same_head_reruns)} same head, ${String(ci.rebase_triggered_reruns)} consistent with rebase or sync`,
@@ -1012,6 +1042,8 @@ export function formatQueueReportText(report: QueueReport): string {
     `    Latency: ${shownDistribution(latency.eligible_to_landed_ms)}`,
     "",
     `Scenario (assumption set ${assumptions.name}; calibrated before the window)`,
+    `  Best-case packing: ${assumptions.best_case.packing}`,
+    `  Worst-case packing: ${assumptions.worst_case.packing}`,
     `  Worst case: p_speculative_fail ${shown(assumptions.worst_case.p_speculative_fail)}, ORT conflict rate ${shown(assumptions.worst_case.ort_conflict_rate)}, ${String(assumptions.bisection_extra_runs)} bisection runs per failed batch`,
     `  Eligible episodes: ${String(scenario.eligible_episodes)}; minutes per CI run: ${shown(scenario.ci_minutes_per_run)}`,
     `  CI runs: B=1 ${String(scenario.ci_runs.b1)}; B=3 best ${String(scenario.ci_runs.b3_best_case)}, worst ${shown(scenario.ci_runs.b3_worst_case)}`,

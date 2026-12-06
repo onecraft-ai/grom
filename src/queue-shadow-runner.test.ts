@@ -15,6 +15,7 @@ import { QueueGitHubPoller } from "./queue-github-poller.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueShadowRunner } from "./queue-shadow-runner.js";
 import { queueItemId, verifyQueueReplay } from "./queue-state-machine.js";
+import { buildQueueReport } from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 test("configuration requires shadow, a distinct App, and durable paths", () => {
@@ -409,6 +410,21 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       ["clean", "clean", "conflict"],
     );
     assert.ok(batches.every((batch) => batch.simulated && batch.finishedAtMs !== null));
+    const report = buildQueueReport({ databasePath: database, since: "1h", asOfMs: now + 1 });
+    assert.equal(report.observed.coverage.last_full_reconcile_at, new Date(now).toISOString());
+    assert.deepEqual(report.observed.assembly.by_scenario, [
+      { key: "b1", count: 3 },
+      { key: "b3", count: 1 },
+    ]);
+    assert.equal(report.observed.assembly.clean, 3);
+    assert.equal(report.observed.assembly.conflicts, 1);
+    assert.equal(report.observed.assembly.ort_duration_ms.n, 4);
+    const nextWindow = buildQueueReport({
+      databasePath: database,
+      since: "1h",
+      asOfMs: now + 3_600_001,
+    });
+    assert.equal(nextWindow.scenario.assumption_set.worst_case.ort_conflict_rate, 1);
     assert.equal(snapshot.items.get(queueItemId(String(repositoryId), 1, 1))?.state, "queued");
     assert.match(
       await git(mirror.path, ["rev-parse", "refs/grom-queue/base/main"]),

@@ -11,6 +11,8 @@ export type QueueAppendResult =
   // The event id was already recorded with the same payload: nothing was written.
   | { readonly status: "duplicate"; readonly seq: number };
 
+export const queuePollScopes = { reconcile: "reconcile", poll: "poll" } as const;
+
 export interface QueuePollCycleRecord {
   readonly id: string;
   readonly repositoryId: string;
