@@ -11,8 +11,10 @@ import {
 import { isAbsolute, join } from "node:path";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
 
-const currentFileName = "grom.jsonl";
-const archivePattern = /^grom-[0-9TZ.-]+\.jsonl$/u;
+const defaultFileStem = "grom";
+// Letters and single hyphens only: a digit in the stem would let one stream's archive pattern claim
+// another stream's archives (for example `grom-1.jsonl` against `grom-<timestamp>.jsonl`).
+const fileStemPattern = /^[a-z]+(?:-[a-z]+)*$/u;
 
 export interface LogFileOptions {
   readonly directory: string;
@@ -75,14 +77,38 @@ export function loadLogFileOptions(
   };
 }
 
+function compareKey(name: string): number {
+  const match = /Z(?:-(\d+))?\.jsonl$/u.exec(name);
+  return match === null ? 0 : Number(match[1] ?? 0);
+}
+
+// Same-millisecond rotations append `-N`; plain lexical order would rank `-1` before the
+// unsuffixed (older) archive and prune the newest one.
+function compareArchiveNames(left: string, right: string): number {
+  const parse = (name: string): readonly [string, number] => {
+    const match = /^(.*?Z)(?:-(\d+))?\.jsonl$/u.exec(name);
+    return match === null ? [name, 0] : [match[1] as string, Number(match[2] ?? 0)];
+  };
+  const [leftStamp, leftSuffix] = parse(left);
+  const [rightStamp, rightSuffix] = parse(right);
+  if (leftStamp !== rightStamp) return leftStamp < rightStamp ? -1 : 1;
+  return leftSuffix - rightSuffix;
+}
+
 export function createRotatingFileSink(
   options: LogFileOptions & {
     readonly now?: () => Date;
     readonly onFailure?: (error: unknown) => void;
+    readonly fileStem?: string;
   },
 ): RotatingFileSink {
   const now = options.now ?? (() => new Date());
-  const path = join(options.directory, currentFileName);
+  const fileStem = options.fileStem ?? defaultFileStem;
+  if (!fileStemPattern.test(fileStem)) {
+    throw new Error("log file stem must be lowercase letters separated by single hyphens");
+  }
+  const archivePattern = new RegExp(`^${fileStem}-[0-9TZ.-]+\\.jsonl$`, "u");
+  const path = join(options.directory, `${fileStem}.jsonl`);
   mkdirSync(options.directory, { recursive: true, mode: 0o700 });
   let descriptor: number | null = openSync(path, "a", 0o600);
   let currentBytes = statSync(path).size;
@@ -91,7 +117,7 @@ export function createRotatingFileSink(
   const prune = (): void => {
     const archives = readdirSync(options.directory)
       .filter((name) => archivePattern.test(name))
-      .sort();
+      .sort(compareArchiveNames);
     let total = archives.reduce(
       (sum, name) => sum + statSync(join(options.directory, name)).size,
       0,
@@ -110,15 +136,18 @@ export function createRotatingFileSink(
     if (descriptor !== null) closeSync(descriptor);
     descriptor = null;
     const stamp = now().toISOString().replace(/:/gu, "-");
-    let archive = join(options.directory, `grom-${stamp}.jsonl`);
-    for (let suffix = 1; ; suffix += 1) {
-      try {
-        statSync(archive);
-      } catch {
-        break;
-      }
-      archive = join(options.directory, `grom-${stamp}-${String(suffix)}.jsonl`);
-    }
+    // Pruned names must not be reused: the next suffix is one past the highest one on disk for
+    // this stamp, so archive order always follows rotation order.
+    const sameStamp = readdirSync(options.directory).filter(
+      (name) => archivePattern.test(name) && name.startsWith(`${fileStem}-${stamp}`),
+    );
+    const highest = sameStamp.reduce((top, name) => Math.max(top, compareKey(name)), -1);
+    const archive = join(
+      options.directory,
+      highest < 0
+        ? `${fileStem}-${stamp}.jsonl`
+        : `${fileStem}-${stamp}-${String(highest + 1)}.jsonl`,
+    );
     renameSync(path, archive);
     prune();
     descriptor = openSync(path, "a", 0o600);

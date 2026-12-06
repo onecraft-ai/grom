@@ -224,19 +224,19 @@ type InterruptedRunIdentity = Omit<InterruptedRunRecovery, "commandDeliveryId" |
   readonly deliveryEventName: string;
 };
 
-interface WriterLock {
+export interface WriterLock {
   readonly holder: Database.Database;
   readonly ownerToken: string;
 }
 
-function canonicalDatabasePath(databasePath: string): string {
+export function canonicalDatabasePath(databasePath: string): string {
   const absolutePath = resolve(databasePath);
   const entry = lstatSync(absolutePath, { throwIfNoEntry: false });
   if (entry !== undefined) return realpathSync(absolutePath);
   return join(realpathSync(dirname(absolutePath)), basename(absolutePath));
 }
 
-async function acquireWriterLock(databasePath: string): Promise<WriterLock> {
+export async function acquireWriterLock(databasePath: string): Promise<WriterLock> {
   const lockPath = `${databasePath}.writer.lock`;
   const ownerToken = randomUUID();
   const holder = new Database(lockPath);
