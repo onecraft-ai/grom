@@ -111,12 +111,33 @@ test("cleanup preserves a changed ref and can be called again after a failed del
   const changedSha = "b".repeat(40);
   publisher.refs.set(ref, changedSha);
   canary.supersede(ref);
-  await assert.rejects(canary.cleanup(0), /Ref changed/);
+  await assert.rejects(canary.cleanup(0), AggregateError);
   assert.equal(publisher.refs.get(ref), changedSha);
 
   publisher.refs.delete(ref);
   await canary.cleanup(0);
   assert.equal(await canary.publish(batch), ref);
+});
+
+test("cleanup deletes later refs even when an earlier delete fails", async () => {
+  const publisher = new RefPublisher();
+  const canary = new QueueCanary(publisher);
+  const changed = await canary.publish(batch);
+  const laterBatch = { ...batch, batchId: "8" };
+  const later = await canary.publish(laterBatch);
+  const changedSha = "b".repeat(40);
+  publisher.refs.set(changed, changedSha);
+  canary.supersede(changed);
+  canary.supersede(later);
+
+  await assert.rejects(canary.cleanup(0), (error: unknown) => {
+    assert.deepEqual(publisher.deleted, [later]);
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors, [new Error("Ref changed")]);
+    return true;
+  });
+  assert.equal(publisher.refs.get(changed), changedSha);
+  assert.equal(await canary.publish(laterBatch), later);
 });
 
 test("publication reserves each ref during creation and tracks ambiguous failures for cleanup", async () => {

@@ -101,6 +101,7 @@ export class QueueCanary {
   }
 
   async cleanup(nowMs: number): Promise<void> {
+    const errors: unknown[] = [];
     for (const [ref, tracked] of [...this.#refs]) {
       if (tracked.state === "active" && nowMs >= tracked.batch.staleAtMs) tracked.state = "stale";
       const { state } = tracked;
@@ -111,8 +112,9 @@ export class QueueCanary {
         this.#refs.delete(ref);
       } catch (error) {
         tracked.state = state;
-        throw error;
+        errors.push(error);
       }
     }
+    if (errors.length > 0) throw new AggregateError(errors, "Queue canary ref cleanup failed");
   }
 }
