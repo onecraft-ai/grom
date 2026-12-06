@@ -9,8 +9,9 @@ import { parseGromConfig, resolveGromConfig } from "./grom-config.js";
 import { QueueCanary } from "./queue-canary.js";
 import { evaluateQueueCiGate, type QueueCiObservation } from "./queue-ci-gate.js";
 import { createQueueLander } from "./queue-command.js";
-import type { QueueGitHubResponse } from "./queue-github-poller.js";
+import { QueueGitHubPoller, type QueueGitHubResponse } from "./queue-github-poller.js";
 import {
+  createGitHubQueueLandingObserver,
   createGitHubQueueRefReader,
   createGitQueueRefPush,
   GitHubQueueRefTransport,
@@ -70,6 +71,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
       headSha,
       baseRef: "main",
       approvalsSatisfied: true,
+      writeApprovalOnHead: true,
       ...overrides,
     });
   }
@@ -312,6 +314,145 @@ test("a single green up-to-date pull request lands at its head without speculati
   });
 });
 
+test("a label-only opt-in on a branch requiring no reviews never fast-forwards the target", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    // `reviewCount === 0` reports the branch requirement satisfied without reading reviews.
+    github.pull(7, head, { approvalsSatisfied: true, writeApprovalOnHead: false });
+    github.descends(head, base);
+    github.green(head);
+    const queue = lander(ledger, github);
+    const request: QueueLandingRequest = {
+      batchId: "b1-7",
+      targetBranch: "main",
+      baseSha: base,
+      candidateSha: head,
+      mode: "fast_path",
+      members: [{ prNumber: 7, headSha: head }],
+    };
+    assert.deepEqual(await queue.land(request), { status: "blocked", reason: "missing_approval" });
+    assert.deepEqual(github.updates, []);
+    assert.equal(ledger.getOutboxIntent(`land:${repositoryId}:b1-7`), undefined);
+
+    // A write holder's approval of the exact head is what allows the landing.
+    github.pull(7, head, { approvalsSatisfied: true, writeApprovalOnHead: true });
+    assert.equal((await queue.land(request)).status, "landed");
+  });
+});
+
+test("the live observer requires a human write holder's approval of the exact head", async () => {
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const root = "/repos/octo/repo";
+  type Review = { id: number; state: string; login: string; type: string; sha: string };
+  let reviews: Review[] = [];
+  const permissions = new Map<string, string>();
+  const userIds = ["writer", "helper", "labeler", "owner", "unknown"];
+  const userId = (login: string) => 1_000 + userIds.indexOf(login);
+  const { privateKey: readKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const api = new QueueGitHubPoller({
+    appId: "3",
+    installationId: "17",
+    privateKey: readKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "read-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(root.length);
+      // A branch that requires no reviews at all.
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls/7") {
+        return Response.json({
+          number: 7,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          labels: [{ name: "queue" }],
+          head: { sha: head },
+          base: { ref: "main", sha: base, repo: { id: Number(repositoryId) } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (path === "/pulls/7/reviews") {
+        return Response.json(
+          reviews.map((review) => ({
+            id: review.id,
+            state: review.state,
+            user: { id: userId(review.login), login: review.login, type: review.type },
+            commit_id: review.sha,
+          })),
+        );
+      }
+      const login = path.match(/^\/collaborators\/([^/]+)\/permission$/u)?.[1];
+      if (login !== undefined) {
+        const permission = permissions.get(login);
+        if (permission === undefined) return Response.json({}, { status: 502 });
+        return Response.json({ permission, user: { id: userId(login), login } });
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const observer = createGitHubQueueLandingObserver(api, root);
+  const approval = async () => {
+    const state = await observer.member(7);
+    return [state.approvalsSatisfied, state.writeApprovalOnHead];
+  };
+  const approved = (login: string, type = "User", sha = head, id = 1): Review => ({
+    id,
+    state: "APPROVED",
+    login,
+    type,
+    sha,
+  });
+
+  // The branch requirement alone is satisfied with no review at all; landing is not.
+  assert.deepEqual(await approval(), [true, false]);
+  permissions.set("writer", "write");
+  reviews = [approved("writer")];
+  assert.deepEqual(await approval(), [true, true]);
+  // An approval of an older head, or one the reviewer later dismissed, does not count.
+  reviews = [approved("writer", "User", base)];
+  assert.deepEqual(await approval(), [true, false]);
+  reviews = [approved("writer"), { ...approved("writer"), id: 2, state: "DISMISSED" }];
+  assert.deepEqual(await approval(), [true, false]);
+  // Neither a bot nor a collaborator who can only label or read the repository counts.
+  permissions.set("helper", "admin");
+  reviews = [approved("helper", "Bot")];
+  assert.deepEqual(await approval(), [true, false]);
+  for (const permission of ["triage", "read", "none"]) {
+    permissions.set("labeler", permission);
+    reviews = [approved("labeler")];
+    assert.deepEqual(await approval(), [true, false]);
+  }
+  for (const permission of ["maintain", "admin"]) {
+    permissions.set("owner", permission);
+    reviews = [approved("owner")];
+    assert.deepEqual(await approval(), [true, true]);
+  }
+  // An unreadable permission is unknown unless another write holder already approved.
+  reviews = [approved("unknown")];
+  assert.deepEqual(await approval(), [true, null]);
+  reviews = [approved("unknown"), approved("writer", "User", head, 2)];
+  assert.deepEqual(await approval(), [true, true]);
+});
+
 test("the fast path is refused unless exactly one current head is green on the current base", async () => {
   await withLedger(async (open) => {
     const github = new FakeGitHub();
@@ -488,6 +629,16 @@ test("live re-verification fails closed before any intent or mutation", async ()
       ],
       [
         () => github.pull(8, otherHead, { approvalsSatisfied: null }),
+        { status: "not_ready", reason: "approvals_unreadable" },
+      ],
+      // A branch that requires no reviews reports its requirement satisfied, yet a label-only
+      // opt-in without a write holder's approval on the exact head never lands.
+      [
+        () => github.pull(8, otherHead, { writeApprovalOnHead: false }),
+        { status: "blocked", reason: "missing_approval" },
+      ],
+      [
+        () => github.pull(8, otherHead, { writeApprovalOnHead: null }),
         { status: "not_ready", reason: "approvals_unreadable" },
       ],
       [

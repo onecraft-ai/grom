@@ -19,6 +19,7 @@ import { isQueueGitOid } from "./queue-git-mirror.js";
 import {
   object,
   observeApprovals,
+  observeWriteApprovalOnHead,
   observeBranchPolicy,
   observeCi,
   parsePull,
@@ -445,8 +446,12 @@ export interface QueueLandingMemberState {
   readonly draft: boolean;
   readonly headSha: string;
   readonly baseRef: string;
-  // Approvals bound to the exact current head; null when they cannot be read.
+  // The branch's review requirement, bound to the exact current head; null when unreadable.
   readonly approvalsSatisfied: boolean | null;
+  // A human collaborator with write, maintain, or admin permission approved the exact current
+  // head in their latest non-dismissed review, whatever the branch's required review count;
+  // null when unreadable. A label-only opt-in therefore never lands on its own.
+  readonly writeApprovalOnHead: boolean | null;
 }
 
 // Live GitHub reads used for re-verification immediately before a landing mutation.
@@ -532,6 +537,7 @@ export function createGitHubQueueLandingObserver(
         headSha: pull.headSha,
         baseRef: pull.baseRef,
         approvalsSatisfied: approvals.complete ? approvals.satisfied : null,
+        writeApprovalOnHead: pull.open ? await observeWriteApprovalOnHead(api, root, pull) : false,
       };
     },
     async checks(oid) {
@@ -903,10 +909,13 @@ export class QueueLander {
       if (live.headSha !== member.headSha) {
         return { status: "superseded", reason: "member_head_changed" };
       }
-      if (live.approvalsSatisfied === null) {
+      if (live.approvalsSatisfied === null || live.writeApprovalOnHead === null) {
         return { status: "not_ready", reason: "approvals_unreadable" };
       }
-      if (!live.approvalsSatisfied) return { status: "blocked", reason: "missing_approval" };
+      // A branch that requires no reviews still never lands without a write holder's approval.
+      if (!live.approvalsSatisfied || !live.writeApprovalOnHead) {
+        return { status: "blocked", reason: "missing_approval" };
+      }
     }
     const fastForward = await this.#contains(request.candidateSha, request.baseSha);
     if (fastForward === null) return { status: "not_ready", reason: "ancestry_unreadable" };

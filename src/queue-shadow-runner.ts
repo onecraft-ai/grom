@@ -94,6 +94,31 @@ interface FastPathAttempt {
   readonly skipped: readonly { readonly prNumber: number; readonly reason: string }[];
 }
 
+// Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
+// skipped until the base or the head moves.
+const fastPathAttempts = 3;
+
+/**
+ * The reason a landing refusal concerns only its own candidate, so the next queued pull request
+ * may still land in this cycle; null when the outcome is about the target branch itself (it
+ * moved, its state is unknown, its policy forbids landing, or GitHub refused the update).
+ */
+function candidateRefusal(outcome: QueueLandingOutcome): string | null {
+  switch (outcome.status) {
+    case "blocked":
+      return outcome.reason === "missing_approval" ? "blocked:missing_approval" : null;
+    case "superseded":
+    case "invalid_candidate":
+      return `${outcome.status}:${outcome.reason}`;
+    case "not_ready":
+      return outcome.reason === "merge_policy_unreadable" ? null : `not_ready:${outcome.reason}`;
+    case "checks_unsatisfied":
+      return `checks_unsatisfied:${outcome.gate.status}`;
+    default:
+      return null;
+  }
+}
+
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
 // GitHub timestamps have second precision, and changes can become visible during the crawl.
 const closedReconcileOverlapMs = 5_000;
@@ -299,20 +324,22 @@ export class QueueShadowRunner {
     return result.ready;
   }
 
-  #fastPathBatchId(baseSha: string, member: Candidate): string {
+  /**
+   * The landing identity for a fast-path attempt on `(base, pull request, head)`. A refusal or an
+   * update that never reached GitHub allows a bounded number of new attempts; any other recorded
+   * landing is reported again instead of being retried. Null once every attempt was refused.
+   */
+  #fastPathBatchId(baseSha: string, member: Candidate): string | null {
     const { repository, targetRef } = this.options;
     const digest = createHash("sha256")
       .update(
         JSON.stringify([this.#repositoryId, targetRef, baseSha, member.prNumber, member.headSha]),
       )
       .digest("hex");
-    // A refusal or an update that never reached GitHub allows a bounded number of new attempts.
-    // Any other recorded landing is reported again instead of being retried.
-    for (let attempt = 1; ; attempt++) {
+    for (let attempt = 1; attempt <= fastPathAttempts; attempt++) {
       const batchId = `fast-path-${digest}-${attempt}`;
       const prior = repository.getOutboxIntent(queueLandingIntentId(this.#repositoryId, batchId));
       if (
-        attempt >= 3 ||
         prior === undefined ||
         (prior.status !== queueOutboxStatuses.notApplied &&
           prior.status !== queueOutboxStatuses.rejected)
@@ -320,11 +347,15 @@ export class QueueShadowRunner {
         return batchId;
       }
     }
+    return null;
   }
 
   /**
    * Lands at most one queued pull request per cycle on the fast path: a single member already
-   * green on the current base lands at its own head. Each landing re-verifies GitHub live.
+   * green on the current base lands at its own head. Each landing re-verifies GitHub live. A
+   * candidate whose attempts are exhausted, or whose landing was refused for reasons of its own,
+   * is skipped so it never stalls the rest of the queue; an outcome about the target ends the
+   * cycle.
    */
   async #landFastPath(
     lander: RunnerLander,
@@ -340,6 +371,11 @@ export class QueueShadowRunner {
       const [member] = planQueueBatch(remaining, { nowMs, agingStepMs: 60_000, size: 1 }).members;
       if (member === undefined) break;
       remaining = remaining.filter(({ id }) => id !== member.id);
+      const batchId = this.#fastPathBatchId(baseSha, member);
+      if (batchId === null) {
+        skipped.push({ prNumber: member.prNumber, reason: "attempts_exhausted" });
+        continue;
+      }
       const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
       const selection = await lander.selectFastPath({ targetBranch: targetRef, baseSha, members });
       if (!selection.eligible) {
@@ -349,7 +385,7 @@ export class QueueShadowRunner {
         continue;
       }
       const outcome = await lander.land({
-        batchId: this.#fastPathBatchId(baseSha, member),
+        batchId,
         targetBranch: targetRef,
         baseSha,
         candidateSha: selection.candidateSha,
@@ -357,7 +393,9 @@ export class QueueShadowRunner {
         members,
       });
       onLanding?.(outcome);
-      return { prNumber: member.prNumber, outcome, skipped };
+      const own = candidateRefusal(outcome);
+      if (own === null) return { prNumber: member.prNumber, outcome, skipped };
+      skipped.push({ prNumber: member.prNumber, reason: own });
     }
     return { skipped };
   }

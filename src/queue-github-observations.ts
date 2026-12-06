@@ -189,16 +189,42 @@ export async function observeApprovals(
       complete: true,
     };
   }
-  const reviews = await api.pages(`${root}/pulls/${pull.prNumber}/reviews`, (body) =>
+  const reviews = await latestReviews(api, root, pull.prNumber);
+  if (reviews === null) return { satisfied: null, complete: false };
+  if (requiresGitHubDecision && pull.mergeableState !== "clean") {
+    return { satisfied: null, complete: true };
+  }
+  let approved = 0;
+  let changesRequested = false;
+  for (const review of reviews) {
+    if (
+      review.state === "DISMISSED" ||
+      (review.state === "APPROVED" && review.sha !== pull.headSha)
+    ) {
+      continue;
+    }
+    const permission = await reviewerPermission(api, root, review);
+    if (permission !== "write" && permission !== "admin") continue;
+    if (review.state === "APPROVED") approved++;
+    else changesRequested = true;
+  }
+  return { satisfied: approved >= policy.reviewCount && !changesRequested, complete: true };
+}
+
+// Each reviewer's latest decisive review, or null when the review list is incomplete.
+async function latestReviews(api: QueueGitHubPoller, root: string, prNumber: number) {
+  const reviews = await api.pages(`${root}/pulls/${prNumber}/reviews`, (body) =>
     array(body).flatMap((value) => {
       const review = object(value);
       const state = review.state;
       if (state !== "APPROVED" && state !== "CHANGES_REQUESTED" && state !== "DISMISSED") return [];
       if (review.user === null) return [];
+      const user = object(review.user);
       return [
         {
-          reviewer: id(object(review.user).id),
-          login: string(object(review.user).login),
+          reviewer: id(user.id),
+          login: string(user.login),
+          human: user.type === "User",
           reviewId: id(review.id),
           state,
           sha: sha(review.commit_id),
@@ -206,38 +232,58 @@ export async function observeApprovals(
       ];
     }),
   );
-  if (!reviews.complete) return { satisfied: null, complete: false };
+  if (!reviews.complete) return null;
   const latest = new Map(
     reviews.items
       .sort((a, b) => a.reviewId - b.reviewId)
       .map((review) => [review.reviewer, review]),
   );
-  if (requiresGitHubDecision && pull.mergeableState !== "clean") {
-    return { satisfied: null, complete: true };
-  }
-  let approved = 0;
-  let changesRequested = false;
-  for (const review of latest.values()) {
-    if (
-      review.state === "DISMISSED" ||
-      (review.state === "APPROVED" && review.sha !== pull.headSha)
-    ) {
+  return [...latest.values()];
+}
+
+function reviewerPermission(
+  api: QueueGitHubPoller,
+  root: string,
+  review: { readonly login: string; readonly reviewer: number },
+): Promise<string> {
+  const path = `${root}/collaborators/${encodeURIComponent(review.login)}/permission`;
+  return read(api, path, (body) => {
+    const grant = object(body);
+    if (id(object(grant.user).id) !== review.reviewer) invalid();
+    return string(grant.permission);
+  });
+}
+
+/**
+ * Whether a human collaborator who can push to the repository approved the exact head, as the
+ * latest non-dismissed review of that reviewer. Independent of the branch's required review
+ * count, so a label-only opt-in can never land without a write holder's approval. Null when the
+ * reviews or a reviewer's permission cannot be read.
+ */
+export async function observeWriteApprovalOnHead(
+  api: QueueGitHubPoller,
+  root: string,
+  pull: Pick<ObservedPull, "prNumber" | "headSha">,
+): Promise<boolean | null> {
+  const reviews = await latestReviews(api, root, pull.prNumber);
+  if (reviews === null) return null;
+  let unreadable = false;
+  for (const review of reviews) {
+    if (review.state !== "APPROVED" || review.sha !== pull.headSha || !review.human) continue;
+    let permission: string;
+    try {
+      permission = await reviewerPermission(api, root, review);
+    } catch (error) {
+      if (error instanceof QueueGitHubFatal) throw error;
+      unreadable = true;
       continue;
     }
-    const permission = await read(
-      api,
-      `${root}/collaborators/${encodeURIComponent(review.login)}/permission`,
-      (body) => {
-        const grant = object(body);
-        if (id(object(grant.user).id) !== review.reviewer) invalid();
-        return string(grant.permission);
-      },
-    );
-    if (permission !== "write" && permission !== "admin") continue;
-    if (review.state === "APPROVED") approved++;
-    else changesRequested = true;
+    // The permission endpoint reports `maintain` as `write`; both spellings are accepted.
+    if (permission === "write" || permission === "maintain" || permission === "admin") {
+      return true;
+    }
   }
-  return { satisfied: approved >= policy.reviewCount && !changesRequested, complete: true };
+  return unreadable ? null : false;
 }
 
 type CiFact = Omit<QueueCiObservationRecord, "id" | "repositoryId" | "observedAtMs">;
