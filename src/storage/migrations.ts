@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 
 export interface Migration {
@@ -8,13 +8,40 @@ export interface Migration {
   readonly sql: string;
 }
 
-function loadMigration(version: number, name: string): Migration {
+const migrationFilePattern = /^([0-9]{4})_([a-z0-9_]+)\.sql$/u;
+
+// Each stream owns its own database file: `schema_migrations` and `user_version` describe exactly
+// one contiguous history, so two streams must never be applied to the same database.
+export const defaultMigrationDirectory = new URL("../../migrations/", import.meta.url);
+
+export function migrationStreamDirectory(stream: string): URL {
+  if (!/^[a-z][a-z0-9-]*$/u.test(stream)) {
+    throw new Error(`migration stream ${stream} is invalid`);
+  }
+  return new URL(`${stream}/`, defaultMigrationDirectory);
+}
+
+export function loadMigration(
+  version: number,
+  name: string,
+  directory: URL = defaultMigrationDirectory,
+): Migration {
   const filename = `${String(version).padStart(4, "0")}_${name}.sql`;
-  return {
-    version,
-    name,
-    sql: readFileSync(new URL(`../../migrations/${filename}`, import.meta.url), "utf8"),
-  };
+  // Without a trailing slash `new URL` resolves against the parent directory.
+  const base = directory.pathname.endsWith("/") ? directory : new URL(`${directory.href}/`);
+  return { version, name, sql: readFileSync(new URL(filename, base), "utf8") };
+}
+
+// Loads every `NNNN_name.sql` file of one stream in version order; subdirectories (other streams)
+// and foreign files are ignored, and `applyMigrations` validates contiguity.
+export function loadMigrationStream(directory: URL = defaultMigrationDirectory): Migration[] {
+  return readdirSync(directory, { withFileTypes: true })
+    .flatMap((entry) => {
+      const match = entry.isFile() ? migrationFilePattern.exec(entry.name) : null;
+      if (match === null) return [];
+      return [loadMigration(Number(match[1]), match[2] as string, directory)];
+    })
+    .sort((left, right) => left.version - right.version);
 }
 
 export const initialMigrations: readonly Migration[] = [loadMigration(1, "initial")];
