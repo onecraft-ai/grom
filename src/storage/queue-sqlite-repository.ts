@@ -201,7 +201,7 @@ function assertPlanBelongsToEvent(event: QueueEvent, plan: QueueStepPlan): void 
       next.id !== transition.entityId ||
       next.repositoryId !== event.repositoryId ||
       next.state !== transition.toState ||
-      next.simulated !== event.simulated ||
+      (transition.expectedVersion === null && next.simulated !== event.simulated) ||
       next.stateVersion !== (transition.expectedVersion ?? 0) + 1 ||
       (transition.expectedVersion === null) !== (transition.fromState === null)
     ) {
@@ -647,6 +647,33 @@ export class SqliteQueueRepository implements QueueRepository {
           observation.observedAtMs,
         ).changes === 1
     );
+  }
+
+  lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {
+    const row = this.#database
+      .prepare(
+        `SELECT max(started_at_ms) AS startedAtMs FROM poll_cycles
+         WHERE repository_id = ? AND target_ref = ? AND scope = 'reconcile' AND partial = 0`,
+      )
+      .get(repositoryId, targetRef) as { startedAtMs: number | null };
+    return row.startedAtMs;
+  }
+
+  loadGitHubPause(installationId: string): number {
+    const row = this.#database
+      .prepare("SELECT until_ms AS untilMs FROM queue_github_pause WHERE installation_id = ?")
+      .get(installationId) as { untilMs: number } | undefined;
+    return row?.untilMs ?? 0;
+  }
+
+  recordGitHubPause(installationId: string, untilMs: number): void {
+    this.#assertWritable();
+    this.#database
+      .prepare(
+        `INSERT INTO queue_github_pause VALUES (?, ?)
+         ON CONFLICT(installation_id) DO UPDATE SET until_ms = max(until_ms, excluded.until_ms)`,
+      )
+      .run(installationId, untilMs);
   }
 
   async close(): Promise<void> {

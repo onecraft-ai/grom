@@ -9,6 +9,7 @@ import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js"
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const usage = `Usage:
+  grom queue serve
   grom queue replay --verify
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
 `;
@@ -107,6 +108,22 @@ export async function runQueueCommand(args: readonly string[]): Promise<number> 
     return 0;
   }
   try {
+    if (command === "serve" && options.length === 0) {
+      const { loadQueueConfig } = await import("./queue-config.js");
+      const { serveQueueShadow } = await import("./queue-shadow-runner.js");
+      const config = loadQueueConfig();
+      const controller = new AbortController();
+      const shutdown = () => controller.abort();
+      process.on("SIGTERM", shutdown);
+      process.on("SIGINT", shutdown);
+      try {
+        await serveQueueShadow(config, controller.signal);
+      } finally {
+        process.off("SIGTERM", shutdown);
+        process.off("SIGINT", shutdown);
+      }
+      return 0;
+    }
     if (command === "replay" && options.length === 1 && options[0] === "--verify") {
       return await replay();
     }

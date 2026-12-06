@@ -33,6 +33,8 @@ type LogEvent =
   | "inference.terminal"
   | "publication.success"
   | "publication.failure"
+  | "queue.flight_recorder_failed"
+  | "queue.poll_incomplete"
   | "runtime.error"
   | "state.transition"
   | "specification.publication_recovered"

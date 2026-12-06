@@ -1,0 +1,499 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+import { execFileAsync, git, gitEnvironment } from "./git-process.js";
+import { loadQueueConfig } from "./queue-config.js";
+import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
+import { QueueGitHubPoller } from "./queue-github-poller.js";
+import { QueueGitMirror } from "./queue-git-mirror.js";
+import { QueueShadowRunner } from "./queue-shadow-runner.js";
+import { queueItemId, verifyQueueReplay } from "./queue-state-machine.js";
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+
+test("configuration requires shadow, a distinct App, and durable paths", () => {
+  const root = tmpdir();
+  const env = {
+    GROM_QUEUE_MODE: "shadow",
+    GROM_QUEUE_REPO_OWNER: "fixture",
+    GROM_QUEUE_REPO_NAME: "sample",
+    GROM_QUEUE_GITHUB_APP_ID: "2",
+    GROM_QUEUE_GITHUB_INSTALLATION_ID: "3",
+    GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: join(root, "queue.pem"),
+    GROM_HOST_STATE_PATH: root,
+  };
+  assert.deepEqual(loadQueueConfig(env), {
+    mode: "shadow",
+    owner: "fixture",
+    name: "sample",
+    appId: "2",
+    installationId: "3",
+    privateKeyPath: join(root, "queue.pem"),
+    statePath: root,
+    mirrorDirectory: join(root, "queue", "mirrors"),
+    pollIntervalMs: 60_000,
+    reconcileIntervalMs: 600_000,
+  });
+  assert.throws(() => loadQueueConfig({ ...env, GROM_QUEUE_MODE: "active" }), /must be shadow/u);
+  assert.throws(() => loadQueueConfig({ ...env, GROM_GITHUB_APP_ID: "2" }), /separate GitHub App/u);
+  assert.throws(() => loadQueueConfig({ ...env, GROM_HOST_STATE_PATH: "relative" }), /absolute/u);
+});
+
+test("queue serve exits nonzero for invalid mode", () => {
+  const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
+  const result = spawnSync(process.execPath, [cli, "queue", "serve"], {
+    encoding: "utf8",
+    env: { ...process.env, GROM_QUEUE_MODE: "active" },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /GROM_QUEUE_MODE must be shadow/u);
+});
+
+test("queue serve drains an in-flight request and releases the writer lock on SIGTERM", {
+  timeout: 10_000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-shutdown-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
+  const keyPath = join(root, "queue.pem");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  await writeFile(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const preloader = String.raw`
+    globalThis.fetch = async (target, init) => {
+      if (!String(target).endsWith("/access_tokens") || init.method !== "POST") {
+        throw new Error("unexpected request");
+      }
+      process.stdout.write("token pending\n");
+      const keepAlive = setInterval(() => {}, 1000);
+      try {
+        await new Promise((resolve) => init.signal.addEventListener("abort", resolve, { once: true }));
+        init.signal.throwIfAborted();
+      } finally {
+        clearInterval(keepAlive);
+      }
+    };
+  `;
+  const child = spawn(
+    process.execPath,
+    ["--import", `data:text/javascript,${encodeURIComponent(preloader)}`, cli, "queue", "serve"],
+    {
+      env: {
+        ...process.env,
+        GROM_QUEUE_MODE: "shadow",
+        GROM_QUEUE_GITHUB_APP_ID: "2",
+        GROM_GITHUB_APP_ID: "1",
+        GROM_QUEUE_GITHUB_INSTALLATION_ID: "3",
+        GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: keyPath,
+        GROM_HOST_STATE_PATH: root,
+        GROM_QUEUE_REPO_OWNER: "fixture",
+        GROM_QUEUE_REPO_NAME: "sample",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+    if (stdout.includes("token pending")) child.kill("SIGTERM");
+  });
+  const [code, signal] = await once(child, "close");
+  assert.match(stdout, /token pending/u, stderr);
+  assert.equal(signal, null);
+  assert.equal(code, 0, stderr);
+  const reopened = await openQueueRepository(join(root, "queue", "grom-queue.sqlite"));
+  await reopened.close();
+});
+
+test("shadow cycles capture exact CI and API squash landings and assemble real B=1 and B=3 trees", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-"));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  t.after(() => rm(root, { force: true, recursive: true }));
+  await mkdir(work);
+  await gitWork("init", "--initial-branch=main");
+  await writeFile(join(work, "shared.txt"), "base\n");
+  await gitWork("add", ".");
+  await gitWork("commit", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const [number, file] of [
+    [1, "shared.txt"],
+    [2, "other.txt"],
+    [3, "shared.txt"],
+  ] as const) {
+    await gitWork("switch", "-c", `pull-${number}`, base);
+    await writeFile(join(work, file), `pull ${number}\n`);
+    await gitWork("add", ".");
+    await gitWork("commit", "-m", `pull ${number}`);
+    heads.set(number, await gitWork("rev-parse", "HEAD"));
+  }
+  await gitWork("switch", "main");
+  await gitWork("merge", "--squash", "pull-1");
+  await gitWork("commit", "-m", "squashed");
+  const landed = await gitWork("rev-parse", "HEAD");
+  assert.notEqual(landed, heads.get(1));
+  assert.equal(await gitWork("rev-parse", "HEAD^"), base);
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let now = Date.parse("2026-03-01T10:00:00Z");
+  const stamp = new Date(now - 1_000).toISOString();
+  const started = new Date(now - 20_000).toISOString();
+  let firstLanded = false;
+  let thirdRetargeted = false;
+  let thirdClosed = false;
+  let paginated = false;
+  const requests: string[] = [];
+  const nonGets: string[] = [];
+  const violations: string[] = [];
+  const tokenBodies: RequestInit["body"][] = [];
+  const counts = { http200: 0, http304: 0, httpErr: 0 };
+  const repositoryId = 51;
+  const repoPath = "/repos/fixture/sample";
+  const tokenPath = "/app/installations/91/access_tokens";
+  const scope = {
+    metadata: "read",
+    contents: "read",
+    pull_requests: "read",
+    checks: "read",
+    statuses: "read",
+    actions: "read",
+  };
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "91",
+    privateKey,
+    now: () => now,
+    onResponse: (status) => {
+      if (status === 200) counts.http200++;
+      if (status === 304) counts.http304++;
+      if (status >= 400) counts.httpErr++;
+    },
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      const request = `${init?.method} ${url.pathname}`;
+      requests.push(request);
+      if (init?.method !== "GET") nonGets.push(request);
+      if (url.origin !== "https://api.github.com") violations.push(url.href);
+      if (url.pathname === tokenPath) {
+        if (init?.method !== "POST") violations.push(request);
+        tokenBodies.push(init?.body);
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: scope,
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (init?.method !== "GET" || !url.pathname.startsWith(`${repoPath}/`)) {
+        violations.push(request);
+        return Response.json({}, { status: 400 });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/git/ref/heads/main") {
+        return Response.json({ object: { sha: firstLanded ? landed : base } });
+      }
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          {
+            type: "required_status_checks",
+            parameters: {
+              required_status_checks: [{ context: "build", integration_id: 7 }],
+            },
+          },
+          { type: "pull_request", parameters: { required_approving_review_count: 1 } },
+        ]);
+      }
+      if (path === "/branches/main") {
+        return Response.json({
+          protection: {
+            enabled: false,
+            required_status_checks: { contexts: [], checks: [] },
+          },
+        });
+      }
+      if (path === "/pulls") {
+        if (url.searchParams.get("state") === "closed") {
+          if (url.searchParams.get("page") === "2") {
+            return Response.json([
+              { number: 104, updated_at: stamp },
+              { number: 105, updated_at: new Date(Date.parse(stamp) - 600_000).toISOString() },
+            ]);
+          }
+          return Response.json(
+            Array.from({ length: 100 }, (_, index) => ({ number: index + 4, updated_at: stamp })),
+            { headers: { link: `<${url.href}&page=2>; rel="next"` } },
+          );
+        }
+        if (url.searchParams.has("page")) return Response.json({}, { status: 500 });
+        const numbers = [1, 2, 3].filter(
+          (number) => !(number === 1 && firstLanded) && !(number === 3 && thirdRetargeted),
+        );
+        return Response.json(
+          numbers.map((number) => ({ number, updated_at: stamp })),
+          {
+            headers: paginated ? { link: `<${url.href}&page=2>; rel="next"` } : {},
+          },
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        const merged = number === 4 || (number === 1 && firstLanded);
+        const closed = merged || number >= 5 || (number === 3 && thirdClosed);
+        return Response.json({
+          number,
+          state: closed ? "closed" : "open",
+          draft: false,
+          mergeable: !closed,
+          mergeable_state: closed ? "unknown" : number === 2 && firstLanded ? "behind" : "clean",
+          head: { sha: heads.get(closed && number >= 4 ? 1 : number) },
+          base: {
+            ref: number === 3 && thirdRetargeted ? "release" : "main",
+            sha: base,
+            repo: { id: repositoryId },
+          },
+          merged_at: merged ? stamp : null,
+          merge_commit_sha: merged ? landed : null,
+        });
+      }
+      const reviewNumber = path.match(/^\/pulls\/(\d+)\/reviews$/u)?.[1];
+      if (reviewNumber)
+        return Response.json([
+          {
+            id: 8,
+            user: { id: 11, login: "reviewer" },
+            state: "APPROVED",
+            commit_id: heads.get(Number(reviewNumber)),
+          },
+        ]);
+      if (path === "/collaborators/reviewer/permission") {
+        return Response.json({ user: { id: 11 }, permission: "write" });
+      }
+      const oid = path.match(/^\/commits\/([0-9a-f]{40})\/check-runs$/u)?.[1];
+      if (oid)
+        return Response.json({
+          check_runs: [
+            {
+              id: 8,
+              head_sha: oid,
+              name: "build",
+              app: { id: 7 },
+              status: "completed",
+              conclusion: "success",
+              started_at: started,
+              completed_at: stamp,
+            },
+          ],
+        });
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs")
+        return Response.json({
+          workflow_runs:
+            url.searchParams.get("head_sha") === heads.get(2)
+              ? [
+                  {
+                    id: 21,
+                    run_attempt: 1,
+                    name: "Build",
+                    event: "pull_request",
+                    head_sha: heads.get(2),
+                    run_started_at: started,
+                    status: "completed",
+                    conclusion: "success",
+                  },
+                ]
+              : [],
+        });
+      if (path === "/actions/runs/21/attempts/1/jobs") {
+        return Response.json({ jobs: [{ completed_at: stamp }] });
+      }
+      violations.push(request);
+      return Response.json({}, { status: 400 });
+    },
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const logs = join(root, "logs");
+  const flight = createQueueFlightRecorder({
+    directory: logs,
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  try {
+    const mirror = await QueueGitMirror.open(root, repositoryId);
+    const runner = new QueueShadowRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror,
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+    });
+    await runner.cycle(true, counts);
+    const snapshot = repository.loadSnapshot();
+    const batches = [...snapshot.batches.values()];
+    assert.equal(
+      batches.filter((batch) => batch.scenarioId === "b1" && batch.state === "built").length,
+      3,
+    );
+    const combined = batches.find((batch) => batch.scenarioId === "b3");
+    assert.equal(combined?.state, "conflicted");
+    assert.deepEqual(
+      combined.members.map(({ stepOutcome }) => stepOutcome),
+      ["clean", "clean", "conflict"],
+    );
+    assert.ok(batches.every((batch) => batch.simulated && batch.finishedAtMs !== null));
+    assert.equal(snapshot.items.get(queueItemId(String(repositoryId), 1, 1))?.state, "queued");
+    assert.match(
+      await git(mirror.path, ["rev-parse", "refs/grom-queue/base/main"]),
+      new RegExp(base, "u"),
+    );
+    assert.equal(await git(mirror.path, ["for-each-ref", "refs/grom-queue/batch"]), "");
+    assert.ok(
+      repository
+        .listEvents()
+        .some(
+          ({ event }) =>
+            event.kind === "batch_conflicted" &&
+            event.payload.steps?.[2]?.conflictPaths?.includes("shared.txt"),
+        ),
+    );
+    const db = new Database(database, { readonly: true });
+    try {
+      assert.deepEqual(db.prepare("SELECT scope, outcome, partial FROM poll_cycles").all(), [
+        { scope: "reconcile", outcome: "ok", partial: 0 },
+      ]);
+      assert.deepEqual(
+        db.prepare("SELECT pr_number FROM pr_snapshots WHERE pr_number >= 104").all(),
+        [{ pr_number: 104 }],
+      );
+      assert.deepEqual(
+        db
+          .prepare(
+            "SELECT workflow_run_id, run_attempt, completed_at_ms FROM ci_observations WHERE workflow_run_id IS NOT NULL",
+          )
+          .all(),
+        [{ workflow_run_id: 21, run_attempt: 1, completed_at_ms: Date.parse(stamp) }],
+      );
+      assert.deepEqual(
+        db
+          .prepare(
+            "SELECT pr_number, merge_commit_sha FROM pr_snapshots WHERE merged_at_ms IS NOT NULL",
+          )
+          .all(),
+        [{ pr_number: 4, merge_commit_sha: landed }],
+      );
+    } finally {
+      db.close();
+    }
+
+    firstLanded = true;
+    thirdRetargeted = true;
+    now += 60_000;
+    const requestCount = requests.length;
+    await runner.cycle(true, counts);
+    assert.ok(!requests.slice(requestCount).includes(`GET ${repoPath}/pulls/4`));
+    assert.equal(
+      repository.loadSnapshot().items.get(queueItemId(String(repositoryId), 1, 1))?.state,
+      "landed",
+    );
+    const afterRetarget = repository.loadSnapshot();
+    assert.equal(
+      afterRetarget.items.get(queueItemId(String(repositoryId), 3, 1))?.state,
+      "superseded",
+    );
+    assert.equal(
+      afterRetarget.items.get(queueItemId(String(repositoryId), 3, 2))?.baseRef,
+      "release",
+    );
+    const behindBatch = [...afterRetarget.batches.values()].find(
+      (batch) => batch.baseSha === landed && batch.scenarioId === "b1" && batch.state === "built",
+    );
+    assert.deepEqual(
+      behindBatch?.members.map(({ itemId }) => itemId),
+      [queueItemId(String(repositoryId), 2, 1)],
+    );
+
+    thirdClosed = true;
+    now += 60_000;
+    await runner.cycle(false, counts);
+    assert.equal(
+      repository.loadSnapshot().items.get(queueItemId(String(repositoryId), 3, 2))?.state,
+      "withdrawn",
+    );
+
+    paginated = true;
+    now += 60_000;
+    await runner.cycle(false, counts);
+    const dbAfterGap = new Database(database, { readonly: true });
+    try {
+      assert.deepEqual(
+        dbAfterGap.prepare("SELECT outcome, partial FROM poll_cycles ORDER BY started_at_ms").all(),
+        [
+          { outcome: "ok", partial: 0 },
+          { outcome: "ok", partial: 0 },
+          { outcome: "ok", partial: 0 },
+          { outcome: "partial", partial: 1 },
+        ],
+      );
+      assert.deepEqual(
+        dbAfterGap
+          .prepare(
+            "SELECT DISTINCT readiness, readiness_reason FROM pr_snapshots WHERE observed_at_ms = ?",
+          )
+          .all(now),
+        [{ readiness: "unknown", readiness_reason: "coverage_partial" }],
+      );
+    } finally {
+      dbAfterGap.close();
+    }
+    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+    assert.ok(repository.listEvents().every(({ event }) => event.simulated));
+    assert.deepEqual(violations, []);
+    assert.deepEqual(nonGets, [`POST ${tokenPath}`]);
+    assert.deepEqual(
+      tokenBodies.map((body) => JSON.parse(String(body))),
+      [{ permissions: scope }],
+    );
+    assert.ok(requests.filter((entry) => entry.startsWith("GET /repos")).length > 1);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+  const lines = (await readFile(join(logs, "grom-queue.jsonl"), "utf8")).trim().split("\n");
+  assert.ok(lines.length > 10);
+  assert.ok(lines.every((line) => /"simulated":true/u.test(line)));
+  assert.match(lines.join("\n"), /"kind":"pr_closed"/u);
+});
