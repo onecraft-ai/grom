@@ -25,7 +25,12 @@ import {
 import { QueueGitHubFatal, QueueGitHubPoller } from "./queue-github-poller.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
-import { evaluateQueueEligibility, planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
+import {
+  evaluateQueueEligibility,
+  planQueueBatch,
+  shadowBatchScenarioIds,
+  shadowBatchSizes,
+} from "./queue-policy.js";
 import {
   type QueueAssemblyStep,
   type QueueEvent,
@@ -35,7 +40,7 @@ import {
   terminalQueueItemStates,
 } from "./queue-state-machine.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
-import type { QueueRepository } from "./storage/queue-repository.js";
+import { queuePollScopes, type QueueRepository } from "./storage/queue-repository.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 type Readiness = ReturnType<typeof evaluateQueueEligibility>;
@@ -141,7 +146,11 @@ export class QueueShadowRunner {
     );
   }
 
-  async #assemble(baseSha: string, candidates: readonly Candidate[], size: number): Promise<void> {
+  async #assemble(
+    baseSha: string,
+    candidates: readonly Candidate[],
+    size: (typeof shadowBatchSizes)[number],
+  ): Promise<void> {
     const { repository, mirror, signal, targetRef } = this.options;
     const members = candidates.map(({ id }) => id);
     const batchId = createHash("sha256")
@@ -158,7 +167,7 @@ export class QueueShadowRunner {
         baseSha,
         authorDateMs,
         memberItemIds: members,
-        scenarioId: `b${size}`,
+        scenarioId: shadowBatchScenarioIds[size],
         attemptKind: shadowQueueAttemptKind,
         laneKey: candidates.every(({ cohortLane }) => cohortLane === lane) ? lane : "mixed",
         parentBatchId: null,
@@ -458,7 +467,7 @@ export class QueueShadowRunner {
         id: cycleId,
         repositoryId: this.#repositoryId,
         targetRef,
-        scope: reconcile ? "reconcile" : "poll",
+        scope: reconcile ? queuePollScopes.reconcile : queuePollScopes.poll,
         startedAtMs,
         finishedAtMs: this.#now(),
         outcome,

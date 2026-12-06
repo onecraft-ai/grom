@@ -20,6 +20,7 @@ Usage:
   grom backup --output <file>
   grom restore --input <file> --database <new-path>
   grom queue replay --verify
+  grom queue report --since <duration> [--json]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
   grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
       [--credential api_key|subscription|gateway] [--model <id>]

@@ -68,6 +68,7 @@ export interface QueueCandidate {
 }
 
 export const shadowBatchSizes = [1, 3] as const;
+export const shadowBatchScenarioIds = { 1: "b1", 3: "b3" } as const;
 
 export function orderQueueCandidates<T extends QueueCandidate>(
   candidates: readonly T[],

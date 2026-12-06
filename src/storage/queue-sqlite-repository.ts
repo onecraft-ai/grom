@@ -22,12 +22,13 @@ import {
   validateQueueEvent,
 } from "../queue-state-machine.js";
 import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
-import type {
-  QueueAppendResult,
-  QueueCiObservationRecord,
-  QueuePollCycleRecord,
-  QueuePrSnapshotRecord,
-  QueueRepository,
+import {
+  type QueueAppendResult,
+  type QueueCiObservationRecord,
+  type QueuePollCycleRecord,
+  queuePollScopes,
+  type QueuePrSnapshotRecord,
+  type QueueRepository,
 } from "./queue-repository.js";
 import { acquireWriterLock, canonicalDatabasePath, type WriterLock } from "./sqlite-repository.js";
 
@@ -682,10 +683,10 @@ export class SqliteQueueRepository implements QueueRepository {
     const row = this.#database
       .prepare(
         `SELECT max(started_at_ms) AS startedAtMs FROM poll_cycles
-         WHERE repository_id = ? AND target_ref = ? AND scope = 'reconcile'
+         WHERE repository_id = ? AND target_ref = ? AND scope = ?
            AND COALESCE(json_extract(detail_json, '$.closedPrsComplete'), partial = 0) = 1`,
       )
-      .get(repositoryId, targetRef) as { startedAtMs: number | null };
+      .get(repositoryId, targetRef, queuePollScopes.reconcile) as { startedAtMs: number | null };
     return row.startedAtMs;
   }
 
