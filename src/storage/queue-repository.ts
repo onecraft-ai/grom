@@ -13,6 +13,48 @@ export type QueueAppendResult =
 
 export const queuePollScopes = { reconcile: "reconcile", poll: "poll" } as const;
 
+export const queueDeliveryDispositions = {
+  pending: "pending",
+  processed: "processed",
+  ignored: "ignored",
+} as const;
+
+export type QueueDeliveryDisposition =
+  (typeof queueDeliveryDispositions)[keyof typeof queueDeliveryDispositions];
+
+export interface QueueDeliveryRecord {
+  readonly id: string;
+  readonly githubDeliveryId: string;
+  readonly installationId: string;
+  readonly repositoryId: string;
+  readonly eventName: string;
+  readonly action: string | null;
+  readonly subjectNumber: number | null;
+  readonly headSha: string | null;
+  readonly payloadDigest: string;
+  readonly payloadJson: string;
+  readonly disposition: QueueDeliveryDisposition;
+  readonly reasonCode: string | null;
+  readonly receivedAtMs: number;
+  readonly processedAtMs: number | null;
+}
+
+type NullableDeliveryFields =
+  | "action"
+  | "subjectNumber"
+  | "headSha"
+  | "reasonCode"
+  | "processedAtMs";
+
+export type RecordQueueDeliveryInput = Omit<QueueDeliveryRecord, NullableDeliveryFields> &
+  Partial<Pick<QueueDeliveryRecord, NullableDeliveryFields>>;
+
+export interface QueueDeliveryRecordResult {
+  readonly status: "recorded" | "duplicate";
+  readonly id: string;
+  readonly disposition: QueueDeliveryDisposition;
+}
+
 export interface QueuePollCycleRecord {
   readonly id: string;
   readonly repositoryId: string;
@@ -68,6 +110,14 @@ export interface QueueRepository extends QueueReplaySource {
   // Atomically plans, records and applies the event. An expected plan must match the plan
   // computed under the writer lock.
   appendEvent(event: QueueEvent, expectedPlan?: QueueStepPlan): QueueAppendResult;
+  recordDelivery(input: RecordQueueDeliveryInput): QueueDeliveryRecordResult;
+  listPendingDeliveries(limit?: number): QueueDeliveryRecord[];
+  markDeliveryProcessed(
+    id: string,
+    disposition: QueueDeliveryDisposition,
+    processedAtMs: number,
+    reasonCode?: string | null,
+  ): boolean;
   latestPrObservation(
     repositoryId: string,
     prNumber: number,

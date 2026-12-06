@@ -25,10 +25,15 @@ import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "
 import {
   type QueueAppendResult,
   type QueueCiObservationRecord,
+  type QueueDeliveryDisposition,
+  queueDeliveryDispositions,
+  type QueueDeliveryRecord,
+  type QueueDeliveryRecordResult,
   type QueuePollCycleRecord,
   queuePollScopes,
   type QueuePrSnapshotRecord,
   type QueueRepository,
+  type RecordQueueDeliveryInput,
 } from "./queue-repository.js";
 import { acquireWriterLock, canonicalDatabasePath, type WriterLock } from "./sqlite-repository.js";
 
@@ -43,8 +48,8 @@ export class QueueStateConflictError extends Error {
   }
 }
 
-// One event id was offered with two different observations: the coordinator's identity scheme is
-// broken, and silently keeping either one would corrupt the ledger.
+// One identity was offered with conflicting data. Silently keeping either version would corrupt
+// the ledger.
 export class QueueEventConflictError extends Error {
   constructor(message: string) {
     super(message);
@@ -232,6 +237,91 @@ export class SqliteQueueRepository implements QueueRepository {
     if (!this.#writerLock.holder.open || !this.#writerLock.holder.inTransaction) {
       throw new Error("queue writer lock is no longer held");
     }
+  }
+
+  recordDelivery(input: RecordQueueDeliveryInput): QueueDeliveryRecordResult {
+    this.#assertWritable();
+    return this.#database
+      .transaction((): QueueDeliveryRecordResult => {
+        const existing = this.#database
+          .prepare(
+            `SELECT id, disposition, payload_digest AS payloadDigest
+          FROM queue_deliveries WHERE github_delivery_id = ?`,
+          )
+          .get(input.githubDeliveryId) as
+          | Pick<QueueDeliveryRecord, "id" | "disposition" | "payloadDigest">
+          | undefined;
+        if (existing !== undefined) {
+          if (existing.payloadDigest !== input.payloadDigest) {
+            throw new QueueEventConflictError(
+              `GitHub delivery ${input.githubDeliveryId} was already recorded with a different payload`,
+            );
+          }
+          return { status: "duplicate", id: existing.id, disposition: existing.disposition };
+        }
+        this.#database
+          .prepare(
+            `INSERT INTO queue_deliveries (
+            id, github_delivery_id, installation_id, repository_id, event_name, action,
+            subject_number, head_sha, payload_digest, payload_json, disposition, reason_code,
+            received_at_ms, processed_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.id,
+            input.githubDeliveryId,
+            input.installationId,
+            input.repositoryId,
+            input.eventName,
+            input.action ?? null,
+            input.subjectNumber ?? null,
+            input.headSha ?? null,
+            input.payloadDigest,
+            input.payloadJson,
+            input.disposition,
+            input.reasonCode ?? null,
+            input.receivedAtMs,
+            input.processedAtMs ?? null,
+          );
+        return { status: "recorded", id: input.id, disposition: input.disposition };
+      })
+      .immediate();
+  }
+
+  listPendingDeliveries(limit?: number): QueueDeliveryRecord[] {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+      throw new RangeError("queue delivery limit must be a non-negative safe integer");
+    }
+    return this.#database
+      .prepare(
+        `SELECT id, github_delivery_id AS githubDeliveryId, installation_id AS installationId,
+          repository_id AS repositoryId, event_name AS eventName, action,
+          subject_number AS subjectNumber, head_sha AS headSha, payload_digest AS payloadDigest,
+          payload_json AS payloadJson, disposition, reason_code AS reasonCode,
+          received_at_ms AS receivedAtMs, processed_at_ms AS processedAtMs
+        FROM queue_deliveries WHERE disposition = ?
+        ORDER BY received_at_ms ASC, rowid ASC LIMIT ?`,
+      )
+      .all(queueDeliveryDispositions.pending, limit ?? -1) as QueueDeliveryRecord[];
+  }
+
+  markDeliveryProcessed(
+    id: string,
+    disposition: QueueDeliveryDisposition,
+    processedAtMs: number,
+    reasonCode: string | null = null,
+  ): boolean {
+    this.#assertWritable();
+    if (disposition === queueDeliveryDispositions.pending) {
+      throw new Error("a processed queue delivery cannot remain pending");
+    }
+    const result = this.#database
+      .prepare(
+        `UPDATE queue_deliveries SET disposition = ?, processed_at_ms = ?, reason_code = ?
+        WHERE id = ? AND disposition = ?`,
+      )
+      .run(disposition, processedAtMs, reasonCode, id, queueDeliveryDispositions.pending);
+    return result.changes === 1;
   }
 
   appendEvent(event: QueueEvent, expectedPlan?: QueueStepPlan): QueueAppendResult {

@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { digestJson } from "./engines/contract.js";
+import {
+  InvalidQueueWebhookPayloadError,
+  type QueueWebhookEventName,
+  recordQueueWebhookDelivery,
+} from "./queue-webhook.js";
+import type { RecordQueueDeliveryInput } from "./storage/queue-repository.js";
+import type { JsonObject } from "./storage/repository.js";
+
+const scope = { installation: { id: 100 }, repository: { id: "200" } };
+const head = "a".repeat(40);
+
+function record(eventName: QueueWebhookEventName, payload: JsonObject): RecordQueueDeliveryInput {
+  const rows: RecordQueueDeliveryInput[] = [];
+  const result = recordQueueWebhookDelivery({
+    repository: {
+      recordDelivery(input) {
+        rows.push(input);
+        return { status: "recorded", id: input.id, disposition: input.disposition };
+      },
+    },
+    deliveryId: "github-id",
+    eventName,
+    payload,
+    receivedAtMs: 1000,
+    nextId: () => "queue-id",
+  });
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.ok(row);
+  assert.deepEqual(result, { status: "recorded", id: row.id, disposition: row.disposition });
+  assert.deepEqual(
+    {
+      id: row.id,
+      githubDeliveryId: row.githubDeliveryId,
+      eventName: row.eventName,
+      payloadDigest: row.payloadDigest,
+      payloadJson: row.payloadJson,
+      receivedAtMs: row.receivedAtMs,
+    },
+    {
+      id: "queue-id",
+      githubDeliveryId: "github-id",
+      eventName,
+      payloadDigest: digestJson(payload),
+      payloadJson: JSON.stringify(payload),
+      receivedAtMs: 1000,
+    },
+  );
+  return row;
+}
+
+test("queue webhook extracts the identity, subject and SHA for each supported event", () => {
+  const pr = { number: 42, head: { sha: head } };
+  const check = { pull_requests: [{ number: 42 }], head_sha: head };
+  const deliveries = [
+    ["pull_request", { action: "opened", pull_request: pr }, 42, head],
+    ["pull_request_review", { action: "submitted", pull_request: pr }, 42, head],
+    ["check_run", { action: "completed", check_run: check }, 42, head],
+    ["check_suite", { action: "rerequested", check_suite: check }, 42, head],
+    ["status", { sha: head }, null, head],
+    ["push", { after: head }, null, head],
+    ["issue_comment", { action: "created", issue: { number: 42, pull_request: {} } }, 42, null],
+  ] as const;
+  for (const [event, fields, number, sha] of deliveries) {
+    const row = record(event, { ...scope, ...fields });
+    assert.equal(row.installationId, "100");
+    assert.equal(row.repositoryId, "200");
+    assert.equal(row.subjectNumber, number);
+    assert.equal(row.headSha, sha);
+    assert.equal(row.action, "action" in fields ? fields.action : null);
+    assert.equal(row.disposition, "pending");
+    assert.equal(row.reasonCode, null);
+    assert.equal(row.processedAtMs, null);
+  }
+});
+
+test("queue webhook classifies all configured actions and retains ignored deliveries", () => {
+  const relevantActions = [
+    [
+      "pull_request",
+      [
+        "opened",
+        "edited",
+        "reopened",
+        "ready_for_review",
+        "converted_to_draft",
+        "synchronize",
+        "closed",
+        "labeled",
+        "unlabeled",
+      ],
+    ],
+    ["pull_request_review", ["submitted", "edited", "dismissed"]],
+    ["check_run", ["completed", "rerequested", "created"]],
+    ["check_suite", ["completed", "rerequested", "created"]],
+    ["issue_comment", ["created"]],
+  ] as const;
+  for (const [event, actions] of relevantActions) {
+    const payload =
+      event === "issue_comment" ? { ...scope, issue: { number: 42, pull_request: {} } } : scope;
+    for (const action of actions) {
+      assert.equal(
+        record(event, { ...payload, action }).disposition,
+        "pending",
+        `${event}:${action}`,
+      );
+    }
+    const ignored = record(event, { ...payload, action: "future_action" });
+    assert.equal(ignored.disposition, "ignored");
+    assert.equal(ignored.reasonCode, "unsupported_action");
+    assert.equal(ignored.processedAtMs, 1000);
+    assert.equal(record(event, payload).disposition, "ignored");
+  }
+});
+
+test("queue webhook ignores plain issue comments and branch deletions", () => {
+  const comment = record("issue_comment", {
+    ...scope,
+    action: "created",
+    issue: { number: 42 },
+  });
+  assert.equal(comment.disposition, "ignored");
+  assert.equal(comment.reasonCode, "not_pull_request");
+  assert.equal(comment.subjectNumber, 42);
+  assert.equal(comment.processedAtMs, 1000);
+
+  const deletion = record("push", { ...scope, after: "0".repeat(40) });
+  assert.equal(deletion.disposition, "ignored");
+  assert.equal(deletion.reasonCode, "branch_deleted");
+  assert.equal(deletion.headSha, null);
+  assert.equal(deletion.processedAtMs, 1000);
+});
+
+test("a check associated with multiple pull requests retains its SHA and payload", () => {
+  const check = {
+    head_sha: head,
+    pull_requests: [{ number: 42 }, { number: 43 }],
+  };
+  const row = record("check_run", { ...scope, action: "completed", check_run: check });
+  assert.equal(row.subjectNumber, null);
+  assert.equal(row.headSha, head);
+  assert.equal(row.disposition, "pending");
+});
+
+test("queue webhook rejects malformed identity and extracted fields before writing", () => {
+  for (const fields of [
+    { installation: {} },
+    { installation: { id: "1\n" } },
+    { installation: { id: 0 } },
+    { repository: { id: "0" } },
+    { repository: { id: "0200" } },
+    { repository: { id: Number.MAX_SAFE_INTEGER + 1 } },
+    { repository: [] },
+    { action: "bad-action" },
+    { action: 123 },
+    { pull_request: { number: 0 } },
+    { pull_request: { head: { sha: "A".repeat(40) } } },
+  ]) {
+    assert.throws(
+      () =>
+        recordQueueWebhookDelivery({
+          repository: { recordDelivery: () => assert.fail("recorded an invalid payload") },
+          deliveryId: "invalid",
+          eventName: "pull_request",
+          payload: { ...scope, ...fields },
+          receivedAtMs: 1000,
+          nextId: () => assert.fail("allocated an ID for an invalid payload"),
+        }),
+      InvalidQueueWebhookPayloadError,
+    );
+  }
+});

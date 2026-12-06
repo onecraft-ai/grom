@@ -18,8 +18,12 @@ import {
   replayQueueEvents,
   verifyQueueReplay,
 } from "../queue-state-machine.js";
-import { applyMigrations } from "./migrations.js";
-import type { QueueAppendResult } from "./queue-repository.js";
+import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
+import {
+  type QueueAppendResult,
+  queueDeliveryDispositions,
+  type RecordQueueDeliveryInput,
+} from "./queue-repository.js";
 import {
   openQueueRepository,
   QueueEventConflictError,
@@ -109,7 +113,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 3);
+      assert.equal(database.pragma("user_version", { simple: true }), 4);
       const tables = (
         database
           .prepare(
@@ -123,6 +127,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
         "pr_snapshots",
         "queue_batch_members",
         "queue_batches",
+        "queue_deliveries",
         "queue_events",
         "queue_github_pause",
         "queue_items",
@@ -138,6 +143,160 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+function delivery(id: string, receivedAtMs = 100): RecordQueueDeliveryInput {
+  return {
+    id,
+    githubDeliveryId: `github-${id}`,
+    installationId: "10001",
+    repositoryId,
+    eventName: "pull_request",
+    action: "opened",
+    subjectNumber: 42,
+    headSha: sha("a"),
+    payloadDigest: `sha256:${"b".repeat(64)}`,
+    payloadJson: "{}",
+    disposition: queueDeliveryDispositions.pending,
+    receivedAtMs,
+  };
+}
+
+test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
+    withRawDatabase(path, (database) => applyMigrations(database, migrations.slice(0, 3)));
+    const repository = await openQueueRepository(path);
+    try {
+      withRawDatabase(path, (database) => {
+        assert.equal(database.pragma("user_version", { simple: true }), 4);
+        assert.equal(
+          database
+            .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
+            .pluck()
+            .get(),
+          1,
+        );
+        const indexColumns = database
+          .prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno")
+          .pluck();
+        assert.deepEqual(indexColumns.all("queue_deliveries_repository_disposition_received"), [
+          "repository_id",
+          "disposition",
+          "received_at_ms",
+        ]);
+        assert.deepEqual(indexColumns.all("queue_deliveries_disposition_received"), [
+          "disposition",
+          "received_at_ms",
+        ]);
+        database.exec(`INSERT INTO queue_deliveries (
+          id, github_delivery_id, installation_id, repository_id, event_name, payload_digest,
+          payload_json, disposition, reason_code, received_at_ms
+        ) VALUES (
+          'new', 'github-new', '1', '2', 'future_event', 'sha256:${"b".repeat(64)}',
+          '{}', 'future_disposition', 'future_reason', 0
+        )`);
+      });
+      for (const invalid of [
+        { id: "" },
+        { githubDeliveryId: "" },
+        { installationId: "" },
+        { repositoryId: "" },
+        { eventName: "invalid-name" },
+        { action: "" },
+        { subjectNumber: 0 },
+        { headSha: sha("G") },
+        { payloadDigest: `sha256:${"b".repeat(63)}G` },
+        { payloadJson: "broken" },
+        { reasonCode: "Invalid" },
+        { receivedAtMs: -1 },
+        { processedAtMs: 99 },
+      ]) {
+        assert.throws(() => repository.recordDelivery({ ...delivery("invalid"), ...invalid }), {
+          code: "SQLITE_CONSTRAINT_CHECK",
+        });
+      }
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("queue deliveries deduplicate by GitHub delivery ID and detect digest conflicts", async () => {
+  await withRepository((repository) => {
+    const original = delivery("first");
+    const duplicate = { ...original, id: "redelivery", receivedAtMs: 200 };
+    assert.deepEqual(repository.recordDelivery(original), {
+      status: "recorded",
+      id: original.id,
+      disposition: "pending",
+    });
+    assert.deepEqual(repository.recordDelivery(duplicate), {
+      status: "duplicate",
+      id: original.id,
+      disposition: "pending",
+    });
+    assert.throws(
+      () =>
+        repository.recordDelivery({
+          ...duplicate,
+          payloadDigest: `sha256:${"c".repeat(64)}`,
+        }),
+      QueueEventConflictError,
+    );
+    assert.deepEqual(repository.listPendingDeliveries(), [
+      { ...original, reasonCode: null, processedAtMs: null },
+    ]);
+  });
+});
+
+test("pending queue deliveries are ordered and only decided once", async () => {
+  await withRepository((repository, path) => {
+    repository.recordDelivery(delivery("later", 200));
+    repository.recordDelivery(delivery("first"));
+    repository.recordDelivery(delivery("second"));
+    repository.recordDelivery({ ...delivery("ignored", 0), disposition: "ignored" });
+    const pendingIds = (limit?: number) =>
+      repository.listPendingDeliveries(limit).map(({ id }) => id);
+    assert.deepEqual(pendingIds(), ["first", "second", "later"]);
+    assert.deepEqual(pendingIds(2), ["first", "second"]);
+    assert.deepEqual(pendingIds(0), []);
+    assert.throws(() => pendingIds(-1), RangeError);
+    assert.throws(() => repository.markDeliveryProcessed("first", "processed", 99), {
+      code: "SQLITE_CONSTRAINT_CHECK",
+    });
+    assert.equal(repository.markDeliveryProcessed("first", "processed", 110), true);
+    assert.equal(repository.markDeliveryProcessed("first", "ignored", 120), false);
+    assert.equal(repository.markDeliveryProcessed("second", "ignored", 120, "out_of_scope"), true);
+    assert.equal(repository.markDeliveryProcessed("missing", "processed", 120), false);
+    assert.deepEqual(pendingIds(), ["later"]);
+    assert.deepEqual(repository.recordDelivery(delivery("first")), {
+      status: "duplicate",
+      id: "first",
+      disposition: "processed",
+    });
+    withRawDatabase(path, (database) => {
+      assert.deepEqual(
+        database
+          .prepare(
+            "SELECT id, disposition, reason_code, processed_at_ms FROM queue_deliveries WHERE processed_at_ms IS NOT NULL ORDER BY rowid",
+          )
+          .all(),
+        [
+          { id: "first", disposition: "processed", reason_code: null, processed_at_ms: 110 },
+          {
+            id: "second",
+            disposition: "ignored",
+            reason_code: "out_of_scope",
+            processed_at_ms: 120,
+          },
+        ],
+      );
+    });
+  });
 });
 
 test("GitHub rate-limit deadlines survive closing and are isolated by installation", async () => {
