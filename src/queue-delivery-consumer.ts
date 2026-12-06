@@ -311,12 +311,21 @@ export class QueueDeliveryConsumer {
   /**
    * Marks every delivery of a completed wake. The first delivery triggered the wake and the rest
    * were coalesced into it, unless the runtime decided a more specific outcome (commands).
+   * Deliveries in `pending` were not decided, so they stay pending for the next poll to claim.
    */
-  settle(wake: QueueWake, outcomes: ReadonlyMap<string, QueueDeliverySettlement> = new Map()) {
+  settle(
+    wake: QueueWake,
+    outcomes: ReadonlyMap<string, QueueDeliverySettlement> = new Map(),
+    pending: ReadonlySet<string> = new Set(),
+  ): void {
     const { repository } = this.#options;
     const { wakeTriggered, wakeCoalesced } = queueDeliveryReasonCodes;
     const now = this.#now();
     for (const [index, id] of wake.deliveryIds.entries()) {
+      if (pending.has(id)) {
+        this.#claimed.delete(id);
+        continue;
+      }
       const fallback: QueueDeliverySettlement = {
         disposition: queueDeliveryDispositions.processed,
         reasonCode: index === 0 ? wakeTriggered : wakeCoalesced,

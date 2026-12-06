@@ -359,6 +359,36 @@ test("an open debounce window postpones the gap deadline instead of returning an
   assert.equal(queue.nextDeadlineMs(), 10_000);
 });
 
+test("a completed wake leaves deferred deliveries pending for the next poll", () => {
+  const clock = { now: 0 };
+  const { repository, add, marked, pending } = ledger();
+  const queue = consumer(repository, clock);
+  const push = add();
+  const deferred = add({
+    eventName: "issue_comment",
+    action: "created",
+    headSha: null,
+    payloadJson: commentPayload("/grom queue"),
+  });
+  queue.poll();
+  clock.now = 1_000;
+  const [wake] = queue.takeDue();
+  assert.ok(wake);
+  queue.settle(wake, new Map(), new Set([deferred]));
+  assert.deepEqual(
+    marked.map(({ id }) => id),
+    [push],
+  );
+  assert.deepEqual(
+    pending.map(({ id }) => id),
+    [deferred],
+  );
+  // The deferred command is claimed again and retried by a later wake.
+  assert.deepEqual(queue.poll(), { claimed: 1, ignored: 0 });
+  clock.now = 2_000;
+  assert.deepEqual(queue.takeDue()[0]?.deliveryIds, [deferred]);
+});
+
 test("decided commands settle before a pause while the rest of the wake stays pending", () => {
   const clock = { now: 0 };
   const { repository, add, marked, pending } = ledger();
