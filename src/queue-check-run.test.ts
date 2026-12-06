@@ -217,6 +217,31 @@ test("queue check run publication verifies the repository and creates a missing 
   assert.deepEqual(github.bodies, [{ ...buildQueueCheckRun(publishInput()), head_sha: head }]);
 });
 
+test("a withdrawal only updates an existing owned check run and never creates one", async () => {
+  const input = publishInput({
+    state: "evicted",
+    reasonCode: "not_opted_in",
+    createIfMissing: false,
+  });
+  const absent = fakeGitHub();
+  assert.deepEqual(await publishQueueCheckRun(absent.api, input), {
+    status: "skipped",
+    reason: "check_run_absent",
+  });
+  assert.deepEqual(absent.requests, [`GET ${listPath}`]);
+  const owned = { id: 8, name: "grom/queue", external_id: externalId, app: ownApp };
+  const present = fakeGitHub({ runs: [owned] });
+  assert.deepEqual(await publishQueueCheckRun(present.api, input), {
+    status: "updated",
+    checkRunId: "8",
+  });
+  assert.deepEqual(present.requests, [
+    `GET ${listPath}`,
+    "GET /repos/acme/grom",
+    "PATCH /repos/acme/grom/check-runs/8",
+  ]);
+});
+
 test("queue check run publication refuses to write to a repository with another ID", async () => {
   for (const repository of [{ id: 20003 }, { id: "20003" }, {}, null]) {
     const created = fakeGitHub({ repository });

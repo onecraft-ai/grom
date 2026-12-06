@@ -141,13 +141,21 @@ export interface PublishQueueCheckRunInput extends QueueCheckRunContent {
   readonly appId: number;
   /** When set, the owning App must also carry this slug. */
   readonly appSlug?: string;
+  /**
+   * With false, only an existing owned check run is updated. Withdrawing a pull request from the
+   * queue must not create a check run that never showed it queued.
+   */
+  readonly createIfMissing?: boolean;
 }
 
+type QueueCheckRunSkipReason =
+  | "queue_disabled"
+  | "not_active"
+  | "check_run_disabled"
+  | "check_run_absent";
+
 export type PublishQueueCheckRunResult =
-  | {
-      readonly status: "skipped";
-      readonly reason: "queue_disabled" | "not_active" | "check_run_disabled";
-    }
+  | { readonly status: "skipped"; readonly reason: QueueCheckRunSkipReason }
   | { readonly status: "created" | "updated" | "unchanged"; readonly checkRunId: string };
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -246,6 +254,7 @@ async function publishSerialized(
   const root = repositoryRoot(input);
   const owned = await findOwnedCheckRun(api, root, payload, input);
   if (owned === undefined) {
+    if (input.createIfMissing === false) return { status: "skipped", reason: "check_run_absent" };
     await assertRepositoryIdentity(api, root, input.repositoryId);
     const created = await api.request("POST", `${root}/check-runs`, {
       ...payload,

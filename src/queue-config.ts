@@ -9,6 +9,11 @@ export interface QueueConfig {
   readonly privateKeyPath: string;
   readonly pollIntervalMs: number;
   readonly reconcileIntervalMs: number;
+  /** Quiet period after the latest queue webhook before the runtime reads GitHub. */
+  readonly webhookDebounceMs: number;
+  readonly webhookMaxDebounceMs: number;
+  /** Webhook silence after which a hosted runtime runs a reconciliation crawl. */
+  readonly webhookGapMs: number;
   readonly statePath: string;
   readonly mirrorDirectory: string;
 }
@@ -47,6 +52,11 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
   const name = requireValue("GROM_QUEUE_REPO_NAME", /^[\w.-]+$/u);
   if (name === "." || name === "..") throw new Error("Invalid GROM_QUEUE_REPO_NAME");
   const statePath = absolutePath("GROM_HOST_STATE_PATH");
+  const webhookDebounceMs = interval("GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS", 5);
+  const webhookMaxDebounceMs = interval("GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS", 30);
+  if (webhookMaxDebounceMs < webhookDebounceMs) {
+    throw new Error("GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS must not be below the debounce");
+  }
   return {
     mode: "shadow",
     owner: requireValue("GROM_QUEUE_REPO_OWNER", /^[a-z\d][a-z\d-]*$/iu),
@@ -61,6 +71,9 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     ),
     pollIntervalMs: interval("GROM_QUEUE_POLL_INTERVAL_SECONDS", 60),
     reconcileIntervalMs: interval("GROM_QUEUE_RECONCILE_INTERVAL_SECONDS", 600),
+    webhookDebounceMs,
+    webhookMaxDebounceMs,
+    webhookGapMs: interval("GROM_QUEUE_WEBHOOK_GAP_SECONDS", 900),
     statePath,
     mirrorDirectory: absolutePath("GROM_QUEUE_MIRROR_DIR", join(statePath, "queue", "mirrors")),
   };

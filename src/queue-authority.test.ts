@@ -20,6 +20,8 @@ function queueConfig(overrides: Partial<GromConfig["queue"]> = {}): Pick<GromCon
 test("queue command parser accepts only exact command lines", () => {
   assert.equal(parseGromQueueCommand("/grom queue"), "enqueue");
   assert.equal(parseGromQueueCommand("/grom queue remove"), "remove");
+  assert.equal(parseGromQueueCommand("/grom dequeue"), "remove");
+  assert.equal(parseGromQueueCommand("/grom dequeue now"), "unrecognized");
   assert.equal(parseGromQueueCommand("/grom queue cancel"), "cancel");
   assert.equal(parseGromQueueCommand("/grom queue status"), "status");
   assert.equal(parseGromQueueCommand("  /grom queue\r\n"), "enqueue");

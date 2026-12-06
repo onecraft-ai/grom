@@ -8,6 +8,7 @@ export type GromQueueCommand = "enqueue" | "remove" | "cancel" | "status" | "unr
 const queueCommands = new Map<string, Exclude<GromQueueCommand, "unrecognized">>([
   ["/grom queue", "enqueue"],
   ["/grom queue remove", "remove"],
+  ["/grom dequeue", "remove"],
   ["/grom queue cancel", "cancel"],
   ["/grom queue status", "status"],
 ]);
