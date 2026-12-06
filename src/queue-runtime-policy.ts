@@ -108,10 +108,16 @@ export function commandSawHead(
 }
 
 /**
- * Authorized `/grom queue` facts per pull request, in the order GitHub delivered them. Opt-ins
- * live in memory: a restart forgets them, which only narrows the queue until the author repeats
- * the command or applies the opt-in label. Opt-outs are restored from the delivery ledger,
- * because forgetting one would let the label re-admit a pull request its author withdrew.
+ * A restored opt-in keeps its position in the command sequence but no head binding, because the
+ * ledger does not keep one. No pull request head equals it, so it never authorizes code.
+ */
+const unboundHeadSha = "";
+
+/**
+ * Authorized `/grom queue` facts per pull request, in the order GitHub delivered them. A restart
+ * restores the sequence from the delivery ledger: forgetting an opt-out would let the label
+ * re-admit a pull request its author withdrew. Restored opt-ins are unbound, so after a restart
+ * the author repeats the command or relies on the opt-in label.
  */
 export class QueueCommandLedger {
   readonly #facts = new Map<number, QueueCommandFact[]>();
@@ -120,19 +126,18 @@ export class QueueCommandLedger {
     return this.#facts.get(prNumber) ?? [];
   }
 
-  /** Restores opt-outs from authorized command deliveries recorded before a restart. */
+  /**
+   * Restores the ordered authorized commands recorded before a restart. Keeping every opt-in and
+   * opt-out in order lets `evaluateQueueOptIn` apply the same `optIn.commands` filter as before:
+   * with command opt-in disabled, an opt-in after an opt-out is skipped and the opt-out stands.
+   */
   restore(authorized: readonly QueueDeliveryRecord[]): void {
-    const latest = new Map<number, QueueCommandFact["command"]>();
     for (const delivery of authorized) {
       const command = parseQueueCommandDelivery(delivery);
-      if (command !== null && command.command !== "status") {
-        latest.set(command.prNumber, command.command);
-      }
-    }
-    for (const [prNumber, command] of latest) {
-      // An opt-out is decided by its position, never by a head, so no head binding is restored.
-      // A restored opt-in would need its bound head, which the ledger does not keep.
-      if (command !== "enqueue") this.#facts.set(prNumber, [{ command, boundHeadSha: "" }]);
+      if (command === null || command.command === "status") continue;
+      const facts = this.#facts.get(command.prNumber) ?? [];
+      facts.push({ command: command.command, boundHeadSha: unboundHeadSha });
+      this.#facts.set(command.prNumber, facts);
     }
   }
 

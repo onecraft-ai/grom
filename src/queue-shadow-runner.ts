@@ -297,15 +297,18 @@ export class QueueShadowRunner {
 
   /**
    * Authorizes queue commands from a wake and binds each to the pull request head read from
-   * GitHub now. Every decided outcome is a settlement for the command's delivery. A GitHub
-   * rate-limit pause stops early: undecided commands stay pending until GitHub accepts requests.
+   * GitHub now. Every decided outcome is a settlement for the command's delivery. A transient
+   * GitHub failure decides nothing: that command is deferred and its delivery stays pending. A
+   * rate-limit pause stops early, leaving every undecided command pending until it ends.
    */
   async applyCommands(commands: readonly QueueCommandDelivery[]): Promise<{
     readonly settlements: Map<string, QueueDeliverySettlement>;
+    readonly deferred: Set<string>;
     readonly paused: boolean;
   }> {
     const { signal } = this.options;
     const settlements = new Map<string, QueueDeliverySettlement>();
+    const deferred = new Set<string>();
     for (const command of commands) {
       signal?.throwIfAborted();
       if (command.repositoryId !== this.#repositoryId) continue;
@@ -314,21 +317,27 @@ export class QueueShadowRunner {
         if (settlement !== null) settlements.set(command.deliveryId, settlement);
       } catch (error) {
         if (error instanceof QueueGitHubFatal || signal?.aborted) throw error;
-        if (this.#paused(error)) return { settlements, paused: true };
-        throw error;
+        if (this.#paused(error)) return { settlements, deferred, paused: true };
+        deferred.add(command.deliveryId);
       }
     }
-    return { settlements, paused: false };
+    return { settlements, deferred, paused: false };
   }
 
   async #applyCommand(command: QueueCommandDelivery): Promise<QueueDeliverySettlement | null> {
-    const { api, commands: ledger, commandActors = [], repository, signal } = this.options;
+    const { api, commands: ledger, commandActors = [], repository } = this.options;
     if (ledger === undefined) return null;
     // A status request asks GitHub's view to be checked again; the check run is that view.
     if (command.command === "status") this.options.checkRuns?.invalidate(command.prNumber);
     let currentHeadSha: string | null = null;
-    try {
-      const pull = await read(api, `${this.#root}/pulls/${command.prNumber}`, parsePull);
+    const response = await api.get(`${this.#root}/pulls/${command.prNumber}`, parsePull);
+    // Only GitHub's answer that the pull request is gone is final. Any other failure, including a
+    // network error, a timeout, or a 5xx, throws and leaves the command pending.
+    if (response.status !== 404 && response.status !== 410) {
+      if (response.status !== 200 && !(response.status === 304 && response.body !== null)) {
+        throw new Error(`Queue GitHub read failed with HTTP ${response.status}`);
+      }
+      const pull = parsePull(response.body);
       if (
         pull.open &&
         pull.baseRef === this.options.targetRef &&
@@ -336,8 +345,6 @@ export class QueueShadowRunner {
       ) {
         currentHeadSha = pull.headSha;
       }
-    } catch (error) {
-      if (error instanceof QueueGitHubFatal || signal?.aborted || this.#paused(error)) throw error;
     }
     return ledger.apply({
       api: queueReadOnlyApi(api),
@@ -901,12 +908,14 @@ export async function serveQueueShadow(
         }
         try {
           const settlements = new Map<string, QueueDeliverySettlement>();
+          const deferred = new Set<string>();
           let paused = false;
           for (const item of wakes) {
             const applied = await runner.applyCommands(item.commands);
             for (const [deliveryId, settlement] of applied.settlements) {
               settlements.set(deliveryId, settlement);
             }
+            for (const deliveryId of applied.deferred) deferred.add(deliveryId);
             paused = applied.paused;
             if (paused) break;
           }
@@ -919,7 +928,7 @@ export async function serveQueueShadow(
           counts = { http200: 0, http304: 0, httpErr: 0 };
           api.resetPollInterval();
           await runner.cycle(reconcile, counts);
-          for (const item of wakes) consumer?.settle(item, settlements);
+          for (const item of wakes) consumer?.settle(item, settlements, deferred);
         } catch (error) {
           for (const item of wakes) consumer?.release(item);
           throw error;

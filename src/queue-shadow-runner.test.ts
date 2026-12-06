@@ -913,6 +913,8 @@ test("exact-base queue policy gates opt-in and only an active policy publishes c
           [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() })),
         );
       }
+      if (path === "/pulls/78") return Response.json({}, { status: 502 });
+      if (path === "/pulls/79") return Response.json({}, { status: 404 });
       if (path === "/pulls/77") {
         return Response.json(
           { message: "rate limited" },
@@ -1062,10 +1064,22 @@ test("exact-base queue policy gates opt-in and only an active policy publishes c
       db.close();
     }
 
+    // Only GitHub's answer that a pull request is gone settles a command for good. A transient
+    // read failure decides nothing, so that delivery stays pending for a later wake.
+    const reads = await runner.applyCommands([
+      enqueue("delivery-transient", 78, now + 60_000),
+      enqueue("delivery-missing", 79, now + 60_000),
+    ]);
+    assert.equal(reads.paused, false);
+    assert.deepEqual([...reads.deferred], ["delivery-transient"]);
+    assert.deepEqual(Object.fromEntries(reads.settlements), {
+      "delivery-missing": { disposition: "ignored", reasonCode: "command_subject_unavailable" },
+    });
+
     // A rate limit while reading a command's pull request leaves the command undecided, so its
     // delivery stays pending until the pause ends instead of being dropped.
     const limited = await runner.applyCommands([enqueue("delivery-limited", 77, now + 60_000)]);
-    assert.deepEqual(limited, { settlements: new Map(), paused: true });
+    assert.deepEqual(limited, { settlements: new Map(), deferred: new Set(), paused: true });
     assert.ok(api.pauseUntilMs > now);
   } finally {
     flight.close();

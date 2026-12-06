@@ -307,7 +307,7 @@ function commandDelivery(id: string, body: string, prNumber = 7): QueueDeliveryR
   };
 }
 
-test("a restart restores opt-outs, which outrank the opt-in label, but never opt-ins", () => {
+test("a restart restores the ordered commands, and restored opt-ins authorize no head", () => {
   const ledger = new QueueCommandLedger();
   ledger.restore([
     commandDelivery("1", "/grom queue", 7),
@@ -315,21 +315,31 @@ test("a restart restores opt-outs, which outrank the opt-in label, but never opt
     commandDelivery("3", "/grom queue remove", 8),
     commandDelivery("4", "/grom queue", 8),
     commandDelivery("5", "/grom queue", 9),
+    commandDelivery("6", "/grom queue status", 9),
   ]);
-  const decide = (prNumber: number) =>
+  assert.deepEqual(ledger.facts(8), [
+    { command: "remove", boundHeadSha: "" },
+    { command: "enqueue", boundHeadSha: "" },
+  ]);
+  const decide = (prNumber: number, labels: readonly string[], commands = true) =>
     gateQueueReadiness({
-      policy: policy(),
+      policy: policy({ optIn: { commands, label: "queue" } }),
       open: true,
       headSha: head,
-      labels: ["queue"],
+      labels,
       commands: ledger.facts(prNumber),
       readiness: { status: "eligible" },
     }).optIn;
-  assert.deepEqual(decide(7), { eligible: false, reason: "opted_out" });
-  // A later opt-in cannot be restored without its bound head, so only the label decides.
-  assert.deepEqual(ledger.facts(8), []);
-  assert.deepEqual(ledger.facts(9), []);
-  assert.deepEqual(decide(8), { eligible: true, via: "label", headSha: head });
+  // A restored opt-out still outranks the opt-in label.
+  assert.deepEqual(decide(7, ["queue"]), { eligible: false, reason: "opted_out" });
+  // With command opt-in disabled, an opt-in after an opt-out is skipped exactly as before the
+  // restart, so the earlier opt-out stands and the label cannot re-admit the pull request.
+  assert.deepEqual(decide(8, ["queue"], false), { eligible: false, reason: "opted_out" });
+  // With command opt-in enabled, the later opt-in lifts the opt-out, so only the label decides.
+  assert.deepEqual(decide(8, ["queue"]), { eligible: true, via: "label", headSha: head });
+  // A restored opt-in has no bound head, so on its own it never admits code.
+  assert.deepEqual(decide(9, []), { eligible: false, reason: "stale_head_sha" });
+  assert.deepEqual(decide(9, ["queue"]), { eligible: true, via: "label", headSha: head });
 });
 
 function recordingPublisher() {
