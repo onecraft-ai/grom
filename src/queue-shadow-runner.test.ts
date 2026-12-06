@@ -418,7 +418,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     ]);
     assert.equal(report.observed.assembly.clean, 3);
     assert.equal(report.observed.assembly.conflicts, 1);
-    assert.equal(report.observed.assembly.ort_duration_ms.n, 4);
+    assert.equal(report.observed.assembly.ort_duration_ms.n, 6);
     const nextWindow = buildQueueReport({
       databasePath: database,
       since: "1h",
