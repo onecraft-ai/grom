@@ -73,7 +73,7 @@ Stored in a **separate database file** `${GROM_HOST_STATE_PATH}/queue/grom-queue
 
 ### Tables (all `STRICT`)
 1. `schema_migrations`: identical structure to `migrations/0001_initial.sql` so `applyMigrations(db, queueMigrations)` works unchanged.
-2. `queue_ownership`: singleton row locking this DB to `grom-queue` (refuses startup if `GROM_QUEUE_GITHUB_APP_ID` matches Review App ID).
+2. `queue_ownership`: singleton row locking this DB to `grom-queue`. The Queue ledger stays separate from Review's database even though both share one GitHub App.
 3. `queue_events`:
    - `(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, repository_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), payload_digest TEXT NOT NULL, observed_at_ms INTEGER NOT NULL, simulated INTEGER NOT NULL CHECK(simulated IN (0, 1)))`
    - Protected by `BEFORE UPDATE` and `BEFORE DELETE` triggers (`RAISE(ABORT, 'queue_events is append-only')`).

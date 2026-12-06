@@ -5,10 +5,12 @@
 `InstallationGitHubRestApi.request` in `src/github-publication.ts` throws on `!response.ok` (breaking `304`) and discards response headers (`ETag`, `Link`, `Retry-After`, `X-Poll-Interval`, `X-RateLimit-*`). S3 adds a dedicated conditional-GET client without altering publication behavior.
 
 ### 1.1 Auth & Read-Only Enforcement
-- Reuse `GitHubInstallationTokenProvider` (`src/github-app.ts`) with a **separate** `GROM_QUEUE_GITHUB_APP_ID` (must differ from Review's App ID).
+- Reuse `GitHubInstallationTokenProvider` (`src/github-app.ts`) with **GROM's single GitHub App**. The product shares one App, one webhook receiver, one `.grom/grom.yaml`, and one `grom serve`. Queue isolation comes from separate state: the `queue/grom-queue.sqlite` ledger and its writer lock, the rotating `grom-queue.jsonl` log, and the bare mirror.
+- The standalone `grom queue serve` runs only the isolated pilot. It reads `GROM_QUEUE_GITHUB_APP_ID`, `GROM_QUEUE_GITHUB_INSTALLATION_ID`, and `GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH` when they are set, and otherwise falls back to `GROM_GITHUB_APP_ID`, `GROM_GITHUB_INSTALLATION_ID`, and `GROM_GITHUB_APP_PRIVATE_KEY_PATH`. Using the same App ID is allowed.
 - In `shadow` mode, request narrowed read-only permissions:
   `{ metadata: "read", contents: "read", pull_requests: "read", checks: "read", statuses: "read" }` (plus `actions: "read"` when collecting workflow run-attempt durations).
 - Fail closed at startup/token refresh if the returned token `permissions` contain any `"write"` entry.
+- A narrowed token can only receive permissions the installation already holds. When Queue shares GROM's GitHub App, the App installation must grant `metadata: read`, `contents: read`, `pull_requests: read`, `checks: read`, **`statuses: read`**, and **`actions: read`**. Without the last two, Queue cannot observe commit statuses or workflow run attempts. Operators must add any missing grants to the shared App registration and accept the updated installation permissions.
 
 ### 1.2 Conditional-GET Cache & Pagination Rules
 - **Response shape:** `{ status: number, headers: Headers, body: unknown }` (never throws on `304`).
@@ -20,13 +22,13 @@
 - **Pagination:** Use `per_page=100` with stable sort (`created` / `updated` as appropriate). Follow `Link: rel="next"` (verifying allowed API origin before sending credentials). If pagination spans multiple pages and items shift or a page fails, mark the `poll_cycles` row `partial = 1`.
 
 ### 1.3 Rate-Limit & Polling Cadence
-- **Concurrency:** `1` in-flight REST request per installation, respecting `X-Poll-Interval` with jitter.
+- **Concurrency:** `1` in-flight REST request per installation, respecting `X-Poll-Interval` with jitter. The interval is reset at the start of every poll cycle (`resetPollInterval()`), so a value seen once never latches permanently.
 - **Rate-limit handling:**
   - Read `X-RateLimit-Remaining` and `X-RateLimit-Reset` from responses; never poll `/rate_limit` before every request.
   - Distinguish primary exhaustion (`X-RateLimit-Remaining: 0`) from secondary rate limits (`403`/`429` with `Retry-After` or abuse message). Honor `Retry-After`, or default to `>= 60s` backoff when absent. Persist active pause deadlines across restarts.
   - Budget capacity for a **cold crawl** (assuming all pages return `200`).
 - **Night 1 Cadence:**
-  - Every `60s`: target branch ref (`GET /git/ref/heads/<base>`), open PR list (`pulls?state=open&base=<base>&per_page=100`), per-PR detail for `mergeable_state`/reviews, and check-runs/statuses on active PR heads.
+  - Every `60s`: target branch tip (`GET /branches/<base>`, reading `commit.sha`). `<base>` is one URL-encoded path segment, so `release/stable` becomes `release%2Fstable`. This endpoint supports `ETag`, while `GET /git/ref/heads/<base>` answers with `X-Poll-Interval: 300`. Also: open PR list (`pulls?state=open&base=<base>&per_page=100`), per-PR detail for `mergeable_state`/reviews, and check-runs/statuses on active PR heads.
   - Every `10m`: full reconciliation crawl (including recent closed/merged PRs so PRs opened and merged between 60s ticks are not lost, and branch rulesets via `GET /rules/branches/<base>` when accessible).
 
 ---
@@ -41,6 +43,14 @@
 3. **Local ORT batching:**
    - Fetch exact `base_sha` and eligible `head_sha`s into the local bare mirror.
    - Run `B=1` and `B=3` (plus union-find lane diagnostics) using `git merge-tree --write-tree -z`.
+   - Record why each PR landed in the global barrier lane. Every `poll_cycles.detail_json` carries `barrier_reason`: an array of `{ prNumber, reason, matchedPath }`, or `[]` when there are no barrier PRs. Barrier entries in `detail.lanes` (and in `grom queue plan` output) carry the same `barrier_reason`. Each `reason` is one of:
+     - `paths_unavailable` (`matchedPath: null`)
+     - `invalid_path`
+     - `barrier_directory`
+     - `lockfile`
+     - `barrier_glob`
+
+     The first offending path, in diff order, is reported.
    - Record `clean`, `conflict(paths)`, `technical_error`, and `ort_duration_ms` in `queue_batches` / `queue_batch_members`.
 4. **Honest Counterfactual Methodology (`CONSTITUTION.md` § 7):**
    - **Never claim speculative CI outcomes as measured:** Night 1 never runs CI on unpublished `batch_sha`s, so speculative semantic CI failure rate is `N/A`.

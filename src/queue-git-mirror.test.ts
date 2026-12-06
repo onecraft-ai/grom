@@ -235,7 +235,16 @@ test("changed paths keep both sides of renames and feed barrier globs", async (t
   const changedPaths = await mirror.changedPaths(repo.base, head);
   assert.deepEqual(changedPaths, [".github/workflows/test.yml", "docs/shared.txt", "shared.txt"]);
   const item = { prNumber: 17, changedPaths };
-  assert.deepEqual(partitionQueueLanes([item]), [{ key: "global", barrier: true, items: [item] }]);
+  assert.deepEqual(partitionQueueLanes([item]), [
+    {
+      key: "global",
+      barrier: true,
+      items: [item],
+      barrierReasons: [
+        { prNumber: 17, reason: "barrier_directory", matchedPath: ".github/workflows/test.yml" },
+      ],
+    },
+  ]);
   assert.deepEqual(
     await mirror.fetch({
       remote: repo.remote,
@@ -251,7 +260,16 @@ test("changed paths keep both sides of renames and feed barrier globs", async (t
   assert.equal(partitionQueueLanes([customItem])[0]?.barrier, false);
   assert.deepEqual(
     partitionQueueLanes([customItem], { barrierGlobs: ["modules/**/override.flag"] }),
-    [{ key: "global", barrier: true, items: [customItem] }],
+    [
+      {
+        key: "global",
+        barrier: true,
+        items: [customItem],
+        barrierReasons: [
+          { prNumber: 18, reason: "barrier_glob", matchedPath: "modules/service/override.flag" },
+        ],
+      },
+    ],
   );
 });
 
@@ -288,7 +306,14 @@ test("multiple merge bases make path evidence global", async (t) => {
   assert.deepEqual(mergeBases.trim().split("\n").sort(), [left, right].sort());
   const item = { prNumber: 17, changedPaths: await mirror.changedPaths(leftMerge, rightMerge) };
   assert.equal(item.changedPaths, null);
-  assert.deepEqual(partitionQueueLanes([item]), [{ key: "global", barrier: true, items: [item] }]);
+  assert.deepEqual(partitionQueueLanes([item]), [
+    {
+      key: "global",
+      barrier: true,
+      items: [item],
+      barrierReasons: [{ prNumber: 17, reason: "paths_unavailable", matchedPath: null }],
+    },
+  ]);
 });
 
 test("custom merge drivers in mirror config fail closed", async (t) => {

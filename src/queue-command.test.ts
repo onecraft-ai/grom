@@ -123,7 +123,12 @@ test("queue plan reads real mirror paths and applies lane and barrier policy wit
     baseSha: base,
     lanes: [
       { key: "/", barrier: false, members: [2, 4] },
-      { key: "global", barrier: true, members: [3] },
+      {
+        key: "global",
+        barrier: true,
+        members: [3],
+        barrier_reason: [{ prNumber: 3, reason: "barrier_glob", matchedPath: ".toolrc" }],
+      },
     ],
     unavailablePaths: [],
     scenarios: [

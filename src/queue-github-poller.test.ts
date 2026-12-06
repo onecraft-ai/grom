@@ -96,6 +96,8 @@ test("conditional GET preserves response headers and reuses the body after token
   assert.equal(second.status, 304);
   assert.deepEqual(second.body, first.body);
   assert.equal(poller.pollIntervalMs, 75_000);
+  poller.resetPollInterval();
+  assert.equal(poller.pollIntervalMs, 0);
   assert.deepEqual(
     calls.map((h) => [h.get("authorization"), h.get("if-none-match")]),
     [

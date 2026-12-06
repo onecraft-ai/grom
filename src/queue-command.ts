@@ -95,10 +95,11 @@ async function plan({ path, baseSha, pulls }: NonNullable<ReturnType<typeof pars
   process.stdout.write(
     `${JSON.stringify({
       baseSha,
-      lanes: lanes.map(({ key, barrier, items }) => ({
+      lanes: lanes.map(({ key, barrier, items, barrierReasons }) => ({
         key,
         barrier,
         members: items.map(({ prNumber }) => prNumber),
+        ...(barrierReasons && { barrier_reason: barrierReasons }),
       })),
       unavailablePaths: items
         .filter(({ changedPaths }) => changedPaths === null)
