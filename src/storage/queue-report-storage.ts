@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import Database from "better-sqlite3";
 import { shadowBatchScenarioIds, shadowBatchSizes } from "../queue-policy.js";
 import type {
+  QueueAssemblyStep,
   QueueBatchState,
   QueueEntityType,
   QueueEventKind,
@@ -32,7 +33,11 @@ const conflictOrtState: QueueBatchState = "conflicted";
 const technicalErrorOrtState: QueueBatchState = "technical_error";
 // GitHub-owned values, compared exactly as GitHub reports them.
 const githubBehindMergeableState = "behind";
-const githubFailureConclusion = "failure";
+const githubPassingConclusions: ReadonlySet<string | null> = new Set([
+  "success",
+  "neutral",
+  "skipped",
+]);
 
 const requiredTables = [
   "ci_observations",
@@ -205,6 +210,7 @@ interface BatchRow {
   readonly memberCount: number;
   readonly createdAtMs: number;
   readonly ortDurationMs: number | null;
+  readonly ortStepsJson: string | null;
   readonly ortOutcome: string | null;
   readonly ortOutcomeAtMs: number | null;
 }
@@ -316,6 +322,7 @@ function readFacts(
       .prepare(`SELECT batch.scenario_id AS scenarioId, batch.lane_key AS laneKey,
           batch.member_count AS memberCount, batch.created_at_ms AS createdAtMs,
           json_extract(event.payload_json, '$.ortDurationMs') AS ortDurationMs,
+          json_extract(event.payload_json, '$.steps') AS ortStepsJson,
           result.to_state AS ortOutcome, result.at_ms AS ortOutcomeAtMs
         FROM queue_batches AS batch
         LEFT JOIN queue_transitions AS result ON result.seq = (
@@ -544,7 +551,7 @@ function aggregateChecks(rows: readonly CiObservationRow[], untilMs: number): Ch
     if (row.completedAtMs !== null ? row.completedAtMs < untilMs : row.status === "completed") {
       check.complete = true;
       check.completedAtMs = maximum(check.completedAtMs, row.completedAtMs);
-      check.failed ||= row.conclusion === githubFailureConclusion;
+      check.failed ||= !githubPassingConclusions.has(row.conclusion);
     }
     check.firstObservedAtMs = Math.min(check.firstObservedAtMs, row.observedAtMs);
     checks.set(key, check);
@@ -714,7 +721,7 @@ function summarizeScenario(
 
   const packed = packedBatchSizes(cohort);
   const bestRuns = packed.length;
-  let worstRuns: number | null = cohort.length;
+  let worstRuns: number | null = bestRuns;
   for (const size of packed) {
     if (size === 1) continue;
     if (failRate === null || conflictShare === null) {
@@ -736,7 +743,8 @@ function summarizeScenario(
         ort_conflict_rate: 0,
       },
       worst_case: {
-        packing: "One run per episode plus conflict and bisection overhead for shareable groups",
+        packing:
+          "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
         p_speculative_fail: failRate === null ? null : rounded(failRate, 4),
         ort_conflict_rate: conflictShare === null ? null : rounded(conflictShare, 4),
       },
@@ -831,7 +839,12 @@ function summarizeQueueReport(
       group.technicalErrors += 1;
     }
     memberGroups.set(batch.memberCount, group);
-    if (batch.ortDurationMs !== null) ortDurations.push(batch.ortDurationMs);
+    if (batch.ortStepsJson !== null) {
+      const steps = JSON.parse(batch.ortStepsJson) as readonly QueueAssemblyStep[];
+      for (const step of steps) ortDurations.push(step.ortDurationMs);
+    } else if (batch.ortDurationMs !== null) {
+      ortDurations.push(batch.ortDurationMs);
+    }
   }
   const conflictRate = ratio(conflicts, clean + conflicts);
   const avgMemberCount = batches.length === 0 ? null : rounded(memberTotal / batches.length, 2);

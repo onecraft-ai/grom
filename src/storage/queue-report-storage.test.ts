@@ -7,25 +7,21 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  type PrObservedPayload,
-  planRecordedQueueStep,
-  type QueueEvent,
-  type QueueEventBody,
-  queueItemId,
-} from "../queue-state-machine.js";
+import type { PrObservedPayload, QueueEvent, QueueEventBody } from "../queue-state-machine.js";
+import { planRecordedQueueStep, queueItemId } from "../queue-state-machine.js";
+import type { QueueReport } from "./queue-report-storage.js";
 import {
   buildQueueReport,
   formatQueueReportJson,
   formatQueueReportText,
-  type QueueReport,
 } from "./queue-report-storage.js";
 import type {
   QueueCiObservationRecord,
   QueuePollCycleRecord,
   QueuePrSnapshotRecord,
 } from "./queue-repository.js";
-import { openQueueRepository, type SqliteQueueRepository } from "./queue-sqlite-repository.js";
+import type { SqliteQueueRepository } from "./queue-sqlite-repository.js";
+import { openQueueRepository } from "./queue-sqlite-repository.js";
 
 const cli = fileURLToPath(new URL("../cli.js", import.meta.url));
 const minute = 60_000;
@@ -321,7 +317,8 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
           ort_conflict_rate: 0,
         },
         worst_case: {
-          packing: "One run per episode plus conflict and bisection overhead for shareable groups",
+          packing:
+            "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
           p_speculative_fail: null,
           ort_conflict_rate: null,
         },
@@ -459,7 +456,8 @@ test("coverage, episodes, merges, and ORT assembly respect the half-open as-of w
   // Without CI evidence the worst case is unknown, not optimistic.
   assert.equal(report.scenario.eligible_episodes, 3);
   assert.deepEqual(report.scenario.assumption_set.worst_case, {
-    packing: "One run per episode plus conflict and bisection overhead for shareable groups",
+    packing:
+      "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
     p_speculative_fail: null,
     ort_conflict_rate: null,
   });
@@ -473,6 +471,67 @@ test("coverage, episodes, merges, and ORT assembly respect the half-open as-of w
   assert.match(text, /Conflict rate \(conflicts \/ \(clean \+ conflicts\)\): 1\/2 = 0\.5/u);
   assert.match(text, /Best-case packing: Greedy shared eligibility/u);
   assert.match(text, /CI runs: B=1 3; B=3 best 2, worst N\/A/u);
+});
+
+test("ORT latency samples each recorded step and ignores totals when steps are present", async (t) => {
+  const repositoryId = "30003";
+  const path = await ledger(t, (repository) => {
+    commit(repository, prObserved(repositoryId, at(1), 1));
+    commit(repository, prObserved(repositoryId, at(2), 2));
+    const results: readonly Extract<
+      QueueEventBody,
+      { kind: "batch_built" | "batch_conflicted" | "batch_assembly_failed" }
+    >[] = [
+      {
+        kind: "batch_built",
+        payload: {
+          batchId: "built",
+          treeSha: sha("e"),
+          batchSha: sha("d"),
+          ortDurationMs: 120,
+          steps: [
+            { outcome: "clean", ortDurationMs: 40 },
+            { outcome: "clean", ortDurationMs: 80 },
+          ],
+        },
+      },
+      {
+        kind: "batch_conflicted",
+        payload: {
+          batchId: "conflicted",
+          ortDurationMs: 170,
+          steps: [
+            { outcome: "clean", ortDurationMs: 70 },
+            { outcome: "conflict", ortDurationMs: 100, conflictPaths: ["file.txt"] },
+          ],
+        },
+      },
+      {
+        kind: "batch_assembly_failed",
+        payload: {
+          batchId: "failed",
+          ortDurationMs: 140,
+          steps: [
+            { outcome: "clean", ortDurationMs: 90 },
+            { outcome: "technical_error", ortDurationMs: 50 },
+          ],
+        },
+      },
+      {
+        kind: "batch_assembly_failed",
+        payload: { batchId: "no-steps-recorded", ortDurationMs: 200, steps: [] },
+      },
+    ];
+    for (const [index, result] of results.entries()) {
+      const start = 3 + 2 * index;
+      commit(
+        repository,
+        batchStarted(repositoryId, at(start), result.payload.batchId, "b3", [1, 2]),
+      );
+      commit(repository, queueEvent(repositoryId, at(start + 1), result));
+    }
+  });
+  assert.deepEqual(hourReport(path).observed.assembly.ort_duration_ms, { n: 6, p50: 70, p95: 100 });
 });
 
 test("sequential eligibility yields three singleton runs even when a landing is observed late", async (t) => {
@@ -516,7 +575,7 @@ test("CI occupancy uses check intervals and scenarios calibrate against earlier 
           head: "1",
           startedAtMs: at(-45),
           completedAtMs: at(-35),
-          conclusion: "failure",
+          conclusion: "timed_out",
           observedAtMs: at(-34),
         },
       ],
@@ -754,23 +813,61 @@ test("CI occupancy uses check intervals and scenarios calibrate against earlier 
         ort_conflict_rate: 0,
       },
       worst_case: {
-        packing: "One run per episode plus conflict and bisection overhead for shareable groups",
+        packing:
+          "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
         p_speculative_fail: 0.5,
         ort_conflict_rate: 0,
       },
     },
     eligible_episodes: 3,
     ci_minutes_per_run: 10,
-    // Worst case: three singleton runs plus 2 * (1 - 0.5^3) expected bisection runs.
-    ci_runs: { b1: 3, b3_best_case: 1, b3_worst_case: 4.75 },
-    ci_runs_avoided: { min: -1.75, max: 2 },
-    ci_minutes_saved: { min: -17.5, max: 20 },
+    // One shared run plus 2 * (1 - 0.5^3) expected bisection runs.
+    ci_runs: { b1: 3, b3_best_case: 1, b3_worst_case: 2.75 },
+    ci_runs_avoided: { min: 0.25, max: 2 },
+    ci_minutes_saved: { min: 2.5, max: 20 },
     speculative_ci_failure_rate: null,
     speculative_ci_failure_rate_status: "not_measured_in_shadow",
   });
   const text = formatQueueReportText(report);
   assert.match(text, /Wall-clock occupancy \(union of intervals\): 1920000 ms/u);
-  assert.match(text, /CI runs avoided: \[-1\.75, 2\]/u);
+  assert.match(text, /CI runs avoided: \[0\.25, 2\]/u);
+});
+
+test("completed CI checks fail for every conclusion outside the passing set", async (t) => {
+  const repositoryId = "40004";
+  const path = await ledger(t, (repository) => {
+    commit(repository, prObserved(repositoryId, at(1), 1));
+    const conclusions = [
+      "success",
+      "neutral",
+      "skipped",
+      "failure",
+      "timed_out",
+      "cancelled",
+      "startup_failure",
+      "action_required",
+      "stale",
+      null,
+    ];
+    for (const [index, conclusion] of conclusions.entries()) {
+      const runId = index + 1;
+      const observation = ciObservation(repositoryId, `conclusion-${String(runId)}`, {
+        checkRunId: runId,
+        workflowRunId: runId,
+        runAttempt: 1,
+        head: "1",
+        startedAtMs: at(2),
+        completedAtMs: at(3),
+        conclusion,
+        observedAtMs: at(3),
+      });
+      assert.equal(repository.recordCiObservation(observation), true);
+    }
+  });
+  const { ci } = hourReport(path).observed;
+  assert.equal(ci.completed, 10);
+  assert.equal(ci.failed, 7);
+  assert.deepEqual(ci.individual_failure_rate, { numerator: 7, denominator: 10, value: 0.7 });
 });
 
 test("a rerun counts as rebase-triggered only when it follows a head seen behind its base", async (t) => {
