@@ -37,6 +37,8 @@ type LogEvent =
   | "queue.poll_incomplete"
   | "queue.webhook_gap"
   | "queue.runtime_stopped"
+  | "queue.landing"
+  | "queue.landing_degraded"
   | "runtime.error"
   | "state.transition"
   | "specification.publication_recovered"

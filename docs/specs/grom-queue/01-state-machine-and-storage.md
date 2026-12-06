@@ -96,6 +96,11 @@ Stored in a **separate database file** `${GROM_HOST_STATE_PATH}/queue/grom-queue
 10. `ci_observations`:
     - `(id TEXT PRIMARY KEY, repository_id TEXT NOT NULL, sha TEXT NOT NULL, check_run_id INTEGER, workflow_run_id INTEGER, run_attempt INTEGER, name TEXT NOT NULL, app_id INTEGER, event_name TEXT, status TEXT NOT NULL, conclusion TEXT, head_sha TEXT, merge_sha TEXT, started_at_ms INTEGER, completed_at_ms INTEGER, observed_at_ms INTEGER NOT NULL)`
     - Index `(repository_id, sha, observed_at_ms)` and `(repository_id, workflow_run_id, run_attempt)`.
+11. `queue_outbox` (`migrations/queue/0005_queue_outbox.sql`, Phase 2 `active` landing):
+    - `(id TEXT PRIMARY KEY, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha, payload_json, payload_digest, status, observed_sha, created_at_ms, updated_at_ms, resolved_at_ms)` with `UNIQUE(repository_id, batch_id, kind)`.
+    - Structural checks only: `kind` and `status` are token-shaped; their vocabularies (`queueOutboxKinds`, `queueOutboxStatuses`) live in `src/storage/queue-repository.ts`.
+    - Partial unique index on `(repository_id, target_ref) WHERE resolved_at_ms IS NULL`: at most one unresolved mutation per target branch.
+    - Triggers keep intent columns immutable, resolutions final, rows undeletable, and conflicting `INSERT OR REPLACE` aborted.
 
 ---
 

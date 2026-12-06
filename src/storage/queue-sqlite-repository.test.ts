@@ -22,7 +22,10 @@ import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "
 import {
   type QueueAppendResult,
   queueDeliveryDispositions,
+  queueOutboxKinds,
+  queueOutboxStatuses,
   type RecordQueueDeliveryInput,
+  type RecordQueueOutboxIntentInput,
 } from "./queue-repository.js";
 import {
   openQueueRepository,
@@ -113,7 +116,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 4);
+      assert.equal(database.pragma("user_version", { simple: true }), 5);
       const tables = (
         database
           .prepare(
@@ -131,6 +134,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
         "queue_events",
         "queue_github_pause",
         "queue_items",
+        "queue_outbox",
         "queue_ownership",
         "queue_transitions",
         "schema_migrations",
@@ -170,7 +174,7 @@ test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", 
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 4);
+        assert.equal(database.pragma("user_version", { simple: true }), 5);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
@@ -404,6 +408,38 @@ test("events with different provenance preserve the original item and batch flag
     assert.equal(snapshot.batches.get("mixed-provenance")?.state, "superseded");
     assert.equal(snapshot.batches.get("mixed-provenance")?.simulated, true);
     assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+  });
+});
+
+test("a batch composition resolves members to pull requests in batch order", async () => {
+  await withRepository((repository) => {
+    commit(repository, prObserved(1_000, 2, "b"));
+    commit(repository, prObserved(1_001, 1, "c"));
+    commit(
+      repository,
+      queueEvent(2_000, {
+        kind: "batch_assembly_started",
+        payload: {
+          batchId: "composed",
+          targetRef: "main",
+          scenarioId: "b3",
+          attemptKind: "speculative",
+          laneKey: "global",
+          parentBatchId: null,
+          baseSha: sha("a"),
+          memberItemIds: [item(1), item(2)],
+          depth: 0,
+          authorDateMs: 2_000,
+        },
+      }),
+    );
+    const composition = repository.getBatch("composed");
+    assert.deepEqual(composition?.batch, repository.loadSnapshot().batches.get("composed"));
+    assert.deepEqual(composition?.members, [
+      { itemId: item(1), prNumber: 1, headSha: sha("c") },
+      { itemId: item(2), prNumber: 2, headSha: sha("b") },
+    ]);
+    assert.equal(repository.getBatch("absent"), undefined);
   });
 });
 
@@ -690,7 +726,204 @@ test("raw observations are recorded once by id", async () => {
   });
 });
 
+function intent(
+  id: string,
+  overrides: Partial<RecordQueueOutboxIntentInput> = {},
+): RecordQueueOutboxIntentInput {
+  return {
+    id,
+    repositoryId,
+    batchId: `batch-${id}`,
+    kind: queueOutboxKinds.landRef,
+    targetRef: "refs/heads/main",
+    expectedOldSha: sha("a"),
+    newSha: sha("b"),
+    payloadJson: '{"members":[7]}',
+    createdAtMs: 1_000,
+    ...overrides,
+  };
+}
+
+test("migration 0005 adds a strict outbox with structural checks on a v4 ledger", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
+    withRawDatabase(path, (database) => applyMigrations(database, migrations.slice(0, 4)));
+    const repository = await openQueueRepository(path);
+    try {
+      withRawDatabase(path, (database) => {
+        assert.equal(database.pragma("user_version", { simple: true }), 5);
+        assert.equal(
+          database
+            .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_outbox'")
+            .pluck()
+            .get(),
+          1,
+        );
+        // Future vocabulary entries need no migration.
+        database.exec(`INSERT INTO queue_outbox (
+          id, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha,
+          payload_json, payload_digest, status, created_at_ms, updated_at_ms
+        ) VALUES (
+          'future', '2', 'b', 'future_kind', 'refs/heads/main', '${sha("a")}', '${sha("b")}',
+          '{}', 'sha256:${"c".repeat(64)}', 'future_status', 0, 0
+        )`);
+      });
+      for (const invalid of [
+        { id: "" },
+        { repositoryId: "" },
+        { batchId: "" },
+        { targetRef: "main" },
+        { expectedOldSha: sha("G") },
+        { newSha: "b".repeat(39) },
+        { newSha: sha("a") },
+        { payloadJson: "broken" },
+        { createdAtMs: -1 },
+      ]) {
+        const input = intent(`invalid-${Object.keys(invalid).join()}`, invalid);
+        assert.throws(() => repository.recordOutboxIntent(input), {
+          code: "SQLITE_CONSTRAINT_CHECK",
+        });
+      }
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("outbox intents are durable, idempotent, and serialize landings per target", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    let repository = await openQueueRepository(path);
+    try {
+      const first = repository.recordOutboxIntent(intent("land-1"));
+      assert.equal(first.status, "recorded");
+      assert.equal(first.record.status, queueOutboxStatuses.pending);
+      assert.deepEqual(repository.recordOutboxIntent(intent("land-1")), {
+        status: "duplicate",
+        record: first.record,
+      });
+      for (const changed of [
+        { newSha: sha("c") },
+        { payloadJson: '{"members":[8]}' },
+        { targetRef: "refs/heads/release" },
+      ]) {
+        assert.throws(
+          () => repository.recordOutboxIntent(intent("land-1", changed)),
+          QueueEventConflictError,
+        );
+      }
+      // The same batch cannot carry a second landing intent under another id.
+      assert.throws(
+        () => repository.recordOutboxIntent(intent("land-x", { batchId: "batch-land-1" })),
+        QueueEventConflictError,
+      );
+      assert.throws(() => repository.recordOutboxIntent(intent("land-2")), QueueStateConflictError);
+      // Other target branches stay independent.
+      repository.recordOutboxIntent(intent("release", { targetRef: "refs/heads/release" }));
+    } finally {
+      await repository.close();
+    }
+
+    // A restart still sees the unresolved intent and its exact plan.
+    repository = await openQueueRepository(path);
+    try {
+      assert.deepEqual(
+        repository.listUnresolvedOutbox(repositoryId).map(({ id }) => id),
+        ["land-1", "release"],
+      );
+      assert.deepEqual(repository.listUnresolvedOutbox("other"), []);
+      assert.equal(repository.markOutboxReceiptPending("land-1", 900), true);
+      const pending = repository.getOutboxIntent("land-1");
+      assert.equal(pending?.status, queueOutboxStatuses.receiptPending);
+      assert.equal(pending?.updatedAtMs, 1_000);
+      assert.equal(pending?.resolvedAtMs, null);
+      assert.throws(() =>
+        repository.resolveOutbox(
+          "land-1",
+          queueOutboxStatuses.receiptPending as never,
+          2_000,
+          null,
+        ),
+      );
+      assert.equal(
+        repository.resolveOutbox("land-1", queueOutboxStatuses.landed, 2_000, sha("b")),
+        true,
+      );
+      assert.equal(
+        repository.resolveOutbox("land-1", queueOutboxStatuses.rejected, 3_000, null),
+        false,
+      );
+      assert.equal(repository.markOutboxReceiptPending("land-1", 3_000), false);
+      assert.equal(repository.resolveOutbox("missing", queueOutboxStatuses.landed, 1, null), false);
+      assert.deepEqual(repository.getOutboxIntent("land-1"), {
+        ...intent("land-1"),
+        payloadDigest: pending?.payloadDigest,
+        status: queueOutboxStatuses.landed,
+        observedSha: sha("b"),
+        updatedAtMs: 2_000,
+        resolvedAtMs: 2_000,
+      });
+      // A resolved target accepts the next landing.
+      assert.equal(repository.recordOutboxIntent(intent("land-2")).status, "recorded");
+      assert.deepEqual(
+        repository.listUnresolvedOutbox(repositoryId).map(({ id }) => id),
+        ["release", "land-2"],
+      );
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("outbox intents and resolutions are immutable in the database itself", async () => {
+  await withRepository((repository, path) => {
+    repository.recordOutboxIntent(intent("land-1"));
+    repository.resolveOutbox("land-1", queueOutboxStatuses.notApplied, 1_500, sha("a"));
+    repository.recordOutboxIntent(intent("land-2"));
+    withRawDatabase(path, (database) => {
+      for (const statement of [
+        `UPDATE queue_outbox SET new_sha = '${sha("c")}' WHERE id = 'land-2'`,
+        "UPDATE queue_outbox SET payload_json = '{}' WHERE id = 'land-2'",
+        "UPDATE queue_outbox SET status = 'landed' WHERE id = 'land-1'",
+        "DELETE FROM queue_outbox WHERE id = 'land-2'",
+        `INSERT OR REPLACE INTO queue_outbox (
+          id, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha,
+          payload_json, payload_digest, status, created_at_ms, updated_at_ms
+        ) SELECT id, repository_id, batch_id, kind, target_ref, expected_old_sha,
+          '${sha("c")}', payload_json, payload_digest, status, created_at_ms, updated_at_ms
+        FROM queue_outbox WHERE id = 'land-2'`,
+      ]) {
+        assert.throws(() => database.exec(statement), /queue_outbox/u, statement);
+      }
+      assert.throws(
+        () =>
+          database.exec(
+            "UPDATE queue_outbox SET resolved_at_ms = updated_at_ms + 1 WHERE id = 'land-2'",
+          ),
+        { code: "SQLITE_CONSTRAINT_CHECK" },
+      );
+    });
+    assert.equal(repository.getOutboxIntent("land-2")?.newSha, sha("b"));
+  });
+});
+
 test("the queue schema checks structure, never a closed copy of a runtime vocabulary", () => {
+  for (const file of ["0001_initial.sql", "0005_queue_outbox.sql"]) {
+    const sql = readFileSync(`migrations/queue/${file}`, "utf8");
+    for (const value of Object.values<string>(queueOutboxStatuses)) {
+      assert.equal(sql.includes(`'${value}'`), false, value);
+    }
+    assert.equal(sql.includes(`'${queueOutboxKinds.landRef}'`), false);
+    const tables = [...sql.matchAll(/^CREATE TABLE /gmu)].length;
+    assert.equal([...sql.matchAll(/^\) STRICT;$/gmu)].length, tables);
+  }
+  const outboxSql = readFileSync("migrations/queue/0005_queue_outbox.sql", "utf8");
+  assert.doesNotMatch(outboxSql, /\bIN\s*\(/iu);
   const sql = readFileSync("migrations/queue/0001_initial.sql", "utf8");
   const lists = [...sql.matchAll(/\bIN\s*\(([^)]*)\)/giu)].map((match) => match[1]);
   assert.ok(lists.length > 0);

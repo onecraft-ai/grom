@@ -322,12 +322,41 @@ test("issue analysis and specification have one direct typed agentic boundary", 
   }
 });
 
-test("content write permission belongs exclusively to the own-thread resolution token", () => {
+test("content write permission belongs to the own-thread resolution and queue landing tokens", () => {
   const writers = sourceFiles("src")
     .filter((path) => !path.endsWith(".test.ts"))
     .filter((path) => readFileSync(path, "utf8").includes('contents: "write"'))
     .map((path) => relative(".", path));
-  assert.deepEqual(writers, ["src/github-app-manifest.ts", "src/operator.ts", "src/serve.ts"]);
+  assert.deepEqual(writers, [
+    "src/github-app-manifest.ts",
+    "src/operator.ts",
+    "src/queue-landing.ts",
+    "src/serve.ts",
+  ]);
+  // Active-mode landing (Constitution §8) holds the only other runtime write token: one
+  // repository-scoped provider whose narrowed permission set is used nowhere else.
+  const landing = readFileSync("src/queue-landing.ts", "utf8");
+  assert.equal(landing.split('contents: "write"').length, 2);
+  assert.match(
+    landing,
+    /\nconst queueLandingTokenPermissions = \{ metadata: "read", contents: "write" \} as const;\n/u,
+  );
+  assert.equal(landing.split("new GitHubInstallationTokenProvider(").length, 2);
+  const landingProviderStart = landing.indexOf("export class QueueLandingTokenProvider ");
+  const landingProvider = landing.slice(
+    landingProviderStart,
+    landing.indexOf("\nexport ", landingProviderStart + 1),
+  );
+  assert.ok(landingProviderStart > 0);
+  assert.match(
+    landingProvider,
+    /new GitHubInstallationTokenProvider\(\{\s*repositoryIds: \[options\.repositoryId\],\s*permissions: queueLandingTokenPermissions,/u,
+  );
+  assert.equal(
+    landing.split("queueLandingTokenPermissions").length -
+      landingProvider.split("queueLandingTokenPermissions").length,
+    1,
+  );
   const operator = readFileSync("src/operator.ts", "utf8");
   assert.equal(operator.split('contents: "write"').length, 2);
   assert.match(operator, /requiredPermissions[^}]+contents: "write"/u);
@@ -344,9 +373,9 @@ test("content write permission belongs exclusively to the own-thread resolution 
   assert.equal(processor.split("this.#threadResolveApi").length, 3);
   assert.match(processor, /resolveClosedFindingThreads\(this\.#threadResolveApi, /u);
   // The App manifest only grants the permission to the App at registration; that grant is what
-  // lets the operator check and the own-thread resolution token request it. The manifest flow
-  // must never mint or use an installation token, so runtime write tokens stay in the two files
-  // above.
+  // lets the operator check, the own-thread resolution token, and the queue landing token request
+  // it. The manifest flow must never mint or use an installation token, so runtime write tokens
+  // stay in the files above.
   const manifest = readFileSync("src/github-app-manifest.ts", "utf8");
   assert.equal(manifest.split('contents: "write"').length, 2);
   assert.match(manifest, /const githubAppManifestPermissions\b[^}]+contents: "write"/u);

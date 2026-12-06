@@ -39,6 +39,17 @@ import { QueueGitHubFatal, QueueGitHubPaused, QueueGitHubPoller } from "./queue-
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
 import {
+  createGitHubQueueLandingObserver,
+  createGitHubQueueRefReader,
+  GitHubQueueRefTransport,
+  isQueueLandingActive,
+  QueueLander,
+  type QueueLandingOutcome,
+  QueueLandingTokenProvider,
+  queueLandingIntentId,
+  queueLandingModes,
+} from "./queue-landing.js";
+import {
   evaluateQueueEligibility,
   planQueueBatch,
   shadowBatchScenarioIds,
@@ -63,7 +74,11 @@ import {
   terminalQueueItemStates,
 } from "./queue-state-machine.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
-import { queuePollScopes, type QueueRepository } from "./storage/queue-repository.js";
+import {
+  queueOutboxStatuses,
+  queuePollScopes,
+  type QueueRepository,
+} from "./storage/queue-repository.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 type Readiness = ReturnType<typeof evaluateQueueEligibility>;
@@ -71,6 +86,38 @@ type BranchPolicy = Awaited<ReturnType<typeof observeBranchPolicy>>["policy"];
 type Ci = Awaited<ReturnType<typeof observeCi>>;
 type Candidate = QueueItemRecord & { readonly barrier: boolean; readonly cohortLane: string };
 type MirrorTransport = Pick<Parameters<QueueGitMirror["fetch"]>[0], "remote" | "credentials">;
+type RunnerLander = Pick<QueueLander, "reconcile" | "selectFastPath" | "land">;
+
+interface FastPathAttempt {
+  readonly prNumber?: number;
+  readonly outcome?: QueueLandingOutcome;
+  readonly skipped: readonly { readonly prNumber: number; readonly reason: string }[];
+}
+
+// Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
+// skipped until the base or the head moves.
+const fastPathAttempts = 3;
+
+/**
+ * The reason a landing refusal concerns only its own candidate, so the next queued pull request
+ * may still land in this cycle; null when the outcome is about the target branch itself (it
+ * moved, its state is unknown, its policy forbids landing, or GitHub refused the update).
+ */
+function candidateRefusal(outcome: QueueLandingOutcome): string | null {
+  switch (outcome.status) {
+    case "blocked":
+      return outcome.reason === "missing_approval" ? "blocked:missing_approval" : null;
+    case "superseded":
+    case "invalid_candidate":
+      return `${outcome.status}:${outcome.reason}`;
+    case "not_ready":
+      return outcome.reason === "merge_policy_unreadable" ? null : `not_ready:${outcome.reason}`;
+    case "checks_unsatisfied":
+      return `checks_unsatisfied:${outcome.gate.status}`;
+    default:
+      return null;
+  }
+}
 
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
 // GitHub timestamps have second precision, and changes can become visible during the crawl.
@@ -111,6 +158,13 @@ export class QueueShadowRunner {
       readonly checkRuns?: QueueCheckRunSync;
       /** The instance `admission.commandActors` list for queue command authorization. */
       readonly commandActors?: readonly string[];
+      /**
+       * Hosted runtimes only. Consulted only while the exact-base policy resolves to `active`;
+       * without it the runner never advances the target branch.
+       */
+      readonly lander?: RunnerLander;
+      /** Reports every landing and reconciliation outcome. */
+      readonly onLanding?: (outcome: QueueLandingOutcome) => void;
     },
   ) {
     this.#repositoryId = String(options.repositoryId);
@@ -258,6 +312,95 @@ export class QueueShadowRunner {
   }
 
   /**
+   * Resolves landing intents left by a crash or a lost response against the live target ref.
+   * Reconciliation only reads GitHub, so it runs at startup whatever the current policy is.
+   * Returns whether no intent remains unresolved.
+   */
+  async reconcileLandings(): Promise<boolean> {
+    const { lander, onLanding } = this.options;
+    if (lander === undefined) return true;
+    const result = await lander.reconcile();
+    for (const outcome of result.outcomes) onLanding?.(outcome);
+    return result.ready;
+  }
+
+  /**
+   * The landing identity for a fast-path attempt on `(base, pull request, head)`. A refusal or an
+   * update that never reached GitHub allows a bounded number of new attempts; any other recorded
+   * landing is reported again instead of being retried. Null once every attempt was refused.
+   */
+  #fastPathBatchId(baseSha: string, member: Candidate): string | null {
+    const { repository, targetRef } = this.options;
+    const digest = createHash("sha256")
+      .update(
+        JSON.stringify([this.#repositoryId, targetRef, baseSha, member.prNumber, member.headSha]),
+      )
+      .digest("hex");
+    for (let attempt = 1; attempt <= fastPathAttempts; attempt++) {
+      const batchId = `fast-path-${digest}-${attempt}`;
+      const prior = repository.getOutboxIntent(queueLandingIntentId(this.#repositoryId, batchId));
+      if (
+        prior === undefined ||
+        (prior.status !== queueOutboxStatuses.notApplied &&
+          prior.status !== queueOutboxStatuses.rejected)
+      ) {
+        return batchId;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Lands at most one queued pull request per cycle on the fast path: a single member already
+   * green on the current base lands at its own head. Each landing re-verifies GitHub live. A
+   * candidate whose attempts are exhausted, or whose landing was refused for reasons of its own,
+   * is skipped so it never stalls the rest of the queue; an outcome about the target ends the
+   * cycle.
+   */
+  async #landFastPath(
+    lander: RunnerLander,
+    baseSha: string,
+    candidates: readonly Candidate[],
+    nowMs: number,
+  ): Promise<FastPathAttempt> {
+    const { targetRef, signal, onLanding } = this.options;
+    const skipped: { prNumber: number; reason: string }[] = [];
+    let remaining = candidates;
+    while (remaining.length > 0) {
+      signal?.throwIfAborted();
+      const [member] = planQueueBatch(remaining, { nowMs, agingStepMs: 60_000, size: 1 }).members;
+      if (member === undefined) break;
+      remaining = remaining.filter(({ id }) => id !== member.id);
+      const batchId = this.#fastPathBatchId(baseSha, member);
+      if (batchId === null) {
+        skipped.push({ prNumber: member.prNumber, reason: "attempts_exhausted" });
+        continue;
+      }
+      const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
+      const selection = await lander.selectFastPath({ targetBranch: targetRef, baseSha, members });
+      if (!selection.eligible) {
+        skipped.push({ prNumber: member.prNumber, reason: selection.reason });
+        // Every later candidate would see the same moved base.
+        if (selection.reason === "base_moved") break;
+        continue;
+      }
+      const outcome = await lander.land({
+        batchId,
+        targetBranch: targetRef,
+        baseSha,
+        candidateSha: selection.candidateSha,
+        mode: queueLandingModes.fastPath,
+        members,
+      });
+      onLanding?.(outcome);
+      const own = candidateRefusal(outcome);
+      if (own === null) return { prNumber: member.prNumber, outcome, skipped };
+      skipped.push({ prNumber: member.prNumber, reason: own });
+    }
+    return { skipped };
+  }
+
+  /**
    * Re-reads the base tip, the exact-base policy, and the pull request immediately before a check
    * run write. The write proceeds only when GitHub still shows the observed head on the observed
    * base under a policy that allows mutations, with the same opt-in decision.
@@ -398,6 +541,17 @@ export class QueueShadowRunner {
       if (policySource !== undefined) {
         detail.queuePolicy = "unavailable";
         if (policy !== null) detail.queuePolicy = policy.enabled ? policy.mode : "disabled";
+      }
+      // Only an `active` exact-base policy lands. Unresolved intents are reconciled first, and
+      // nothing is assembled or landed on top of a target state that is still unknown.
+      const { lander } = this.options;
+      const landing =
+        lander !== undefined && policy !== null && isQueueLandingActive(policy) ? lander : null;
+      let landingReady = false;
+      if (landing !== null) {
+        const reconciled = await attemptRead("landing", () => this.reconcileLandings());
+        landingReady = reconciled === true;
+        detail.landingReady = landingReady;
       }
       if (reconcile || this.#policy === null) {
         const result = await attemptRead("branch_policy", () =>
@@ -562,6 +716,7 @@ export class QueueShadowRunner {
       }
       closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
       if (base === null) return;
+      if (landing !== null && !landingReady) return;
       // A pull response can carry an older base SHA. Assembly uses the observed branch tip.
       const baseShaMismatches = [...observations.keys()]
         .filter((pull) => pull.open && pull.baseSha !== base)
@@ -616,6 +771,14 @@ export class QueueShadowRunner {
       const candidates = lanes.flatMap(({ key, barrier, items }) =>
         items.map((item) => ({ ...item, barrier, cohortLane: key })),
       );
+      if (landing !== null) {
+        const landed = await attemptRead("landing", () =>
+          this.#landFastPath(landing, base, candidates, startedAtMs),
+        );
+        if (landed !== null) detail.landing = landed;
+        // The target moved: the next cycle observes the new base before assembling anything.
+        if (landed?.outcome?.status === "landed") return;
+      }
       for (const size of shadowBatchSizes) {
         let remaining = candidates;
         while (remaining.length > 0) {
@@ -785,7 +948,9 @@ export async function serveQueueShadow(
     });
     const root = `/repos/${config.owner}/${config.name}`;
     const wait = (ms: number) => sleep(Math.min(ms, 2_147_483_647), undefined, { signal });
-    let identity: { repositoryId: number; targetRef: string } | undefined;
+    let identity:
+      | { repositoryId: number; targetRef: string; repositoryNodeId: string | null }
+      | undefined;
     while (!identity) {
       try {
         identity = await read(api, root, (body) => {
@@ -795,7 +960,11 @@ export async function serveQueueShadow(
           ) {
             throw new Error("Queue repository identity mismatch");
           }
-          return { repositoryId: id(value.id), targetRef: string(value.default_branch) };
+          return {
+            repositoryId: id(value.id),
+            targetRef: string(value.default_branch),
+            repositoryNodeId: typeof value.node_id === "string" ? value.node_id : null,
+          };
         });
       } catch (error) {
         const delay = api.pauseUntilMs - Date.now();
@@ -838,12 +1007,40 @@ export async function serveQueueShadow(
         }),
       );
     }
+    // Only a hosted runtime may land, and only while the exact-base policy resolves to `active`.
+    // The landing token is minted lazily on the first compare-and-swap, while every live
+    // re-verification and ref read uses the read-only poller.
+    let lander: QueueLander | undefined;
+    if (host !== undefined) {
+      if (identity.repositoryNodeId === null) {
+        logger.warn("queue.landing_degraded", { reasonCode: "repository_node_id_missing" });
+      } else {
+        lander = new QueueLander({
+          repositoryId,
+          ledger: repository,
+          transport: new GitHubQueueRefTransport({
+            tokens: new QueueLandingTokenProvider({
+              appId: config.appId,
+              installationId: config.installationId,
+              privateKey,
+              repositoryId,
+            }),
+            reader: createGitHubQueueRefReader(api, root),
+            owner: config.owner,
+            name: config.name,
+            repositoryNodeId: identity.repositoryNodeId,
+          }),
+          observer: createGitHubQueueLandingObserver(api, root),
+        });
+      }
+    }
     const commands = new QueueCommandLedger();
     const { commandAuthorized } = queueDeliveryReasonCodes;
     commands.restore(repository.listDeliveriesWithReason(repositoryId, commandAuthorized));
     const runner = new QueueShadowRunner({
       ...config,
-      ...identity,
+      repositoryId: identity.repositoryId,
+      targetRef: identity.targetRef,
       repository,
       mirror,
       flight,
@@ -858,6 +1055,16 @@ export async function serveQueueShadow(
       commands,
       commandActors,
       ...(checkRuns === undefined ? {} : { checkRuns }),
+      ...(lander === undefined
+        ? {}
+        : {
+            lander,
+            onLanding: (outcome: QueueLandingOutcome) =>
+              logger.info("queue.landing", {
+                repository: `${config.owner}/${config.name}`,
+                status: outcome.status,
+              }),
+          }),
       recentClosedMs: config.reconcileIntervalMs,
       onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
       reconciledFromMs: repository.lastCompleteReconcile(
@@ -870,6 +1077,18 @@ export async function serveQueueShadow(
       }),
     });
     await runner.finishInterruptedAttempts();
+    // Startup reconciliation only reads GitHub. Intents it cannot resolve yet stay unresolved,
+    // and an active cycle reconciles them again before it assembles or lands anything.
+    if (lander !== undefined) {
+      try {
+        if (!(await runner.reconcileLandings())) {
+          logger.warn("queue.landing_degraded", { reasonCode: "reconciliation_pending" });
+        }
+      } catch (error) {
+        if (error instanceof QueueGitHubFatal || signal.aborted) throw error;
+        logger.warn("queue.landing_degraded", { reasonCode: "reconciliation_failed" });
+      }
+    }
     // Only a host that receives webhooks has a delivery stream whose silence means anything.
     let consumer: QueueDeliveryConsumer | undefined;
     if (host !== undefined) {

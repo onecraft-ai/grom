@@ -1,4 +1,5 @@
 import type {
+  QueueBatchRecord,
   QueueEvent,
   QueueReadinessClass,
   QueueReason,
@@ -60,6 +61,84 @@ export interface QueuePrHeadObservation {
   readonly atMs: number;
   /** A `pull_request.synchronize` webhook: the head moved at about this time. */
   readonly synchronize: boolean;
+}
+
+export const queueOutboxKinds = { landRef: "land_ref" } as const;
+
+export type QueueOutboxKind = (typeof queueOutboxKinds)[keyof typeof queueOutboxKinds];
+
+// `pending` and `receipt_pending` are unresolved: the intent may or may not have reached GitHub
+// and must be reconciled against the live ref before another landing starts. Every other status
+// is a final resolution.
+export const queueOutboxStatuses = {
+  pending: "pending",
+  receiptPending: "receipt_pending",
+  landed: "landed",
+  preemptedByExternalMerge: "preempted_by_external_merge",
+  rejected: "rejected",
+  notApplied: "not_applied",
+} as const;
+
+export type QueueOutboxStatus = (typeof queueOutboxStatuses)[keyof typeof queueOutboxStatuses];
+
+export type QueueOutboxResolution = Exclude<QueueOutboxStatus, "pending" | "receipt_pending">;
+
+export function isQueueOutboxStatus(value: unknown): value is QueueOutboxStatus {
+  return Object.values<unknown>(queueOutboxStatuses).includes(value);
+}
+
+export function isQueueOutboxResolution(value: unknown): value is QueueOutboxResolution {
+  return (
+    isQueueOutboxStatus(value) &&
+    value !== queueOutboxStatuses.pending &&
+    value !== queueOutboxStatuses.receiptPending
+  );
+}
+
+export interface QueueOutboxRecord {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly batchId: string;
+  readonly kind: QueueOutboxKind;
+  readonly targetRef: string;
+  readonly expectedOldSha: string;
+  readonly newSha: string;
+  readonly payloadJson: string;
+  readonly payloadDigest: string;
+  readonly status: QueueOutboxStatus;
+  readonly observedSha: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly resolvedAtMs: number | null;
+}
+
+export type RecordQueueOutboxIntentInput = Pick<
+  QueueOutboxRecord,
+  | "id"
+  | "repositoryId"
+  | "batchId"
+  | "kind"
+  | "targetRef"
+  | "expectedOldSha"
+  | "newSha"
+  | "payloadJson"
+  | "createdAtMs"
+>;
+
+export interface QueueOutboxIntentResult {
+  readonly status: "recorded" | "duplicate";
+  readonly record: QueueOutboxRecord;
+}
+
+// A batch with each member resolved to the pull request its item tracks, in batch order. Member
+// heads come from the immutable `queue_batch_members` rows written at assembly.
+export interface QueueBatchComposition {
+  readonly batch: QueueBatchRecord;
+  readonly members: readonly {
+    readonly itemId: string;
+    readonly prNumber: number;
+    readonly headSha: string;
+  }[];
 }
 
 export interface QueuePollCycleRecord {
@@ -142,5 +221,21 @@ export interface QueueRepository extends QueueReplaySource {
   // GitHub rate-limit pauses survive restarts so a new process does not resume polling early.
   loadGitHubPause(installationId: string): number;
   recordGitHubPause(installationId: string, untilMs: number): void;
+  // Durably records an immutable mutation intent before GitHub is touched. Re-recording the same
+  // intent is a duplicate; a different intent for the same identity is a conflict, and so is a
+  // second unresolved intent for the same target branch.
+  recordOutboxIntent(input: RecordQueueOutboxIntentInput): QueueOutboxIntentResult;
+  getOutboxIntent(id: string): QueueOutboxRecord | undefined;
+  getBatch(id: string): QueueBatchComposition | undefined;
+  listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[];
+  // The mutation was attempted but its outcome is unknown. The intent stays unresolved.
+  markOutboxReceiptPending(id: string, atMs: number): boolean;
+  // Records the final, evidence-backed outcome once. Returns false if already resolved or absent.
+  resolveOutbox(
+    id: string,
+    status: QueueOutboxResolution,
+    atMs: number,
+    observedSha: string | null,
+  ): boolean;
   close(): Promise<void>;
 }
