@@ -38,6 +38,14 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `admission.commandActors` | `[]` | Instance-only (`login[bot]#id`) |
 | `admission.filters` | `[]` | Concatenation of instance + repository filters |
 | `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min` |
+| `queue.enabled` | `false` | Enabled only when **both** instance and repository set `true` |
+| `queue.mode` | `shadow` | `active` only when **both** instance and repository set `active`; otherwise `shadow` |
+| `queue.optIn.commands` | `true` | Either side setting `false` disables `/grom queue` command opt-in |
+| `queue.optIn.label` | `queue` | Repository value replaces the instance value (1–100 characters) |
+| `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–20) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
+| `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
+| `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
+| `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `queue.mode: active` |
 
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 
@@ -80,6 +88,41 @@ admission:
       authorTypes: ["Bot"]
       headRefs: ["dependabot/**"]
 ```
+
+### Merge Queue Participation
+
+> **Not yet active in `grom serve`.** The `queue:` settings, the `/grom queue` commands, and the `grom/queue` check run publisher are validated and resolved, but `grom serve` does not act on them yet: it still runs review and triage only until a later integration slice wires the queue in. Adding `queue:` today only makes the configuration valid ahead of that release.
+
+```yaml
+version: 1
+
+queue:
+  enabled: true # The instance configuration must also set queue.enabled: true
+  mode: shadow # active requires both sides; shadow observes without landing anything
+  optIn:
+    commands: true # Accept /grom queue from collaborators with write, maintain, or admin
+    label: merge-queue # A pull request carrying this label opts in
+  batch:
+    minSize: 1
+    maxSize: 3
+  lanes:
+    depth: 2
+    barrierGlobs: ["package-lock.json", "migrations/**"]
+  checkRun:
+    enabled: true # Needs the instance to agree and mode: active; shadow mode never publishes
+```
+
+A pull request joins the queue when it carries the `queue.optIn.label` label or when an authorized actor comments `/grom queue`. The comment must consist of exactly one supported command line; surrounding whitespace is ignored, while any other text makes the comment an ordinary comment:
+
+| Command | Effect |
+| --- | --- |
+| `/grom queue` | Opt the pull request in at the head SHA it had when the command was posted |
+| `/grom queue remove` / `/grom queue cancel` | Opt the pull request out; this overrides the label until a new `/grom queue` |
+| `/grom queue status` | Report the queue state without changing it |
+
+A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands.
+
+The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `active`, and `queue.checkRun.enabled` resolves to `true`; in `shadow` mode GROM never writes a check run, whatever `queue.checkRun.enabled` says. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `assembling`, `testing`, `landed`, `evicted`, `blocked`, or `shadow_observed`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 
 ## Publication Mode & GitHub Check Conclusion Matrix
 

@@ -62,7 +62,16 @@ test("queue webhook extracts the identity, subject and SHA for each supported ev
     ["check_suite", { action: "rerequested", check_suite: check }, 42, head],
     ["status", { sha: head }, null, head],
     ["push", { after: head }, null, head],
-    ["issue_comment", { action: "created", issue: { number: 42, pull_request: {} } }, 42, null],
+    [
+      "issue_comment",
+      {
+        action: "created",
+        issue: { number: 42, pull_request: {} },
+        comment: { body: "/grom queue" },
+      },
+      42,
+      null,
+    ],
   ] as const;
   for (const [event, fields, number, sha] of deliveries) {
     const row = record(event, { ...scope, ...fields });
@@ -100,7 +109,13 @@ test("queue webhook classifies all configured actions and retains ignored delive
   ] as const;
   for (const [event, actions] of relevantActions) {
     const payload =
-      event === "issue_comment" ? { ...scope, issue: { number: 42, pull_request: {} } } : scope;
+      event === "issue_comment"
+        ? {
+            ...scope,
+            issue: { number: 42, pull_request: {} },
+            comment: { body: "/grom queue status" },
+          }
+        : scope;
     for (const action of actions) {
       assert.equal(
         record(event, { ...payload, action }).disposition,
@@ -132,6 +147,57 @@ test("queue webhook ignores plain issue comments and branch deletions", () => {
   assert.equal(deletion.reasonCode, "branch_deleted");
   assert.equal(deletion.headSha, null);
   assert.equal(deletion.processedAtMs, 1000);
+});
+
+test("queue webhook keeps only exact queue command comments", () => {
+  const issue = { number: 42, pull_request: {} };
+  for (const body of [
+    "/grom queue",
+    "/grom queue remove\n",
+    " /grom queue cancel",
+    "/grom queue status",
+  ]) {
+    const row = record("issue_comment", { ...scope, action: "created", issue, comment: { body } });
+    assert.equal(row.disposition, "pending", body);
+    assert.equal(row.reasonCode, null, body);
+  }
+  for (const comment of [
+    { body: "/grom review" },
+    { body: "please /grom queue" },
+    { body: "/grom queue\nthanks" },
+    { body: 42 },
+    {},
+    undefined,
+  ]) {
+    const row = record("issue_comment", {
+      ...scope,
+      action: "created",
+      issue,
+      ...(comment === undefined ? {} : { comment }),
+    });
+    assert.equal(row.disposition, "ignored", JSON.stringify(comment));
+    assert.equal(row.reasonCode, "not_queue_command", JSON.stringify(comment));
+    assert.equal(row.subjectNumber, 42);
+    assert.equal(row.processedAtMs, 1000);
+  }
+});
+
+test("queue webhook ignores its own grom/queue check run", () => {
+  const own = record("check_run", {
+    ...scope,
+    action: "completed",
+    check_run: { name: "grom/queue", head_sha: head, pull_requests: [{ number: 42 }] },
+  });
+  assert.equal(own.disposition, "ignored");
+  assert.equal(own.reasonCode, "own_check_run");
+  assert.equal(own.headSha, head);
+  const ci = record("check_run", {
+    ...scope,
+    action: "completed",
+    check_run: { name: "ci/test", head_sha: head, pull_requests: [{ number: 42 }] },
+  });
+  assert.equal(ci.disposition, "pending");
+  assert.equal(ci.reasonCode, null);
 });
 
 test("a check associated with multiple pull requests retains its SHA and payload", () => {

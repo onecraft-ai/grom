@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { parseGromQueueCommand } from "./queue-authority.js";
+import { queueCheckRunName } from "./queue-check-run.js";
 import {
   type QueueDeliveryRecordResult,
   queueDeliveryDispositions,
@@ -105,6 +107,10 @@ function subject(
   }
 }
 
+function isQueueCommandComment(body: unknown): boolean {
+  return typeof body === "string" && parseGromQueueCommand(body) !== "unrecognized";
+}
+
 export function recordQueueWebhookDelivery({
   repository,
   deliveryId,
@@ -138,6 +144,16 @@ export function recordQueueWebhookDelivery({
     reasonCode = "not_pull_request";
   } else if (allowedActions !== null && (action === null || !allowedActions.includes(action))) {
     reasonCode = "unsupported_action";
+  } else if (
+    eventName === "issue_comment" &&
+    !isQueueCommandComment(object(payload.comment)?.body)
+  ) {
+    // Labels and exact command lines are the only opt-in channels; other comments carry no
+    // queue facts.
+    reasonCode = "not_queue_command";
+  } else if (eventName === "check_run" && object(payload.check_run)?.name === queueCheckRunName) {
+    // The queue's own check run reports its state; it is never a readiness signal for the queue.
+    reasonCode = "own_check_run";
   }
   const pending = reasonCode === null;
   const payloadJson = JSON.stringify(payload);
