@@ -1,6 +1,8 @@
 import { statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import type { GromConfig } from "./grom-config.js";
+import { QueueCanary, type QueueRefPublisher } from "./queue-canary.js";
 import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
 import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
@@ -20,6 +22,13 @@ const usage = `Usage:
   grom queue report --since <duration> [--json]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
 `;
+
+export function createQueueCanary(
+  policy: Pick<GromConfig["queue"], "enabled" | "mode">,
+  publisher: QueueRefPublisher,
+): QueueCanary | null {
+  return policy.enabled && policy.mode === "canary" ? new QueueCanary(publisher) : null;
+}
 
 async function replay(): Promise<number> {
   const configured = process.env.GROM_HOST_STATE_PATH;

@@ -368,8 +368,8 @@
           "type": "boolean"
         },
         "mode": {
-          "description": "shadow only observes; active requires both the instance and the repository.",
-          "enum": ["shadow", "active"]
+          "description": "shadow observes, canary tests ephemeral branches, and active allows landing. The safer of the instance and repository modes wins.",
+          "enum": ["shadow", "canary", "active"]
         },
         "optIn": {
           "type": "object",

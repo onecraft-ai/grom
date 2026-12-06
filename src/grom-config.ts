@@ -116,7 +116,7 @@ export interface GromConfig {
   };
   readonly queue: {
     readonly enabled: boolean;
-    readonly mode: "shadow" | "active";
+    readonly mode: QueueMode;
     readonly optIn: {
       readonly commands: boolean;
       readonly label: string;
@@ -306,10 +306,18 @@ export class GromConfigError extends Error {
   }
 }
 
+const queueModeRank = { shadow: 0, canary: 1, active: 2 } as const;
+type QueueMode = keyof typeof queueModeRank;
+
+function queueModeOrShadow(value: unknown): QueueMode {
+  return typeof value === "string" && Object.hasOwn(queueModeRank, value)
+    ? (value as QueueMode)
+    : "shadow";
+}
+
 /**
- * The queue merges and lands code, so every switch fails closed: the instance pays for the work
- * and the repository owns its branch, and either side alone can keep the queue off, in shadow
- * mode, or without its check run.
+ * Either side can disable the queue, cap the mode at the safer level, or disable check-run
+ * publication. The instance pays for the work and the repository owns its branch.
  */
 function resolveQueue(
   instanceRecord: Record<string, unknown>,
@@ -337,10 +345,13 @@ function resolveQueue(
       `/queue/batch/minSize ${String(minSize)} exceeds /queue/batch/maxSize ${String(maxSize)}`,
     ]);
   }
-  const active = instanceQueue.mode === "active" && repositoryQueue.mode === "active";
+  const instanceMode = queueModeOrShadow(instanceQueue.mode);
+  const repositoryMode = queueModeOrShadow(repositoryQueue.mode);
+  const mode =
+    queueModeRank[instanceMode] <= queueModeRank[repositoryMode] ? instanceMode : repositoryMode;
   return {
     enabled: instanceQueue.enabled === true && repositoryQueue.enabled === true,
-    mode: active ? "active" : "shadow",
+    mode,
     optIn: {
       commands: instanceOptIn.commands !== false && repositoryOptIn.commands !== false,
       label: String(repositoryOptIn.label ?? instanceOptIn.label ?? defaults.optIn.label),

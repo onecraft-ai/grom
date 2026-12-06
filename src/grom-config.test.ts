@@ -880,6 +880,7 @@ test("queue configuration validates a closed schema", () => {
     ].join("\n"),
   );
   assert.equal(valid.queue?.mode, "active");
+  assert.equal(parseGromConfig("version: 1\nqueue:\n  mode: canary\n").queue?.mode, "canary");
   assert.deepEqual(valid.queue?.lanes.barrierGlobs, ["package-lock.json", "migrations/**"]);
   const tooManyGlobs = Array.from({ length: 65 }, (_, index) => `g${String(index)}`).join(", ");
   for (const invalid of [
@@ -946,13 +947,17 @@ test("queue merge fails closed across instance and repository", () => {
   assert.equal(queue(on, off).enabled, false);
   assert.equal(queue(off, on).enabled, false);
 
-  const active = "  mode: active\n";
-  const shadow = "  mode: shadow\n";
-  assert.equal(queue(active, active).mode, "active");
-  assert.equal(queue(active, undefined).mode, "shadow");
-  assert.equal(queue(undefined, active).mode, "shadow");
-  assert.equal(queue(active, shadow).mode, "shadow");
-  assert.equal(queue(shadow, active).mode, "shadow");
+  const modes = [undefined, "shadow", "canary", "active"] as const;
+  const modeYaml = (mode: string | undefined) => (mode ? `  mode: ${mode}\n` : undefined);
+  for (const [instanceRank, instanceMode] of modes.entries()) {
+    for (const [repositoryRank, repositoryMode] of modes.entries()) {
+      assert.equal(
+        queue(modeYaml(instanceMode), modeYaml(repositoryMode)).mode,
+        modes[Math.min(instanceRank, repositoryRank)] ?? "shadow",
+        `${instanceMode} instance, ${repositoryMode} repository`,
+      );
+    }
+  }
 
   const check = "  checkRun:\n    enabled: true\n";
   const noCheck = "  checkRun:\n    enabled: false\n";

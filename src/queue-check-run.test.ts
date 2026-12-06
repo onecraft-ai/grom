@@ -181,8 +181,9 @@ test("queue check run publication never writes unless the queue is active", asyn
   for (const [config, reason] of [
     [{ queue: defaultGromConfig.queue }, "queue_disabled"],
     [activeConfig({ enabled: false }), "queue_disabled"],
-    [activeConfig({ mode: "shadow" }), "shadow_mode"],
-    [activeConfig({ mode: "shadow", checkRun: { enabled: false } }), "shadow_mode"],
+    [activeConfig({ mode: "shadow" }), "not_active"],
+    [activeConfig({ mode: "shadow", checkRun: { enabled: false } }), "not_active"],
+    [activeConfig({ mode: "canary" }), "not_active"],
     [activeConfig({ checkRun: { enabled: false } }), "check_run_disabled"],
   ] as const) {
     assert.deepEqual(
