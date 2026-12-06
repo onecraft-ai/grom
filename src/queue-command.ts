@@ -1,0 +1,128 @@
+import { mkdir } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
+import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
+import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
+import { partitionQueueLanes } from "./queue-lanes.js";
+import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
+import { verifyQueueReplay } from "./queue-state-machine.js";
+import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+
+const usage = `Usage:
+  grom queue replay --verify
+  grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
+`;
+
+async function replay(): Promise<number> {
+  const configured = process.env.GROM_HOST_STATE_PATH;
+  if (!configured || !isAbsolute(configured)) {
+    throw new Error("GROM_HOST_STATE_PATH must be set to an absolute path");
+  }
+  await mkdir(configured, { recursive: true, mode: 0o700 });
+  const statePath = resolveHostStatePath();
+  const database = join(configured, "queue", "grom-queue.sqlite");
+  assertHostVisiblePath(database, statePath, "Queue database");
+  await mkdir(dirname(database), { mode: 0o700, recursive: true });
+  const repository = await openQueueRepository(database);
+  try {
+    const report = verifyQueueReplay(repository, (seq, event, plan) => {
+      process.stderr.write(
+        `Expected transition record: ${serializeQueueFlightRecord({ seq, event, plan })}\n`,
+      );
+    });
+    process.stdout.write(
+      `Queue replay: ${report.eventCount} events, ${report.transitionCount} transitions, ${report.mismatches.length} mismatches\n`,
+    );
+    return report.mismatches.length === 0 ? 0 : 1;
+  } finally {
+    await repository.close();
+  }
+}
+
+function parsePlanArguments(args: readonly string[]) {
+  const [path, baseSha, ...pullArgs] = args;
+  if (!path || !baseSha || !isQueueGitOid(baseSha) || pullArgs.length === 0) return null;
+  const pulls = new Map<number, string>();
+  for (const arg of pullArgs) {
+    const match = /^([1-9][0-9]*)=(.+)$/u.exec(arg);
+    if (!match) return null;
+    const [, number, headSha] = match;
+    const prNumber = Number(number);
+    if (
+      !Number.isSafeInteger(prNumber) ||
+      !headSha ||
+      !isQueueGitOid(headSha) ||
+      pulls.has(prNumber)
+    ) {
+      return null;
+    }
+    pulls.set(prNumber, headSha);
+  }
+  return { path, baseSha, pulls };
+}
+
+async function plan({ path, baseSha, pulls }: NonNullable<ReturnType<typeof parsePlanArguments>>) {
+  const mirror = await QueueGitMirror.inspect(path);
+  const items = [];
+  for (const [prNumber, headSha] of pulls) {
+    items.push({ prNumber, changedPaths: await mirror.changedPaths(baseSha, headSha) });
+  }
+  const lanes = partitionQueueLanes(items);
+  // The operator supplies eligible heads. Standalone plans have no persisted priority or age.
+  const candidates = lanes.flatMap(({ barrier, items }) =>
+    items.map(({ prNumber }) => ({
+      prNumber,
+      barrier,
+      priority: 0,
+      enqueuedAtMs: 0,
+      bypassCount: 0,
+    })),
+  );
+  const scenarios = shadowBatchSizes.map((size) => ({
+    size,
+    members: planQueueBatch(candidates, { nowMs: 0, agingStepMs: 1, size }).members.map(
+      ({ prNumber }) => prNumber,
+    ),
+  }));
+  process.stdout.write(
+    `${JSON.stringify({
+      baseSha,
+      lanes: lanes.map(({ key, barrier, items }) => ({
+        key,
+        barrier,
+        members: items.map(({ prNumber }) => prNumber),
+      })),
+      unavailablePaths: items
+        .filter(({ changedPaths }) => changedPaths === null)
+        .map(({ prNumber }) => prNumber),
+      scenarios,
+    })}\n`,
+  );
+}
+
+export async function runQueueCommand(args: readonly string[]): Promise<number> {
+  const [command, ...options] = args;
+  if (args.length === 1 && (command === "--help" || command === "-h")) {
+    process.stdout.write(usage);
+    return 0;
+  }
+  try {
+    if (command === "replay" && options.length === 1 && options[0] === "--verify") {
+      return await replay();
+    }
+    if (command === "plan") {
+      const input = parsePlanArguments(options);
+      if (input !== null) {
+        await plan(input);
+        return 0;
+      }
+    }
+    process.stderr.write(usage);
+    return 2;
+  } catch (error) {
+    process.stderr.write(
+      `Queue command failed: ${error instanceof Error ? error.message : "unknown error"}\n`,
+    );
+    return 1;
+  }
+}
