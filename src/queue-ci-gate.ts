@@ -86,7 +86,10 @@ export function evaluateQueueCiGate(input: {
       pending = true;
       continue;
     }
-    ambiguous ||= seen.size > 1;
+    if (seen.size > 1) {
+      ambiguous = true;
+      continue;
+    }
     for (const conclusion of seen) {
       if (isQueueInfraFailureReason(conclusion)) infra ??= conclusion;
       else if (conclusion === "failure") failed = true;
@@ -94,9 +97,9 @@ export function evaluateQueueCiGate(input: {
     }
   }
   if (pending) return { status: "pending", reason: "required_check_pending" };
-  if (ambiguous) return { status: "inconclusive", reason: "ambiguous_check_result" };
-  // Fail-fast matrices can cancel sibling jobs after a required check fails.
+  // A required failure can cause sibling jobs to be skipped or cancelled.
   if (failed) return { status: "failed", reason: "required_check_failed" };
+  if (ambiguous) return { status: "inconclusive", reason: "ambiguous_check_result" };
   if (infra) return { status: "infra_failure", reason: infra };
   return { status: "passed" };
 }

@@ -96,6 +96,22 @@ test("a definite failure takes precedence over a cancelled fail-fast sibling", (
   });
 });
 
+test("a skipped or neutral sibling does not mask a definite build failure", () => {
+  const failure = { ...build, conclusion: "failure" } as const;
+  for (const conclusion of ["skipped", "neutral"] as const) {
+    const sibling = { ...lint, conclusion };
+    const policy = { requiredChecks: [build, lint] };
+    assert.deepEqual(evaluate([failure, sibling], policy), {
+      status: "failed",
+      reason: "required_check_failed",
+    });
+    assert.deepEqual(evaluate([success, failure, sibling], policy), {
+      status: "inconclusive",
+      reason: "ambiguous_check_result",
+    });
+  }
+});
+
 test("unreadable policy, no required checks and incomplete coverage cannot prove equivalence", () => {
   assert.deepEqual(evaluate([success], { requiredChecks: null }), {
     status: "inconclusive",

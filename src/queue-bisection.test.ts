@@ -151,8 +151,22 @@ test("passing halves classify a combined failure as an interaction", async () =>
   if (sameHalf.result.status === "interaction") {
     assert.deepEqual(sameHalf.result.candidate.members, [member(2), member(3)]);
   }
+});
 
-  const multiple = await diagnose(3, () => "failure");
+test("two failed halves identify a culprit when one half is a singleton", async () => {
+  for (const size of [2, 3]) {
+    const { result, assemblies } = await diagnose(size, () => "failure");
+    assert.deepEqual(result, {
+      status: "culprit",
+      member: member(1),
+      candidateSha: candidateSha([member(1)]),
+    });
+    assert.equal(assemblies.length, 2);
+  }
+});
+
+test("two failed halves are inconclusive when neither is a singleton", async () => {
+  const multiple = await diagnose(4, () => "failure");
   assert.deepEqual(multiple.result, {
     status: "inconclusive",
     reason: "multiple_failing_halves",

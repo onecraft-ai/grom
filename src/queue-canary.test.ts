@@ -95,6 +95,30 @@ test("canary publishes the exact candidate and cleans completed, superseded and 
   assert.deepEqual([...publisher.refs.keys()], ["refs/heads/main", active]);
 });
 
+test("a canary ref stays active for a retry of the same candidate after an infra failure", async () => {
+  const publisher = new RefPublisher();
+  const canary = new QueueCanary(publisher);
+  const ref = await canary.publish(batch);
+  const evaluateAttempt = (conclusion: "timed_out" | "success", nowMs: number) =>
+    canary.evaluate(
+      ref,
+      [build],
+      { sha, complete: true, checks: [{ ...build, conclusion }] },
+      nowMs,
+    );
+
+  assert.deepEqual(evaluateAttempt("timed_out", 98), {
+    status: "infra_failure",
+    reason: "timed_out",
+  });
+  await canary.cleanup(98);
+  assert.equal(publisher.refs.get(ref), sha);
+  assert.deepEqual(evaluateAttempt("success", 99), { status: "passed" });
+  assert.throws(() => evaluateAttempt("success", 99), /inactive/);
+  await canary.cleanup(99);
+  assert.deepEqual(publisher.deleted, [ref]);
+});
+
 test("a missing required check becomes terminal at the deadline and the ref can be cleaned", async () => {
   const publisher = new RefPublisher();
   const canary = new QueueCanary(publisher);

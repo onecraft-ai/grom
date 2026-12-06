@@ -105,7 +105,9 @@ export class QueueCanary {
       nowMs,
       missingDeadlineMs,
     });
-    if (result.status !== "pending") tracked.state = "completed";
+    if (result.status !== "pending" && result.status !== "infra_failure") {
+      tracked.state = "completed";
+    }
     return result;
   }
 

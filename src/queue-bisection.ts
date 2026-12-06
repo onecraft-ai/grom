@@ -149,7 +149,12 @@ export async function testSpeculativeQueueBatch<
       return { status: "interaction", candidate };
     }
     if (left.gate.status === "failed" && right.gate.status === "failed") {
-      return { status: "inconclusive", reason: "multiple_failing_halves", candidate };
+      const singleton = [left, right].find(({ candidate }) => candidate.members.length === 1);
+      if (!singleton) {
+        return { status: "inconclusive", reason: "multiple_failing_halves", candidate };
+      }
+      current = singleton;
+      continue;
     }
     current = left.gate.status === "failed" ? left : right;
   }
