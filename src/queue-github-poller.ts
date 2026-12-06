@@ -109,6 +109,12 @@ export class QueueGitHubPoller {
     return this.#pollIntervalMs;
   }
 
+  // X-Poll-Interval applies to the responses that carried it, so each cycle starts fresh
+  // instead of latching the largest interval any endpoint has ever returned.
+  resetPollInterval(): void {
+    this.#pollIntervalMs = 0;
+  }
+
   async #request(url: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     this.options.signal?.throwIfAborted();
     if (this.#now() < this.pauseUntilMs) throw new QueueGitHubPaused();

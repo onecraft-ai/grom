@@ -18,7 +18,7 @@ import { queueItemId, verifyQueueReplay } from "./queue-state-machine.js";
 import { buildQueueReport } from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
-test("configuration requires shadow, a distinct App, and durable paths", () => {
+test("configuration requires shadow and durable paths", () => {
   const root = tmpdir();
   const env = {
     GROM_QUEUE_MODE: "shadow",
@@ -42,8 +42,51 @@ test("configuration requires shadow, a distinct App, and durable paths", () => {
     reconcileIntervalMs: 600_000,
   });
   assert.throws(() => loadQueueConfig({ ...env, GROM_QUEUE_MODE: "active" }), /must be shadow/u);
-  assert.throws(() => loadQueueConfig({ ...env, GROM_GITHUB_APP_ID: "2" }), /separate GitHub App/u);
   assert.throws(() => loadQueueConfig({ ...env, GROM_HOST_STATE_PATH: "relative" }), /absolute/u);
+});
+
+test("configuration shares the GROM GitHub App and keeps Queue overrides for the pilot", () => {
+  const root = tmpdir();
+  const product = {
+    GROM_QUEUE_MODE: "shadow",
+    GROM_QUEUE_REPO_OWNER: "fixture",
+    GROM_QUEUE_REPO_NAME: "sample",
+    GROM_GITHUB_APP_ID: "7",
+    GROM_GITHUB_INSTALLATION_ID: "8",
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: join(root, "grom.pem"),
+    GROM_HOST_STATE_PATH: root,
+  };
+  const shared = loadQueueConfig(product);
+  assert.equal(shared.appId, "7");
+  assert.equal(shared.installationId, "8");
+  assert.equal(shared.privateKeyPath, join(root, "grom.pem"));
+
+  const sameApp = loadQueueConfig({ ...product, GROM_QUEUE_GITHUB_APP_ID: "7" });
+  assert.equal(sameApp.appId, "7");
+
+  const pilot = loadQueueConfig({
+    ...product,
+    GROM_QUEUE_GITHUB_APP_ID: "2",
+    GROM_QUEUE_GITHUB_INSTALLATION_ID: "3",
+    GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: join(root, "queue.pem"),
+  });
+  assert.deepEqual(
+    [pilot.appId, pilot.installationId, pilot.privateKeyPath],
+    ["2", "3", join(root, "queue.pem")],
+  );
+
+  assert.throws(
+    () => loadQueueConfig({ ...product, GROM_GITHUB_APP_ID: undefined }),
+    /missing GROM_GITHUB_APP_ID/u,
+  );
+  assert.throws(
+    () => loadQueueConfig({ ...product, GROM_QUEUE_GITHUB_INSTALLATION_ID: "0" }),
+    /GROM_QUEUE_GITHUB_INSTALLATION_ID/u,
+  );
+  assert.throws(
+    () => loadQueueConfig({ ...product, GROM_GITHUB_APP_PRIVATE_KEY_PATH: "relative.pem" }),
+    /GROM_GITHUB_APP_PRIVATE_KEY_PATH must be an absolute path/u,
+  );
 });
 
 test("queue serve exits nonzero for invalid mode", () => {
@@ -238,8 +281,10 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
         return Response.json({}, { status: 400 });
       }
       const path = url.pathname.slice(repoPath.length);
-      if (path === "/git/ref/heads/main") {
-        return Response.json({ object: { sha: firstLanded ? landed : base } });
+      if (path.startsWith("/git/")) {
+        // The Git refs endpoint pins clients to a five-minute interval.
+        violations.push(request);
+        return Response.json({}, { status: 400, headers: { "x-poll-interval": "300" } });
       }
       if (path === "/rules/branches/main") {
         return Response.json([
@@ -254,6 +299,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       }
       if (path === "/branches/main") {
         return Response.json({
+          commit: { sha: firstLanded ? landed : base },
           protection: {
             enabled: false,
             required_status_checks: { contexts: [], checks: [] },
@@ -445,6 +491,15 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       assert.deepEqual(db.prepare("SELECT scope, outcome, partial FROM poll_cycles").all(), [
         { scope: "reconcile", outcome: "ok", partial: 0 },
       ]);
+      assert.deepEqual(
+        db
+          .prepare(
+            `SELECT json_extract(detail_json, '$.barrier_reason') AS reasons,
+                  json_extract(detail_json, '$.lanes') AS lanes FROM poll_cycles`,
+          )
+          .get(),
+        { reasons: "[]", lanes: '[{"key":"/","barrier":false,"members":[1,2,3]}]' },
+      );
       assert.deepEqual(
         db.prepare("SELECT pr_number FROM pr_snapshots WHERE pr_number >= 104").all(),
         [{ pr_number: 104 }],
@@ -652,4 +707,153 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
   assert.ok(lines.length > 10);
   assert.ok(lines.every((line) => /"simulated":true/u.test(line)));
   assert.match(lines.join("\n"), /"kind":"pr_closed"/u);
+});
+
+test("shadow cycles read the base tip from the branch endpoint and record barrier reasons", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-barrier-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  await mkdir(work, { recursive: true });
+  await gitWork("init", "--initial-branch=main");
+  await gitWork("commit", "--allow-empty", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const [number, files] of [
+    [1, ["src/feature.ts"]],
+    [2, ["src/other.ts", "config.json"]],
+  ] as const) {
+    await gitWork("switch", "-c", `pull-${number}`, base);
+    // Switching branches removes the now-empty src directory left by the previous pull.
+    await mkdir(join(work, "src"), { recursive: true });
+    for (const file of files) await writeFile(join(work, file), `pull ${number}\n`);
+    await gitWork("add", ".");
+    await gitWork("commit", "-m", `pull ${number}`);
+    heads.set(number, await gitWork("rev-parse", "HEAD"));
+  }
+  await gitWork("switch", "main");
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 52;
+  const repoPath = "/repos/fixture/sample";
+  const requests: string[] = [];
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "92",
+    privateKey,
+    now: () => now,
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      requests.push(`${init?.method} ${url.pathname}`);
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path.startsWith("/git/")) {
+        return Response.json({}, { status: 400, headers: { "x-poll-interval": "300" } });
+      }
+      // GitHub takes the branch name as one encoded path segment.
+      if (path === "/rules/branches/release%2Fstable") return Response.json([]);
+      if (path === "/branches/release%2Fstable") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          url.searchParams.get("state") === "open"
+            ? [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() }))
+            : [],
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        return Response.json({
+          number,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          head: { sha: heads.get(number) },
+          base: { ref: "release/stable", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  try {
+    const runner = new QueueShadowRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "release/stable",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+    });
+    await runner.cycle(true, { http200: 0, http304: 0, httpErr: 0 });
+    assert.ok(requests.includes(`GET ${repoPath}/branches/release%2Fstable`));
+    assert.ok(!requests.some((request) => request.includes("/branches/release/stable")));
+    assert.ok(!requests.some((request) => request.includes("/git/")));
+    assert.equal(api.pollIntervalMs, 0);
+    const db = new Database(database, { readonly: true });
+    try {
+      const row = db.prepare("SELECT outcome, detail_json FROM poll_cycles").get() as {
+        outcome: string;
+        detail_json: string;
+      };
+      assert.equal(row.outcome, "ok", row.detail_json);
+      const detail = JSON.parse(row.detail_json);
+      const reasons = [{ prNumber: 2, reason: "barrier_glob", matchedPath: "config.json" }];
+      assert.deepEqual(detail.barrier_reason, reasons);
+      assert.deepEqual(detail.lanes, [
+        { key: "src", barrier: false, members: [1] },
+        { key: "global", barrier: true, members: [2], barrier_reason: reasons },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    flight.close();
+    await repository.close();
+  }
 });

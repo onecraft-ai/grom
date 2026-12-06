@@ -231,7 +231,8 @@ export class QueueShadowRunner {
     const { api, repository, mirror, targetRef, signal } = this.options;
     const cycleId = randomUUID();
     const startedAtMs = this.#now();
-    const detail: Record<string, unknown> = {};
+    // Barrier diagnostics stay present when a cycle ends before lane planning.
+    const detail: Record<string, unknown> = { barrier_reason: [] };
     api.pruneCache();
     const coverageGaps = new Set<string>();
     let closedPrsComplete = false;
@@ -247,11 +248,12 @@ export class QueueShadowRunner {
       }
     };
     try {
+      // The branch endpoint honors conditional requests; the Git refs endpoint answers with
+      // X-Poll-Interval: 300, which would stretch every cycle to five minutes. The branch name
+      // is a single path segment, so "release/stable" must become "release%2Fstable".
       const base = await attemptRead("base", () =>
-        read(
-          api,
-          `${this.#root}/git/ref/heads/${targetRef.split("/").map(encodeURIComponent).join("/")}`,
-          (body) => sha(object(object(body).object).sha),
+        read(api, `${this.#root}/branches/${encodeURIComponent(targetRef)}`, (body) =>
+          sha(object(object(body).commit).sha),
         ),
       );
       if (base !== null && base !== this.#lastBase) {
@@ -421,11 +423,13 @@ export class QueueShadowRunner {
         });
       }
       const lanes = partitionQueueLanes(paths);
-      detail.lanes = lanes.map(({ key, barrier, items }) => ({
+      detail.lanes = lanes.map(({ key, barrier, items, barrierReasons }) => ({
         key,
         barrier,
         members: items.map(({ prNumber }) => prNumber),
+        ...(barrierReasons && { barrier_reason: barrierReasons }),
       }));
+      detail.barrier_reason = lanes.flatMap(({ barrierReasons }) => barrierReasons ?? []);
       detail.submoduleOrLfsConfig = paths
         .filter(({ changedPaths }) =>
           changedPaths?.some((path) => /(?:^|\/)[.]git(?:modules|attributes)$/u.test(path)),
@@ -588,6 +592,7 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
       const start = Date.now();
       const reconcile = start >= nextReconcile;
       counts = { http200: 0, http304: 0, httpErr: 0 };
+      api.resetPollInterval();
       await runner.cycle(reconcile, counts);
       if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
       const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);

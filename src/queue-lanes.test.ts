@@ -73,11 +73,43 @@ test("barriers are global and never bridge ordinary diagnostic lanes", () => {
     ],
     { barrierGlobs: ["modules/**/override.flag"] },
   );
+  const reasons = [
+    ["barrier_glob", "package.json"],
+    ["lockfile", "packages/ui/pnpm-lock.yaml"],
+    ["barrier_directory", ".grom/settings.yml"],
+    ["barrier_directory", ".github/workflows/check.yml"],
+    ["barrier_directory", ".github/.hidden/check.yml"],
+    ["lockfile", "packages/.hidden/Cargo.lock"],
+    ["barrier_glob", "Dockerfile.release"],
+    ["barrier_glob", "tsconfig.build.json"],
+    ["barrier_glob", "CODEOWNERS"],
+    ["barrier_glob", "modules/ops/override.flag"],
+    ["invalid_path", "src/bad�name"],
+    ["invalid_path", "/absolute/path"],
+    ["invalid_path", "src/../file"],
+    ["paths_unavailable", null],
+  ].map(([reason, matchedPath], index) => ({ prNumber: index + 3, reason, matchedPath }));
   assert.deepEqual(
     lanes.filter(({ barrier }) => barrier),
-    [{ key: "global", barrier: true, items: barriers }],
+    [{ key: "global", barrier: true, items: barriers, barrierReasons: reasons }],
   );
   assert.equal(lanes.filter(({ barrier }) => !barrier).length, 2);
+  assert.ok(lanes.every(({ barrier, barrierReasons }) => barrier || !barrierReasons));
+});
+
+test("barrier diagnostics report the first offending path and its first matching rule", () => {
+  const lanes = partitionQueueLanes([
+    { prNumber: 9, changedPaths: ["src/a.ts", ".github/CODEOWNERS", "../escape"] },
+    { prNumber: 8, changedPaths: [".grom/grom.yaml"] },
+    { prNumber: 7, changedPaths: ["src/a.ts", "src//b.ts", "yarn.lock"] },
+    { prNumber: 6, changedPaths: ["tools/yarn.lock"] },
+  ]);
+  assert.deepEqual(lanes.find(({ barrier }) => barrier)?.barrierReasons, [
+    { prNumber: 6, reason: "lockfile", matchedPath: "tools/yarn.lock" },
+    { prNumber: 7, reason: "invalid_path", matchedPath: "src//b.ts" },
+    { prNumber: 8, reason: "barrier_directory", matchedPath: ".grom/grom.yaml" },
+    { prNumber: 9, reason: "barrier_directory", matchedPath: ".github/CODEOWNERS" },
+  ]);
 });
 
 test("the barrier ID is distinct from an ordinary lane at depth one", () => {

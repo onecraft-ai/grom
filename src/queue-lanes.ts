@@ -46,10 +46,26 @@ export interface QueueLaneItem {
   readonly changedPaths: readonly string[] | null;
 }
 
+export type QueueBarrierReason =
+  | "paths_unavailable"
+  | "invalid_path"
+  | "barrier_directory"
+  | "lockfile"
+  | "barrier_glob";
+
+export interface QueueBarrierDiagnostic {
+  readonly prNumber: number;
+  readonly reason: QueueBarrierReason;
+  // Null only when changed-path evidence is unavailable.
+  readonly matchedPath: string | null;
+}
+
 export interface QueueLane<T extends QueueLaneItem> {
   readonly key: string;
   readonly barrier: boolean;
   readonly items: readonly T[];
+  // Present on the global barrier lane, ordered like its items.
+  readonly barrierReasons?: readonly QueueBarrierDiagnostic[];
 }
 
 function validPath(path: string): boolean {
@@ -129,22 +145,37 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
     if (b < a) parents.set(a, b);
   }
 
-  const barrierItems: T[] = [];
+  function barrierReason(path: string): QueueBarrierReason | null {
+    if (!validPath(path)) return "invalid_path";
+    if (barrierDirectories.has(path.split("/", 1)[0] ?? "")) return "barrier_directory";
+    if (lockfiles.has(posix.basename(path))) return "lockfile";
+    if (globs.some((glob) => matchesBarrierGlob(path.split("/"), glob))) return "barrier_glob";
+    return null;
+  }
+
+  const barrierItems: { item: T; diagnostic: QueueBarrierDiagnostic }[] = [];
   const keyedItems: { item: T; key: string }[] = [];
   const pathKeys = new Map<string, string>();
   for (const item of items) {
-    const paths = item.changedPaths;
-    if (
-      paths === null ||
-      paths.some(
-        (path) =>
-          !validPath(path) ||
-          barrierDirectories.has(path.split("/", 1)[0] ?? "") ||
-          lockfiles.has(posix.basename(path)) ||
-          globs.some((glob) => matchesBarrierGlob(path.split("/"), glob)),
-      )
-    ) {
-      barrierItems.push(item);
+    const { prNumber, changedPaths: paths } = item;
+    if (paths === null) {
+      barrierItems.push({
+        item,
+        diagnostic: { prNumber, reason: "paths_unavailable", matchedPath: null },
+      });
+      continue;
+    }
+    // Report the first offending path in the order the diff supplied it.
+    let diagnostic: QueueBarrierDiagnostic | null = null;
+    for (const matchedPath of paths) {
+      const reason = barrierReason(matchedPath);
+      if (reason !== null) {
+        diagnostic = { prNumber, reason, matchedPath };
+        break;
+      }
+    }
+    if (diagnostic !== null) {
+      barrierItems.push({ item, diagnostic });
       continue;
     }
     const keys = paths.map((path) => {
@@ -188,10 +219,12 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
     items: (groups.get(key) ?? []).sort((a, b) => a.prNumber - b.prNumber),
   }));
   if (barrierItems.length > 0) {
+    barrierItems.sort((a, b) => a.item.prNumber - b.item.prNumber);
     lanes.push({
       key: "global",
       barrier: true,
-      items: barrierItems.sort((a, b) => a.prNumber - b.prNumber),
+      items: barrierItems.map(({ item }) => item),
+      barrierReasons: barrierItems.map(({ diagnostic }) => diagnostic),
     });
   }
   return lanes;

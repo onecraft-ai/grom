@@ -18,7 +18,27 @@ GitHub's native Merge Queue solves this only on GitHub Enterprise Cloud (a 5x pe
 
 ## 2. Product & Security Boundary (`CONSTITUTION.md` § 8)
 
-`GROM Queue` belongs under the GROM product family (the **Operations** half of *GitHub Review & Operations Manager*, sharing `.grom/grom.yaml` repository policy and GitHub-native `/grom queue` controls), **but runs as a separate process and separate GitHub App registration**:
+`GROM Queue` belongs under the GROM product family (the **Operations** half of *GitHub Review & Operations Manager*, sharing `.grom/grom.yaml` repository policy and GitHub-native `/grom queue` controls).
+
+**Unified App and configuration.** In the product, Queue is not a second deployment. It shares:
+
+- a **single GitHub App** registration (`GROM_GITHUB_APP_ID`, `GROM_GITHUB_INSTALLATION_ID`, `GROM_GITHUB_APP_PRIVATE_KEY_PATH`);
+- a **single webhook receiver**;
+- a **single `.grom/grom.yaml`** repository policy file;
+- a **single `grom serve`** process.
+
+Isolation lives at the state and failure-domain level instead of the credential level. Queue keeps:
+
+- a **separate SQLite ledger** (`<state>/queue/grom-queue.sqlite`) with its own migration stream;
+- a **separate writer lock** on that ledger;
+- a **separate rotating JSONL log** (`grom-queue.jsonl`);
+- a **separate bare mirror** directory (`<state>/queue/mirrors`).
+
+Each Queue token is still narrowed per request: `shadow` mode asks for read-only permissions and fails closed if GitHub grants any `write`. Phase 2 merge authority is a per-token narrowing of the shared App, not a second registration.
+
+The standalone `grom queue serve` process exists **only for the isolated pilot**. It reads `GROM_QUEUE_GITHUB_APP_ID`, `GROM_QUEUE_GITHUB_INSTALLATION_ID`, and `GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH` when set, and otherwise falls back to the matching `GROM_GITHUB_*` value. A pilot can therefore run under a dedicated App without changing the product layout.
+
+The two workloads still differ in shape:
 
 | Property | `GROM Review` (Existing) | `GROM Queue` (New) |
 |---|---|---|
@@ -27,7 +47,7 @@ GitHub's native Merge Queue solves this only on GitHub Enterprise Cloud (a 5x pe
 | **LLM Token Cost** | Per review / triage run | **Zero** on the happy path (optional sandboxed conflict helper later) |
 | **Failure Domain** | Model/provider outages must never stall trunk landing | Queue availability must never depend on LLM providers |
 
-Keeping `GROM Review` strictly `contents: read` preserves its compliance and security pitch for regulated teams, while letting `GROM Queue` evolve as an opt-in companion binary or container.
+Review tokens stay narrowed to what Review needs, while Queue tokens are narrowed to what the current Queue mode needs. Queue stays opt-in per repository through `.grom/grom.yaml` and never depends on LLM providers.
 
 ---
 
