@@ -23,18 +23,26 @@ import {
 } from "../queue-state-machine.js";
 import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
 import {
+  isQueueOutboxResolution,
+  isQueueOutboxStatus,
   type QueueAppendResult,
   type QueueCiObservationRecord,
   type QueueDeliveryDisposition,
   queueDeliveryDispositions,
   type QueueDeliveryRecord,
   type QueueDeliveryRecordResult,
+  type QueueOutboxIntentResult,
+  type QueueOutboxRecord,
+  type QueueOutboxResolution,
+  queueOutboxKinds,
+  queueOutboxStatuses,
   type QueuePollCycleRecord,
   queuePollScopes,
   type QueuePrHeadObservation,
   type QueuePrSnapshotRecord,
   type QueueRepository,
   type RecordQueueDeliveryInput,
+  type RecordQueueOutboxIntentInput,
 } from "./queue-repository.js";
 import { acquireWriterLock, canonicalDatabasePath, type WriterLock } from "./sqlite-repository.js";
 
@@ -127,6 +135,46 @@ interface TransitionRow {
   readonly toState: string;
   readonly reason: string | null;
   readonly atMs: number;
+}
+
+interface OutboxRow {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly batchId: string;
+  readonly kind: string;
+  readonly targetRef: string;
+  readonly expectedOldSha: string;
+  readonly newSha: string;
+  readonly payloadJson: string;
+  readonly payloadDigest: string;
+  readonly status: string;
+  readonly observedSha: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly resolvedAtMs: number | null;
+}
+
+const outboxColumns = `id, repository_id AS repositoryId, batch_id AS batchId, kind,
+  target_ref AS targetRef, expected_old_sha AS expectedOldSha, new_sha AS newSha,
+  payload_json AS payloadJson, payload_digest AS payloadDigest, status,
+  observed_sha AS observedSha, created_at_ms AS createdAtMs, updated_at_ms AS updatedAtMs,
+  resolved_at_ms AS resolvedAtMs`;
+
+function outboxFromRow(row: OutboxRow): QueueOutboxRecord {
+  if (row.kind !== queueOutboxKinds.landRef) {
+    throw new Error(`queue outbox ${row.id} has unregistered kind ${row.kind}`);
+  }
+  if (!isQueueOutboxStatus(row.status)) {
+    throw new Error(`queue outbox ${row.id} has unregistered status ${row.status}`);
+  }
+  if (payloadDigest(row.payloadJson) !== row.payloadDigest) {
+    throw new Error(`queue outbox ${row.id} payload does not match its digest`);
+  }
+  // A resolved row always carries a final status, and an unresolved row never does.
+  if ((row.resolvedAtMs !== null) !== isQueueOutboxResolution(row.status)) {
+    throw new Error(`queue outbox ${row.id} status ${row.status} contradicts its resolution`);
+  }
+  return { ...row, kind: row.kind, status: row.status };
 }
 
 function payloadDigest(payloadJson: string): string {
@@ -836,6 +884,140 @@ export class SqliteQueueRepository implements QueueRepository {
          ON CONFLICT(installation_id) DO UPDATE SET until_ms = max(until_ms, excluded.until_ms)`,
       )
       .run(installationId, untilMs);
+  }
+
+  recordOutboxIntent(input: RecordQueueOutboxIntentInput): QueueOutboxIntentResult {
+    this.#assertWritable();
+    const digest = payloadDigest(input.payloadJson);
+    return this.#database
+      .transaction((): QueueOutboxIntentResult => {
+        const existing = this.#database
+          .prepare(
+            `SELECT ${outboxColumns} FROM queue_outbox
+            WHERE id = ? OR (repository_id = ? AND batch_id = ? AND kind = ?)`,
+          )
+          .all(input.id, input.repositoryId, input.batchId, input.kind) as OutboxRow[];
+        const [first] = existing;
+        if (first !== undefined) {
+          const record = outboxFromRow(first);
+          if (
+            existing.length !== 1 ||
+            record.id !== input.id ||
+            record.repositoryId !== input.repositoryId ||
+            record.batchId !== input.batchId ||
+            record.kind !== input.kind ||
+            record.targetRef !== input.targetRef ||
+            record.expectedOldSha !== input.expectedOldSha ||
+            record.newSha !== input.newSha ||
+            record.payloadDigest !== digest
+          ) {
+            throw new QueueEventConflictError(
+              `queue outbox intent ${input.id} was already recorded with a different intent`,
+            );
+          }
+          return { status: "duplicate", record };
+        }
+        const blocking = this.#database
+          .prepare(
+            `SELECT id FROM queue_outbox
+            WHERE repository_id = ? AND target_ref = ? AND resolved_at_ms IS NULL`,
+          )
+          .pluck()
+          .get(input.repositoryId, input.targetRef) as string | undefined;
+        if (blocking !== undefined) {
+          throw new QueueStateConflictError(
+            `queue outbox intent ${blocking} for ${input.targetRef} is still unresolved`,
+          );
+        }
+        this.#database
+          .prepare(
+            `INSERT INTO queue_outbox (
+              id, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha,
+              payload_json, payload_digest, status, observed_sha, created_at_ms, updated_at_ms,
+              resolved_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)`,
+          )
+          .run(
+            input.id,
+            input.repositoryId,
+            input.batchId,
+            input.kind,
+            input.targetRef,
+            input.expectedOldSha,
+            input.newSha,
+            input.payloadJson,
+            digest,
+            queueOutboxStatuses.pending,
+            input.createdAtMs,
+            input.createdAtMs,
+          );
+        return {
+          status: "recorded",
+          record: {
+            ...input,
+            payloadDigest: digest,
+            status: queueOutboxStatuses.pending,
+            observedSha: null,
+            updatedAtMs: input.createdAtMs,
+            resolvedAtMs: null,
+          },
+        };
+      })
+      .immediate();
+  }
+
+  getOutboxIntent(id: string): QueueOutboxRecord | undefined {
+    const row = this.#database
+      .prepare(`SELECT ${outboxColumns} FROM queue_outbox WHERE id = ?`)
+      .get(id) as OutboxRow | undefined;
+    return row === undefined ? undefined : outboxFromRow(row);
+  }
+
+  listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[] {
+    const rows = this.#database
+      .prepare(
+        `SELECT ${outboxColumns} FROM queue_outbox
+        WHERE repository_id = ? AND resolved_at_ms IS NULL
+        ORDER BY created_at_ms ASC, rowid ASC`,
+      )
+      .all(repositoryId) as OutboxRow[];
+    return rows.map(outboxFromRow);
+  }
+
+  markOutboxReceiptPending(id: string, atMs: number): boolean {
+    this.#assertWritable();
+    // The timestamp never moves backwards, so a skewed clock cannot violate the row checks.
+    const result = this.#database
+      .prepare(
+        `UPDATE queue_outbox SET status = ?, updated_at_ms = max(updated_at_ms, ?)
+        WHERE id = ? AND resolved_at_ms IS NULL`,
+      )
+      .run(queueOutboxStatuses.receiptPending, atMs, id);
+    return result.changes === 1;
+  }
+
+  resolveOutbox(
+    id: string,
+    status: QueueOutboxResolution,
+    atMs: number,
+    observedSha: string | null,
+  ): boolean {
+    this.#assertWritable();
+    if (!isQueueOutboxResolution(status)) {
+      throw new Error(`queue outbox status ${String(status)} is not a final resolution`);
+    }
+    // Both timestamps read the pre-update value, so they stay equal as the schema requires.
+    const result = this.#database
+      .prepare(
+        `UPDATE queue_outbox SET
+          status = ?,
+          observed_sha = ?,
+          updated_at_ms = max(updated_at_ms, ?),
+          resolved_at_ms = max(updated_at_ms, ?)
+        WHERE id = ? AND resolved_at_ms IS NULL`,
+      )
+      .run(status, observedSha, atMs, atMs, id);
+    return result.changes === 1;
   }
 
   async close(): Promise<void> {
