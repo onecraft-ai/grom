@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import test from "node:test";
+import { pullNumbers } from "./queue-github-observations.js";
+import { QueueGitHubPaused, QueueGitHubPoller, QueueTokenRejected } from "./queue-github-poller.js";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const tokenPath = "/app/installations/17/access_tokens";
+const readPermissions = {
+  metadata: "read",
+  contents: "read",
+  pull_requests: "read",
+  checks: "read",
+  statuses: "read",
+  actions: "read",
+};
+
+function fixture(
+  paths: readonly string[],
+  handler: (url: URL, init: RequestInit) => Response | Promise<Response>,
+  granted: (call: number) => Record<string, string> = () => readPermissions,
+) {
+  let now = Date.parse("2026-03-01T10:00:00Z");
+  let tokens = 0;
+  let pausedUntil = 0;
+  const violations: string[] = [];
+  const nonGets: string[] = [];
+  const tokenBodies: RequestInit["body"][] = [];
+  const poller = new QueueGitHubPoller({
+    appId: "3",
+    installationId: "17",
+    privateKey,
+    now: () => now,
+    onPause: (deadline) => {
+      pausedUntil = deadline;
+    },
+    fetch: async (target, init = {}) => {
+      const url = new URL(String(target));
+      const request = `${init.method} ${url.pathname}`;
+      if (init.method !== "GET") nonGets.push(request);
+      if (url.origin !== "https://api.github.com") violations.push(url.href);
+      if (init.redirect !== "error") violations.push(`unexpected redirect mode for ${request}`);
+      if (url.pathname === tokenPath) {
+        if (init.method !== "POST") violations.push(request);
+        tokenBodies.push(init.body);
+        tokens++;
+        return Response.json(
+          {
+            token: `fixture-token-${tokens}`,
+            expires_at: new Date(now + 3_600_000).toISOString(),
+            permissions: granted(tokens),
+          },
+          { status: 201 },
+        );
+      }
+      if (init.method !== "GET" || !paths.includes(url.pathname)) {
+        violations.push(request);
+        return Response.json({}, { status: 400 });
+      }
+      return handler(url, init);
+    },
+  });
+  return {
+    poller,
+    now: () => now,
+    pausedUntil: () => pausedUntil,
+    verifyRequests: (tokenPosts = 1) => {
+      assert.deepEqual(violations, []);
+      assert.deepEqual(
+        nonGets,
+        Array.from({ length: tokenPosts }, () => `POST ${tokenPath}`),
+      );
+      for (const body of tokenBodies) {
+        assert.deepEqual(JSON.parse(String(body)), { permissions: readPermissions });
+      }
+    },
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+
+test("conditional GET preserves response headers and reuses the body after token rotation", async () => {
+  const calls: Headers[] = [];
+  const { poller, advance, verifyRequests } = fixture(["/pulls"], (_url, init) => {
+    calls.push(new Headers(init.headers));
+    return calls.length === 1
+      ? Response.json([{ number: 7 }], { headers: { etag: '"first"' } })
+      : new Response(null, { status: 304, headers: { "X-Poll-Interval": "75" } });
+  });
+  const first = await poller.get("/pulls?state=open");
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("etag"), '"first"');
+  advance(3_600_000);
+  const second = await poller.get("/pulls?state=open");
+  assert.equal(second.status, 304);
+  assert.deepEqual(second.body, first.body);
+  assert.equal(poller.pollIntervalMs, 75_000);
+  assert.deepEqual(
+    calls.map((h) => [h.get("authorization"), h.get("if-none-match")]),
+    [
+      ["Bearer fixture-token-1", null],
+      ["Bearer fixture-token-2", '"first"'],
+    ],
+  );
+  verifyRequests(2);
+});
+
+test("a permission change invalidates conditions and an orphan 304 retries unconditionally", async () => {
+  const headers: (string | null)[] = [];
+  const { poller, advance, verifyRequests } = fixture(
+    ["/resource"],
+    (_url, init) => {
+      headers.push(new Headers(init.headers).get("if-none-match"));
+      return headers.length === 2
+        ? new Response(null, { status: 304 })
+        : Response.json(headers.length, { headers: { ETag: '"cached"' } });
+    },
+    (call) => (call === 1 ? readPermissions : { metadata: "read", contents: "read" }),
+  );
+  assert.equal((await poller.get("/resource")).body, 1);
+  advance(3_600_000);
+  assert.equal((await poller.get("/resource")).body, 3);
+  assert.deepEqual(headers, [null, null, null]);
+  verifyRequests(2);
+});
+
+test("a grant of any write permission stops reads and prevents handing credentials to Git", async () => {
+  const { poller, advance, verifyRequests } = fixture(
+    ["/resource"],
+    () => Response.json({}),
+    (call) => (call === 1 ? readPermissions : { ...readPermissions, issues: "write" }),
+  );
+  assert.equal((await poller.get("/resource")).status, 200);
+  advance(3_600_000);
+  await assert.rejects(poller.tokenForMirror(), QueueTokenRejected);
+  await assert.rejects(poller.get("/resource"), QueueTokenRejected);
+  verifyRequests(2);
+});
+
+test("pagination follows independent ETags and refuses cross-origin links", async () => {
+  const requests: (string | null)[] = [];
+  const pageSizes: (string | null)[] = [];
+  const parse = (body: unknown): number[] => {
+    assert.ok(Array.isArray(body) && body.every((value) => typeof value === "number"));
+    return body;
+  };
+  const { poller, verifyRequests } = fixture(["/items", "/blocked-link"], (url, init) => {
+    const etag = new Headers(init.headers).get("if-none-match");
+    requests.push(etag);
+    pageSizes.push(url.searchParams.get("per_page"));
+    if (etag !== null) return new Response(null, { status: 304 });
+    if (url.pathname === "/blocked-link")
+      return Response.json([9], {
+        headers: { link: '<https://example.invalid/page>; rel="next"' },
+      });
+    return url.searchParams.has("page")
+      ? Response.json([2], { headers: { etag: '"second"' } })
+      : Response.json([1], {
+          headers: {
+            etag: '"first"',
+            link: '<https://api.github.com/items?per_page=100&page=2>; rel="next"',
+          },
+        });
+  });
+  assert.deepEqual(await poller.pages("/items", parse), { items: [1, 2], complete: false });
+  assert.deepEqual(await poller.pages("/items", parse), { items: [1, 2], complete: false });
+  assert.deepEqual(await poller.pages("/blocked-link", parse), { items: [9], complete: false });
+  assert.deepEqual(requests, [null, null, '"first"', '"second"', null]);
+  assert.deepEqual(pageSizes, ["100", "100", "100", "100", "100"]);
+  verifyRequests();
+});
+
+test("repository pagination only follows HTTPS links for the same resource", async () => {
+  const firstPath = "/repos/fixture/sample/pulls";
+  const nextPath = "/repositories/51/pulls";
+  const valid = `https://api.github.com${nextPath}?state=closed&per_page=100&page=2`;
+  let next = valid;
+  const requests: string[] = [];
+  const { poller, verifyRequests } = fixture([firstPath, nextPath], (url) => {
+    requests.push(url.pathname);
+    return url.pathname === firstPath
+      ? Response.json([{ number: 2, updated_at: "2026-03-01T10:00:00Z" }], {
+          headers: { link: `<${next}>; rel="next"` },
+        })
+      : Response.json([{ number: 1, updated_at: "2026-03-01T09:00:00Z" }]);
+  });
+  const window = {
+    cutoffMs: 0,
+    number: (pull: { number: number }) => pull.number,
+    updatedAtMs: (pull: { updatedAtMs: number }) => pull.updatedAtMs,
+  };
+  const crawl = () => poller.pages(`${firstPath}?state=closed`, pullNumbers, window);
+  const complete = await crawl();
+  assert.equal(complete.complete, true);
+  assert.deepEqual(
+    complete.items.map(({ number }) => number),
+    [2, 1],
+  );
+  assert.deepEqual(requests.splice(0), [firstPath, nextPath]);
+  for (const foreign of [
+    valid.replace("api.github.com", "example.invalid"),
+    valid.replace("https:", "http:"),
+    valid.replace("api.github.com", "user@api.github.com"),
+    valid.replace("/51/", "/sample/"),
+    valid.replace("/pulls?", "/issues?"),
+  ]) {
+    next = foreign;
+    const incomplete = await crawl();
+    assert.equal(incomplete.complete, false, foreign);
+    assert.deepEqual(
+      incomplete.items.map(({ number }) => number),
+      [2],
+    );
+    assert.deepEqual(requests.splice(0), [firstPath]);
+  }
+  verifyRequests();
+});
+
+test("updated pagination rejects overlaps and out-of-order pages and accepts list exhaustion", async () => {
+  const updatedAtMs = Date.parse("2026-03-01T10:00:00Z");
+  const pull = (number: number, offset: number) => ({
+    number,
+    updated_at: new Date(updatedAtMs + offset).toISOString(),
+  });
+  let second = pull(1, -2_000);
+  const { poller, verifyRequests } = fixture(["/pulls"], (url) =>
+    url.searchParams.has("page")
+      ? Response.json([second])
+      : Response.json([pull(1, 0)], {
+          headers: { link: `<${url.href}&page=2>; rel="next"` },
+        }),
+  );
+  const crawl = () =>
+    poller.pages("/pulls?state=closed&sort=updated&direction=desc", pullNumbers, {
+      cutoffMs: updatedAtMs - 1_000,
+      number: (item) => item.number,
+      updatedAtMs: (item) => item.updatedAtMs,
+    });
+  assert.equal((await crawl()).complete, false);
+  second = pull(2, 1_000);
+  assert.equal((await crawl()).complete, false);
+  second = pull(2, -1_000);
+  assert.deepEqual(await crawl(), {
+    items: [
+      { number: 1, updatedAtMs },
+      { number: 2, updatedAtMs: updatedAtMs - 1_000 },
+    ],
+    complete: true,
+  });
+  verifyRequests();
+});
+
+test("secondary and primary rate limits set separate deadlines and prevent requests during pauses", async () => {
+  let calls = 0;
+  const { poller, now, advance, pausedUntil, verifyRequests } = fixture(["/resource"], () => {
+    calls++;
+    if (calls === 1) return Response.json({}, { status: 429, headers: { "Retry-After": "42" } });
+    if (calls === 2)
+      return Response.json(
+        { message: "You have exceeded a secondary rate limit." },
+        { status: 403 },
+      );
+    return Response.json(
+      {},
+      {
+        headers: {
+          "X-RateLimit-Remaining": "0",
+          "X-RateLimit-Reset": String((now() + 120_000) / 1000),
+        },
+      },
+    );
+  });
+  for (const [status, delay] of [
+    [429, 42_000],
+    [403, 60_000],
+    [200, 120_000],
+  ] as const) {
+    assert.equal((await poller.get("/resource")).status, status);
+    assert.equal(pausedUntil(), now() + delay);
+    await assert.rejects(poller.get("/resource"), QueueGitHubPaused);
+    advance(delay);
+  }
+  assert.equal(calls, 3);
+  verifyRequests();
+});

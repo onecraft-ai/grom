@@ -109,7 +109,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 1);
+      assert.equal(database.pragma("user_version", { simple: true }), 3);
       const tables = (
         database
           .prepare(
@@ -124,6 +124,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
         "queue_batch_members",
         "queue_batches",
         "queue_events",
+        "queue_github_pause",
         "queue_items",
         "queue_ownership",
         "queue_transitions",
@@ -137,6 +138,58 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("GitHub rate-limit deadlines survive closing and are isolated by installation", async () => {
+  await withRepository(async (repository, path) => {
+    repository.recordGitHubPause("21", 42_000);
+    repository.recordGitHubPause("21", 40_000);
+    assert.equal(repository.loadGitHubPause("22"), 0);
+    await repository.close();
+    const restarted = await openQueueRepository(path);
+    try {
+      assert.equal(restarted.loadGitHubPause("21"), 42_000);
+    } finally {
+      await restarted.close();
+    }
+  });
+});
+
+test("events with different provenance preserve the original item and batch flags", async () => {
+  await withRepository((repository) => {
+    commit(repository, { ...prObserved(1_000, 1, "b"), simulated: false });
+    commit(
+      repository,
+      queueEvent(2_000, {
+        kind: "batch_assembly_started",
+        payload: {
+          batchId: "mixed-provenance",
+          targetRef: "main",
+          scenarioId: "b1",
+          attemptKind: "speculative",
+          laneKey: "global",
+          parentBatchId: null,
+          baseSha: sha("a"),
+          memberItemIds: [item(1)],
+          depth: 0,
+          authorDateMs: 2_000,
+        },
+      }),
+    );
+    commit(repository, {
+      ...queueEvent(3_000, {
+        kind: "pr_closed",
+        payload: { prNumber: 1, mergedAtMs: 2_900, mergeCommitSha: sha("c") },
+      }),
+      simulated: false,
+    });
+    const snapshot = repository.loadSnapshot();
+    assert.equal(snapshot.items.get(item(1))?.state, "landed");
+    assert.equal(snapshot.items.get(item(1))?.simulated, false);
+    assert.equal(snapshot.batches.get("mixed-provenance")?.state, "superseded");
+    assert.equal(snapshot.batches.get("mixed-provenance")?.simulated, true);
+    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+  });
 });
 
 test("the queue ledger refuses a Review coordinator database", async () => {
@@ -154,7 +207,8 @@ test("the queue ledger refuses a Review coordinator database", async () => {
 test("event append is idempotent by event id and rejects a reused id", async () => {
   await withRepository((repository) => {
     const event = prObserved(1_000, 7, "b");
-    assert.deepEqual(commit(repository, event), { status: "appended", seq: 1 });
+    const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
+    assert.deepEqual(repository.appendEvent(event), { status: "appended", seq: 1, plan });
     assert.deepEqual(commit(repository, event), { status: "duplicate", seq: 1 });
     assert.equal(repository.listEvents().length, 1);
     assert.equal(repository.listTransitions().length, 2);
