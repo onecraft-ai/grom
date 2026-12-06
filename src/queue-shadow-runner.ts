@@ -27,7 +27,6 @@ import { QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
 import { evaluateQueueEligibility, planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
 import {
-  planRecordedQueueStep,
   type QueueAssemblyStep,
   type QueueEvent,
   type QueueEventBody,
@@ -46,6 +45,12 @@ type Candidate = QueueItemRecord & { readonly barrier: boolean; readonly cohortL
 type MirrorTransport = Pick<Parameters<QueueGitMirror["fetch"]>[0], "remote" | "credentials">;
 
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
+// GitHub timestamps have second precision, and changes can become visible during the crawl.
+const closedReconcileOverlapMs = 5_000;
+
+function observationDigest(fact: object): string {
+  return createHash("sha256").update(JSON.stringify(fact)).digest("hex");
+}
 
 export class QueueShadowRunner {
   readonly #repositoryId: string;
@@ -79,26 +84,27 @@ export class QueueShadowRunner {
     this.#reconcileFromMs = options.reconciledFromMs ?? null;
   }
 
-  #record(body: QueueEventBody): void {
+  #record(body: QueueEventBody, eventId: string = randomUUID()): void {
     const { repository, flight } = this.options;
     const event: QueueEvent = {
       ...body,
-      eventId: randomUUID(),
+      eventId,
       observedAtMs: this.#now(),
       repositoryId: this.#repositoryId,
       simulated: true,
     };
-    const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
-    const result = repository.appendEvent(event, plan);
-    if (result.status === "appended") flight.record({ seq: result.seq, event, plan });
+    const result = repository.appendEvent(event);
+    if (result.status === "appended") flight.record({ seq: result.seq, event, plan: result.plan });
   }
 
-  #snapshot(cycleId: string, pull: ObservedPull, readiness: Readiness): void {
+  #snapshot(pull: ObservedPull, readiness: Readiness): void {
+    const { repository } = this.options;
     const { prNumber, headSha, baseRef, draft, mergeableState, mergedAtMs } = pull;
     const mergeCommitSha = mergedAtMs === null ? null : pull.mergeCommitSha;
     const readinessReason = "reason" in readiness ? readiness.reason : null;
-    this.options.repository.recordPrSnapshot({
-      id: `${cycleId}:${prNumber}`,
+    const id = observationDigest({ ...pull, repositoryId: this.#repositoryId, readiness });
+    repository.recordPrSnapshot({
+      id,
       repositoryId: this.#repositoryId,
       prNumber,
       headSha,
@@ -111,6 +117,10 @@ export class QueueShadowRunner {
       mergeCommitSha,
       observedAtMs: this.#now(),
     });
+    const previous = repository.latestPrObservation(this.#repositoryId, prNumber);
+    const prefix = `pr:${id}:`;
+    if (previous?.eventId.startsWith(prefix)) return;
+    // Include the predecessor so returning to a previously seen state records a new transition.
     this.#record(
       pull.open
         ? {
@@ -127,6 +137,7 @@ export class QueueShadowRunner {
             },
           }
         : { kind: "pr_closed", payload: { prNumber, mergedAtMs, mergeCommitSha } },
+      `${prefix}${previous?.seq ?? 0}`,
     );
   }
 
@@ -213,20 +224,21 @@ export class QueueShadowRunner {
     const startedAtMs = this.#now();
     const detail: Record<string, unknown> = {};
     api.pruneCache();
-    let partial = false;
+    const coverageGaps = new Set<string>();
+    let closedPrsComplete = false;
     let outcome = "ok";
-    const attemptRead = async <T>(operation: () => Promise<T>): Promise<T | null> => {
+    const attemptRead = async <T>(gap: string, operation: () => Promise<T>): Promise<T | null> => {
       try {
         signal?.throwIfAborted();
         return await operation();
       } catch (error) {
         if (error instanceof QueueGitHubFatal || signal?.aborted) throw error;
-        partial = true;
+        coverageGaps.add(gap);
         return null;
       }
     };
     try {
-      const base = await attemptRead(() =>
+      const base = await attemptRead("base", () =>
         read(
           api,
           `${this.#root}/git/ref/heads/${targetRef.split("/").map(encodeURIComponent).join("/")}`,
@@ -238,17 +250,22 @@ export class QueueShadowRunner {
         this.#lastBase = base;
       }
       if (reconcile || this.#policy === null) {
-        const result = await attemptRead(() => observeBranchPolicy(api, this.#root, targetRef));
+        const result = await attemptRead("branch_policy", () =>
+          observeBranchPolicy(api, this.#root, targetRef),
+        );
         this.#policy = result?.policy ?? null;
-        if (!result?.complete) partial = true;
+        if (!result?.complete) coverageGaps.add("branch_policy");
       }
       const filters = `base=${encodeURIComponent(targetRef)}&direction=desc`;
       const open = await api.pages(
         `${this.#root}/pulls?state=open&${filters}&sort=created`,
         pullNumbers,
       );
-      partial ||= !open.complete;
-      const cutoff = this.#reconcileFromMs ?? startedAtMs - this.options.recentClosedMs;
+      if (!open.complete) coverageGaps.add("open_prs");
+      const cutoff =
+        this.#reconcileFromMs === null
+          ? startedAtMs - this.options.recentClosedMs
+          : this.#reconcileFromMs - closedReconcileOverlapMs;
       const closed = reconcile
         ? await api.pages(`${this.#root}/pulls?state=closed&${filters}&sort=updated`, pullNumbers, {
             cutoffMs: cutoff,
@@ -256,11 +273,10 @@ export class QueueShadowRunner {
             updatedAtMs: (pull) => pull.updatedAtMs,
           })
         : { items: [], complete: true };
-      partial ||= !closed.complete;
-      const numbers = new Set([
-        ...open.items.map((pull) => pull.number),
-        ...closed.items.filter((pull) => pull.updatedAtMs >= cutoff).map((pull) => pull.number),
-      ]);
+      const closedPending = new Set(
+        closed.items.filter((pull) => pull.updatedAtMs >= cutoff).map((pull) => pull.number),
+      );
+      const numbers = new Set([...open.items.map((pull) => pull.number), ...closedPending]);
       for (const item of repository.loadSnapshot().items.values()) {
         if (item.repositoryId === this.#repositoryId && !terminalQueueItemStates.has(item.state))
           numbers.add(item.prNumber);
@@ -270,7 +286,7 @@ export class QueueShadowRunner {
       const observations = new Map<ObservedPull, Readiness>();
       for (const number of numbers) {
         const path = `${this.#root}/pulls/${number}`;
-        const pull = await attemptRead(() =>
+        const pull = await attemptRead("pull_details", () =>
           read(api, path, (body) => {
             const value = parsePull(body);
             if (value.prNumber !== number || value.baseRepositoryId !== this.options.repositoryId) {
@@ -282,22 +298,23 @@ export class QueueShadowRunner {
         if (pull === null) continue;
         if (pull.baseRef !== targetRef) {
           this.#snapshot(
-            cycleId,
             pull,
             pull.open ? partialReadiness : { status: "blocked", reason: "closed" },
           );
+          closedPending.delete(number);
           continue;
         }
         const revisions = new Set([pull.headSha]);
         if (pull.open && pull.mergeCommitSha) revisions.add(pull.mergeCommitSha);
         for (const oid of revisions) {
-          if (!ci.has(oid)) ci.set(oid, await attemptRead(() => observeCi(api, this.#root, oid)));
-          if (!ci.get(oid)?.complete) partial = true;
+          if (!ci.has(oid))
+            ci.set(oid, await attemptRead("ci", () => observeCi(api, this.#root, oid)));
+          if (!ci.get(oid)?.complete) coverageGaps.add("ci");
         }
-        const approvals = await attemptRead(() =>
+        const approvals = await attemptRead("approvals", () =>
           observeApprovals(api, this.#root, pull, this.#policy),
         );
-        if (!approvals?.complete) partial = true;
+        if (!approvals?.complete) coverageGaps.add("approvals");
         const observed = ci.get(pull.headSha);
         const mergeability =
           pull.mergeable === false || pull.mergeableState === "dirty"
@@ -329,23 +346,32 @@ export class QueueShadowRunner {
 
       for (const [oid, observed] of ci) {
         if (observed === null) continue;
-        const owners = [...observations.keys()].filter(
-          (pull) => pull.headSha === oid || (pull.open && pull.mergeCommitSha === oid),
+        const heads = new Set(
+          [...observations.keys()]
+            .filter((pull) => pull.headSha === oid || (pull.open && pull.mergeCommitSha === oid))
+            .map((pull) => pull.headSha),
         );
-        const pull = owners.length === 1 ? owners[0] : undefined;
-        for (const [index, fact] of observed.facts.entries()) {
-          repository.recordCiObservation({
+        const headSha = heads.size === 1 ? (heads.values().next().value ?? null) : null;
+        for (const fact of observed.facts) {
+          const observation = {
             ...fact,
-            id: `${cycleId}:${oid}:${index}`,
             repositoryId: this.#repositoryId,
-            headSha: pull?.headSha ?? null,
-            mergeSha: pull && pull.headSha !== oid ? oid : null,
+            headSha,
+            mergeSha: headSha !== null && headSha !== oid ? oid : null,
+          };
+          repository.recordCiObservation({
+            ...observation,
+            id: observationDigest(observation),
             observedAtMs: this.#now(),
           });
         }
       }
 
-      for (const [pull, readiness] of observations) this.#snapshot(cycleId, pull, readiness);
+      for (const [pull, readiness] of observations) {
+        this.#snapshot(pull, readiness);
+        closedPending.delete(pull.prNumber);
+      }
+      closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
       if (base === null) return;
       // A pull response can carry an older base SHA. Assembly uses the observed branch tip.
       const baseShaMismatches = [...observations.keys()]
@@ -365,7 +391,7 @@ export class QueueShadowRunner {
           item.baseRef === targetRef &&
           eligible.has(item.prNumber),
       );
-      const transport = await attemptRead(this.options.mirrorTransport);
+      const transport = await attemptRead("mirror", this.options.mirrorTransport);
       if (transport === null) return;
       const fetched = await mirror.fetch({
         ...transport,
@@ -375,7 +401,7 @@ export class QueueShadowRunner {
       });
       detail.mirror = fetched.status;
       if (fetched.status !== "fetched") {
-        partial = true;
+        coverageGaps.add("mirror");
         return;
       }
       const paths = [];
@@ -415,10 +441,15 @@ export class QueueShadowRunner {
       }
     } catch (error) {
       outcome = signal?.aborted ? "cancelled" : "failed";
-      partial = true;
+      coverageGaps.add(outcome);
       throw error;
     } finally {
-      if (reconcile && !partial) this.#reconcileFromMs = startedAtMs;
+      if (reconcile) {
+        detail.closedPrsComplete = closedPrsComplete;
+        if (!closedPrsComplete) coverageGaps.add("closed_prs");
+      }
+      const partial = coverageGaps.size > 0;
+      if (partial) detail.coverageGaps = [...coverageGaps];
       if (partial && outcome === "ok")
         outcome = api.pauseUntilMs > this.#now() ? "paused" : "partial";
       if (partial) this.options.onIncomplete?.(outcome);
@@ -434,6 +465,8 @@ export class QueueShadowRunner {
         partial,
         detail,
       });
+      if (closedPrsComplete)
+        this.#reconcileFromMs = Math.max(this.#reconcileFromMs ?? 0, startedAtMs);
     }
   }
 }

@@ -109,7 +109,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 2);
+      assert.equal(database.pragma("user_version", { simple: true }), 3);
       const tables = (
         database
           .prepare(
@@ -207,7 +207,8 @@ test("the queue ledger refuses a Review coordinator database", async () => {
 test("event append is idempotent by event id and rejects a reused id", async () => {
   await withRepository((repository) => {
     const event = prObserved(1_000, 7, "b");
-    assert.deepEqual(commit(repository, event), { status: "appended", seq: 1 });
+    const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
+    assert.deepEqual(repository.appendEvent(event), { status: "appended", seq: 1, plan });
     assert.deepEqual(commit(repository, event), { status: "duplicate", seq: 1 });
     assert.equal(repository.listEvents().length, 1);
     assert.equal(repository.listTransitions().length, 2);

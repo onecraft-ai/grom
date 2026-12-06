@@ -171,6 +171,52 @@ test("pagination follows independent ETags and refuses cross-origin links", asyn
   verifyRequests();
 });
 
+test("repository pagination only follows HTTPS links for the same resource", async () => {
+  const firstPath = "/repos/fixture/sample/pulls";
+  const nextPath = "/repositories/51/pulls";
+  const valid = `https://api.github.com${nextPath}?state=closed&per_page=100&page=2`;
+  let next = valid;
+  const requests: string[] = [];
+  const { poller, verifyRequests } = fixture([firstPath, nextPath], (url) => {
+    requests.push(url.pathname);
+    return url.pathname === firstPath
+      ? Response.json([{ number: 2, updated_at: "2026-03-01T10:00:00Z" }], {
+          headers: { link: `<${next}>; rel="next"` },
+        })
+      : Response.json([{ number: 1, updated_at: "2026-03-01T09:00:00Z" }]);
+  });
+  const window = {
+    cutoffMs: 0,
+    number: (pull: { number: number }) => pull.number,
+    updatedAtMs: (pull: { updatedAtMs: number }) => pull.updatedAtMs,
+  };
+  const crawl = () => poller.pages(`${firstPath}?state=closed`, pullNumbers, window);
+  const complete = await crawl();
+  assert.equal(complete.complete, true);
+  assert.deepEqual(
+    complete.items.map(({ number }) => number),
+    [2, 1],
+  );
+  assert.deepEqual(requests.splice(0), [firstPath, nextPath]);
+  for (const foreign of [
+    valid.replace("api.github.com", "example.invalid"),
+    valid.replace("https:", "http:"),
+    valid.replace("api.github.com", "user@api.github.com"),
+    valid.replace("/51/", "/sample/"),
+    valid.replace("/pulls?", "/issues?"),
+  ]) {
+    next = foreign;
+    const incomplete = await crawl();
+    assert.equal(incomplete.complete, false, foreign);
+    assert.deepEqual(
+      incomplete.items.map(({ number }) => number),
+      [2],
+    );
+    assert.deepEqual(requests.splice(0), [firstPath]);
+  }
+  verifyRequests();
+});
+
 test("updated pagination rejects overlaps and out-of-order pages and accepts list exhaustion", async () => {
   const updatedAtMs = Date.parse("2026-03-01T10:00:00Z");
   const pull = (number: number, offset: number) => ({

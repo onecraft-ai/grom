@@ -233,7 +233,7 @@ export class SqliteQueueRepository implements QueueRepository {
     }
   }
 
-  appendEvent(event: QueueEvent, plan: QueueStepPlan): QueueAppendResult {
+  appendEvent(event: QueueEvent, expectedPlan?: QueueStepPlan): QueueAppendResult {
     this.#assertWritable();
     const checked = validateQueueEvent(event);
     const payloadJson = canonicalQueuePayloadJson(checked);
@@ -258,16 +258,17 @@ export class SqliteQueueRepository implements QueueRepository {
           flag(checked.simulated),
         );
       if (inserted.changes === 0) return this.#duplicate(checked, digest);
-      assertPlanBelongsToEvent(checked, plan);
+      if (expectedPlan) assertPlanBelongsToEvent(checked, expectedPlan);
+      const plan = planRecordedQueueStep(this.loadSnapshot(), checked);
       // Row-level CAS cannot detect rows a stale plan omitted altogether.
-      if (!isDeepStrictEqual(plan, planRecordedQueueStep(this.loadSnapshot(), checked))) {
+      if (expectedPlan && !isDeepStrictEqual(expectedPlan, plan)) {
         throw new QueueStateConflictError(
           `queue step plan for event ${checked.eventId} is stale or invalid`,
         );
       }
       const seq = Number(inserted.lastInsertRowid);
       for (const transition of plan.transitions) this.#applyTransition(seq, transition);
-      return { status: "appended", seq };
+      return { status: "appended", seq, plan };
     });
     return append.immediate();
   }
@@ -588,15 +589,29 @@ export class SqliteQueueRepository implements QueueRepository {
     );
   }
 
+  latestPrObservation(
+    repositoryId: string,
+    prNumber: number,
+  ): { seq: number; eventId: string } | undefined {
+    return this.#database
+      .prepare(
+        `SELECT seq, event_id AS eventId FROM queue_events
+         WHERE simulated = 1 AND kind IN ('pr_observed', 'pr_closed')
+           AND repository_id = ? AND json_extract(payload_json, '$.prNumber') = ?
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(repositoryId, prNumber) as { seq: number; eventId: string } | undefined;
+  }
+
   recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean {
     this.#assertWritable();
-    return (
+    const inserted =
       this.#database
         .prepare(
           `INSERT INTO pr_snapshots (
             id, repository_id, pr_number, head_sha, base_ref, draft, mergeable_state, readiness,
-            readiness_reason, merged_at_ms, merge_commit_sha, observed_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            readiness_reason, merged_at_ms, merge_commit_sha, observed_at_ms, last_seen_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (id) DO NOTHING`,
         )
         .run(
@@ -612,20 +627,22 @@ export class SqliteQueueRepository implements QueueRepository {
           snapshot.mergedAtMs,
           snapshot.mergeCommitSha,
           snapshot.observedAtMs,
-        ).changes === 1
-    );
+          snapshot.observedAtMs,
+        ).changes === 1;
+    if (!inserted) this.#recordLastSeen("pr_snapshots", snapshot.id, snapshot.observedAtMs);
+    return inserted;
   }
 
   recordCiObservation(observation: QueueCiObservationRecord): boolean {
     this.#assertWritable();
-    return (
+    const inserted =
       this.#database
         .prepare(
           `INSERT INTO ci_observations (
             id, repository_id, sha, check_run_id, workflow_run_id, run_attempt, name, app_id,
             event_name, status, conclusion, head_sha, merge_sha, started_at_ms, completed_at_ms,
-            observed_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            observed_at_ms, last_seen_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (id) DO NOTHING`,
         )
         .run(
@@ -645,15 +662,28 @@ export class SqliteQueueRepository implements QueueRepository {
           observation.startedAtMs,
           observation.completedAtMs,
           observation.observedAtMs,
-        ).changes === 1
-    );
+          observation.observedAtMs,
+        ).changes === 1;
+    if (!inserted)
+      this.#recordLastSeen("ci_observations", observation.id, observation.observedAtMs);
+    return inserted;
+  }
+
+  #recordLastSeen(table: "pr_snapshots" | "ci_observations", id: string, atMs: number): void {
+    this.#database
+      .prepare(
+        `UPDATE ${table} SET last_seen_at_ms = ?
+         WHERE id = ? AND COALESCE(last_seen_at_ms, observed_at_ms) < ?`,
+      )
+      .run(atMs, id, atMs);
   }
 
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {
     const row = this.#database
       .prepare(
         `SELECT max(started_at_ms) AS startedAtMs FROM poll_cycles
-         WHERE repository_id = ? AND target_ref = ? AND scope = 'reconcile' AND partial = 0`,
+         WHERE repository_id = ? AND target_ref = ? AND scope = 'reconcile'
+           AND COALESCE(json_extract(detail_json, '$.closedPrsComplete'), partial = 0) = 1`,
       )
       .get(repositoryId, targetRef) as { startedAtMs: number | null };
     return row.startedAtMs;

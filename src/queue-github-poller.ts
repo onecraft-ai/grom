@@ -41,7 +41,13 @@ interface CachedPage {
 
 function allowedUrl(path: string): URL {
   const url = new URL(path, origin);
-  if (url.origin !== origin || url.username || url.password || url.hash) {
+  if (
+    url.protocol !== "https:" ||
+    url.origin !== origin ||
+    url.username ||
+    url.password ||
+    url.hash
+  ) {
     throw new Error("Queue GitHub URL is outside the API origin");
   }
   return url;
@@ -240,6 +246,8 @@ export class QueueGitHubPoller {
   ): Promise<{ items: T[]; complete: boolean }> {
     const first = allowedUrl(path);
     first.searchParams.set("per_page", "100");
+    const resource = first.pathname.match(/^\/repos\/[^/]+\/[^/]+(\/.+)$/u)?.[1];
+    let repositoryPath: string | undefined;
     let url: URL | null = first;
     const visited = new Set<string>();
     const items: T[] = [];
@@ -270,7 +278,17 @@ export class QueueGitHubPoller {
         const link = response.headers.get("link");
         const next = link?.match(/<([^>]+)>\s*;\s*rel="next"/iu)?.[1];
         url = next ? allowedUrl(new URL(next, url).href) : null;
-        if (url !== null && url.pathname !== first.pathname) return { items, complete: false };
+        if (url !== null && url.pathname !== first.pathname) {
+          const suffix = url.pathname.match(/^\/repositories\/\d+(\/.+)$/u)?.[1];
+          if (
+            suffix === undefined ||
+            suffix !== resource ||
+            (repositoryPath && url.pathname !== repositoryPath)
+          ) {
+            return { items, complete: false };
+          }
+          repositoryPath = url.pathname;
+        }
       } catch (error) {
         if (error instanceof QueueGitHubFatal || this.options.signal?.aborted) throw error;
         return { items, complete: false };
