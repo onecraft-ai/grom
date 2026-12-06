@@ -1,10 +1,21 @@
 import type { QueueReadinessInput } from "./queue-policy.js";
+import { isQueueInfraFailureReason, type QueueInfraFailureReason } from "./queue-state-machine.js";
+
+type QueueCiConclusion =
+  | QueueReadinessInput["checks"][number]["conclusion"]
+  | QueueInfraFailureReason
+  | "unstable"
+  | "action_required";
 
 export interface QueueCiObservation {
   readonly sha: string;
   readonly complete: boolean;
   // Latest check runs on this SHA, with App IDs verified by the observer.
-  readonly checks: QueueReadinessInput["checks"];
+  readonly checks: readonly {
+    readonly name: string;
+    readonly appId: number;
+    readonly conclusion: QueueCiConclusion;
+  }[];
 }
 
 export type QueueCiGateResult =
@@ -15,12 +26,14 @@ export type QueueCiGateResult =
     }
   | { readonly status: "checks_missing"; readonly reason: "check_never_reported" }
   | { readonly status: "failed"; readonly reason: "required_check_failed" }
+  | { readonly status: "infra_failure"; readonly reason: QueueInfraFailureReason }
   | {
       readonly status: "inconclusive";
       readonly reason:
         | "required_checks_unreadable"
         | "no_required_checks"
         | "coverage_partial"
+        | "ambiguous_check_result"
         | "candidate_sha_mismatch";
     };
 
@@ -47,7 +60,7 @@ export function evaluateQueueCiGate(input: {
     return { status: deadlineReached ? "inconclusive" : "pending", reason: "coverage_partial" };
   }
 
-  const conclusions = new Map<string, Set<QueueReadinessInput["checks"][number]["conclusion"]>>();
+  const conclusions = new Map<string, Set<QueueCiConclusion>>();
   for (const { name, appId, conclusion } of observation.checks) {
     const key = JSON.stringify([name, appId]);
     const seen = conclusions.get(key) ?? new Set();
@@ -57,6 +70,8 @@ export function evaluateQueueCiGate(input: {
 
   let pending = false;
   let failed = false;
+  let ambiguous = false;
+  let infra: QueueInfraFailureReason | undefined;
   for (const { name, appId } of requiredChecks) {
     const seen = conclusions.get(JSON.stringify([name, appId]));
     // An absent gate takes precedence over failures. CI equivalence must be established
@@ -67,10 +82,24 @@ export function evaluateQueueCiGate(input: {
         reason: "check_never_reported",
       };
     }
-    pending ||= seen.has("pending");
-    failed ||= [...seen].some((conclusion) => conclusion !== "success" && conclusion !== "pending");
+    if (seen.has("pending")) {
+      pending = true;
+      continue;
+    }
+    if (seen.size > 1) {
+      ambiguous = true;
+      continue;
+    }
+    for (const conclusion of seen) {
+      if (isQueueInfraFailureReason(conclusion)) infra ??= conclusion;
+      else if (conclusion === "failure") failed = true;
+      else if (conclusion !== "success") ambiguous = true;
+    }
   }
-  if (failed) return { status: "failed", reason: "required_check_failed" };
   if (pending) return { status: "pending", reason: "required_check_pending" };
+  // A required failure can cause sibling jobs to be skipped or cancelled.
+  if (failed) return { status: "failed", reason: "required_check_failed" };
+  if (ambiguous) return { status: "inconclusive", reason: "ambiguous_check_result" };
+  if (infra) return { status: "infra_failure", reason: infra };
   return { status: "passed" };
 }

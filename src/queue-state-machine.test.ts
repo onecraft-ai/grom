@@ -283,6 +283,57 @@ test("missing checks end the attempt without bisection and release members", () 
   assert.equal(plans[6]?.ignoredReason, "invalid_transition");
 });
 
+test("the ledger replays an interaction and releases both members without eviction", () => {
+  const split = queueEvent(7_000, {
+    kind: "batch_split",
+    payload: { batchId: "batch-1", reason: "interaction" },
+  });
+  const events = [
+    prObserved(1_000, 1, "b"),
+    prObserved(1_001, 2, "c"),
+    batchStarted(2_000, "batch-1", [item(1), item(2)]),
+    queueEvent(3_000, {
+      kind: "batch_built",
+      payload: { batchId: "batch-1", treeSha: sha("e"), batchSha: sha("f"), ortDurationMs: 3 },
+    }),
+    signal(4_000, "batch_testing_started", "batch-1"),
+    signal(5_000, "batch_checks_failed", "batch-1"),
+    signal(6_000, "batch_bisection_started", "batch-1"),
+    split,
+  ];
+  assert.deepEqual(validateQueueEvent(split), split);
+  const { snapshot, plans } = fold(events);
+  assert.deepEqual(replayQueueEvents(events.map(validateQueueEvent)), snapshot);
+  assert.deepEqual(brief(plans.at(-1)), [
+    ["batch", "batch-1", "bisecting", "split", "interaction"],
+    ["item", item(1), "batched", "queued", "batch_released"],
+    ["item", item(2), "batched", "queued", "batch_released"],
+  ]);
+  assert.equal(snapshot.batches.get("batch-1")?.failureReason, "interaction");
+
+  const legacy = signal(7_000, "batch_split", "batch-1");
+  assert.deepEqual(validateQueueEvent(legacy), legacy);
+  const previous = replayQueueEvents([...events.slice(0, -1), legacy]);
+  assert.equal(previous.batches.get("batch-1")?.failureReason, null);
+});
+
+test("recorded batch splits reject null and unregistered reasons", () => {
+  for (const reason of [null, "bogus"]) {
+    assert.throws(
+      () =>
+        parseQueueEvent({
+          eventId: "event-7000",
+          repositoryId,
+          kind: "batch_split",
+          observedAtMs: 7_000,
+          simulated: true,
+          payloadJson: JSON.stringify({ batchId: "batch-1", reason }),
+        }),
+      /queue event payload batch_split is invalid/u,
+    );
+  }
+});
+
 test("events that cannot move any entity are recorded as ignored facts", () => {
   const { plans } = fold([
     prObserved(1_000, 1, "b"),

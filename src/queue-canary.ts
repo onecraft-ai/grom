@@ -1,10 +1,13 @@
+import { defaultGromConfig, type GromConfig } from "./grom-config.js";
+import { planSpeculativeQueueBatch } from "./queue-bisection.js";
 import {
   evaluateQueueCiGate,
   type QueueCiGateResult,
   type QueueCiObservation,
 } from "./queue-ci-gate.js";
 import { isQueueGitOid } from "./queue-git-mirror.js";
-import type { QueueReadinessInput } from "./queue-policy.js";
+import type { QueueLaneItem } from "./queue-lanes.js";
+import type { QueueCandidate, QueueReadinessInput } from "./queue-policy.js";
 
 export interface QueueRefPublisher {
   // Bound to one verified repository and its reserved canary namespace.
@@ -42,7 +45,21 @@ function canaryRef({ lane, batchId }: CanaryBatch): string {
 export class QueueCanary {
   readonly #refs = new Map<string, TrackedRef>();
 
-  constructor(private readonly publisher: QueueRefPublisher) {}
+  constructor(
+    private readonly publisher: QueueRefPublisher,
+    private readonly policy: Pick<GromConfig["queue"], "batch" | "lanes"> = defaultGromConfig.queue,
+  ) {}
+
+  planBatch<T extends QueueCandidate & QueueLaneItem>(
+    candidates: readonly T[],
+    options: { readonly nowMs: number; readonly agingStepMs: number; readonly maxBypass?: number },
+  ) {
+    return planSpeculativeQueueBatch(candidates, {
+      ...options,
+      batch: this.policy.batch,
+      lanes: this.policy.lanes,
+    });
+  }
 
   async publish(batch: CanaryBatch): Promise<string> {
     const ref = canaryRef(batch);
@@ -88,7 +105,9 @@ export class QueueCanary {
       nowMs,
       missingDeadlineMs,
     });
-    if (result.status !== "pending") tracked.state = "completed";
+    if (result.status !== "pending" && result.status !== "infra_failure") {
+      tracked.state = "completed";
+    }
     return result;
   }
 

@@ -24,10 +24,10 @@ const usage = `Usage:
 `;
 
 export function createQueueCanary(
-  policy: Pick<GromConfig["queue"], "enabled" | "mode">,
+  policy: Pick<GromConfig["queue"], "enabled" | "mode" | "batch" | "lanes">,
   publisher: QueueRefPublisher,
 ): QueueCanary | null {
-  return policy.enabled && policy.mode === "canary" ? new QueueCanary(publisher) : null;
+  return policy.enabled && policy.mode === "canary" ? new QueueCanary(publisher, policy) : null;
 }
 
 async function replay(): Promise<number> {

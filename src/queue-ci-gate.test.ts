@@ -43,13 +43,18 @@ test("canary CI requires success from each exact check identity on the candidate
   );
 });
 
-test("canary CI rejects skipped, neutral, failed and pending gates", () => {
-  for (const conclusion of ["skipped", "neutral", "failure"] as const) {
+test("canary CI separates test failures from ambiguous gates", () => {
+  for (const conclusion of ["skipped", "neutral", "unstable", "action_required"] as const) {
     const rejected = { ...build, conclusion };
-    const expected = { status: "failed", reason: "required_check_failed" };
+    const expected = { status: "inconclusive", reason: "ambiguous_check_result" };
     assert.deepEqual(evaluate([rejected]), expected);
-    assert.deepEqual(evaluate([success, rejected]), expected);
   }
+  const failure = { ...build, conclusion: "failure" } as const;
+  assert.deepEqual(evaluate([failure]), { status: "failed", reason: "required_check_failed" });
+  assert.deepEqual(evaluate([success, failure]), {
+    status: "inconclusive",
+    reason: "ambiguous_check_result",
+  });
   assert.deepEqual(evaluate([{ ...build, conclusion: "pending" }], { nowMs: 100 }), {
     status: "pending",
     reason: "required_check_pending",
@@ -66,6 +71,45 @@ test("missing gates wait until the deadline and then end as checks_missing even 
     status: "checks_missing",
     reason: "check_never_reported",
   });
+});
+
+test("pending observations keep mixed conclusions for the same check pending", () => {
+  const pending = { ...build, conclusion: "pending" } as const;
+  for (const conclusion of ["success", "failure"] as const) {
+    assert.deepEqual(evaluate([{ ...build, conclusion }, pending]), {
+      status: "pending",
+      reason: "required_check_pending",
+    });
+  }
+});
+
+test("a definite failure takes precedence over a cancelled fail-fast sibling", () => {
+  const cancelled = { ...lint, conclusion: "cancelled" } as const;
+  assert.deepEqual(evaluate([cancelled], { requiredChecks: [lint] }), {
+    status: "infra_failure",
+    reason: "cancelled",
+  });
+  const failure = { ...build, conclusion: "failure" } as const;
+  assert.deepEqual(evaluate([failure, cancelled], { requiredChecks: [build, lint] }), {
+    status: "failed",
+    reason: "required_check_failed",
+  });
+});
+
+test("a skipped or neutral sibling does not mask a definite build failure", () => {
+  const failure = { ...build, conclusion: "failure" } as const;
+  for (const conclusion of ["skipped", "neutral"] as const) {
+    const sibling = { ...lint, conclusion };
+    const policy = { requiredChecks: [build, lint] };
+    assert.deepEqual(evaluate([failure, sibling], policy), {
+      status: "failed",
+      reason: "required_check_failed",
+    });
+    assert.deepEqual(evaluate([success, failure, sibling], policy), {
+      status: "inconclusive",
+      reason: "ambiguous_check_result",
+    });
+  }
 });
 
 test("unreadable policy, no required checks and incomplete coverage cannot prove equivalence", () => {

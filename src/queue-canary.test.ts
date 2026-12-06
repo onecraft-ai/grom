@@ -37,7 +37,21 @@ test("the queue command can construct a controller only for enabled, resolved ca
     parseGromConfig(`version: 1\nqueue:\n  enabled: ${enabled}\n  mode: ${mode}\n`);
   const active = config("active");
   const canary = config("canary");
-  assert.ok(createQueueCanary(resolveGromConfig(active, canary).config.queue, publisher));
+  const narrow = parseGromConfig(
+    "version: 1\nqueue:\n  enabled: true\n  mode: canary\n  batch:\n    maxSize: 1\n",
+  );
+  const controller = createQueueCanary(resolveGromConfig(active, narrow).config.queue, publisher);
+  assert.ok(controller);
+  const candidates = [1, 2].map((prNumber) => ({
+    prNumber,
+    changedPaths: [`src/api/${prNumber}.ts`],
+    priority: 0,
+    enqueuedAtMs: 0,
+    bypassCount: 0,
+  }));
+  assert.deepEqual(controller.planBatch(candidates, { nowMs: 0, agingStepMs: 1 }).members, [
+    candidates[0],
+  ]);
   for (const [instance, repository] of [
     [active, active],
     [canary, config("shadow")],
@@ -79,6 +93,30 @@ test("canary publishes the exact candidate and cleans completed, superseded and 
   await canary.cleanup(200);
   assert.deepEqual(publisher.deleted, [completed, superseded, stale]);
   assert.deepEqual([...publisher.refs.keys()], ["refs/heads/main", active]);
+});
+
+test("a canary ref stays active for a retry of the same candidate after an infra failure", async () => {
+  const publisher = new RefPublisher();
+  const canary = new QueueCanary(publisher);
+  const ref = await canary.publish(batch);
+  const evaluateAttempt = (conclusion: "timed_out" | "success", nowMs: number) =>
+    canary.evaluate(
+      ref,
+      [build],
+      { sha, complete: true, checks: [{ ...build, conclusion }] },
+      nowMs,
+    );
+
+  assert.deepEqual(evaluateAttempt("timed_out", 98), {
+    status: "infra_failure",
+    reason: "timed_out",
+  });
+  await canary.cleanup(98);
+  assert.equal(publisher.refs.get(ref), sha);
+  assert.deepEqual(evaluateAttempt("success", 99), { status: "passed" });
+  assert.throws(() => evaluateAttempt("success", 99), /inactive/);
+  await canary.cleanup(99);
+  assert.deepEqual(publisher.deleted, [ref]);
 });
 
 test("a missing required check becomes terminal at the deadline and the ref can be cleaned", async () => {
