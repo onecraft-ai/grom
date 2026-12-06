@@ -114,6 +114,25 @@ export interface GromConfig {
       };
     };
   };
+  readonly queue: {
+    readonly enabled: boolean;
+    readonly mode: "shadow" | "active";
+    readonly optIn: {
+      readonly commands: boolean;
+      readonly label: string;
+    };
+    readonly batch: {
+      readonly minSize: number;
+      readonly maxSize: number;
+    };
+    readonly lanes: {
+      readonly depth: number;
+      readonly barrierGlobs: readonly string[];
+    };
+    readonly checkRun: {
+      readonly enabled: boolean;
+    };
+  };
 }
 
 export interface AdmissionFilter {
@@ -234,6 +253,14 @@ export const defaultGromConfig: GromConfig = Object.freeze({
       }),
     }),
   }),
+  queue: Object.freeze({
+    enabled: false,
+    mode: "shadow",
+    optIn: Object.freeze({ commands: true, label: "queue" }),
+    batch: Object.freeze({ minSize: 1, maxSize: 3 }),
+    lanes: Object.freeze({ depth: 2, barrierGlobs: Object.freeze([]) }),
+    checkRun: Object.freeze({ enabled: false }),
+  }),
 });
 
 function record(value: unknown): Record<string, unknown> {
@@ -277,6 +304,67 @@ export class GromConfigError extends Error {
     super(`invalid GROM configuration: ${issues.join("; ")}`);
     this.name = "GromConfigError";
   }
+}
+
+/**
+ * The queue merges and lands code, so every switch fails closed: the instance pays for the work
+ * and the repository owns its branch, and either side alone can keep the queue off, in shadow
+ * mode, or without its check run.
+ */
+function resolveQueue(
+  instanceRecord: Record<string, unknown>,
+  repositoryRecord: Record<string, unknown>,
+): GromConfig["queue"] {
+  const defaults = defaultGromConfig.queue;
+  const instanceQueue = record(instanceRecord.queue);
+  const repositoryQueue = record(repositoryRecord.queue);
+  const instanceOptIn = record(instanceQueue.optIn);
+  const repositoryOptIn = record(repositoryQueue.optIn);
+  const instanceBatch = record(instanceQueue.batch);
+  const repositoryBatch = record(repositoryQueue.batch);
+  const instanceLanes = record(instanceQueue.lanes);
+  const repositoryLanes = record(repositoryQueue.lanes);
+  const minSize = Math.max(
+    Number(instanceBatch.minSize ?? defaults.batch.minSize),
+    Number(repositoryBatch.minSize ?? 1),
+  );
+  const maxSize = Math.min(
+    Number(instanceBatch.maxSize ?? defaults.batch.maxSize),
+    Number(repositoryBatch.maxSize ?? Number.MAX_SAFE_INTEGER),
+  );
+  if (minSize > maxSize) {
+    throw new GromConfigError([
+      `/queue/batch/minSize ${String(minSize)} exceeds /queue/batch/maxSize ${String(maxSize)}`,
+    ]);
+  }
+  const active = instanceQueue.mode === "active" && repositoryQueue.mode === "active";
+  return {
+    enabled: instanceQueue.enabled === true && repositoryQueue.enabled === true,
+    mode: active ? "active" : "shadow",
+    optIn: {
+      commands: instanceOptIn.commands !== false && repositoryOptIn.commands !== false,
+      label: String(repositoryOptIn.label ?? instanceOptIn.label ?? defaults.optIn.label),
+    },
+    batch: { minSize, maxSize },
+    lanes: {
+      depth: Number(repositoryLanes.depth ?? instanceLanes.depth ?? defaults.lanes.depth),
+      barrierGlobs: [
+        ...new Set([
+          ...((instanceLanes.barrierGlobs ?? []) as string[]),
+          ...((repositoryLanes.barrierGlobs ?? []) as string[]),
+        ]),
+      ],
+    },
+    checkRun: {
+      enabled:
+        record(instanceQueue.checkRun).enabled === true &&
+        record(repositoryQueue.checkRun).enabled === true,
+    },
+  };
+}
+
+function isDefaultQueue(queue: GromConfig["queue"]): boolean {
+  return digestJson(queue) === digestJson(defaultGromConfig.queue);
 }
 
 export function parseGromConfig(text: string): Partial<GromConfig> & { readonly version: 1 } {
@@ -714,6 +802,7 @@ export function resolveGromConfig(
         },
       },
     },
+    queue: resolveQueue(instanceRecord, repositoryRecord),
   } as unknown as GromConfig;
   const selectedProvider = merged.engine.routing.provider;
   if (!merged.engine.providers[selectedProvider].enabled) {
@@ -754,11 +843,15 @@ export function resolveGromConfig(
     );
   }
   const config = freeze(structuredClone(merged));
+  // Settings that equal their defaults stay out of the digest so that adding them does not change
+  // the digest of configurations written before they existed.
   const { runtime: _defaultRuntime, ...claudeWithoutRuntime } = config.engine.providers.claude;
+  const { queue: _defaultQueue, ...configWithoutQueue } = config;
+  const queueTarget = isDefaultQueue(config.queue) ? configWithoutQueue : config;
   const digestTarget =
     config.engine.providers.claude.runtime === "agent_sdk"
       ? {
-          ...config,
+          ...queueTarget,
           engine: {
             ...config.engine,
             providers: {
@@ -767,7 +860,7 @@ export function resolveGromConfig(
             },
           },
         }
-      : config;
+      : queueTarget;
   return { config, digest: digestJson(digestTarget) };
 }
 

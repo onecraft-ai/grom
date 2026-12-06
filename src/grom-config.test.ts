@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { digestJson } from "./engines/contract.js";
 import {
@@ -735,8 +736,9 @@ test("Claude runtime defaults to agent_sdk and only instance configuration can c
   assert.equal(explicitAgentSdk.digest, defaults.digest);
   const { runtime: _omittedRuntime, ...claudeWithoutRuntime } =
     defaults.config.engine.providers.claude;
+  const { queue: _omittedQueue, ...configWithoutQueue } = defaults.config;
   const legacyDigestInput = {
-    ...defaults.config,
+    ...configWithoutQueue,
     engine: {
       ...defaults.config.engine,
       providers: {
@@ -854,4 +856,189 @@ test("review publication defaults to shadow and can be enabled for an instance o
     () => parseGromConfig("version: 1\nreview:\n  publicationMode: auto\n"),
     GromConfigError,
   );
+});
+
+test("queue configuration validates a closed schema", () => {
+  const valid = parseGromConfig(
+    [
+      "version: 1",
+      "queue:",
+      "  enabled: true",
+      "  mode: active",
+      "  optIn:",
+      "    commands: false",
+      "    label: merge-queue",
+      "  batch:",
+      "    minSize: 2",
+      "    maxSize: 20",
+      "  lanes:",
+      "    depth: 8",
+      "    barrierGlobs: [package-lock.json, migrations/**]",
+      "  checkRun:",
+      "    enabled: true",
+      "",
+    ].join("\n"),
+  );
+  assert.equal(valid.queue?.mode, "active");
+  assert.deepEqual(valid.queue?.lanes.barrierGlobs, ["package-lock.json", "migrations/**"]);
+  const tooManyGlobs = Array.from({ length: 65 }, (_, index) => `g${String(index)}`).join(", ");
+  for (const invalid of [
+    "queue:\n  unknown: true\n",
+    "queue:\n  enabled: maybe\n",
+    "queue:\n  mode: enforce\n",
+    "queue:\n  optIn:\n    label: ''\n",
+    `queue:\n  optIn:\n    label: ${"x".repeat(101)}\n`,
+    "queue:\n  optIn:\n    extra: 1\n",
+    "queue:\n  batch:\n    minSize: 0\n",
+    "queue:\n  batch:\n    maxSize: 21\n",
+    "queue:\n  batch:\n    maxSize: 1.5\n",
+    "queue:\n  batch:\n    extra: 1\n",
+    "queue:\n  lanes:\n    depth: 0\n",
+    "queue:\n  lanes:\n    depth: 9\n",
+    "queue:\n  lanes:\n    barrierGlobs: [a, a]\n",
+    "queue:\n  lanes:\n    barrierGlobs: ['']\n",
+    `queue:\n  lanes:\n    barrierGlobs: [${"y".repeat(201)}]\n`,
+    `queue:\n  lanes:\n    barrierGlobs: [${tooManyGlobs}]\n`,
+    "queue:\n  lanes:\n    extra: 1\n",
+    "queue:\n  checkRun:\n    enabled: 1\n",
+    "queue:\n  checkRun:\n    extra: true\n",
+  ]) {
+    assert.throws(() => parseGromConfig(`version: 1\n${invalid}`), GromConfigError, invalid);
+  }
+});
+
+test("queue defaults are disabled, shadow, and keep the default digest stable", () => {
+  const expected = {
+    enabled: false,
+    mode: "shadow",
+    optIn: { commands: true, label: "queue" },
+    batch: { minSize: 1, maxSize: 3 },
+    lanes: { depth: 2, barrierGlobs: [] },
+    checkRun: { enabled: false },
+  };
+  assert.deepEqual(defaultGromConfig.queue, expected);
+  const defaults = resolveGromConfig(undefined, undefined);
+  assert.deepEqual(defaults.config.queue, expected);
+  const explicit = resolveGromConfig(
+    parseGromConfig("version: 1\nqueue:\n  enabled: false\n  mode: shadow\n"),
+    parseGromConfig("version: 1\nqueue:\n  batch:\n    maxSize: 3\n"),
+  );
+  assert.deepEqual(explicit.config, defaults.config);
+  assert.equal(explicit.digest, defaults.digest);
+  const changed = resolveGromConfig(
+    parseGromConfig("version: 1\nqueue:\n  enabled: true\n"),
+    parseGromConfig("version: 1\nqueue:\n  enabled: true\n"),
+  );
+  assert.notEqual(changed.digest, defaults.digest);
+});
+
+test("queue merge fails closed across instance and repository", () => {
+  const queue = (instance: string | undefined, repository: string | undefined) =>
+    resolveGromConfig(
+      instance === undefined ? undefined : parseGromConfig(`version: 1\nqueue:\n${instance}`),
+      repository === undefined ? undefined : parseGromConfig(`version: 1\nqueue:\n${repository}`),
+    ).config.queue;
+  const on = "  enabled: true\n";
+  const off = "  enabled: false\n";
+  assert.equal(queue(on, on).enabled, true);
+  assert.equal(queue(on, undefined).enabled, false);
+  assert.equal(queue(undefined, on).enabled, false);
+  assert.equal(queue(on, off).enabled, false);
+  assert.equal(queue(off, on).enabled, false);
+
+  const active = "  mode: active\n";
+  const shadow = "  mode: shadow\n";
+  assert.equal(queue(active, active).mode, "active");
+  assert.equal(queue(active, undefined).mode, "shadow");
+  assert.equal(queue(undefined, active).mode, "shadow");
+  assert.equal(queue(active, shadow).mode, "shadow");
+  assert.equal(queue(shadow, active).mode, "shadow");
+
+  const check = "  checkRun:\n    enabled: true\n";
+  const noCheck = "  checkRun:\n    enabled: false\n";
+  assert.equal(queue(check, check).checkRun.enabled, true);
+  assert.equal(queue(check, undefined).checkRun.enabled, false);
+  assert.equal(queue(undefined, check).checkRun.enabled, false);
+  assert.equal(queue(check, noCheck).checkRun.enabled, false);
+  assert.equal(queue(noCheck, check).checkRun.enabled, false);
+
+  const noCommands = "  optIn:\n    commands: false\n";
+  const commands = "  optIn:\n    commands: true\n";
+  assert.equal(queue(undefined, undefined).optIn.commands, true);
+  assert.equal(queue(noCommands, commands).optIn.commands, false);
+  assert.equal(queue(commands, noCommands).optIn.commands, false);
+  assert.equal(queue(commands, commands).optIn.commands, true);
+
+  const label = (value: string) => `  optIn:\n    label: ${value}\n`;
+  assert.equal(queue(undefined, undefined).optIn.label, "queue");
+  assert.equal(queue(label("ops-queue"), undefined).optIn.label, "ops-queue");
+  assert.equal(queue(label("ops-queue"), label("ship-it")).optIn.label, "ship-it");
+  assert.equal(queue(undefined, label("ship-it")).optIn.label, "ship-it");
+
+  const batch = (minSize: number, maxSize: number) =>
+    `  batch:\n    minSize: ${String(minSize)}\n    maxSize: ${String(maxSize)}\n`;
+  assert.deepEqual(queue(batch(2, 10), batch(1, 5)).batch, { minSize: 2, maxSize: 5 });
+  assert.deepEqual(queue(batch(1, 4), batch(3, 20)).batch, { minSize: 3, maxSize: 4 });
+  assert.deepEqual(queue(undefined, "  batch:\n    maxSize: 20\n").batch, {
+    minSize: 1,
+    maxSize: 3,
+  });
+  assert.deepEqual(queue(undefined, "  batch:\n    minSize: 2\n").batch, {
+    minSize: 2,
+    maxSize: 3,
+  });
+
+  const lanes = (depth: number, globs: readonly string[]) =>
+    `  lanes:\n    depth: ${String(depth)}\n    barrierGlobs: [${globs.join(", ")}]\n`;
+  assert.deepEqual(queue(lanes(4, ["a/**", "b/**"]), lanes(1, ["b/**", "c/**"])).lanes, {
+    depth: 1,
+    barrierGlobs: ["a/**", "b/**", "c/**"],
+  });
+  assert.deepEqual(queue(lanes(4, ["a/**"]), undefined).lanes, {
+    depth: 4,
+    barrierGlobs: ["a/**"],
+  });
+  assert.deepEqual(queue(undefined, "  lanes:\n    depth: 6\n").lanes, {
+    depth: 6,
+    barrierGlobs: [],
+  });
+});
+
+test("queue merge rejects a resolved batch minimum above the resolved maximum", () => {
+  const resolve = (instance: string | undefined, repository: string | undefined) =>
+    resolveGromConfig(
+      instance === undefined ? undefined : parseGromConfig(`version: 1\nqueue:\n${instance}`),
+      repository === undefined ? undefined : parseGromConfig(`version: 1\nqueue:\n${repository}`),
+    );
+  const error = /\/queue\/batch\/minSize 4 exceeds \/queue\/batch\/maxSize 3/u;
+  assert.throws(() => resolve(undefined, "  batch:\n    minSize: 4\n"), error);
+  assert.throws(
+    () => resolve("  batch:\n    minSize: 4\n    maxSize: 8\n", "  batch:\n    maxSize: 3\n"),
+    error,
+  );
+  assert.throws(
+    () => resolve("  batch:\n    minSize: 5\n    maxSize: 2\n", undefined),
+    GromConfigError,
+  );
+});
+
+test("queue configuration is documented in the configuration reference", () => {
+  const docs = readFileSync(new URL("../docs/configuration.md", import.meta.url), "utf8");
+  for (const key of [
+    "queue.enabled",
+    "queue.mode",
+    "queue.optIn.commands",
+    "queue.optIn.label",
+    "queue.batch.minSize",
+    "queue.lanes.depth",
+    "queue.lanes.barrierGlobs",
+    "queue.checkRun.enabled",
+    "/grom queue remove",
+    "/grom queue cancel",
+    "/grom queue status",
+    "stale_head_sha",
+    "grom/queue",
+  ]) {
+    assert.ok(docs.includes(key), key);
+  }
 });

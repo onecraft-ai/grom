@@ -244,6 +244,8 @@ test("shared webhooks retain review and command handling with independent queue 
   assert.equal(await send("issue_comment", { ...command, action: "created" }), 202);
   assert.equal(await send("issue_comment", { ...command, action: "edited" }), 202);
   assert.equal(await send("issue_comment", { ...triage, action: "created" }), 202);
+  const queueCommand = { ...command, comment: { id: 12, body: "/grom queue" } };
+  assert.equal(await send("issue_comment", { ...queueCommand, action: "created" }), 202);
   assert.deepEqual(callbacks, { reviews: 1, commands: 2, queue: 3 });
   assert.deepEqual(
     queue.listPendingDeliveries().map(({ action }) => action),
@@ -253,9 +255,16 @@ test("shared webhooks retain review and command handling with independent queue 
   try {
     assert.deepEqual(
       database
-        .prepare("SELECT disposition, reason_code FROM queue_deliveries WHERE subject_number = 7")
-        .get(),
-      { disposition: "ignored", reason_code: "not_pull_request" },
+        .prepare(
+          "SELECT subject_number, disposition, reason_code FROM queue_deliveries WHERE event_name = 'issue_comment' ORDER BY rowid",
+        )
+        .all(),
+      [
+        { subject_number: 42, disposition: "ignored", reason_code: "not_queue_command" },
+        { subject_number: 42, disposition: "ignored", reason_code: "unsupported_action" },
+        { subject_number: 7, disposition: "ignored", reason_code: "not_pull_request" },
+        { subject_number: 42, disposition: "pending", reason_code: null },
+      ],
     );
   } finally {
     database.close();

@@ -1,0 +1,410 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { GitHubRestApi } from "./github-publication.js";
+import { defaultGromConfig, type GromConfig } from "./grom-config.js";
+import {
+  buildQueueCheckRun,
+  type PublishQueueCheckRunInput,
+  publishQueueCheckRun,
+  queueCheckRunExternalId,
+  queueCheckRunPermissions,
+  queueCheckRunStates,
+} from "./queue-check-run.js";
+
+const head = "c".repeat(40);
+const appId = 777;
+const externalId = `grom-queue:20002:42:${head}`;
+const listPath = `/repos/acme/grom/commits/${head}/check-runs?check_name=grom%2Fqueue&filter=all&per_page=100`;
+const ownApp = { id: appId, slug: "grom" };
+
+function activeConfig(overrides: Partial<GromConfig["queue"]> = {}): Pick<GromConfig, "queue"> {
+  return {
+    queue: {
+      ...defaultGromConfig.queue,
+      enabled: true,
+      mode: "active",
+      checkRun: { enabled: true },
+      ...overrides,
+    },
+  };
+}
+
+function publishInput(
+  overrides: Partial<PublishQueueCheckRunInput> = {},
+): PublishQueueCheckRunInput {
+  return {
+    config: activeConfig(),
+    repository: { owner: "acme", name: "grom" },
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "queued",
+    appId,
+    ...overrides,
+  };
+}
+
+function forbiddenApi(): GitHubRestApi {
+  return {
+    async request() {
+      assert.fail("this publication must not reach the GitHub API");
+    },
+  };
+}
+
+interface FakeGitHubOptions {
+  readonly runs?: readonly Record<string, unknown>[];
+  readonly repository?: unknown;
+  readonly invalidListings?: number;
+}
+
+/** A stateful GitHub double that yields between requests so concurrent calls interleave. */
+function fakeGitHub(options: FakeGitHubOptions = {}) {
+  const runs = (options.runs ?? []).map((run) => ({ ...run }));
+  const requests: string[] = [];
+  const bodies: unknown[] = [];
+  let invalidListings = options.invalidListings ?? 0;
+  let nextId = 9001;
+  const api: GitHubRestApi = {
+    async request(method, path, body) {
+      requests.push(`${method} ${path}`);
+      if (body !== undefined) bodies.push(body);
+      await new Promise((resolve) => setImmediate(resolve));
+      if (method === "GET" && path === "/repos/acme/grom") {
+        return Object.hasOwn(options, "repository") ? options.repository : { id: 20002 };
+      }
+      if (method === "GET") {
+        if (invalidListings > 0) {
+          invalidListings -= 1;
+          return {};
+        }
+        const page = Number(/&page=(\d+)$/u.exec(path)?.[1] ?? "1");
+        return { check_runs: runs.slice((page - 1) * 100, page * 100) };
+      }
+      if (method === "POST") {
+        const run = { ...(body as Record<string, unknown>), id: nextId, app: ownApp };
+        nextId += 1;
+        runs.push(run);
+        return run;
+      }
+      const id = Number(/\/check-runs\/(\d+)$/u.exec(path)?.[1]);
+      const run = runs.find((candidate) => candidate.id === id);
+      assert.ok(run, `PATCH of unknown check run ${String(id)}`);
+      Object.assign(run, body);
+      return run;
+    },
+  };
+  return { api, requests, bodies, runs };
+}
+
+test("queue check run uses checks write permission only", () => {
+  assert.deepEqual(queueCheckRunPermissions, { checks: "write" });
+});
+
+test("queue check run payloads are deterministic for every state", () => {
+  const expected = {
+    queued: { status: "queued", conclusion: undefined },
+    assembling: { status: "in_progress", conclusion: undefined },
+    testing: { status: "in_progress", conclusion: undefined },
+    landed: { status: "completed", conclusion: "success" },
+    evicted: { status: "completed", conclusion: "failure" },
+    blocked: { status: "completed", conclusion: "action_required" },
+    shadow_observed: { status: "completed", conclusion: "neutral" },
+  } as const;
+  assert.deepEqual(Object.keys(expected), [...queueCheckRunStates]);
+  const titles = new Set<string>();
+  for (const state of queueCheckRunStates) {
+    const target = { repositoryId: "20002", prNumber: 42, headSha: head, state };
+    const payload = buildQueueCheckRun(target);
+    assert.deepEqual(buildQueueCheckRun(target), payload);
+    assert.equal(payload.name, "grom/queue");
+    assert.equal(payload.external_id, externalId);
+    assert.equal(payload.status, expected[state].status, state);
+    assert.equal(payload.conclusion, expected[state].conclusion, state);
+    assert.equal("conclusion" in payload, expected[state].conclusion !== undefined, state);
+    assert.ok(payload.output.summary.startsWith(`Pull request #42 at \`${head}\` `), state);
+    assert.equal(payload.output.summary.includes("Reason:"), false);
+    titles.add(payload.output.title);
+  }
+  assert.equal(titles.size, queueCheckRunStates.length);
+  assert.deepEqual(
+    buildQueueCheckRun({
+      repositoryId: "20002",
+      prNumber: 42,
+      headSha: head,
+      state: "blocked",
+      reasonCode: "lane_barrier",
+    }),
+    {
+      name: "grom/queue",
+      external_id: externalId,
+      status: "completed",
+      conclusion: "action_required",
+      output: {
+        title: "Blocked in the merge queue",
+        summary: `Pull request #42 at \`${head}\` cannot proceed in the merge queue until the blocking condition is resolved.\n\nReason: \`lane_barrier\`.`,
+      },
+    },
+  );
+});
+
+test("queue check run rejects malformed identity and reason codes", () => {
+  assert.equal(
+    queueCheckRunExternalId({ repositoryId: "1", prNumber: 7, headSha: head }),
+    `grom-queue:1:7:${head}`,
+  );
+  for (const target of [
+    { repositoryId: "0", prNumber: 42, headSha: head },
+    { repositoryId: "02", prNumber: 42, headSha: head },
+    { repositoryId: "acme/grom", prNumber: 42, headSha: head },
+    { repositoryId: "20002", prNumber: 0, headSha: head },
+    { repositoryId: "20002", prNumber: 1.5, headSha: head },
+    { repositoryId: "20002", prNumber: 42, headSha: "C".repeat(40) },
+    { repositoryId: "20002", prNumber: 42, headSha: "c".repeat(39) },
+  ]) {
+    assert.throws(() => queueCheckRunExternalId(target), JSON.stringify(target));
+  }
+  for (const reasonCode of ["", "Bad", "has space", "x".repeat(65), "line\nbreak"]) {
+    assert.throws(() =>
+      buildQueueCheckRun({
+        repositoryId: "20002",
+        prNumber: 42,
+        headSha: head,
+        state: "evicted",
+        reasonCode,
+      }),
+    );
+  }
+});
+
+test("queue check run publication never writes unless the queue is active", async () => {
+  for (const [config, reason] of [
+    [{ queue: defaultGromConfig.queue }, "queue_disabled"],
+    [activeConfig({ enabled: false }), "queue_disabled"],
+    [activeConfig({ mode: "shadow" }), "shadow_mode"],
+    [activeConfig({ mode: "shadow", checkRun: { enabled: false } }), "shadow_mode"],
+    [activeConfig({ checkRun: { enabled: false } }), "check_run_disabled"],
+  ] as const) {
+    assert.deepEqual(
+      await publishQueueCheckRun(forbiddenApi(), publishInput({ config })),
+      { status: "skipped", reason },
+      reason,
+    );
+  }
+});
+
+test("queue check run publication requires a valid App ID", async () => {
+  for (const invalid of [0, -1, 1.5, Number.NaN]) {
+    await assert.rejects(
+      publishQueueCheckRun(forbiddenApi(), publishInput({ appId: invalid })),
+      /App ID is invalid/u,
+    );
+  }
+});
+
+test("queue check run publication verifies the repository and creates a missing check run", async () => {
+  const github = fakeGitHub();
+  assert.deepEqual(await publishQueueCheckRun(github.api, publishInput()), {
+    status: "created",
+    checkRunId: "9001",
+  });
+  assert.deepEqual(github.requests, [
+    `GET ${listPath}`,
+    "GET /repos/acme/grom",
+    "POST /repos/acme/grom/check-runs",
+  ]);
+  assert.deepEqual(github.bodies, [{ ...buildQueueCheckRun(publishInput()), head_sha: head }]);
+});
+
+test("queue check run publication refuses to write to a repository with another ID", async () => {
+  for (const repository of [{ id: 20003 }, { id: "20003" }, {}, null]) {
+    const created = fakeGitHub({ repository });
+    await assert.rejects(
+      publishQueueCheckRun(created.api, publishInput()),
+      /repository identity changed/u,
+    );
+    assert.deepEqual(created.requests, [`GET ${listPath}`, "GET /repos/acme/grom"]);
+  }
+  const owned = { id: 4, name: "grom/queue", external_id: externalId, app: ownApp };
+  const updated = fakeGitHub({ runs: [owned], repository: { id: 20003 } });
+  await assert.rejects(
+    publishQueueCheckRun(updated.api, publishInput({ state: "testing" })),
+    /repository identity changed/u,
+  );
+  assert.deepEqual(updated.requests, [`GET ${listPath}`, "GET /repos/acme/grom"]);
+  // A string repository ID with the same value is the same repository.
+  const stringId = fakeGitHub({ repository: { id: "20002" } });
+  assert.equal((await publishQueueCheckRun(stringId.api, publishInput())).status, "created");
+});
+
+test("queue check run publication updates only a check run owned by its App", async () => {
+  const otherPull = {
+    id: 1,
+    name: "grom/queue",
+    external_id: `grom-queue:20002:43:${head}`,
+    app: ownApp,
+  };
+  const otherApp = { id: 2, name: "grom/queue", external_id: externalId, app: { id: 778 } };
+  const otherSlug = {
+    id: 3,
+    name: "grom/queue",
+    external_id: externalId,
+    app: { id: appId, slug: "impostor" },
+  };
+  const otherName = { id: 5, name: "grom/review", external_id: externalId, app: ownApp };
+  const noApp = { id: 6, name: "grom/queue", external_id: externalId };
+  const textAppId = { id: 7, name: "grom/queue", external_id: externalId, app: { id: "777" } };
+  const foreign = [otherPull, otherApp, otherSlug, otherName, noApp, textAppId];
+  const owned = {
+    id: 8,
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "queued",
+    conclusion: null,
+    output: { title: "stale", summary: "stale" },
+  };
+  const github = fakeGitHub({ runs: [...foreign, owned] });
+  const input = publishInput({ appSlug: "grom", state: "testing" });
+  assert.deepEqual(await publishQueueCheckRun(github.api, input), {
+    status: "updated",
+    checkRunId: "8",
+  });
+  assert.deepEqual(github.requests, [
+    `GET ${listPath}`,
+    "GET /repos/acme/grom",
+    "PATCH /repos/acme/grom/check-runs/8",
+  ]);
+  assert.deepEqual(github.bodies, [buildQueueCheckRun(input)]);
+
+  // Without an App slug the App ID alone decides; a run without that ID is never owned.
+  const unowned = fakeGitHub({ runs: [otherApp, noApp, textAppId] });
+  assert.equal((await publishQueueCheckRun(unowned.api, publishInput())).status, "created");
+  const slugless = fakeGitHub({ runs: [otherSlug] });
+  assert.deepEqual(await publishQueueCheckRun(slugless.api, publishInput()), {
+    status: "updated",
+    checkRunId: "3",
+  });
+});
+
+test("queue check run publication is idempotent for an unchanged state", async () => {
+  const input = publishInput({ appSlug: "grom", state: "landed" });
+  const payload = buildQueueCheckRun(input);
+  const github = fakeGitHub({ runs: [{ id: 7, app: ownApp, ...payload }] });
+  assert.deepEqual(await publishQueueCheckRun(github.api, input), {
+    status: "unchanged",
+    checkRunId: "7",
+  });
+  assert.deepEqual(github.requests, [`GET ${listPath}`]);
+
+  const queued = publishInput({ state: "queued" });
+  const pending = fakeGitHub({
+    runs: [{ id: 8, app: ownApp, ...buildQueueCheckRun(queued), conclusion: null }],
+  });
+  assert.deepEqual(await publishQueueCheckRun(pending.api, queued), {
+    status: "unchanged",
+    checkRunId: "8",
+  });
+});
+
+test("queue check run publication scans every page before creating", async () => {
+  const filler = Array.from({ length: 100 }, (_, index) => ({
+    id: 100 + index,
+    name: "grom/queue",
+    external_id: `other:${String(index)}`,
+    app: ownApp,
+  }));
+  const owned = { id: 5, name: "grom/queue", external_id: externalId, app: ownApp };
+  const found = fakeGitHub({ runs: [...filler, owned] });
+  assert.deepEqual(await publishQueueCheckRun(found.api, publishInput()), {
+    status: "updated",
+    checkRunId: "5",
+  });
+  assert.deepEqual(found.requests, [
+    `GET ${listPath}`,
+    `GET ${listPath}&page=2`,
+    "GET /repos/acme/grom",
+    "PATCH /repos/acme/grom/check-runs/5",
+  ]);
+
+  const missing = fakeGitHub({ runs: filler });
+  assert.equal((await publishQueueCheckRun(missing.api, publishInput())).status, "created");
+  assert.deepEqual(missing.requests, [
+    `GET ${listPath}`,
+    `GET ${listPath}&page=2`,
+    "GET /repos/acme/grom",
+    "POST /repos/acme/grom/check-runs",
+  ]);
+});
+
+test("queue check run publication never writes after an unreadable listing", async () => {
+  for (const listing of [null, [], { check_runs: "none" }, {}]) {
+    const requests: string[] = [];
+    const api: GitHubRestApi = {
+      async request(method, path) {
+        requests.push(`${method} ${path}`);
+        return listing;
+      },
+    };
+    await assert.rejects(publishQueueCheckRun(api, publishInput()), /check run list is invalid/u);
+    assert.deepEqual(requests, [`GET ${listPath}`]);
+  }
+  const badId = fakeGitHub({
+    runs: [{ id: "x", name: "grom/queue", external_id: externalId, app: ownApp }],
+  });
+  await assert.rejects(publishQueueCheckRun(badId.api, publishInput()), /check run ID is invalid/u);
+  assert.deepEqual(badId.requests, [`GET ${listPath}`]);
+});
+
+test("concurrent publications for one head create a single check run", async () => {
+  const github = fakeGitHub();
+  const results = await Promise.all([
+    publishQueueCheckRun(github.api, publishInput()),
+    publishQueueCheckRun(github.api, publishInput()),
+    publishQueueCheckRun(github.api, publishInput({ state: "testing" })),
+  ]);
+  assert.deepEqual(
+    results.map((result) => result.status),
+    ["created", "unchanged", "updated"],
+  );
+  assert.equal(github.runs.length, 1);
+  assert.equal(github.runs[0]?.status, "in_progress");
+  const mutations = github.requests.filter((request) => !request.startsWith("GET "));
+  assert.deepEqual(mutations, [
+    "POST /repos/acme/grom/check-runs",
+    "PATCH /repos/acme/grom/check-runs/9001",
+  ]);
+});
+
+test("a failed publication does not block the next one for the same head", async () => {
+  const github = fakeGitHub({ invalidListings: 1 });
+  const [failed, created] = await Promise.allSettled([
+    publishQueueCheckRun(github.api, publishInput()),
+    publishQueueCheckRun(github.api, publishInput()),
+  ]);
+  assert.equal(failed?.status, "rejected");
+  assert.ok(created?.status === "fulfilled");
+  assert.deepEqual(created.value, { status: "created", checkRunId: "9001" });
+  assert.equal(github.runs.length, 1);
+});
+
+test("publications for different heads are not serialized behind each other", async () => {
+  const otherHead = "d".repeat(40);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const api: GitHubRestApi = {
+    async request(method, path) {
+      if (path.includes(head) && path.includes("check-runs?")) await gate;
+      if (path === "/repos/acme/grom") return { id: 20002 };
+      return method === "GET" ? { check_runs: [] } : { id: 1 };
+    },
+  };
+  // The first head stays blocked inside its listing; serializing across heads would deadlock here.
+  const blocked = publishQueueCheckRun(api, publishInput());
+  const other = await publishQueueCheckRun(api, publishInput({ headSha: otherHead }));
+  assert.equal(other.status, "created");
+  release();
+  assert.equal((await blocked).status, "created");
+});
