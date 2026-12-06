@@ -44,6 +44,7 @@ import {
   terminalRunLogLevel,
   writeLog,
 } from "./logger.js";
+import { openHostedQueueRuntime } from "./queue-shadow-runner.js";
 import { QuotaAwareEngine } from "./quota-aware-engine.js";
 import {
   loadRepositoryRegistry,
@@ -1180,8 +1181,23 @@ export async function startGromServe(
     },
     onError: reportError,
   });
+  // The queue is opt-in per operator: without GROM_QUEUE_MODE nothing below changes, and its
+  // deliveries never alter how Review and Triage admit their own. It is also a separate failure
+  // domain: an unusable queue ledger or configuration stops only the queue, never the start of
+  // Review and Triage.
+  const queueRuntime = await openHostedQueueRuntime({
+    appId: configuration.githubAppId,
+    installationId: configuration.githubInstallationId,
+    privateKeyPath: configuration.githubAppPrivateKeyPath,
+  }).catch((error: unknown) => {
+    logger.error("queue.runtime_stopped", { error, reasonCode: "queue_runtime_unavailable" });
+    return undefined;
+  });
   const server = createGitHubWebhookServer({
     repository,
+    ...(queueRuntime === undefined
+      ? {}
+      : { queueRepository: queueRuntime.repository, onQueueDelivery: queueRuntime.notify }),
     webhookSecret,
     installationId: configuration.githubInstallationId,
     repositoryId: configuration.githubRepositoryId,
@@ -1212,9 +1228,17 @@ export async function startGromServe(
   try {
     await listen(server, configuration.listenHost, configuration.listenPort);
   } catch (error) {
-    await repository.close();
+    try {
+      await queueRuntime?.close();
+    } finally {
+      await repository.close();
+    }
     throw error;
   }
+  // A failed queue runtime stops only the queue; Review and Triage keep serving.
+  queueRuntime?.start((error) =>
+    logger.error("queue.runtime_stopped", { error, reasonCode: "queue_runtime_failed" }),
+  );
   const address = server.address() as AddressInfo;
   logger.info("server.start", { state: "healthy" });
   void processPendingReviews();
@@ -1264,6 +1288,7 @@ export async function startGromServe(
             ]),
           )
           .then(() => undefined)
+          .finally(() => queueRuntime?.close())
           .finally(() => repository.close())
           .finally(() => logFileSink?.close());
       }

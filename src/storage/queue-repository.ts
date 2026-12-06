@@ -55,6 +55,13 @@ export interface QueueDeliveryRecordResult {
   readonly disposition: QueueDeliveryDisposition;
 }
 
+export interface QueuePrHeadObservation {
+  readonly headSha: string;
+  readonly atMs: number;
+  /** A `pull_request.synchronize` webhook: the head moved at about this time. */
+  readonly synchronize: boolean;
+}
+
 export interface QueuePollCycleRecord {
   readonly id: string;
   readonly repositoryId: string;
@@ -118,6 +125,10 @@ export interface QueueRepository extends QueueReplaySource {
     processedAtMs: number,
     reasonCode?: string | null,
   ): boolean;
+  // Deliveries of one repository settled with the given reason, in receipt order.
+  listDeliveriesWithReason(repositoryId: string, reasonCode: string): QueueDeliveryRecord[];
+  // Every moment a poll or a webhook reported a head of the pull request, in time order.
+  listPrHeadObservations(repositoryId: string, prNumber: number): QueuePrHeadObservation[];
   latestPrObservation(
     repositoryId: string,
     prNumber: number,
@@ -126,5 +137,10 @@ export interface QueueRepository extends QueueReplaySource {
   recordPollCycle(cycle: QueuePollCycleRecord): boolean;
   recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean;
   recordCiObservation(observation: QueueCiObservationRecord): boolean;
+  // The start of the latest reconcile cycle that covered closed pull requests completely.
+  lastCompleteReconcile(repositoryId: string, targetRef: string): number | null;
+  // GitHub rate-limit pauses survive restarts so a new process does not resume polling early.
+  loadGitHubPause(installationId: string): number;
+  recordGitHubPause(installationId: string, untilMs: number): void;
   close(): Promise<void>;
 }

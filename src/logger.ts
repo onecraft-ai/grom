@@ -35,6 +35,8 @@ type LogEvent =
   | "publication.failure"
   | "queue.flight_recorder_failed"
   | "queue.poll_incomplete"
+  | "queue.webhook_gap"
+  | "queue.runtime_stopped"
   | "runtime.error"
   | "state.transition"
   | "specification.publication_recovered"

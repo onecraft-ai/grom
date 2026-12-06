@@ -2,8 +2,21 @@ import { createHash, createPrivateKey, randomUUID } from "node:crypto";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { GitHubInstallationTokenProvider } from "./github-app.js";
+import { InstallationGitHubRestApi } from "./github-publication.js";
+import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
 import { createLogger } from "./logger.js";
-import type { QueueConfig } from "./queue-config.js";
+import { evaluateQueueOptIn } from "./queue-authority.js";
+import { publishQueueCheckRun, queueCheckRunPermissions } from "./queue-check-run.js";
+import { loadQueueConfig, type QueueConfig } from "./queue-config.js";
+import {
+  type QueueCommandDelivery,
+  QueueDeliveryConsumer,
+  queueDeliveryReasonCodes,
+  type QueueDeliverySettlement,
+  type QueueWake,
+  QueueWakeSignal,
+} from "./queue-delivery-consumer.js";
 import {
   createQueueFlightRecorder,
   type QueueFlightRecorder,
@@ -22,7 +35,7 @@ import {
   sha,
   string,
 } from "./queue-github-observations.js";
-import { QueueGitHubFatal, QueueGitHubPoller } from "./queue-github-poller.js";
+import { QueueGitHubFatal, QueueGitHubPaused, QueueGitHubPoller } from "./queue-github-poller.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
 import {
@@ -31,6 +44,16 @@ import {
   shadowBatchScenarioIds,
   shadowBatchSizes,
 } from "./queue-policy.js";
+import {
+  gateQueueReadiness,
+  parseQueueLabels,
+  QueueCheckRunSync,
+  QueueCommandLedger,
+  QueueExactBasePolicy,
+  queueMutationsAllowed,
+  type QueuePolicy,
+  queueReadOnlyApi,
+} from "./queue-runtime-policy.js";
 import {
   type QueueAssemblyStep,
   type QueueEvent,
@@ -81,6 +104,13 @@ export class QueueShadowRunner {
       readonly onIncomplete?: (outcome: string) => void;
       readonly signal?: AbortSignal;
       readonly now?: () => number;
+      /** Exact-base `.grom/grom.yaml` queue policy; without it every pull request is observed. */
+      readonly queuePolicy?: { resolve(baseSha: string): Promise<QueuePolicy> };
+      readonly commands?: QueueCommandLedger;
+      /** Consulted only when the resolved policy allows mutations. */
+      readonly checkRuns?: QueueCheckRunSync;
+      /** The instance `admission.commandActors` list for queue command authorization. */
+      readonly commandActors?: readonly string[];
     },
   ) {
     this.#repositoryId = String(options.repositoryId);
@@ -227,6 +257,104 @@ export class QueueShadowRunner {
     }
   }
 
+  /**
+   * Re-reads the base tip, the exact-base policy, and the pull request immediately before a check
+   * run write. The write proceeds only when GitHub still shows the observed head on the observed
+   * base under a policy that allows mutations, with the same opt-in decision.
+   */
+  async #verifyPublication(pull: ObservedPull, baseSha: string, optedIn: boolean) {
+    const { api, queuePolicy, targetRef, commands } = this.options;
+    if (queuePolicy === undefined) return false;
+    const branch = `${this.#root}/branches/${encodeURIComponent(targetRef)}`;
+    const tip = await read(api, branch, (body) => sha(object(object(body).commit).sha));
+    if (tip !== baseSha) return false;
+    const policy = await queuePolicy.resolve(tip);
+    if (!queueMutationsAllowed(policy)) return false;
+    const live = await read(api, `${this.#root}/pulls/${pull.prNumber}`, (body) => ({
+      pull: parsePull(body),
+      labels: parseQueueLabels(body),
+    }));
+    if (
+      !live.pull.open ||
+      live.pull.headSha !== pull.headSha ||
+      live.pull.baseRef !== targetRef ||
+      live.pull.baseRepositoryId !== this.options.repositoryId
+    ) {
+      return false;
+    }
+    const decision = evaluateQueueOptIn({
+      config: { queue: policy },
+      prHeadSha: live.pull.headSha,
+      labels: live.labels,
+      commands: commands?.facts(pull.prNumber) ?? [],
+    });
+    return decision.eligible === optedIn;
+  }
+
+  #paused(error: unknown): boolean {
+    return error instanceof QueueGitHubPaused || this.options.api.pauseUntilMs > this.#now();
+  }
+
+  /**
+   * Authorizes queue commands from a wake and binds each to the pull request head read from
+   * GitHub now. Every decided outcome is a settlement for the command's delivery. A transient
+   * GitHub failure decides nothing: that command is deferred and its delivery stays pending. A
+   * rate-limit pause stops early, leaving every undecided command pending until it ends.
+   */
+  async applyCommands(commands: readonly QueueCommandDelivery[]): Promise<{
+    readonly settlements: Map<string, QueueDeliverySettlement>;
+    readonly deferred: Set<string>;
+    readonly paused: boolean;
+  }> {
+    const { signal } = this.options;
+    const settlements = new Map<string, QueueDeliverySettlement>();
+    const deferred = new Set<string>();
+    for (const command of commands) {
+      signal?.throwIfAborted();
+      if (command.repositoryId !== this.#repositoryId) continue;
+      try {
+        const settlement = await this.#applyCommand(command);
+        if (settlement !== null) settlements.set(command.deliveryId, settlement);
+      } catch (error) {
+        if (error instanceof QueueGitHubFatal || signal?.aborted) throw error;
+        if (this.#paused(error)) return { settlements, deferred, paused: true };
+        deferred.add(command.deliveryId);
+      }
+    }
+    return { settlements, deferred, paused: false };
+  }
+
+  async #applyCommand(command: QueueCommandDelivery): Promise<QueueDeliverySettlement | null> {
+    const { api, commands: ledger, commandActors = [], repository } = this.options;
+    if (ledger === undefined) return null;
+    // A status request asks GitHub's view to be checked again; the check run is that view.
+    if (command.command === "status") this.options.checkRuns?.invalidate(command.prNumber);
+    let currentHeadSha: string | null = null;
+    const response = await api.get(`${this.#root}/pulls/${command.prNumber}`, parsePull);
+    // Only GitHub's answer that the pull request is gone is final. Any other failure, including a
+    // network error, a timeout, or a 5xx, throws and leaves the command pending.
+    if (response.status !== 404 && response.status !== 410) {
+      if (response.status !== 200 && !(response.status === 304 && response.body !== null)) {
+        throw new Error(`Queue GitHub read failed with HTTP ${response.status}`);
+      }
+      const pull = parsePull(response.body);
+      if (
+        pull.open &&
+        pull.baseRef === this.options.targetRef &&
+        pull.baseRepositoryId === this.options.repositoryId
+      ) {
+        currentHeadSha = pull.headSha;
+      }
+    }
+    return ledger.apply({
+      api: queueReadOnlyApi(api),
+      commandActors,
+      command,
+      currentHeadSha,
+      headHistory: repository.listPrHeadObservations(this.#repositoryId, command.prNumber),
+    });
+  }
+
   async cycle(reconcile: boolean, counts: { http200: number; http304: number; httpErr: number }) {
     const { api, repository, mirror, targetRef, signal } = this.options;
     const cycleId = randomUUID();
@@ -259,6 +387,17 @@ export class QueueShadowRunner {
       if (base !== null && base !== this.#lastBase) {
         this.#record({ kind: "base_advanced", payload: { targetRef, sha: base } });
         this.#lastBase = base;
+      }
+      // Policy comes from the exact observed base. An unreadable or invalid policy fails closed:
+      // no pull request becomes eligible and nothing is published.
+      const policySource = this.options.queuePolicy;
+      const policy =
+        policySource === undefined || base === null
+          ? null
+          : await attemptRead("queue_config", () => policySource.resolve(base));
+      if (policySource !== undefined) {
+        detail.queuePolicy = "unavailable";
+        if (policy !== null) detail.queuePolicy = policy.enabled ? policy.mode : "disabled";
       }
       if (reconcile || this.#policy === null) {
         const result = await attemptRead("branch_policy", () =>
@@ -295,18 +434,20 @@ export class QueueShadowRunner {
 
       const ci = new Map<string, Ci | null>();
       const observations = new Map<ObservedPull, Readiness>();
+      const optIns = new Map<ObservedPull, ReturnType<typeof gateQueueReadiness>["optIn"]>();
       for (const number of numbers) {
         const path = `${this.#root}/pulls/${number}`;
-        const pull = await attemptRead("pull_details", () =>
+        const details = await attemptRead("pull_details", () =>
           read(api, path, (body) => {
             const value = parsePull(body);
             if (value.prNumber !== number || value.baseRepositoryId !== this.options.repositoryId) {
               throw new Error("Queue pull identity mismatch");
             }
-            return value;
+            return { pull: value, labels: parseQueueLabels(body) };
           }),
         );
-        if (pull === null) continue;
+        if (details === null) continue;
+        const { pull, labels } = details;
         if (pull.baseRef !== targetRef) {
           this.#snapshot(
             pull,
@@ -352,6 +493,22 @@ export class QueueShadowRunner {
         ) {
           readiness = { status: "unknown", reason: "mergeability_pending" };
         }
+        if (policySource !== undefined) {
+          if (policy === null) {
+            if (readiness.status === "eligible") readiness = partialReadiness;
+          } else {
+            const gated = gateQueueReadiness({
+              policy,
+              open: pull.open,
+              headSha: pull.headSha,
+              labels,
+              commands: this.options.commands?.facts(pull.prNumber) ?? [],
+              readiness,
+            });
+            readiness = gated.readiness;
+            optIns.set(pull, gated.optIn);
+          }
+        }
         observations.set(pull, readiness);
       }
 
@@ -381,6 +538,27 @@ export class QueueShadowRunner {
       for (const [pull, readiness] of observations) {
         this.#snapshot(pull, readiness);
         closedPending.delete(pull.prNumber);
+      }
+      const { checkRuns } = this.options;
+      if (policy !== null && base !== null && checkRuns !== undefined) {
+        const published: Record<string, number> = {};
+        for (const [pull, readiness] of observations) {
+          if (!pull.open || pull.baseRef !== targetRef) continue;
+          const optIn = optIns.get(pull) ?? null;
+          const result = await attemptRead("check_run", () =>
+            checkRuns.sync({
+              policy,
+              repositoryId: this.#repositoryId,
+              prNumber: pull.prNumber,
+              headSha: pull.headSha,
+              optIn,
+              readiness,
+              verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
+            }),
+          );
+          if (result !== null) published[result.status] = (published[result.status] ?? 0) + 1;
+        }
+        if (Object.keys(published).length > 0) detail.checkRuns = published;
       }
       closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
       if (base === null) return;
@@ -484,8 +662,86 @@ export class QueueShadowRunner {
   }
 }
 
-export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal): Promise<void> {
+async function prepareQueueDatabase(config: Pick<QueueConfig, "statePath">): Promise<string> {
+  await mkdir(config.statePath, { recursive: true, mode: 0o700 });
+  const statePath = resolveHostStatePath({ GROM_HOST_STATE_PATH: config.statePath });
+  const database = join(config.statePath, "queue", "grom-queue.sqlite");
+  assertHostVisiblePath(database, statePath, "Queue database");
+  await mkdir(dirname(database), { mode: 0o700, recursive: true });
+  return database;
+}
+
+/** A queue runtime hosted by `grom serve`, which owns the ledger and feeds it webhooks. */
+export interface HostedQueueRuntime {
+  readonly repository: QueueRepository;
+  /** Called by the webhook receiver after it records a pending queue delivery. */
+  notify(): void;
+  start(onStopped: (error: unknown) => void): void;
+  close(): Promise<void>;
+}
+
+/** The GitHub App identity `grom serve` already runs as. */
+export interface QueueHostApp {
+  readonly appId: string;
+  readonly installationId: string;
+  readonly privateKeyPath: string;
+}
+
+/**
+ * Opens the queue ledger for `grom serve` when the operator configured the queue runtime
+ * (`GROM_QUEUE_MODE`); otherwise returns undefined and serve runs exactly as without the queue.
+ * A hosted queue shares serve's GitHub App: the standalone `GROM_QUEUE_GITHUB_*` overrides only
+ * serve `grom queue serve`, and the webhooks it consumes reach serve's App alone.
+ */
+export async function openHostedQueueRuntime(
+  app: QueueHostApp,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<HostedQueueRuntime | undefined> {
+  if (environment.GROM_QUEUE_MODE === undefined) return undefined;
+  const config = loadQueueConfig({
+    ...environment,
+    GROM_QUEUE_GITHUB_APP_ID: app.appId,
+    GROM_QUEUE_GITHUB_INSTALLATION_ID: app.installationId,
+    GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: app.privateKeyPath,
+  });
+  const repository = await openQueueRepository(await prepareQueueDatabase(config));
+  const wake = new QueueWakeSignal();
+  const controller = new AbortController();
+  let running: Promise<void> | undefined;
+  return {
+    repository,
+    notify: () => wake.notify(),
+    start(onStopped) {
+      const host = { repository, wake };
+      running ??= serveQueueShadow(config, controller.signal, host).catch(onStopped);
+    },
+    async close() {
+      controller.abort();
+      try {
+        await running;
+      } finally {
+        await repository.close();
+      }
+    },
+  };
+}
+
+/** Hosts the queue runtime inside a process that already owns the ledger and receives webhooks. */
+export interface QueueRuntimeHost {
+  /** The ledger owned by the host process; the runtime neither opens nor closes it. */
+  readonly repository: QueueRepository;
+  /** Notified by the webhook receiver whenever a pending queue delivery is recorded. */
+  readonly wake: QueueWakeSignal;
+}
+
+export async function serveQueueShadow(
+  config: QueueConfig,
+  signal: AbortSignal,
+  host?: QueueRuntimeHost,
+): Promise<void> {
   const logger = createLogger();
+  const instanceConfig = loadInstanceConfig();
+  const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
   let privateKey: ReturnType<typeof createPrivateKey>;
   {
     await using keyFile = await open(config.privateKeyPath, "r");
@@ -497,11 +753,9 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
   }
   if (privateKey.asymmetricKeyType !== "rsa")
     throw new Error("Queue requires an RSA App private key");
-  await mkdir(config.statePath, { recursive: true, mode: 0o700 });
+  const database = await prepareQueueDatabase(config);
   const statePath = resolveHostStatePath({ GROM_HOST_STATE_PATH: config.statePath });
-  const database = join(config.statePath, "queue", "grom-queue.sqlite");
   const directory = queueFlightLogDirectory(config.statePath);
-  assertHostVisiblePath(database, statePath, "Queue database");
   assertHostVisiblePath(directory, statePath, "Queue flight recorder");
   assertHostVisiblePath(
     config.mirrorDirectory,
@@ -509,8 +763,7 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
     "Queue mirror directory",
     "outside-snapshots",
   );
-  await mkdir(dirname(database), { mode: 0o700, recursive: true });
-  const repository = await openQueueRepository(database);
+  const repository = host?.repository ?? (await openQueueRepository(database));
   let flight: QueueFlightRecorder | undefined;
   try {
     let counts = { http200: 0, http304: 0, httpErr: 0 };
@@ -562,6 +815,32 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
       maxTotalBytes: 512 * 1024 ** 2,
       onFailure: () => logger.warn("queue.flight_recorder_failed"),
     });
+    const repositoryId = String(identity.repositoryId);
+    // The standalone pilot never writes to GitHub, so it has no write-capable client at all. A
+    // hosted runtime mints its `checks: write` token lazily, only once a policy allows a write.
+    let checkRuns: QueueCheckRunSync | undefined;
+    if (host !== undefined) {
+      const checkRunApi = new InstallationGitHubRestApi(
+        new GitHubInstallationTokenProvider({
+          appId: config.appId,
+          installationId: config.installationId,
+          privateKey,
+          repositoryIds: [repositoryId],
+          permissions: queueCheckRunPermissions,
+        }),
+      );
+      checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
+        publishQueueCheckRun(checkRunApi, {
+          ...content,
+          config: { queue: policy },
+          repository: { owner: config.owner, name: config.name },
+          appId: Number(config.appId),
+        }),
+      );
+    }
+    const commands = new QueueCommandLedger();
+    const { commandAuthorized } = queueDeliveryReasonCodes;
+    commands.restore(repository.listDeliveriesWithReason(repositoryId, commandAuthorized));
     const runner = new QueueShadowRunner({
       ...config,
       ...identity,
@@ -570,6 +849,15 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
       flight,
       api,
       signal,
+      queuePolicy: new QueueExactBasePolicy({
+        api: queueReadOnlyApi(api),
+        owner: config.owner,
+        name: config.name,
+        instanceConfig,
+      }),
+      commands,
+      commandActors,
+      ...(checkRuns === undefined ? {} : { checkRuns }),
       recentClosedMs: config.reconcileIntervalMs,
       onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
       reconciledFromMs: repository.lastCompleteReconcile(
@@ -582,24 +870,79 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
       }),
     });
     await runner.finishInterruptedAttempts();
+    // Only a host that receives webhooks has a delivery stream whose silence means anything.
+    let consumer: QueueDeliveryConsumer | undefined;
+    if (host !== undefined) {
+      consumer = new QueueDeliveryConsumer({
+        repository,
+        repositoryIds: [repositoryId],
+        debounceMs: config.webhookDebounceMs,
+        maxDebounceMs: config.webhookMaxDebounceMs,
+        webhookGapMs: config.webhookGapMs,
+      });
+    }
+    const wake = host?.wake ?? new QueueWakeSignal();
     let nextReconcile = 0;
+    let nextPoll = 0;
+    let lastStartMs = Number.NEGATIVE_INFINITY;
     while (!signal.aborted) {
       const pause = api.pauseUntilMs - Date.now();
       if (pause > 0) {
         await wait(pause);
         continue;
       }
+      consumer?.poll();
       const start = Date.now();
-      const reconcile = start >= nextReconcile;
-      counts = { http200: 0, http304: 0, httpErr: 0 };
-      api.resetPollInterval();
-      await runner.cycle(reconcile, counts);
-      if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
-      const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
-      // Space cycle starts even when GitHub gives many identical installations the same interval.
-      await wait(
-        Math.max(0, start + interval + Math.floor(Math.random() * interval * 0.1) - Date.now()),
-      );
+      // Webhooks only bring the next read forward; X-Poll-Interval still spaces cycle starts.
+      const spaced = start >= lastStartMs + api.pollIntervalMs;
+      const wakes: QueueWake[] = spaced ? (consumer?.takeDue() ?? []) : [];
+      if (start >= nextPoll || wakes.length > 0) {
+        const reconcile = start >= nextReconcile || wakes.some((item) => item.reconcile);
+        for (const item of wakes) {
+          if (item.trigger === "webhook_gap") {
+            logger.warn("queue.webhook_gap", {
+              repository: `${config.owner}/${config.name}`,
+              reasonCode: "webhook_gap",
+            });
+          }
+        }
+        try {
+          const settlements = new Map<string, QueueDeliverySettlement>();
+          const deferred = new Set<string>();
+          let paused = false;
+          for (const item of wakes) {
+            const applied = await runner.applyCommands(item.commands);
+            for (const [deliveryId, settlement] of applied.settlements) {
+              settlements.set(deliveryId, settlement);
+            }
+            for (const deliveryId of applied.deferred) deferred.add(deliveryId);
+            paused = applied.paused;
+            if (paused) break;
+          }
+          if (paused) {
+            // Decided commands are final; the rest wait for the pause at the top of the loop.
+            consumer?.settleSome(settlements);
+            for (const item of wakes) consumer?.release(item);
+            continue;
+          }
+          counts = { http200: 0, http304: 0, httpErr: 0 };
+          api.resetPollInterval();
+          await runner.cycle(reconcile, counts);
+          for (const item of wakes) consumer?.settle(item, settlements, deferred);
+        } catch (error) {
+          for (const item of wakes) consumer?.release(item);
+          throw error;
+        }
+        lastStartMs = start;
+        if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
+        const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
+        // Space cycle starts even when GitHub gives many identical installations the same interval.
+        nextPoll = start + interval + Math.floor(Math.random() * interval * 0.1);
+      }
+      const due = consumer?.nextDeadlineMs() ?? null;
+      let wakeAt = nextPoll;
+      if (due !== null) wakeAt = Math.min(wakeAt, Math.max(due, lastStartMs + api.pollIntervalMs));
+      await wake.wait(Math.max(0, wakeAt - Date.now()), signal);
     }
   } catch (error) {
     if (!signal.aborted) throw error;
@@ -607,7 +950,7 @@ export async function serveQueueShadow(config: QueueConfig, signal: AbortSignal)
     try {
       flight?.close();
     } finally {
-      await repository.close();
+      if (host === undefined) await repository.close();
     }
   }
 }

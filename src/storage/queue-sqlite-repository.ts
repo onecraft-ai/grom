@@ -31,6 +31,7 @@ import {
   type QueueDeliveryRecordResult,
   type QueuePollCycleRecord,
   queuePollScopes,
+  type QueuePrHeadObservation,
   type QueuePrSnapshotRecord,
   type QueueRepository,
   type RecordQueueDeliveryInput,
@@ -303,6 +304,46 @@ export class SqliteQueueRepository implements QueueRepository {
         ORDER BY received_at_ms ASC, rowid ASC LIMIT ?`,
       )
       .all(queueDeliveryDispositions.pending, limit ?? -1) as QueueDeliveryRecord[];
+  }
+
+  listDeliveriesWithReason(repositoryId: string, reasonCode: string): QueueDeliveryRecord[] {
+    return this.#database
+      .prepare(
+        `SELECT id, github_delivery_id AS githubDeliveryId, installation_id AS installationId,
+          repository_id AS repositoryId, event_name AS eventName, action,
+          subject_number AS subjectNumber, head_sha AS headSha, payload_digest AS payloadDigest,
+          payload_json AS payloadJson, disposition, reason_code AS reasonCode,
+          received_at_ms AS receivedAtMs, processed_at_ms AS processedAtMs
+        FROM queue_deliveries WHERE repository_id = ? AND reason_code = ?
+        ORDER BY received_at_ms ASC, rowid ASC`,
+      )
+      .all(repositoryId, reasonCode) as QueueDeliveryRecord[];
+  }
+
+  listPrHeadObservations(repositoryId: string, prNumber: number): QueuePrHeadObservation[] {
+    // A snapshot proves its head at its first and at its last sighting, not in between: the
+    // head may have moved away and back.
+    const rows = this.#database
+      .prepare(
+        `SELECT head_sha AS headSha, observed_at_ms AS atMs, 0 AS synchronize
+          FROM pr_snapshots WHERE repository_id = ? AND pr_number = ?
+        UNION ALL
+        SELECT head_sha, last_seen_at_ms, 0
+          FROM pr_snapshots
+          WHERE repository_id = ? AND pr_number = ? AND last_seen_at_ms IS NOT NULL
+        UNION ALL
+        SELECT head_sha, received_at_ms, action = 'synchronize'
+          FROM queue_deliveries
+          WHERE repository_id = ? AND subject_number = ? AND event_name = 'pull_request'
+            AND head_sha IS NOT NULL
+        ORDER BY atMs ASC`,
+      )
+      .all(repositoryId, prNumber, repositoryId, prNumber, repositoryId, prNumber) as {
+      headSha: string;
+      atMs: number;
+      synchronize: number;
+    }[];
+    return rows.map((row) => ({ ...row, synchronize: row.synchronize === 1 }));
   }
 
   markDeliveryProcessed(

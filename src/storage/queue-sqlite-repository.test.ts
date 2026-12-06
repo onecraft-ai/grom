@@ -314,6 +314,62 @@ test("GitHub rate-limit deadlines survive closing and are isolated by installati
   });
 });
 
+test("head observations merge poll sightings with pull request webhooks in time order", async () => {
+  await withRepository((repository) => {
+    const snapshot = {
+      id: "snapshot-a",
+      repositoryId,
+      prNumber: 42,
+      headSha: sha("a"),
+      baseRef: "main",
+      draft: false,
+      mergeableState: "clean",
+      readiness: "eligible" as const,
+      readinessReason: null,
+      mergedAtMs: null,
+      mergeCommitSha: null,
+      observedAtMs: 100,
+    };
+    repository.recordPrSnapshot(snapshot);
+    repository.recordPrSnapshot({ ...snapshot, observedAtMs: 400 });
+    repository.recordDelivery({
+      ...delivery("push", 300),
+      action: "synchronize",
+      headSha: sha("b"),
+    });
+    repository.recordDelivery({ ...delivery("other-pull", 200), subjectNumber: 43 });
+    repository.recordDelivery({
+      ...delivery("comment", 250),
+      eventName: "issue_comment",
+      action: "created",
+      headSha: null,
+    });
+    assert.deepEqual(repository.listPrHeadObservations(repositoryId, 42), [
+      { headSha: sha("a"), atMs: 100, synchronize: false },
+      { headSha: sha("b"), atMs: 300, synchronize: true },
+      { headSha: sha("a"), atMs: 400, synchronize: false },
+    ]);
+    assert.deepEqual(repository.listPrHeadObservations("99999", 42), []);
+  });
+});
+
+test("deliveries are listed by settlement reason in receipt order", async () => {
+  await withRepository((repository) => {
+    repository.recordDelivery(delivery("late", 300));
+    repository.recordDelivery(delivery("early", 100));
+    repository.recordDelivery(delivery("unrelated", 200));
+    repository.markDeliveryProcessed("late", "processed", 400, "command_authorized");
+    repository.markDeliveryProcessed("early", "processed", 400, "command_authorized");
+    repository.markDeliveryProcessed("unrelated", "ignored", 400, "command_unauthorized");
+    const authorized = repository.listDeliveriesWithReason(repositoryId, "command_authorized");
+    assert.deepEqual(
+      authorized.map(({ id }) => id),
+      ["early", "late"],
+    );
+    assert.deepEqual(repository.listDeliveriesWithReason("99999", "command_authorized"), []);
+  });
+});
+
 test("events with different provenance preserve the original item and batch flags", async () => {
   await withRepository((repository) => {
     commit(repository, { ...prObserved(1_000, 1, "b"), simulated: false });

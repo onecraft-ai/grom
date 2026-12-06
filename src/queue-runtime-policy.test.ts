@@ -1,0 +1,436 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { type GitHubRestApi, GitHubRestError } from "./github-publication.js";
+import { defaultGromConfig, parseGromConfig } from "./grom-config.js";
+import type { PublishQueueCheckRunResult } from "./queue-check-run.js";
+import type { QueueCommandDelivery } from "./queue-delivery-consumer.js";
+import {
+  commandSawHead,
+  gateQueueReadiness,
+  parseQueueLabels,
+  QueueCheckRunSync,
+  QueueCommandLedger,
+  QueueExactBasePolicy,
+  type QueuePolicy,
+  queueCommandClockMarginMs,
+  queueMutationsAllowed,
+  queueReadOnlyApi,
+} from "./queue-runtime-policy.js";
+import type { QueueDeliveryRecord, QueuePrHeadObservation } from "./storage/queue-repository.js";
+
+const head = "a".repeat(40);
+const newerHead = "b".repeat(40);
+const base = "c".repeat(40);
+const commentAt = 10_000_000;
+// The poll saw the current head a minute before the comment and again after it.
+const sawHead: readonly QueuePrHeadObservation[] = [
+  { headSha: head, atMs: commentAt - 60_000, synchronize: false },
+  { headSha: head, atMs: commentAt + 60_000, synchronize: false },
+];
+
+function policy(overrides: Partial<QueuePolicy> = {}): QueuePolicy {
+  return { ...defaultGromConfig.queue, enabled: true, ...overrides };
+}
+
+const active = policy({ mode: "active", checkRun: { enabled: true } });
+
+test("only an enabled active queue with its check run enabled may mutate GitHub", () => {
+  assert.equal(queueMutationsAllowed(active), true);
+  assert.equal(queueMutationsAllowed(defaultGromConfig.queue), false);
+  assert.equal(queueMutationsAllowed({ ...active, enabled: false }), false);
+  assert.equal(queueMutationsAllowed({ ...active, mode: "shadow" }), false);
+  assert.equal(queueMutationsAllowed({ ...active, checkRun: { enabled: false } }), false);
+});
+
+test("the read-only adapter refuses mutations and maps HTTP failures", async () => {
+  const paths: string[] = [];
+  const api = queueReadOnlyApi({
+    async get(path) {
+      paths.push(path);
+      if (path === "/missing") return { status: 404, headers: new Headers(), body: null };
+      if (path === "/cached") return { status: 304, headers: new Headers(), body: { id: 2 } };
+      return { status: 200, headers: new Headers(), body: { id: 1 } };
+    },
+  });
+  assert.deepEqual(await api.request("GET", "/fresh"), { id: 1 });
+  assert.deepEqual(await api.request("GET", "/cached"), { id: 2 });
+  await assert.rejects(
+    api.request("GET", "/missing"),
+    (error) => error instanceof GitHubRestError && error.status === 404,
+  );
+  for (const method of ["POST", "PATCH", "PUT", "DELETE"] as const) {
+    await assert.rejects(api.request(method, "/repos/acme/grom/check-runs", {}), /refuses/u);
+  }
+  assert.deepEqual(paths, ["/fresh", "/cached", "/missing"]);
+});
+
+function contentsApi(files: ReadonlyMap<string, string>) {
+  const paths: string[] = [];
+  const api: GitHubRestApi = {
+    async request(method, path) {
+      assert.equal(method, "GET");
+      paths.push(path);
+      const ref = new URL(path, "https://api.github.com").searchParams.get("ref") ?? "";
+      const text = files.get(ref);
+      if (text === undefined) throw new GitHubRestError(404);
+      return {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(text).toString("base64"),
+        sha: "d".repeat(40),
+      };
+    },
+  };
+  return { api, paths };
+}
+
+test("queue policy comes from the exact-base repository config and is cached per base", async () => {
+  const instanceConfig = parseGromConfig(
+    "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n",
+  );
+  const repositoryYaml =
+    "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n" +
+    "  optIn:\n    label: merge-me\n";
+  const { api, paths } = contentsApi(new Map([[base, repositoryYaml]]));
+  const source = new QueueExactBasePolicy({ api, owner: "acme", name: "grom", instanceConfig });
+  const resolved = await source.resolve(base);
+  assert.equal(queueMutationsAllowed(resolved), true);
+  assert.equal(resolved.optIn.label, "merge-me");
+  await source.resolve(base);
+  assert.deepEqual(paths, [`/repos/acme/grom/contents/.grom/grom.yaml?ref=${base}`]);
+  // A base without repository config keeps the queue disabled: either side alone keeps it off.
+  const missing = await source.resolve(head);
+  assert.equal(missing.enabled, false);
+  assert.equal(queueMutationsAllowed(missing), false);
+});
+
+test("an invalid exact-base queue config fails instead of falling back", async () => {
+  const { api } = contentsApi(new Map([[base, "version: 1\nqueue:\n  mode: landing\n"]]));
+  const source = new QueueExactBasePolicy({
+    api,
+    owner: "acme",
+    name: "grom",
+    instanceConfig: { version: 1 },
+  });
+  await assert.rejects(source.resolve(base), /invalid GROM configuration/u);
+});
+
+function command(overrides: Partial<QueueCommandDelivery> = {}): QueueCommandDelivery {
+  return {
+    deliveryId: "delivery-1",
+    repositoryId: "20002",
+    prNumber: 7,
+    command: "enqueue",
+    commentId: "501",
+    actorId: "30003",
+    actorLogin: "maintainer",
+    actorType: "User",
+    commentCreatedAtMs: commentAt,
+    headBeforeCommand: null,
+    headChangedAfterCommand: false,
+    ...overrides,
+  };
+}
+
+function permissionApi(permission: string) {
+  const paths: string[] = [];
+  const api: GitHubRestApi = {
+    async request(method, path) {
+      assert.equal(method, "GET");
+      paths.push(path);
+      return path.startsWith("/repositories/")
+        ? { id: 20002, owner: { login: "acme" }, name: "grom" }
+        : { permission, user: { id: 30003, login: "maintainer" } };
+    },
+  };
+  return { api, paths };
+}
+
+test("authorized commands bind to the current head and feed the opt-in decision", async () => {
+  const ledger = new QueueCommandLedger();
+  const { api, paths } = permissionApi("write");
+  const apply = (delivery: QueueCommandDelivery, currentHeadSha: string | null = head) =>
+    ledger.apply({
+      api,
+      commandActors: [],
+      command: delivery,
+      currentHeadSha,
+      headHistory: sawHead,
+    });
+  assert.deepEqual(await apply(command()), {
+    disposition: "processed",
+    reasonCode: "command_authorized",
+  });
+  assert.deepEqual(paths, [
+    "/repositories/20002",
+    "/repos/acme/grom/collaborators/maintainer/permission",
+  ]);
+  assert.deepEqual(ledger.facts(7), [{ command: "enqueue", boundHeadSha: head }]);
+  const enabled = policy();
+  const readiness = { status: "eligible" } as const;
+  const gate = (headSha: string) =>
+    gateQueueReadiness({
+      policy: enabled,
+      open: true,
+      headSha,
+      labels: [],
+      commands: ledger.facts(7),
+      readiness,
+    });
+  assert.deepEqual(gate(head), {
+    readiness,
+    optIn: { eligible: true, via: "command", headSha: head },
+  });
+  // A push after the command is not covered by it.
+  assert.deepEqual(gate(newerHead), {
+    readiness: { status: "blocked", reason: "not_opted_in" },
+    optIn: { eligible: false, reason: "stale_head_sha" },
+  });
+});
+
+test("commands fail closed on moved heads, missing subjects, and missing permission", async () => {
+  const ledger = new QueueCommandLedger();
+  const denied = permissionApi("read");
+  const unreachable: GitHubRestApi = {
+    async request() {
+      assert.fail("a command rejected before authorization must not reach GitHub");
+    },
+  };
+  const apply = (
+    api: GitHubRestApi,
+    delivery: QueueCommandDelivery,
+    current: string | null,
+    headHistory: readonly QueuePrHeadObservation[] = sawHead,
+  ) => {
+    const input = { api, commandActors: [], command: delivery, currentHeadSha: current };
+    return ledger.apply({ ...input, headHistory });
+  };
+  const stale = { disposition: "ignored", reasonCode: "command_stale_head" };
+  assert.deepEqual(await apply(unreachable, command({ headChangedAfterCommand: true }), head), {
+    disposition: "ignored",
+    reasonCode: "command_stale_head",
+  });
+  // Without recorded evidence that the author saw the current head, nothing is bound.
+  assert.deepEqual(await apply(unreachable, command(), head, []), stale);
+  // A push recorded after the comment may have replaced the code the author saw.
+  const pushedAfter = [...sawHead, { headSha: head, atMs: commentAt + 1_000, synchronize: true }];
+  assert.deepEqual(await apply(unreachable, command(), head, pushedAfter), stale);
+  assert.deepEqual(await apply(unreachable, command({ headBeforeCommand: newerHead }), head), {
+    disposition: "ignored",
+    reasonCode: "command_stale_head",
+  });
+  assert.deepEqual(await apply(unreachable, command(), null), {
+    disposition: "ignored",
+    reasonCode: "command_subject_unavailable",
+  });
+  assert.deepEqual(await apply(unreachable, command({ command: "status" }), head), {
+    disposition: "processed",
+    reasonCode: "command_status_only",
+  });
+  assert.deepEqual(await apply(denied.api, command(), head), {
+    disposition: "ignored",
+    reasonCode: "command_unauthorized",
+  });
+  assert.deepEqual(ledger.facts(7), []);
+  // Opting out only narrows the queue, so it applies even after the head moved.
+  const allowed = permissionApi("maintain");
+  const remove = command({ command: "remove", headChangedAfterCommand: true });
+  assert.deepEqual(await apply(allowed.api, remove, head), {
+    disposition: "processed",
+    reasonCode: "command_authorized",
+  });
+  assert.deepEqual(ledger.facts(7), [{ command: "remove", boundHeadSha: head }]);
+});
+
+test("an enabled queue admits only opted-in pull requests; a disabled one observes all", () => {
+  const readiness = { status: "eligible" } as const;
+  const input = { open: true, headSha: head, labels: [], commands: [], readiness };
+  assert.deepEqual(gateQueueReadiness({ ...input, policy: defaultGromConfig.queue }), {
+    readiness,
+    optIn: null,
+  });
+  assert.deepEqual(gateQueueReadiness({ ...input, policy: policy() }), {
+    readiness: { status: "blocked", reason: "not_opted_in" },
+    optIn: { eligible: false, reason: "not_opted_in" },
+  });
+  assert.deepEqual(gateQueueReadiness({ ...input, labels: ["Queue"], policy: policy() }), {
+    readiness,
+    optIn: { eligible: true, via: "label", headSha: head },
+  });
+  assert.deepEqual(parseQueueLabels({ labels: [{ name: "queue" }, { id: 1 }, "x"] }), ["queue"]);
+  assert.deepEqual(parseQueueLabels({}), []);
+});
+
+test("a command binds only to a head recorded before the comment and unchanged since", () => {
+  const margin = queueCommandClockMarginMs;
+  const at = (headSha: string, atMs: number, synchronize = false) => ({
+    headSha,
+    atMs,
+    synchronize,
+  });
+  assert.equal(commandSawHead(sawHead, commentAt, head), true);
+  assert.equal(commandSawHead([], commentAt, head), false);
+  // The latest head before the comment is what its author could have seen.
+  assert.equal(commandSawHead([at(head, 1), at(newerHead, 2)], commentAt, head), false);
+  assert.equal(commandSawHead([at(head, 1), at(newerHead, 2)], commentAt, newerHead), true);
+  // Evidence within the clock margin of the comment cannot be ordered against it.
+  assert.equal(commandSawHead([at(head, commentAt - margin + 1)], commentAt, head), false);
+  assert.equal(commandSawHead([at(head, commentAt - margin - 1)], commentAt, head), true);
+  // A different head or a push after the comment means the current head may postdate it.
+  assert.equal(commandSawHead([at(head, 1), at(newerHead, commentAt)], commentAt, head), false);
+  assert.equal(commandSawHead([at(head, 1), at(head, commentAt, true)], commentAt, head), false);
+});
+
+function commandDelivery(id: string, body: string, prNumber = 7): QueueDeliveryRecord {
+  return {
+    id,
+    githubDeliveryId: `github-${id}`,
+    installationId: "10",
+    repositoryId: "20002",
+    eventName: "issue_comment",
+    action: "created",
+    subjectNumber: prNumber,
+    headSha: null,
+    payloadDigest: `sha256:${"0".repeat(64)}`,
+    payloadJson: JSON.stringify({
+      comment: {
+        id: 501,
+        body,
+        created_at: "2026-03-01T10:00:00Z",
+        user: { id: 30003, login: "maintainer", type: "User" },
+      },
+    }),
+    disposition: "processed",
+    reasonCode: "command_authorized",
+    receivedAtMs: 1,
+    processedAtMs: 2,
+  };
+}
+
+test("a restart restores the ordered commands, and restored opt-ins authorize no head", () => {
+  const ledger = new QueueCommandLedger();
+  ledger.restore([
+    commandDelivery("1", "/grom queue", 7),
+    commandDelivery("2", "/grom dequeue", 7),
+    commandDelivery("3", "/grom queue remove", 8),
+    commandDelivery("4", "/grom queue", 8),
+    commandDelivery("5", "/grom queue", 9),
+    commandDelivery("6", "/grom queue status", 9),
+  ]);
+  assert.deepEqual(ledger.facts(8), [
+    { command: "remove", boundHeadSha: "" },
+    { command: "enqueue", boundHeadSha: "" },
+  ]);
+  const decide = (prNumber: number, labels: readonly string[], commands = true) =>
+    gateQueueReadiness({
+      policy: policy({ optIn: { commands, label: "queue" } }),
+      open: true,
+      headSha: head,
+      labels,
+      commands: ledger.facts(prNumber),
+      readiness: { status: "eligible" },
+    }).optIn;
+  // A restored opt-out still outranks the opt-in label.
+  assert.deepEqual(decide(7, ["queue"]), { eligible: false, reason: "opted_out" });
+  // With command opt-in disabled, an opt-in after an opt-out is skipped exactly as before the
+  // restart, so the earlier opt-out stands and the label cannot re-admit the pull request.
+  assert.deepEqual(decide(8, ["queue"], false), { eligible: false, reason: "opted_out" });
+  // With command opt-in enabled, the later opt-in lifts the opt-out, so only the label decides.
+  assert.deepEqual(decide(8, ["queue"]), { eligible: true, via: "label", headSha: head });
+  // A restored opt-in has no bound head, so on its own it never admits code.
+  assert.deepEqual(decide(9, []), { eligible: false, reason: "stale_head_sha" });
+  assert.deepEqual(decide(9, ["queue"]), { eligible: true, via: "label", headSha: head });
+});
+
+function recordingPublisher() {
+  const existing = new Set<string>();
+  const calls: string[] = [];
+  const publish = async (content: {
+    readonly headSha: string;
+    readonly state: string;
+    readonly reasonCode?: string;
+    readonly createIfMissing: boolean;
+  }): Promise<PublishQueueCheckRunResult> => {
+    const target = content.headSha === head ? "head" : "newer";
+    calls.push(`${target}:${content.state}:${content.reasonCode ?? ""}`);
+    if (!existing.has(content.headSha) && !content.createIfMissing) {
+      return { status: "skipped", reason: "check_run_absent" };
+    }
+    existing.add(content.headSha);
+    return { status: "created", checkRunId: "1" };
+  };
+  return { calls, publish };
+}
+
+test("check runs are never published in shadow mode or after a failed live re-check", async () => {
+  const { calls, publish } = recordingPublisher();
+  const sync = new QueueCheckRunSync(publish);
+  let verified = 0;
+  const verify = async () => {
+    verified += 1;
+    return true;
+  };
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const target = { repositoryId: "20002", prNumber: 7, headSha: head, optIn, verify };
+  const readiness = { status: "eligible" } as const;
+  for (const shadow of [
+    policy(),
+    policy({ checkRun: { enabled: true } }),
+    policy({ mode: "active" }),
+    { ...active, enabled: false },
+  ]) {
+    assert.equal(await sync.sync({ ...target, policy: shadow, readiness }), null);
+  }
+  assert.equal(verified, 0);
+  const unknown = { status: "unknown", reason: "coverage_partial" } as const;
+  assert.equal(await sync.sync({ ...target, policy: active, readiness: unknown }), null);
+  // GitHub no longer shows what the decision was based on: nothing is written.
+  const changed = async () => false;
+  assert.equal(await sync.sync({ ...target, policy: active, readiness, verify: changed }), null);
+  assert.deepEqual(calls, []);
+});
+
+test("active check runs publish each state once and withdraw a pull request that left", async () => {
+  const { calls, publish } = recordingPublisher();
+  let verified = 0;
+  const verify = async () => {
+    verified += 1;
+    return true;
+  };
+  const target = { repositoryId: "20002", prNumber: 7, headSha: head, policy: active, verify };
+  const optIn = { eligible: true, via: "command", headSha: head } as const;
+  const optedOut = { eligible: false, reason: "opted_out" } as const;
+  const eligible = { status: "eligible" } as const;
+  const blocked = { status: "blocked", reason: "required_check_failed" } as const;
+  const sync = new QueueCheckRunSync(publish);
+  await sync.sync({ ...target, optIn, readiness: eligible });
+  await sync.sync({ ...target, optIn, readiness: eligible });
+  await sync.sync({ ...target, optIn, readiness: blocked });
+  await sync.sync({ ...target, optIn: optedOut, readiness: blocked });
+  await sync.sync({ ...target, optIn: optedOut, readiness: blocked });
+  // A head without a check run is checked once and never gets one created.
+  const newer = { ...target, headSha: newerHead, optIn: optedOut, readiness: blocked };
+  assert.deepEqual(await sync.sync(newer), { status: "skipped", reason: "check_run_absent" });
+  assert.equal(await sync.sync(newer), null);
+  assert.deepEqual(calls, [
+    "head:queued:",
+    "head:blocked:required_check_failed",
+    "head:evicted:not_opted_in",
+    "newer:evicted:not_opted_in",
+  ]);
+  // Every write was preceded by its own live re-check.
+  assert.equal(verified, 4);
+
+  // After a restart the cache is empty, yet the published check run is still withdrawn.
+  const restarted = new QueueCheckRunSync(publish);
+  await restarted.sync({ ...target, optIn: optedOut, readiness: blocked });
+  assert.equal(calls.at(-1), "head:evicted:not_opted_in");
+  assert.equal(calls.length, 5);
+
+  // `/grom queue status` invalidates what was settled, so GitHub is checked again.
+  await restarted.sync({ ...target, optIn: optedOut, readiness: blocked });
+  assert.equal(calls.length, 5);
+  restarted.invalidate(7);
+  await restarted.sync({ ...target, optIn: optedOut, readiness: blocked });
+  assert.equal(calls.length, 6);
+});
