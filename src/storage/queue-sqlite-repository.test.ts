@@ -411,6 +411,38 @@ test("events with different provenance preserve the original item and batch flag
   });
 });
 
+test("a batch composition resolves members to pull requests in batch order", async () => {
+  await withRepository((repository) => {
+    commit(repository, prObserved(1_000, 2, "b"));
+    commit(repository, prObserved(1_001, 1, "c"));
+    commit(
+      repository,
+      queueEvent(2_000, {
+        kind: "batch_assembly_started",
+        payload: {
+          batchId: "composed",
+          targetRef: "main",
+          scenarioId: "b3",
+          attemptKind: "speculative",
+          laneKey: "global",
+          parentBatchId: null,
+          baseSha: sha("a"),
+          memberItemIds: [item(1), item(2)],
+          depth: 0,
+          authorDateMs: 2_000,
+        },
+      }),
+    );
+    const composition = repository.getBatch("composed");
+    assert.deepEqual(composition?.batch, repository.loadSnapshot().batches.get("composed"));
+    assert.deepEqual(composition?.members, [
+      { itemId: item(1), prNumber: 1, headSha: sha("c") },
+      { itemId: item(2), prNumber: 2, headSha: sha("b") },
+    ]);
+    assert.equal(repository.getBatch("absent"), undefined);
+  });
+});
+
 test("the queue ledger refuses a Review coordinator database", async () => {
   const { directory, path } = temporaryDatabase();
   try {

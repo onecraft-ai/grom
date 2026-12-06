@@ -26,6 +26,7 @@ import {
   isQueueOutboxResolution,
   isQueueOutboxStatus,
   type QueueAppendResult,
+  type QueueBatchComposition,
   type QueueCiObservationRecord,
   type QueueDeliveryDisposition,
   queueDeliveryDispositions,
@@ -125,6 +126,27 @@ interface MemberRow {
   readonly position: number;
   readonly prHeadSha: string;
   readonly stepOutcome: string;
+}
+
+const batchColumns = `id, repository_id AS repositoryId, target_ref AS targetRef,
+  scenario_id AS scenarioId, attempt_kind AS attemptKind, lane_key AS laneKey,
+  parent_batch_id AS parentBatchId, base_sha AS baseSha, tree_sha AS treeSha,
+  batch_sha AS batchSha, state, state_version AS stateVersion,
+  member_count AS memberCount, depth, author_date_ms AS authorDateMs,
+  ort_duration_ms AS ortDurationMs, created_at_ms AS createdAtMs,
+  finished_at_ms AS finishedAtMs, failure_reason AS failureReason, simulated`;
+
+// Qualified with the `m` alias so the columns can be joined against items.
+const memberColumns = `m.batch_id AS batchId, m.item_id AS itemId, m.position,
+  m.pr_head_sha AS prHeadSha, m.step_outcome AS stepOutcome`;
+
+function memberFromRow(row: MemberRow): QueueBatchMemberRecord {
+  return {
+    itemId: row.itemId,
+    position: row.position,
+    prHeadSha: row.prHeadSha,
+    stepOutcome: row.stepOutcome,
+  };
 }
 
 interface TransitionRow {
@@ -656,33 +678,17 @@ export class SqliteQueueRepository implements QueueRepository {
         )
         .all() as ItemRow[];
       const batchRows = this.#database
-        .prepare(
-          `SELECT id, repository_id AS repositoryId, target_ref AS targetRef,
-            scenario_id AS scenarioId, attempt_kind AS attemptKind, lane_key AS laneKey,
-            parent_batch_id AS parentBatchId, base_sha AS baseSha, tree_sha AS treeSha,
-            batch_sha AS batchSha, state, state_version AS stateVersion,
-            member_count AS memberCount, depth, author_date_ms AS authorDateMs,
-            ort_duration_ms AS ortDurationMs, created_at_ms AS createdAtMs,
-            finished_at_ms AS finishedAtMs, failure_reason AS failureReason, simulated
-          FROM queue_batches ORDER BY id`,
-        )
+        .prepare(`SELECT ${batchColumns} FROM queue_batches ORDER BY id`)
         .all() as BatchRow[];
       const memberRows = this.#database
         .prepare(
-          `SELECT batch_id AS batchId, item_id AS itemId, position, pr_head_sha AS prHeadSha,
-            step_outcome AS stepOutcome
-          FROM queue_batch_members ORDER BY batch_id, position`,
+          `SELECT ${memberColumns} FROM queue_batch_members m ORDER BY m.batch_id, m.position`,
         )
         .all() as MemberRow[];
       const members = new Map<string, QueueBatchMemberRecord[]>();
       for (const row of memberRows) {
         const group = members.get(row.batchId) ?? [];
-        group.push({
-          itemId: row.itemId,
-          position: row.position,
-          prHeadSha: row.prHeadSha,
-          stepOutcome: row.stepOutcome,
-        });
+        group.push(memberFromRow(row));
         members.set(row.batchId, group);
       }
       return {
@@ -971,6 +977,32 @@ export class SqliteQueueRepository implements QueueRepository {
       .prepare(`SELECT ${outboxColumns} FROM queue_outbox WHERE id = ?`)
       .get(id) as OutboxRow | undefined;
     return row === undefined ? undefined : outboxFromRow(row);
+  }
+
+  getBatch(id: string): QueueBatchComposition | undefined {
+    const read = this.#database.transaction((): QueueBatchComposition | undefined => {
+      const row = this.#database
+        .prepare(`SELECT ${batchColumns} FROM queue_batches WHERE id = ?`)
+        .get(id) as BatchRow | undefined;
+      if (row === undefined) return undefined;
+      const memberRows = this.#database
+        .prepare(
+          `SELECT ${memberColumns}, i.pr_number AS prNumber
+          FROM queue_batch_members m JOIN queue_items i ON i.id = m.item_id
+          WHERE m.batch_id = ? ORDER BY m.position`,
+        )
+        .all(id) as (MemberRow & { readonly prNumber: number })[];
+      const batch = batchFromRow(row, memberRows.map(memberFromRow));
+      return {
+        batch,
+        members: memberRows.map(({ itemId, prNumber, prHeadSha }) => ({
+          itemId,
+          prNumber,
+          headSha: prHeadSha,
+        })),
+      };
+    });
+    return read.deferred();
   }
 
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[] {

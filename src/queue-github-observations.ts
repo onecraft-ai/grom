@@ -373,9 +373,20 @@ export async function observeCi(api: QueueGitHubPoller, root: string, oid: strin
           },
         ],
   );
+  // GitHub lists statuses newest first, so the first entry per context is its current state.
+  const statusChecks = new Map<string, "success" | "pending" | "failure">();
+  for (const fact of statuses.items) {
+    if (statusChecks.has(fact.name)) continue;
+    const state = fact.conclusion;
+    statusChecks.set(
+      fact.name,
+      state === "success" ? "success" : state === "pending" ? "pending" : "failure",
+    );
+  }
   return {
     facts,
     readinessChecks,
+    statusChecks: [...statusChecks].map(([name, conclusion]) => ({ name, conclusion })),
     complete: complete && checks.complete && statuses.complete,
     checksComplete: checks.complete && statuses.complete,
   };

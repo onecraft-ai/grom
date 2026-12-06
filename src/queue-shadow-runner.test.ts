@@ -14,6 +14,7 @@ import { loadQueueConfig } from "./queue-config.js";
 import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
+import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
 import { QueueShadowRunner } from "./queue-shadow-runner.js";
 import { queueItemId, verifyQueueReplay } from "./queue-state-machine.js";
@@ -1081,6 +1082,196 @@ test("exact-base queue policy gates opt-in and only an active policy publishes c
     const limited = await runner.applyCommands([enqueue("delivery-limited", 77, now + 60_000)]);
     assert.deepEqual(limited, { settlements: new Map(), deferred: new Set(), paused: true });
     assert.ok(api.pauseUntilMs > now);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+
+test("only an active exact-base policy reconciles and lands an eligible pull request on the fast path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-landing-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  await mkdir(join(work, "src"), { recursive: true });
+  await gitWork("init", "--initial-branch=main");
+  await gitWork("commit", "--allow-empty", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  await gitWork("switch", "-c", "pull-1", base);
+  await writeFile(join(work, "src", "feature.ts"), "pull 1\n");
+  await gitWork("add", ".");
+  await gitWork("commit", "-m", "pull 1");
+  const head = await gitWork("rev-parse", "HEAD");
+  await gitWork("switch", "main");
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 54;
+  const repoPath = "/repos/fixture/sample";
+  const requests: string[] = [];
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "94",
+    privateKey,
+    now: () => now,
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      requests.push(`${init?.method} ${url.pathname}`);
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          url.searchParams.get("state") === "open"
+            ? [{ number: 1, updated_at: new Date(now).toISOString() }]
+            : [],
+        );
+      }
+      if (path === "/pulls/1") {
+        return Response.json({
+          number: 1,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          labels: [{ name: "queue" }],
+          head: { sha: head },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const calls: string[] = [];
+  const requested: QueueLandingRequest[] = [];
+  let ready = false;
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      calls.push("reconcile");
+      return { ready, outcomes: [] };
+    },
+    async selectFastPath(input) {
+      calls.push(`select:${input.members.map(({ prNumber }) => prNumber).join(",")}`);
+      return { eligible: true, candidateSha: input.members[0]?.headSha ?? "" };
+    },
+    async land(request) {
+      calls.push(`land:${request.mode}`);
+      requested.push(request);
+      return { status: "landed", intentId: "landed-intent", landedSha: request.candidateSha };
+    },
+  };
+  const landed: string[] = [];
+  let policy: QueuePolicy = { ...defaultGromConfig.queue, enabled: true };
+  try {
+    const runner = new QueueShadowRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: { resolve: async () => policy },
+      commands: new QueueCommandLedger(),
+      lander,
+      onLanding: (outcome) => landed.push(outcome.status),
+    });
+    const counts = () => ({ http200: 0, http304: 0, httpErr: 0 });
+
+    // Shadow mode never consults the lander, and shadow assembly runs as before.
+    await runner.cycle(false, counts());
+    assert.deepEqual(calls, []);
+
+    // Active mode reconciles first. While an intent is unresolved, nothing is assembled or landed.
+    policy = { ...policy, mode: "active" };
+    await runner.cycle(false, counts());
+    assert.deepEqual(calls, ["reconcile"]);
+
+    // Once reconciled, the single eligible pull request lands at its own head on the live base.
+    ready = true;
+    await runner.cycle(false, counts());
+    assert.deepEqual(calls, ["reconcile", "reconcile", "select:1", "land:fast_path"]);
+    assert.equal(requested.length, 1);
+    const [request] = requested;
+    assert.match(request?.batchId ?? "", /^fast-path-[0-9a-f]{64}-1$/u);
+    assert.deepEqual(
+      { ...request, batchId: undefined },
+      {
+        batchId: undefined,
+        targetBranch: "main",
+        baseSha: base,
+        candidateSha: head,
+        mode: "fast_path",
+        members: [{ prNumber: 1, headSha: head }],
+      },
+    );
+    assert.deepEqual(landed, ["landed"]);
+
+    // The runtime itself sent only reads; the landing mutation belongs to the lander.
+    const writes = requests.filter(
+      (entry) => !entry.startsWith("GET ") && !entry.endsWith("/access_tokens"),
+    );
+    assert.deepEqual(writes, []);
+    const db = new Database(database, { readonly: true });
+    try {
+      const rows = db.prepare("SELECT detail_json FROM poll_cycles ORDER BY rowid").all();
+      const details = rows.map((row) => JSON.parse((row as { detail_json: string }).detail_json));
+      assert.deepEqual(
+        details.map((detail) => [detail.queuePolicy, detail.landingReady, detail.lanes?.length]),
+        [
+          ["shadow", undefined, 1],
+          ["active", false, undefined],
+          ["active", true, 1],
+        ],
+      );
+      assert.equal(details[2]?.landing.outcome.status, "landed");
+    } finally {
+      db.close();
+    }
   } finally {
     flight.close();
     await repository.close();

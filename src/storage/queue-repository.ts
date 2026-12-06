@@ -1,4 +1,5 @@
 import type {
+  QueueBatchRecord,
   QueueEvent,
   QueueReadinessClass,
   QueueReason,
@@ -129,6 +130,17 @@ export interface QueueOutboxIntentResult {
   readonly record: QueueOutboxRecord;
 }
 
+// A batch with each member resolved to the pull request its item tracks, in batch order. Member
+// heads come from the immutable `queue_batch_members` rows written at assembly.
+export interface QueueBatchComposition {
+  readonly batch: QueueBatchRecord;
+  readonly members: readonly {
+    readonly itemId: string;
+    readonly prNumber: number;
+    readonly headSha: string;
+  }[];
+}
+
 export interface QueuePollCycleRecord {
   readonly id: string;
   readonly repositoryId: string;
@@ -214,6 +226,7 @@ export interface QueueRepository extends QueueReplaySource {
   // second unresolved intent for the same target branch.
   recordOutboxIntent(input: RecordQueueOutboxIntentInput): QueueOutboxIntentResult;
   getOutboxIntent(id: string): QueueOutboxRecord | undefined;
+  getBatch(id: string): QueueBatchComposition | undefined;
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[];
   // The mutation was attempted but its outcome is unknown. The intent stays unresolved.
   markOutboxReceiptPending(id: string, atMs: number): boolean;

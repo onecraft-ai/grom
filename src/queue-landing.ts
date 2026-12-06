@@ -1,5 +1,14 @@
 import type { KeyLike } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import {
+  execFileAsync,
+  gitArguments,
+  gitEnvironment,
+  gitFailure,
+  withTemporaryGitCredentials,
+} from "./git-process.js";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
+import type { GromConfig } from "./grom-config.js";
 import type { QueueRefPublisher } from "./queue-canary.js";
 import {
   evaluateQueueCiGate,
@@ -19,7 +28,9 @@ import {
 } from "./queue-github-observations.js";
 import type { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
+import { type QueueBatchState, shadowQueueAttemptKind } from "./queue-state-machine.js";
 import {
+  type QueueBatchComposition,
   type QueueOutboxRecord,
   type QueueOutboxResolution,
   queueOutboxKinds,
@@ -87,10 +98,37 @@ export interface QueueRefUpdate {
 // unknown, and the caller must reconcile against the live ref.
 export type QueueRefUpdateResult = { readonly status: "updated" } | { readonly status: "refused" };
 
-export interface QueueRefTransport {
-  updateRef(update: QueueRefUpdate): Promise<QueueRefUpdateResult>;
+export interface QueueRefReader {
   // The object ID a fully qualified ref points at, or null when the ref does not exist.
   readRef(ref: string): Promise<string | null>;
+}
+
+export interface QueueRefTransport extends QueueRefReader {
+  updateRef(update: QueueRefUpdate): Promise<QueueRefUpdateResult>;
+}
+
+// Live ref reads go through the read-only Queue poller, never the landing token, so evidence for
+// reconciliation stays readable even after the write permission is revoked.
+export function createGitHubQueueRefReader(
+  api: Pick<QueueGitHubPoller, "get">,
+  root: string,
+): QueueRefReader {
+  return {
+    async readRef(ref) {
+      assertRefName(ref);
+      // Every queue ref is a branch. The branch endpoint honors conditional requests, while the
+      // Git refs endpoint would stretch the poll interval through `X-Poll-Interval`.
+      const branch = ref.slice("refs/heads/".length);
+      const response = await api.get(`${root}/branches/${encodeURIComponent(branch)}`);
+      if (response.status === 404) return null;
+      if (response.status !== 200 && !(response.status === 304 && response.body !== null)) {
+        throw new Error(`GitHub ref read failed with HTTP ${response.status}`);
+      }
+      const body = object(response.body);
+      if (string(body.name) !== branch) throw new Error("GitHub returned a different ref");
+      return sha(object(body.commit).sha);
+    },
+  };
 }
 
 const updateRefsMutation = `mutation GromQueueUpdateRefs($input: UpdateRefsInput!) {
@@ -135,32 +173,53 @@ function isOidOrZero(value: string): boolean {
   return value === zeroOid || isQueueGitOid(value);
 }
 
+function assertRefUpdate(update: QueueRefUpdate): void {
+  assertRefName(update.ref);
+  if (
+    !isOidOrZero(update.beforeOid) ||
+    !isOidOrZero(update.afterOid) ||
+    update.beforeOid === update.afterOid
+  ) {
+    throw new Error("Invalid queue ref update");
+  }
+}
+
+function assertRepositoryIdentity(owner: string, name: string): void {
+  if (
+    !/^[a-z\d][a-z\d-]*$/iu.test(owner) ||
+    !/^[\w.-]+$/u.test(name) ||
+    name === "." ||
+    name === ".."
+  ) {
+    throw new Error("Invalid queue landing repository identity");
+  }
+}
+
+// GraphQL `updateRefs` can only point refs at objects GitHub already has. It suits landings of
+// commits that already reached GitHub; locally built commits need `createGitQueueRefPush`.
 export class GitHubQueueRefTransport implements QueueRefTransport {
   readonly #tokens: Pick<QueueLandingTokenProvider, "token">;
+  readonly #reader: QueueRefReader;
   readonly #fetch: typeof globalThis.fetch;
-  readonly #repositoryPath: string;
   readonly #repositoryNodeId: string;
 
   constructor(options: {
     readonly tokens: Pick<QueueLandingTokenProvider, "token">;
+    // Read-only live ref reads; see `createGitHubQueueRefReader`.
+    readonly reader: QueueRefReader;
     readonly owner: string;
     readonly name: string;
     // The GraphQL node ID of the same repository the landing token is scoped to.
     readonly repositoryNodeId: string;
     readonly fetch?: typeof globalThis.fetch;
   }) {
-    if (
-      !/^[a-z\d][a-z\d-]*$/iu.test(options.owner) ||
-      !/^[\w.-]+$/u.test(options.name) ||
-      options.name === "." ||
-      options.name === ".." ||
-      !/^[\w=-]+$/u.test(options.repositoryNodeId)
-    ) {
+    assertRepositoryIdentity(options.owner, options.name);
+    if (!/^[\w=-]+$/u.test(options.repositoryNodeId)) {
       throw new Error("Invalid queue landing repository identity");
     }
     this.#tokens = options.tokens;
+    this.#reader = options.reader;
     this.#fetch = options.fetch ?? globalThis.fetch;
-    this.#repositoryPath = `/repos/${options.owner}/${options.name}`;
     this.#repositoryNodeId = options.repositoryNodeId;
   }
 
@@ -182,14 +241,7 @@ export class GitHubQueueRefTransport implements QueueRefTransport {
   }
 
   async updateRef(update: QueueRefUpdate): Promise<QueueRefUpdateResult> {
-    assertRefName(update.ref);
-    if (
-      !isOidOrZero(update.beforeOid) ||
-      !isOidOrZero(update.afterOid) ||
-      update.beforeOid === update.afterOid
-    ) {
-      throw new Error("Invalid queue ref update");
-    }
+    assertRefUpdate(update);
     const response = await this.#request("/graphql", {
       method: "POST",
       body: JSON.stringify({
@@ -231,36 +283,132 @@ export class GitHubQueueRefTransport implements QueueRefTransport {
     throw new Error("GitHub ref update outcome is unknown");
   }
 
-  async readRef(ref: string): Promise<string | null> {
-    assertRefName(ref);
-    const path = ref.slice("refs/".length).split("/").map(encodeURIComponent).join("/");
-    const response = await this.#request(`${this.#repositoryPath}/git/ref/${path}`, {
-      method: "GET",
-    });
-    if (response.status === 404) return null;
-    if (response.status !== 200) {
-      throw new Error(`GitHub ref read failed with HTTP ${response.status}`);
-    }
-    const body = object(await response.json());
-    if (string(body.ref) !== ref) throw new Error("GitHub returned a different ref");
-    return sha(object(body.object).sha);
+  readRef(ref: string): Promise<string | null> {
+    return this.#reader.readRef(ref);
   }
+}
+
+// Pushes one ref update, uploading any objects GitHub does not have yet.
+export type QueueRefPush = (update: QueueRefUpdate) => Promise<QueueRefUpdateResult>;
+
+// Classifies `git push --porcelain` output for one ref. Null means the outcome is unknown.
+export function queueRefPushOutcome(stdout: string, ref: string): QueueRefUpdateResult | null {
+  for (const line of stdout.split("\n")) {
+    const [flag, spec, summary = ""] = line.split("\t");
+    if (spec === undefined || !spec.endsWith(`:${ref}`)) continue;
+    // A remote that failed to report status may still have applied the update.
+    if (flag === "!") {
+      return /^\[(?:remote )?rejected\]/u.test(summary) ? { status: "refused" } : null;
+    }
+    return [" ", "+", "-", "*", "="].includes(flag ?? "") ? { status: "updated" } : null;
+  }
+  return null;
+}
+
+// A compare-and-swap `git push --force-with-lease` from the local mirror that built the commit.
+// The landing token reaches git only through a temporary credential helper file, and the lease
+// makes the receiving side apply the update only while the ref still points at `beforeOid`.
+export function createGitQueueRefPush(options: {
+  // The bare mirror that holds the locally built objects.
+  readonly repositoryPath: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly tokens: Pick<QueueLandingTokenProvider, "token">;
+  // Defaults to the GitHub repository; tests substitute a local bare repository path.
+  readonly remote?: string;
+  readonly timeoutMs?: number;
+}): QueueRefPush {
+  assertRepositoryIdentity(options.owner, options.name);
+  const remote = options.remote ?? `https://github.com/${options.owner}/${options.name}.git`;
+  if (remote.startsWith("-") || remote.includes("\0")) throw new Error("Invalid queue remote");
+  const run = async (args: readonly string[], home: string) =>
+    execFileAsync("git", gitArguments(options.repositoryPath, args), {
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024,
+      timeout: options.timeoutMs ?? 120_000,
+      env: {
+        ...gitEnvironment(home),
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_ATTR_NOSYSTEM: "1",
+        GIT_NO_REPLACE_OBJECTS: "1",
+        GIT_ALLOW_PROTOCOL: "https:file",
+      },
+    });
+  return async (update) => {
+    assertRefUpdate(update);
+    const { ref, beforeOid, afterOid } = update;
+    // The credential helper is a Git shell command, so the scratch path must be shell-safe.
+    const scratch = await mkdtemp("/tmp/grom-queue-push-");
+    try {
+      // A lease alone would allow a forced update, so a non-forced update must be a
+      // fast-forward. Without local proof nothing is pushed, which is a refusal.
+      if (!update.force && beforeOid !== zeroOid && afterOid !== zeroOid) {
+        const ancestry = ["merge-base", "--is-ancestor", beforeOid, afterOid];
+        const fastForward = await run(ancestry, scratch).then(
+          () => true,
+          () => false,
+        );
+        if (!fastForward) return { status: "refused" };
+      }
+      const token = await options.tokens.token();
+      return await withTemporaryGitCredentials(
+        { root: scratch, owner: options.owner, name: options.name, token },
+        async (credentialArguments) => {
+          const args = [
+            ...credentialArguments,
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--recurse-submodules=no",
+            `--force-with-lease=${ref}:${beforeOid === zeroOid ? "" : beforeOid}`,
+            "--",
+            remote,
+            afterOid === zeroOid ? `:${ref}` : `${afterOid}:${ref}`,
+          ];
+          let stdout: unknown;
+          let failure: unknown;
+          try {
+            ({ stdout } = await run(args, scratch));
+          } catch (error) {
+            failure = error;
+            stdout = (error as { stdout?: unknown }).stdout;
+          }
+          const outcome = typeof stdout === "string" ? queueRefPushOutcome(stdout, ref) : null;
+          if (outcome !== null && (failure === undefined || outcome.status === "refused")) {
+            return outcome;
+          }
+          throw new Error("Queue ref push outcome is unknown", {
+            cause: failure === undefined ? undefined : gitFailure(args, failure),
+          });
+        },
+      );
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  };
 }
 
 // Ephemeral `refs/heads/grom-queue/*` refs for canary and active speculative CI. Creation never
 // replaces an existing ref, and deletion only removes a ref that still points at the expected SHA.
+// Candidates are built locally by `QueueGitMirror`, so creation pushes their objects when a push
+// transport is given; GraphQL `updateRefs` alone cannot upload them.
 export class QueueEphemeralRefPublisher implements QueueRefPublisher {
-  constructor(private readonly transport: QueueRefTransport) {}
+  constructor(
+    private readonly transport: QueueRefTransport,
+    private readonly options: { readonly push?: QueueRefPush } = {},
+  ) {}
 
   async create(ref: string, candidateSha: string): Promise<void> {
     assertEphemeralRef(ref);
     if (!isQueueGitOid(candidateSha)) throw new Error("Invalid queue ephemeral ref candidate");
-    const result = await this.transport.updateRef({
+    const update: QueueRefUpdate = {
       ref,
       beforeOid: zeroOid,
       afterOid: candidateSha,
       force: false,
-    });
+    };
+    const { push } = this.options;
+    const result = await (push === undefined ? this.transport.updateRef(update) : push(update));
     if (result.status === "updated") return;
     if ((await this.transport.readRef(ref)) === candidateSha) return;
     throw new Error("GitHub refused to create the queue ephemeral ref");
@@ -324,6 +472,24 @@ export function linearHistoryRequirement(input: {
   return false;
 }
 
+// GitHub satisfies a required check by name from either a check run or a commit status, so a
+// green check run must never mask a commit status of the same name that is not green yet.
+export function queueLandingChecks(
+  checkRuns: QueueCiObservation["checks"],
+  statuses: readonly {
+    readonly name: string;
+    readonly conclusion: "success" | "pending" | "failure";
+  }[],
+): QueueCiObservation["checks"] {
+  const statusOf = new Map(statuses.map(({ name, conclusion }) => [name, conclusion]));
+  return checkRuns.map((check) => {
+    const status = statusOf.get(check.name);
+    if (status === undefined || status === "success") return check;
+    const passing = ["success", "neutral", "skipped"].includes(check.conclusion);
+    return passing ? { ...check, conclusion: status } : check;
+  });
+}
+
 export function createGitHubQueueLandingObserver(
   api: QueueGitHubPoller,
   root: string,
@@ -370,7 +536,11 @@ export function createGitHubQueueLandingObserver(
     },
     async checks(oid) {
       const observed = await observeCi(api, root, oid);
-      return { sha: oid, complete: observed.checksComplete, checks: observed.readinessChecks };
+      return {
+        sha: oid,
+        complete: observed.checksComplete,
+        checks: queueLandingChecks(observed.readinessChecks, observed.statusChecks),
+      };
     },
     async contains(descendant, ancestor) {
       const status = await read(api, `${root}/compare/${ancestor}...${descendant}`, (body) =>
@@ -431,7 +601,11 @@ export type QueueLandingOutcome =
       readonly status: "checks_unsatisfied";
       readonly gate: Exclude<QueueCiGateResult, { readonly status: "passed" }>;
     }
-  | { readonly status: "reconciliation_required"; readonly intentIds: readonly string[] };
+  | { readonly status: "reconciliation_required"; readonly intentIds: readonly string[] }
+  // Another landing or reconciliation of the same target is running in this process.
+  | { readonly status: "in_flight"; readonly targetRef: string }
+  // A speculative candidate that is not the exact recorded batch commit is never landed.
+  | { readonly status: "invalid_candidate"; readonly reason: "batch_unknown" | "batch_mismatch" };
 
 export type QueueFastPathSelection =
   | { readonly eligible: true; readonly candidateSha: string }
@@ -447,8 +621,61 @@ export type QueueFastPathSelection =
 
 type QueueLandingLedger = Pick<
   QueueRepository,
-  "recordOutboxIntent" | "listUnresolvedOutbox" | "markOutboxReceiptPending" | "resolveOutbox"
+  | "recordOutboxIntent"
+  | "getOutboxIntent"
+  | "listUnresolvedOutbox"
+  | "markOutboxReceiptPending"
+  | "resolveOutbox"
+  | "getBatch"
 >;
+
+// Only the resolved `active` mode, which both the instance and the repository must opt into,
+// may advance a target branch.
+export function isQueueLandingActive(
+  policy: Pick<GromConfig["queue"], "enabled" | "mode">,
+): boolean {
+  return policy.enabled && policy.mode === "active";
+}
+
+// Batch states in which a built speculative commit may still be landed.
+const landableBatchStates: ReadonlySet<QueueBatchState> = new Set<QueueBatchState>([
+  "built",
+  "testing",
+  "passed",
+  "landing",
+  "receipt_pending",
+]);
+
+// Verifies against the immutable ledger record that the candidate is exactly the commit built
+// for this batch: the same repository, target, base, and ordered member heads.
+function batchBinding(
+  repositoryId: string,
+  request: QueueLandingRequest,
+  composition: QueueBatchComposition | undefined,
+): QueueLandingOutcome | null {
+  if (composition === undefined) return { status: "invalid_candidate", reason: "batch_unknown" };
+  const { batch, members } = composition;
+  const bound =
+    batch.id === request.batchId &&
+    batch.repositoryId === repositoryId &&
+    batch.targetRef === request.targetBranch &&
+    !batch.simulated &&
+    batch.attemptKind !== shadowQueueAttemptKind &&
+    landableBatchStates.has(batch.state) &&
+    batch.baseSha === request.baseSha &&
+    batch.batchSha === request.candidateSha &&
+    members.length === request.members.length &&
+    members.every(
+      (member, index) =>
+        member.prNumber === request.members[index]?.prNumber &&
+        member.headSha === request.members[index]?.headSha,
+    );
+  return bound ? null : { status: "invalid_candidate", reason: "batch_mismatch" };
+}
+
+// Landings and reconciliations of one target branch never overlap within this process, across
+// every lander instance.
+const inFlightTargets = new Set<string>();
 
 export interface QueueLanderOptions {
   readonly repositoryId: string;
@@ -537,16 +764,23 @@ export class QueueLander {
 
   async land(request: QueueLandingRequest): Promise<QueueLandingOutcome> {
     const targetRef = assertLandingRequest(request);
-    const unresolved = this.#ledger
-      .listUnresolvedOutbox(this.#repositoryId)
-      .filter((intent) => intent.targetRef === targetRef);
-    if (unresolved.length > 0) {
-      return { status: "reconciliation_required", intentIds: unresolved.map(({ id }) => id) };
-    }
-    const refusal = await this.#verify(request);
-    if (refusal !== null) return refusal;
+    const outcome = await this.#exclusive(targetRef, () => this.#land(request, targetRef));
+    return outcome ?? { status: "in_flight", targetRef };
+  }
 
-    const recorded = this.#ledger.recordOutboxIntent({
+  async #exclusive<T>(targetRef: string, run: () => Promise<T>): Promise<T | null> {
+    const key = JSON.stringify([this.#repositoryId, targetRef]);
+    if (inFlightTargets.has(key)) return null;
+    inFlightTargets.add(key);
+    try {
+      return await run();
+    } finally {
+      inFlightTargets.delete(key);
+    }
+  }
+
+  async #land(request: QueueLandingRequest, targetRef: string): Promise<QueueLandingOutcome> {
+    const plan = {
       id: queueLandingIntentId(this.#repositoryId, request.batchId),
       repositoryId: this.#repositoryId,
       batchId: request.batchId,
@@ -558,8 +792,34 @@ export class QueueLander {
         mode: request.mode,
         members: request.members.map(({ prNumber, headSha }) => ({ prNumber, headSha })),
       }),
-      createdAtMs: this.#now(),
-    });
+    };
+    // A retry of an already recorded landing reports that landing instead of re-verifying it:
+    // after success the target has moved, which would otherwise read as an external merge.
+    const existing = this.#ledger.getOutboxIntent(plan.id);
+    if (existing !== undefined) {
+      if (
+        existing.repositoryId !== plan.repositoryId ||
+        existing.batchId !== plan.batchId ||
+        existing.kind !== plan.kind ||
+        existing.targetRef !== plan.targetRef ||
+        existing.expectedOldSha !== plan.expectedOldSha ||
+        existing.newSha !== plan.newSha ||
+        existing.payloadJson !== plan.payloadJson
+      ) {
+        throw new Error(`queue outbox intent ${plan.id} was recorded with a different plan`);
+      }
+      return existing.resolvedAtMs === null ? this.#settle(existing) : outcomeOf(existing);
+    }
+    const unresolved = this.#ledger
+      .listUnresolvedOutbox(this.#repositoryId)
+      .filter((intent) => intent.targetRef === targetRef);
+    if (unresolved.length > 0) {
+      return { status: "reconciliation_required", intentIds: unresolved.map(({ id }) => id) };
+    }
+    const refusal = await this.#verify(request);
+    if (refusal !== null) return refusal;
+
+    const recorded = this.#ledger.recordOutboxIntent({ ...plan, createdAtMs: this.#now() });
     const intent = recorded.record;
     if (recorded.status === "duplicate") {
       // This batch already has a recorded landing: report it instead of mutating twice.
@@ -591,12 +851,39 @@ export class QueueLander {
   }> {
     const outcomes: QueueLandingOutcome[] = [];
     for (const intent of this.#ledger.listUnresolvedOutbox(this.#repositoryId)) {
-      outcomes.push(await this.#settle(intent));
+      // A landing still in flight owns its intent: settling it now could read the target before
+      // the compare-and-swap reaches GitHub and wrongly record it as not applied.
+      const settled = await this.#exclusive(intent.targetRef, async () => {
+        const current = this.#ledger.getOutboxIntent(intent.id);
+        if (current === undefined || current.resolvedAtMs !== null) return null;
+        return this.#settle(current);
+      });
+      if (settled === null) {
+        const current = this.#ledger.getOutboxIntent(intent.id);
+        outcomes.push(
+          current !== undefined && current.resolvedAtMs !== null
+            ? outcomeOf(current)
+            : { status: "in_flight", targetRef: intent.targetRef },
+        );
+      } else {
+        outcomes.push(settled);
+      }
     }
-    return { ready: outcomes.every(({ status }) => status !== "receipt_pending"), outcomes };
+    const ready = outcomes.every(
+      ({ status }) => status !== "receipt_pending" && status !== "in_flight",
+    );
+    return { ready, outcomes };
   }
 
   async #verify(request: QueueLandingRequest): Promise<QueueLandingOutcome | null> {
+    if (request.mode === queueLandingModes.speculative) {
+      const binding = batchBinding(
+        this.#repositoryId,
+        request,
+        this.#ledger.getBatch(request.batchId),
+      );
+      if (binding !== null) return binding;
+    }
     const target = await this.#observer.target(request.targetBranch);
     // Batch commits are merges, and the fast path replays the branch's own commits; neither is
     // allowed where history must stay linear or merge commits are disabled.

@@ -6,7 +6,7 @@ import { QueueCanary, type QueueRefPublisher } from "./queue-canary.js";
 import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
 import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
-import { QueueLander, type QueueLanderOptions } from "./queue-landing.js";
+import { isQueueLandingActive, QueueLander, type QueueLanderOptions } from "./queue-landing.js";
 import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
 import { verifyQueueReplay } from "./queue-state-machine.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
@@ -37,7 +37,7 @@ export function createQueueLander(
   policy: Pick<GromConfig["queue"], "enabled" | "mode">,
   options: QueueLanderOptions,
 ): QueueLander | null {
-  return policy.enabled && policy.mode === "active" ? new QueueLander(options) : null;
+  return isQueueLandingActive(policy) ? new QueueLander(options) : null;
 }
 
 async function replay(): Promise<number> {

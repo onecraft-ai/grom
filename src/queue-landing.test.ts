@@ -4,24 +4,32 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { parseGromConfig, resolveGromConfig } from "./grom-config.js";
 import { QueueCanary } from "./queue-canary.js";
-import type { QueueCiObservation } from "./queue-ci-gate.js";
+import { evaluateQueueCiGate, type QueueCiObservation } from "./queue-ci-gate.js";
 import { createQueueLander } from "./queue-command.js";
+import type { QueueGitHubResponse } from "./queue-github-poller.js";
 import {
+  createGitHubQueueRefReader,
+  createGitQueueRefPush,
   GitHubQueueRefTransport,
   linearHistoryRequirement,
   QueueEphemeralRefPublisher,
   QueueLander,
+  type QueueLandingMember,
   type QueueLandingMemberState,
   type QueueLandingObserver,
   type QueueLandingRequest,
   QueueLandingTokenProvider,
   QueueLandingTokenRejected,
+  queueLandingChecks,
   type QueueRefTransport,
   type QueueRefUpdate,
   type QueueRefUpdateResult,
+  queueRefPushOutcome,
 } from "./queue-landing.js";
+import type { QueueEventBody } from "./queue-state-machine.js";
 import { queueOutboxStatuses } from "./storage/queue-repository.js";
 import {
   openQueueRepository,
@@ -38,17 +46,20 @@ const external = "d".repeat(40);
 const otherHead = "e".repeat(40);
 const build = { name: "build", appId: 7 };
 
+type StatusCheck = Parameters<typeof queueLandingChecks>[1][number];
+
 // One in-memory GitHub repository: refs with compare-and-swap semantics, commit ancestry, pull
-// requests, and check runs.
+// requests, check runs, and commit statuses.
 class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   readonly refs = new Map<string, string>([[main, base]]);
   readonly ancestry = new Set<string>();
   readonly pulls = new Map<number, QueueLandingMemberState>();
   readonly checkRuns = new Map<string, QueueCiObservation["checks"]>();
+  readonly statuses = new Map<string, readonly StatusCheck[]>();
   readonly updates: QueueRefUpdate[] = [];
   linearHistoryRequired: boolean | null = false;
   // Runs inside the ref update before the compare-and-swap, as a concurrent push would.
-  beforeUpdate: (() => void) | undefined;
+  beforeUpdate: (() => void | Promise<void>) | undefined;
   updateFailure: "before_apply" | "after_apply" | "refuse" | undefined;
   readFailure = false;
 
@@ -73,7 +84,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
 
   async updateRef(update: QueueRefUpdate): Promise<QueueRefUpdateResult> {
     this.updates.push(update);
-    this.beforeUpdate?.();
+    await this.beforeUpdate?.();
     const failure = this.updateFailure;
     this.updateFailure = undefined;
     if (failure === "before_apply") throw new Error("connection reset");
@@ -105,13 +116,20 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   }
 
   async checks(oid: string): Promise<QueueCiObservation> {
-    return { sha: oid, complete: true, checks: this.checkRuns.get(oid) ?? [] };
+    const runs = this.checkRuns.get(oid) ?? [];
+    const checks = queueLandingChecks(runs, this.statuses.get(oid) ?? []);
+    return { sha: oid, complete: true, checks };
   }
 
   async contains(descendant: string, ancestor: string): Promise<boolean | null> {
     return descendant === ancestor || this.ancestry.has(`${descendant}>${ancestor}`);
   }
 }
+
+const batchMembers: readonly QueueLandingMember[] = [
+  { prNumber: 7, headSha: head },
+  { prNumber: 8, headSha: otherHead },
+];
 
 function speculative(
   batchId: string,
@@ -123,10 +141,7 @@ function speculative(
     baseSha: base,
     candidateSha: batch,
     mode: "speculative",
-    members: [
-      { prNumber: 7, headSha: head },
-      { prNumber: 8, headSha: otherHead },
-    ],
+    members: batchMembers,
     ...overrides,
   };
 }
@@ -137,6 +152,77 @@ function readyBatch(github: FakeGitHub): void {
   github.pull(8, otherHead);
   github.descends(batch, base);
   github.green(batch);
+}
+
+let eventSequence = 0;
+
+// Records the immutable ledger batch a speculative landing must be bound to: its members are
+// observed, assembled on `baseSha`, and built into `batchSha`.
+function recordBatch(
+  ledger: SqliteQueueRepository,
+  batchId: string,
+  options: {
+    readonly baseSha?: string;
+    readonly batchSha?: string;
+    readonly members?: readonly QueueLandingMember[];
+    readonly simulated?: boolean;
+  } = {},
+): void {
+  const { baseSha = base, batchSha = batch, members = batchMembers, simulated = false } = options;
+  const append = (body: QueueEventBody) => {
+    eventSequence += 1;
+    const result = ledger.appendEvent({
+      ...body,
+      eventId: `landing-test-${String(eventSequence)}`,
+      repositoryId,
+      observedAtMs: eventSequence,
+      simulated,
+    });
+    assert.equal(result.status, "appended");
+  };
+  for (const { prNumber, headSha } of members) {
+    append({
+      kind: "pr_observed",
+      payload: {
+        prNumber,
+        headSha,
+        baseRef: "main",
+        draft: false,
+        readiness: "eligible",
+        readinessReason: null,
+        laneKey: "global",
+        priority: 0,
+      },
+    });
+  }
+  const items = [...ledger.loadSnapshot().items.values()];
+  const memberItemIds = members.map(({ prNumber, headSha }) => {
+    const matches = items
+      .filter((item) => item.prNumber === prNumber && item.headSha === headSha)
+      .sort((left, right) => right.generation - left.generation);
+    const [latest] = matches;
+    assert.ok(latest);
+    return latest.id;
+  });
+  append({
+    kind: "batch_assembly_started",
+    payload: {
+      batchId,
+      targetRef: "main",
+      scenarioId: "b3",
+      attemptKind: "speculative",
+      laneKey: "global",
+      parentBatchId: null,
+      baseSha,
+      memberItemIds,
+      depth: 0,
+      authorDateMs: eventSequence,
+    },
+  });
+  append({
+    kind: "batch_built",
+    payload: { batchId, treeSha: "1".repeat(40), batchSha, ortDurationMs: 1 },
+  });
 }
 
 async function withLedger(
@@ -248,8 +334,15 @@ test("the fast path is refused unless exactly one current head is green on the c
     assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
     github.checkRuns.set(head, [{ ...build, appId: 8, conclusion: "success" }]);
     assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
-    github.pull(7, otherHead);
+    // A green check run never masks a commit status of the same name that is not green.
     github.green(head);
+    for (const conclusion of ["pending", "failure"] as const) {
+      github.statuses.set(head, [{ name: "build", conclusion }]);
+      assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
+    }
+    github.statuses.set(head, [{ name: "build", conclusion: "success" }]);
+    assert.deepEqual(await select(single), { eligible: true, candidateSha: head });
+    github.pull(7, otherHead);
     assert.deepEqual(await select(single), { eligible: false, reason: "member_head_changed" });
     await assert.rejects(
       queue.land({ ...speculative("x"), mode: "fast_path", candidateSha: head }),
@@ -259,11 +352,43 @@ test("the fast path is refused unless exactly one current head is green on the c
   });
 });
 
+test("commit statuses sharing a required check name must also be green", () => {
+  const passing = [{ ...build, conclusion: "success" as const }];
+  const gate = (statuses: readonly StatusCheck[]) =>
+    evaluateQueueCiGate({
+      candidateSha: head,
+      requiredChecks: [build],
+      observation: { sha: head, complete: true, checks: queueLandingChecks(passing, statuses) },
+      nowMs: 1,
+      missingDeadlineMs: 1,
+    });
+  assert.deepEqual(gate([]), { status: "passed" });
+  assert.deepEqual(gate([{ name: "build", conclusion: "success" }]), { status: "passed" });
+  assert.deepEqual(gate([{ name: "lint", conclusion: "failure" }]), { status: "passed" });
+  assert.deepEqual(gate([{ name: "build", conclusion: "pending" }]), {
+    status: "pending",
+    reason: "required_check_pending",
+  });
+  assert.deepEqual(gate([{ name: "build", conclusion: "failure" }]), {
+    status: "failed",
+    reason: "required_check_failed",
+  });
+  // A failing check run stays failing whatever the status says.
+  assert.deepEqual(
+    queueLandingChecks(
+      [{ ...build, conclusion: "failure" }],
+      [{ name: "build", conclusion: "pending" }],
+    ),
+    [{ ...build, conclusion: "failure" }],
+  );
+});
+
 test("a tested batch lands through compare-and-swap on the exact base", async () => {
   await withLedger(async (open) => {
     const ledger = await open();
     const github = new FakeGitHub();
     readyBatch(github);
+    recordBatch(ledger, "b3-1");
     const outcome = await lander(ledger, github).land(speculative("b3-1"));
     assert.deepEqual(outcome, {
       status: "landed",
@@ -285,10 +410,48 @@ test("a tested batch lands through compare-and-swap on the exact base", async ()
   });
 });
 
+test("a speculative candidate must be the exact recorded batch commit", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    readyBatch(github);
+    const forged = "f".repeat(40);
+    github.descends(forged, base);
+    github.green(forged);
+    recordBatch(ledger, "b3-1");
+    recordBatch(ledger, "shadow", { simulated: true });
+    const queue = lander(ledger, github);
+    const unknown = { status: "invalid_candidate", reason: "batch_unknown" };
+    const mismatch = { status: "invalid_candidate", reason: "batch_mismatch" };
+    assert.deepEqual(await queue.land(speculative("absent")), unknown);
+    for (const request of [
+      // A green, fast-forward commit that is not the one assembled for the batch.
+      speculative("b3-1", { candidateSha: forged }),
+      speculative("b3-1", { baseSha: external }),
+      speculative("b3-1", { members: [...batchMembers].reverse() }),
+      speculative("b3-1", { members: batchMembers.slice(0, 1) }),
+      speculative("b3-1", {
+        members: [
+          { prNumber: 7, headSha: head },
+          { prNumber: 8, headSha: forged },
+        ],
+      }),
+      // Simulated shadow batches are never landable.
+      speculative("shadow"),
+    ]) {
+      assert.deepEqual(await queue.land(request), mismatch);
+    }
+    assert.deepEqual(github.updates, []);
+    assert.equal(ledger.getOutboxIntent(`land:${repositoryId}:b3-1`), undefined);
+    assert.equal((await queue.land(speculative("b3-1"))).status, "landed");
+  });
+});
+
 test("live re-verification fails closed before any intent or mutation", async () => {
   await withLedger(async (open) => {
     const ledger = await open();
     const github = new FakeGitHub();
+    recordBatch(ledger, "b3-1");
     const cases: [() => void, unknown][] = [
       [
         () => {
@@ -352,10 +515,18 @@ test("live re-verification fails closed before any intent or mutation", async ()
           gate: { status: "checks_missing", reason: "check_never_reported" },
         },
       ],
+      [
+        () => github.statuses.set(batch, [{ name: "build", conclusion: "failure" }]),
+        {
+          status: "checks_unsatisfied",
+          gate: { status: "failed", reason: "required_check_failed" },
+        },
+      ],
     ];
     for (const [arrange, expected] of cases) {
       github.refs.set(main, base);
       github.linearHistoryRequired = false;
+      github.statuses.clear();
       readyBatch(github);
       arrange();
       assert.deepEqual(await lander(ledger, github).land(speculative("b3-1")), expected);
@@ -370,6 +541,7 @@ test("an external merge during the compare-and-swap preempts without blaming mem
     const ledger = await open();
     const github = new FakeGitHub();
     readyBatch(github);
+    recordBatch(ledger, "b3-1");
     github.beforeUpdate = () => {
       github.refs.set(main, external);
       github.descends(external, base);
@@ -387,6 +559,7 @@ test("an external merge during the compare-and-swap preempts without blaming mem
     // The target is free for the next batch, rebuilt on the new base.
     github.beforeUpdate = undefined;
     github.descends(batch, external);
+    recordBatch(ledger, "b3-2", { baseSha: external });
     const next = await lander(ledger, github).land(speculative("b3-2", { baseSha: external }));
     assert.equal(next.status, "landed");
   });
@@ -397,6 +570,7 @@ test("a refusal that leaves the target unchanged is recorded as rejected", async
     const ledger = await open();
     const github = new FakeGitHub();
     readyBatch(github);
+    recordBatch(ledger, "b3-1");
     github.updateFailure = "refuse";
     assert.deepEqual(await lander(ledger, github).land(speculative("b3-1")), {
       status: "rejected",
@@ -407,11 +581,73 @@ test("a refusal that leaves the target unchanged is recorded as rejected", async
   });
 });
 
+test("a sequential retry of a resolved landing reports its saved outcome", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    readyBatch(github);
+    recordBatch(ledger, "b3-1");
+    const queue = lander(ledger, github);
+    const landed = { status: "landed", intentId: `land:${repositoryId}:b3-1`, landedSha: batch };
+    assert.deepEqual(await queue.land(speculative("b3-1")), landed);
+    // The target now points at the batch: live re-verification would read an external merge.
+    assert.deepEqual(await queue.land(speculative("b3-1")), landed);
+    assert.deepEqual(await lander(ledger, github).land(speculative("b3-1")), landed);
+    assert.equal(github.updates.length, 1);
+    // The same identity with a different plan is never reported as the recorded landing.
+    await assert.rejects(
+      queue.land(speculative("b3-1", { candidateSha: "f".repeat(40) })),
+      /different plan/u,
+    );
+    assert.equal(github.updates.length, 1);
+  });
+});
+
+test("concurrent landing and reconciliation of one target never settle an in-flight intent", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    readyBatch(github);
+    recordBatch(ledger, "b3-1");
+    const queue = lander(ledger, github);
+    const concurrent: unknown[] = [];
+    github.beforeUpdate = async () => {
+      github.beforeUpdate = undefined;
+      // The intent is recorded and the compare-and-swap has not reached GitHub yet.
+      concurrent.push(
+        await queue.reconcile(),
+        await lander(ledger, github).reconcile(),
+        await queue.land(speculative("b3-1")),
+        await lander(ledger, github).land(speculative("b3-2")),
+      );
+    };
+    assert.deepEqual(await queue.land(speculative("b3-1")), {
+      status: "landed",
+      intentId: `land:${repositoryId}:b3-1`,
+      landedSha: batch,
+    });
+    const inFlight = { status: "in_flight", targetRef: main };
+    assert.deepEqual(concurrent, [
+      { ready: false, outcomes: [inFlight] },
+      { ready: false, outcomes: [inFlight] },
+      inFlight,
+      inFlight,
+    ]);
+    assert.equal(
+      ledger.getOutboxIntent(`land:${repositoryId}:b3-1`)?.status,
+      queueOutboxStatuses.landed,
+    );
+    assert.equal(github.updates.length, 1);
+    assert.deepEqual(await queue.reconcile(), { ready: true, outcomes: [] });
+  });
+});
+
 test("a lost response stays receipt_pending and is reconciled after a restart", async () => {
   await withLedger(async (open) => {
     let ledger = await open();
     const github = new FakeGitHub();
     readyBatch(github);
+    recordBatch(ledger, "b3-1");
     github.updateFailure = "after_apply";
     assert.deepEqual(await lander(ledger, github).land(speculative("b3-1")), {
       status: "receipt_pending",
@@ -455,6 +691,7 @@ test("reconciliation classifies unapplied, overtaken, and preempted intents from
     const intent = (batchId: string) => `land:${repositoryId}:${batchId}`;
 
     // A crash before the update reached GitHub: the target never moved.
+    recordBatch(ledger, "one");
     github.updateFailure = "before_apply";
     assert.equal((await queue.land(speculative("one"))).status, "receipt_pending");
     assert.deepEqual((await queue.reconcile()).outcomes, [
@@ -462,6 +699,7 @@ test("reconciliation classifies unapplied, overtaken, and preempted intents from
     ]);
 
     // The update applied and another push landed on top of it before reconciliation.
+    recordBatch(ledger, "two");
     github.updateFailure = "after_apply";
     assert.equal((await queue.land(speculative("two"))).status, "receipt_pending");
     github.refs.set(main, external);
@@ -474,6 +712,7 @@ test("reconciliation classifies unapplied, overtaken, and preempted intents from
     const rebuilt = "f".repeat(40);
     github.descends(rebuilt, external);
     github.green(rebuilt);
+    recordBatch(ledger, "three", { baseSha: external, batchSha: rebuilt });
     github.updateFailure = "before_apply";
     const three = speculative("three", { baseSha: external, candidateSha: rebuilt });
     assert.equal((await queue.land(three)).status, "receipt_pending");
@@ -522,6 +761,137 @@ test("ephemeral refs stay inside the queue namespace and are created and deleted
   assert.equal(github.refs.get(main), base);
 });
 
+test("ephemeral ref creation pushes locally built candidates through the push transport", async () => {
+  const github = new FakeGitHub();
+  const pushed: QueueRefUpdate[] = [];
+  const publisher = new QueueEphemeralRefPublisher(github, {
+    push: async (update) => {
+      pushed.push(update);
+      return github.updateRef(update);
+    },
+  });
+  const ref = "refs/heads/grom-queue/batch-1";
+  await publisher.create(ref, batch);
+  assert.deepEqual(pushed, [{ ref, beforeOid: zero, afterOid: batch, force: false }]);
+  // Deletion needs no objects, so it stays a GraphQL compare-and-swap.
+  await publisher.delete(ref, batch);
+  assert.equal(pushed.length, 1);
+  assert.equal(github.refs.has(ref), false);
+});
+
+test("push porcelain output is classified per ref, and unknown outcomes stay unknown", () => {
+  const ref = "refs/heads/grom-queue/b1";
+  const line = (flag: string, summary: string) =>
+    `To remote\n${flag}\t${batch}:${ref}\t${summary}\nDone\n`;
+  assert.deepEqual(queueRefPushOutcome(line("*", "[new branch]"), ref), { status: "updated" });
+  assert.deepEqual(queueRefPushOutcome(line(" ", `${base}..${batch}`), ref), {
+    status: "updated",
+  });
+  assert.deepEqual(queueRefPushOutcome(`-\t:${ref}\t[deleted]\n`, ref), { status: "updated" });
+  assert.deepEqual(queueRefPushOutcome(line("!", "[rejected] (stale info)"), ref), {
+    status: "refused",
+  });
+  assert.deepEqual(queueRefPushOutcome(line("!", "[remote rejected] (hook declined)"), ref), {
+    status: "refused",
+  });
+  assert.equal(queueRefPushOutcome(line("!", "[remote failure] (timeout)"), ref), null);
+  assert.equal(queueRefPushOutcome(line("*", "[new branch]"), `${ref}-other`), null);
+  assert.equal(queueRefPushOutcome("fatal: unable to access remote\n", ref), null);
+});
+
+test("the git push transport uploads local objects under a compare-and-swap lease", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "grom-queue-push-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const local = join(root, "local.git");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitIn = async (directory: string, ...args: string[]) =>
+    (
+      await execFileAsync("git", [`--git-dir=${directory}`, ...args], { env, encoding: "utf8" })
+    ).stdout.trim();
+  for (const directory of [local, remote]) {
+    await execFileAsync("git", ["init", "--quiet", "--bare", directory], { env });
+  }
+  // Commits that exist only in the local mirror, as `QueueGitMirror` builds them.
+  const tree = await gitIn(local, "hash-object", "-w", "-t", "tree", "/dev/null");
+  const first = await gitIn(local, "commit-tree", tree, "-m", "first");
+  const second = await gitIn(local, "commit-tree", tree, "-p", first, "-m", "second");
+  const unrelated = await gitIn(local, "commit-tree", tree, "-m", "unrelated");
+  const remoteRefs = async () =>
+    Object.fromEntries(
+      (await gitIn(remote, "for-each-ref", "--format=%(refname) %(objectname)"))
+        .split("\n")
+        .filter((entry) => entry.length > 0)
+        .map((entry) => entry.split(" ")),
+    );
+  const tokens: string[] = [];
+  const push = createGitQueueRefPush({
+    repositoryPath: local,
+    owner: "octo",
+    name: "repo",
+    tokens: {
+      token: async () => {
+        tokens.push("minted");
+        return "landing-token";
+      },
+    },
+    remote,
+  });
+  const ephemeral = "refs/heads/grom-queue/b1";
+
+  // Creation uploads the local objects and expects the ref to be absent.
+  assert.deepEqual(await push({ ref: ephemeral, beforeOid: zero, afterOid: first, force: false }), {
+    status: "updated",
+  });
+  assert.deepEqual(
+    await push({ ref: ephemeral, beforeOid: zero, afterOid: second, force: false }),
+    { status: "refused" },
+  );
+  assert.deepEqual(await remoteRefs(), { [ephemeral]: first });
+
+  assert.deepEqual(await push({ ref: main, beforeOid: zero, afterOid: first, force: false }), {
+    status: "updated",
+  });
+  assert.deepEqual(await push({ ref: main, beforeOid: first, afterOid: second, force: false }), {
+    status: "updated",
+  });
+  // A non-forced update must be a fast-forward even though the lease would allow it.
+  const pushesBefore = tokens.length;
+  assert.deepEqual(
+    await push({ ref: main, beforeOid: second, afterOid: unrelated, force: false }),
+    { status: "refused" },
+  );
+  assert.equal(tokens.length, pushesBefore);
+  // A stale expectation never applies, even when forced.
+  assert.deepEqual(await push({ ref: main, beforeOid: first, afterOid: unrelated, force: true }), {
+    status: "refused",
+  });
+  assert.equal((await remoteRefs())[main], second);
+
+  assert.deepEqual(await push({ ref: ephemeral, beforeOid: first, afterOid: zero, force: true }), {
+    status: "updated",
+  });
+  assert.deepEqual(await remoteRefs(), { [main]: second });
+
+  const unreachable = createGitQueueRefPush({
+    repositoryPath: local,
+    owner: "octo",
+    name: "repo",
+    tokens: { token: async () => "landing-token" },
+    remote: join(root, "missing.git"),
+  });
+  await assert.rejects(
+    unreachable({ ref: ephemeral, beforeOid: zero, afterOid: first, force: false }),
+    /outcome is unknown/u,
+  );
+});
+
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 
 function tokenFetch(granted: Record<string, string>, bodies: unknown[]): typeof fetch {
@@ -568,8 +938,21 @@ test("the landing token is repository-scoped and must carry exactly the narrowed
 test("the GitHub transport uses GraphQL updateRefs with beforeOid and classifies receipts", async () => {
   const requests: { method: string; url: string; body: unknown; auth: string | null }[] = [];
   let reply = (): Response => Response.json({ data: { updateRefs: { clientMutationId: null } } });
+  const reads: string[] = [];
+  let minted = 0;
   const transport = new GitHubQueueRefTransport({
-    tokens: { token: async () => "landing-token" },
+    tokens: {
+      token: async () => {
+        minted += 1;
+        return "landing-token";
+      },
+    },
+    reader: {
+      readRef: async (ref) => {
+        reads.push(ref);
+        return batch;
+      },
+    },
     owner: "octo",
     name: "repo",
     repositoryNodeId: "R_kgDOAbc",
@@ -608,20 +991,42 @@ test("the GitHub transport uses GraphQL updateRefs with beforeOid and classifies
   await assert.rejects(transport.updateRef(update), /unknown/u);
   await assert.rejects(transport.updateRef({ ...update, afterOid: base }), /Invalid/u);
   await assert.rejects(transport.updateRef({ ...update, ref: "main" }), /Invalid/u);
-
-  reply = () => Response.json({ ref: main, object: { sha: batch, type: "commit" } });
-  assert.equal(await transport.readRef(main), batch);
-  assert.equal(requests.at(-1)?.url, "https://api.github.com/repos/octo/repo/git/ref/heads/main");
-  reply = () => Response.json({ message: "Not Found" }, { status: 404 });
-  assert.equal(await transport.readRef("refs/heads/grom-queue/%2F/batch-9"), null);
-  assert.equal(
-    requests.at(-1)?.url,
-    "https://api.github.com/repos/octo/repo/git/ref/heads/grom-queue/%252F/batch-9",
-  );
-  reply = () => Response.json({ ref: "refs/heads/other", object: { sha: batch } });
-  await assert.rejects(transport.readRef(main), /different ref/u);
   // The transport never falls back to a non-CAS REST ref update.
-  assert.deepEqual([...new Set(requests.map(({ method }) => method))].sort(), ["GET", "POST"]);
+  assert.deepEqual([...new Set(requests.map(({ method }) => method))], ["POST"]);
+
+  // Live ref reads go through the read-only reader and never mint the landing token.
+  const mintedBeforeRead = minted;
+  assert.equal(await transport.readRef(main), batch);
+  assert.deepEqual(reads, [main]);
+  assert.equal(minted, mintedBeforeRead);
+});
+
+test("live ref reads use the read-only branch endpoint", async () => {
+  const paths: string[] = [];
+  let reply: QueueGitHubResponse = { status: 200, headers: new Headers(), body: null };
+  const reader = createGitHubQueueRefReader(
+    {
+      get: async (path) => {
+        paths.push(path);
+        return reply;
+      },
+    },
+    "/repos/octo/repo",
+  );
+  reply = { status: 200, headers: new Headers(), body: { name: "main", commit: { sha: batch } } };
+  assert.equal(await reader.readRef(main), batch);
+  assert.equal(paths.at(-1), "/repos/octo/repo/branches/main");
+  // A conditional read that GitHub confirms unchanged still carries the cached branch.
+  reply = { status: 304, headers: new Headers(), body: { name: "main", commit: { sha: base } } };
+  assert.equal(await reader.readRef(main), base);
+  reply = { status: 404, headers: new Headers(), body: { message: "Branch not found" } };
+  assert.equal(await reader.readRef("refs/heads/grom-queue/%2F/batch-9"), null);
+  assert.equal(paths.at(-1), "/repos/octo/repo/branches/grom-queue%2F%252F%2Fbatch-9");
+  reply = { status: 200, headers: new Headers(), body: { name: "other", commit: { sha: batch } } };
+  await assert.rejects(reader.readRef(main), /different ref/u);
+  reply = { status: 502, headers: new Headers(), body: null };
+  await assert.rejects(reader.readRef(main), /HTTP 502/u);
+  await assert.rejects(reader.readRef("main"), /Invalid/u);
 });
 
 test("linear history or disabled merge commits block landing, unreadable policy is unknown", () => {
