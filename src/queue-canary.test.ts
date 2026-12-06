@@ -37,7 +37,21 @@ test("the queue command can construct a controller only for enabled, resolved ca
     parseGromConfig(`version: 1\nqueue:\n  enabled: ${enabled}\n  mode: ${mode}\n`);
   const active = config("active");
   const canary = config("canary");
-  assert.ok(createQueueCanary(resolveGromConfig(active, canary).config.queue, publisher));
+  const narrow = parseGromConfig(
+    "version: 1\nqueue:\n  enabled: true\n  mode: canary\n  batch:\n    maxSize: 1\n",
+  );
+  const controller = createQueueCanary(resolveGromConfig(active, narrow).config.queue, publisher);
+  assert.ok(controller);
+  const candidates = [1, 2].map((prNumber) => ({
+    prNumber,
+    changedPaths: [`src/api/${prNumber}.ts`],
+    priority: 0,
+    enqueuedAtMs: 0,
+    bypassCount: 0,
+  }));
+  assert.deepEqual(controller.planBatch(candidates, { nowMs: 0, agingStepMs: 1 }).members, [
+    candidates[0],
+  ]);
   for (const [instance, repository] of [
     [active, active],
     [canary, config("shadow")],

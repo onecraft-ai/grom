@@ -123,11 +123,28 @@ export const queueIgnoredReasons = [
   "invalid_transition",
 ] as const;
 
+export const queueInfraFailureReasons = [
+  "cancelled",
+  "timed_out",
+  "startup_failure",
+  "stale",
+] as const;
+export type QueueInfraFailureReason = (typeof queueInfraFailureReasons)[number];
+
+const queueBisectionReasons = [
+  "interaction",
+  "multiple_failing_halves",
+  "ambiguous_check_result",
+] as const;
+export type QueueBisectionReason = (typeof queueBisectionReasons)[number];
+
 export const queueReasons = [
   ...queueBlockedReasons,
   ...queueUnknownReasons,
   ...queueLifecycleReasons,
   ...queueIgnoredReasons,
+  ...queueInfraFailureReasons,
+  ...queueBisectionReasons,
 ] as const;
 export type QueueReason = (typeof queueReasons)[number];
 
@@ -172,6 +189,10 @@ export function isQueueBatchState(value: unknown): value is QueueBatchState {
 
 export function isQueueReason(value: unknown): value is QueueReason {
   return includes(queueReasons, value);
+}
+
+export function isQueueInfraFailureReason(value: unknown): value is QueueInfraFailureReason {
+  return includes(queueInfraFailureReasons, value);
 }
 
 export function isQueueEventKind(value: unknown): value is QueueEventKind {
@@ -280,7 +301,14 @@ export type QueueEventBody =
       readonly payload: BatchAssemblyEndedPayload;
     }
   | { readonly kind: "batch_cancelled"; readonly payload: BatchCancelledPayload }
-  | { readonly kind: BatchSignalKind; readonly payload: BatchSignalPayload };
+  | {
+      readonly kind: "batch_split";
+      readonly payload: BatchSignalPayload & { readonly reason?: QueueBisectionReason };
+    }
+  | {
+      readonly kind: Exclude<BatchSignalKind, "batch_split">;
+      readonly payload: BatchSignalPayload;
+    };
 
 // Every external non-determinism (clock, GitHub responses, git SHAs, exit codes) enters the reducer
 // only through these recorded fields.
@@ -884,6 +912,8 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
     );
   } else if (event.kind === "batch_cancelled") {
     step.moveBatch(batch, rule.to, event.payload.reason);
+  } else if (event.kind === "batch_split") {
+    step.moveBatch(batch, rule.to, event.payload.reason ?? null);
   } else {
     step.moveBatch(batch, rule.to, null);
   }
@@ -1206,6 +1236,12 @@ class PayloadReader {
   nullableText(key: string): string | null {
     return this.#record[key] === null ? null : this.text(key);
   }
+
+  bisectionReason(): { readonly reason?: QueueBisectionReason } {
+    if (!Object.hasOwn(this.#record, "reason")) return {};
+    const reason = this.#record.reason;
+    return includes(queueBisectionReasons, reason) ? { reason } : this.fail();
+  }
 }
 
 function parsePrObserved(value: unknown): PrObservedPayload {
@@ -1329,6 +1365,10 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
         kind,
         payload: { batchId: reader.text("batchId"), reason: reader.reason("reason") },
       };
+    }
+    case "batch_split": {
+      const reader = new PayloadReader(kind, payload, ["batchId"], ["reason"]);
+      return { kind, payload: { batchId: reader.text("batchId"), ...reader.bisectionReason() } };
     }
     default: {
       const reader = new PayloadReader(kind, payload, ["batchId"]);
