@@ -94,7 +94,7 @@ test("provider images pin both subscription runtimes and isolated runners", () =
   const codex = readFileSync("docker/codex.Dockerfile", "utf8");
   const claude = readFileSync("docker/claude.Dockerfile", "utf8");
   assert.match(codex, /codex-cli 0\.156\.1/);
-  assert.match(claude, /claude-agent-sdk[^\n]+0\.3\.281/);
+  assert.match(claude, /claude-agent-sdk[^\n]+0\.3\.337/);
   assert.match(codex, /docker\/codex\/package-lock\.json/);
   assert.match(claude, /docker\/claude\/package-lock\.json/);
   assert.match(claude, /claude-auth-runner\.js/);

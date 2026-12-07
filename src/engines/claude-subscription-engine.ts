@@ -140,7 +140,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
       // The version names the provider package the runtime's container is built on.
       ...(runtime === "messages_api"
         ? { adapterId: "claude-messages", adapterVersion: "1.16.0" }
-        : { adapterId: "claude-subscription", adapterVersion: "0.3.281" }),
+        : { adapterId: "claude-subscription", adapterVersion: "0.3.337" }),
       model: options.model,
       credentialMode: access.credentialMode,
       quotaVisibility: "unreadable",

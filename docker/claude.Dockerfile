@@ -14,7 +14,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/claude/package.json docker/claude/package-lock.json .npmrc ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
-    && test "$(node -p "require('./node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")" = "0.3.281"
+    && test "$(node -p "require('./node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")" = "0.3.337"
 COPY --from=build /opt/grom/dist/engines/claude-output-channel.js ./dist/engines/claude-output-channel.js
 COPY --from=build /opt/grom/dist/engines/claude-auth-runner.js ./dist/engines/claude-auth-runner.js
 COPY --from=build /opt/grom/dist/engines/claude-auth-status.js ./dist/engines/claude-auth-status.js
