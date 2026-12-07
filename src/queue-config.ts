@@ -1,7 +1,6 @@
 import { isAbsolute, join } from "node:path";
 
 export interface QueueConfig {
-  readonly mode: "shadow";
   readonly owner: string;
   readonly name: string;
   readonly appId: string;
@@ -44,7 +43,6 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     return value * 1000;
   }
 
-  if (env.GROM_QUEUE_MODE !== "shadow") throw new Error("GROM_QUEUE_MODE must be shadow");
   const appId = requireValue(
     shared("GROM_QUEUE_GITHUB_APP_ID", "GROM_GITHUB_APP_ID"),
     /^[1-9][0-9]*$/u,
@@ -58,7 +56,6 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     throw new Error("GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS must not be below the debounce");
   }
   return {
-    mode: "shadow",
     owner: requireValue("GROM_QUEUE_REPO_OWNER", /^[a-z\d][a-z\d-]*$/iu),
     name,
     appId,

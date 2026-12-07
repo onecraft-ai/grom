@@ -45,7 +45,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–20) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
 | `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
 | `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
-| `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `queue.mode: active` |
+| `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `canary` or `active` mode |
 
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 
@@ -91,7 +91,7 @@ admission:
 
 ### Merge Queue Participation
 
-> **Not yet active in `grom serve`.** The `queue:` settings, the `/grom queue` commands, and the `grom/queue` check run publisher are validated and resolved, but `grom serve` does not act on them yet: it still runs review and triage only until a later integration slice wires the queue in. Adding `queue:` today only makes the configuration valid ahead of that release.
+Set both `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` on `grom serve` to select the hosted repository. The hosted runtime uses the same GitHub App as `grom serve`. Participation is enabled only when the instance and the repository's exact-base configuration each set `queue.enabled: true`. The less permissive configured mode wins.
 
 ```yaml
 version: 1
@@ -109,10 +109,12 @@ queue:
     depth: 2
     barrierGlobs: ["package-lock.json", "migrations/**"]
   checkRun:
-    enabled: true # Needs the instance to agree and mode: active
+    enabled: true # Needs the instance to agree and canary or active mode
 ```
 
-`shadow` observes without GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches without landing them. The canary controller requires an injected ref publisher and a repository workflow that runs the required checks on those branches. Each required check must complete successfully on the exact candidate SHA with the name and GitHub App ID pinned by the target branch ruleset. A required check that never reports ends the attempt without bisection. The standalone `grom queue serve` pilot currently runs in `shadow` only.
+A disabled queue observes the base, PRs, and CI. `shadow` also assembles local `B=1` and `B=3` scenarios. Both modes perform zero GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches and reports the result. `active` can also land verified candidates. Hosted canary and active modes test batches of up to three PRs. The repository must run its required checks on the ephemeral branches. Each required check must complete successfully on the exact candidate SHA with the name and GitHub App ID pinned by the target branch ruleset. A required check that never reports ends the attempt without bisection. Standalone `grom queue serve` uses its read-only shadow policy with the default `queue` opt-in label.
+
+When a hosted repository downgrades to shadow or disables the queue, GROM reconciles pending landing receipts against the live target and records any resolved outcome. Other open speculative batches are superseded locally. GROM defers ref cleanup until canary or active mode is available again. A missing repository node ID falls back to local shadow assembly and records `queueModeDegraded: runner_unavailable`.
 
 Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out of these workflows and use `permissions: read-all` for their GitHub Actions token. Publishing canary refs requires the GitHub App's `contents: write` permission.
 
@@ -126,7 +128,7 @@ A pull request joins the queue when it carries the `queue.optIn.label` label or 
 
 A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands.
 
-The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `assembling`, `testing`, `landed`, `evicted`, `blocked`, or `shadow_observed`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
+The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `assembling`, `testing`, `landed`, `evicted`, `blocked`, or `shadow_observed`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 
 ## Publication Mode & GitHub Check Conclusion Matrix
 

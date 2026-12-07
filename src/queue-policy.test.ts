@@ -5,6 +5,7 @@ import {
   evaluateQueueEligibility,
   orderQueueCandidates,
   planQueueBatch,
+  planSpeculativeQueueBatch,
   shadowBatchSizes,
   sizeQueueBatchScenario,
 } from "./queue-policy.js";
@@ -131,4 +132,61 @@ test("scenario sizing uses the rolling attributable sample, Beta prior and pilot
     1,
   );
   assert.throws(() => sizeQueueBatchScenario([], { window: 0 }), RangeError);
+});
+
+function speculativeMember(prNumber: number, directory = "src/api", bypassCount = 0) {
+  return {
+    prNumber,
+    headSha: prNumber.toString(16).padStart(40, "0"),
+    changedPaths: [`${directory}/${prNumber}.ts`],
+    priority: 0,
+    enqueuedAtMs: 0,
+    bypassCount,
+  };
+}
+
+test("speculation obeys batch configuration, lane boundaries and global barrier order", () => {
+  const members = [
+    speculativeMember(1),
+    speculativeMember(3, "src/ui"),
+    speculativeMember(4),
+    speculativeMember(5),
+    speculativeMember(6),
+  ];
+  const plan = (maxSize: number, extra: typeof members = []) =>
+    planSpeculativeQueueBatch([...extra, ...members], {
+      nowMs: 0,
+      agingStepMs: 1,
+      batch: { maxSize },
+    });
+  const prs = (result: ReturnType<typeof plan>) => result.members.map(({ prNumber }) => prNumber);
+
+  assert.deepEqual(prs(plan(3)), [1, 4, 5]);
+  assert.deepEqual(plan(3).bypassed, [{ prNumber: 6, bypassCount: 1 }]);
+  assert.deepEqual(prs(plan(2)), [1, 4]);
+
+  const barrier = {
+    ...speculativeMember(2),
+    changedPaths: [".github/workflows/test.yml"],
+    priority: 1,
+  };
+  assert.deepEqual(prs(plan(3, [barrier])), [2]);
+  assert.deepEqual(plan(3, [barrier]).bypassed, []);
+
+  // A barrier between ranked items prevents the batch from reaching later members of its lane.
+  const afterHead = { ...barrier, priority: 0 };
+  assert.deepEqual(prs(plan(3, [afterHead])), [1]);
+});
+
+test("a skipped item is pinned at the head once it hits the bypass limit", () => {
+  const options = { nowMs: 0, agingStepMs: 1, batch: { maxSize: 1 }, maxBypass: 2 };
+  const skipped = speculativeMember(2, "src/api", 1);
+  const first = planSpeculativeQueueBatch([speculativeMember(1), skipped], options);
+  assert.deepEqual(first.bypassed, [{ prNumber: 2, bypassCount: 2 }]);
+  const pinned = { ...skipped, ...first.bypassed[0] };
+  const next = planSpeculativeQueueBatch(
+    [speculativeMember(1), pinned, speculativeMember(3, "src/ui")],
+    options,
+  );
+  assert.deepEqual(next.members, [pinned]);
 });

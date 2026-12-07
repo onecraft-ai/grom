@@ -8,21 +8,21 @@ import {
   withTemporaryGitCredentials,
 } from "./git-process.js";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
-import type { GromConfig } from "./grom-config.js";
-import type { QueueRefPublisher } from "./queue-canary.js";
 import {
   evaluateQueueCiGate,
   type QueueCiGateResult,
   type QueueCiObservation,
 } from "./queue-ci-gate.js";
+import type { QueueRefPublisher } from "./queue-ephemeral-ref.js";
 import { isQueueGitOid } from "./queue-git-mirror.js";
 import {
   object,
   observeApprovals,
-  observeWriteApprovalOnHead,
   observeBranchPolicy,
-  observeCi,
+  observeQueueCommitChecks,
+  observeWriteApprovalOnHead,
   parsePull,
+  queueLandingChecks,
   read,
   sha,
   string,
@@ -34,9 +34,10 @@ import {
   type QueueBatchComposition,
   type QueueOutboxRecord,
   type QueueOutboxResolution,
+  type QueueRepository,
+  queueLandingIntentId,
   queueOutboxKinds,
   queueOutboxStatuses,
-  type QueueRepository,
 } from "./storage/queue-repository.js";
 import { GROM_VERSION } from "./version.js";
 
@@ -472,27 +473,11 @@ export function linearHistoryRequirement(input: {
 }): boolean | null {
   const { ruleTypes, legacyProtection, allowMergeCommit } = input;
   if (ruleTypes?.includes("required_linear_history") || allowMergeCommit === false) return true;
-  // Classic protection hides its linear-history flag from non-admin tokens.
-  if (ruleTypes === null || legacyProtection !== false || allowMergeCommit === null) return null;
+  // Classic protection hides its linear-history flag from non-admin tokens. GitHub omits
+  // `allow_merge_commit` for tokens without `administration: read`, so only an explicit `false`
+  // blocks merge commits when branch rulesets are readable.
+  if (ruleTypes === null || legacyProtection !== false) return null;
   return false;
-}
-
-// GitHub satisfies a required check by name from either a check run or a commit status, so a
-// green check run must never mask a commit status of the same name that is not green yet.
-export function queueLandingChecks(
-  checkRuns: QueueCiObservation["checks"],
-  statuses: readonly {
-    readonly name: string;
-    readonly conclusion: "success" | "pending" | "failure";
-  }[],
-): QueueCiObservation["checks"] {
-  const statusOf = new Map(statuses.map(({ name, conclusion }) => [name, conclusion]));
-  return checkRuns.map((check) => {
-    const status = statusOf.get(check.name);
-    if (status === undefined || status === "success") return check;
-    const passing = ["success", "neutral", "skipped"].includes(check.conclusion);
-    return passing ? { ...check, conclusion: status } : check;
-  });
 }
 
 export function createGitHubQueueLandingObserver(
@@ -541,11 +526,11 @@ export function createGitHubQueueLandingObserver(
       };
     },
     async checks(oid) {
-      const observed = await observeCi(api, root, oid);
+      const observed = await observeQueueCommitChecks(api, root, oid);
       return {
         sha: oid,
         complete: observed.checksComplete,
-        checks: queueLandingChecks(observed.readinessChecks, observed.statusChecks),
+        checks: queueLandingChecks(observed.gateChecks, observed.statusChecks),
       };
     },
     async contains(descendant, ancestor) {
@@ -622,7 +607,7 @@ export type QueueFastPathSelection =
         | "base_moved"
         | "member_head_changed"
         | "behind_base"
-        | "checks_not_green";
+        | Exclude<QueueCiGateResult, { status: "passed" }>["reason"];
     };
 
 type QueueLandingLedger = Pick<
@@ -634,14 +619,6 @@ type QueueLandingLedger = Pick<
   | "resolveOutbox"
   | "getBatch"
 >;
-
-// Only the resolved `active` mode, which both the instance and the repository must opt into,
-// may advance a target branch.
-export function isQueueLandingActive(
-  policy: Pick<GromConfig["queue"], "enabled" | "mode">,
-): boolean {
-  return policy.enabled && policy.mode === "active";
-}
 
 // Batch states in which a built speculative commit may still be landed.
 const landableBatchStates: ReadonlySet<QueueBatchState> = new Set<QueueBatchState>([
@@ -689,10 +666,6 @@ export interface QueueLanderOptions {
   readonly transport: QueueRefTransport;
   readonly observer: QueueLandingObserver;
   readonly now?: () => number;
-}
-
-export function queueLandingIntentId(repositoryId: string, batchId: string): string {
-  return `land:${repositoryId}:${batchId}`;
 }
 
 function targetRefOf(branch: string): string {
@@ -764,7 +737,7 @@ export class QueueLander {
       return { eligible: false, reason: "behind_base" };
     }
     const gate = await this.#gate(member.headSha, target.requiredChecks);
-    if (gate.status !== "passed") return { eligible: false, reason: "checks_not_green" };
+    if (gate.status !== "passed") return { eligible: false, reason: gate.reason };
     return { eligible: true, candidateSha: member.headSha };
   }
 

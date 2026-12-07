@@ -63,7 +63,7 @@ export const terminalQueueBatchStates: ReadonlySet<QueueBatchState> = new Set<Qu
 
 // Once landing has started the base is about to move because of this very batch, so neither a
 // moved base nor a member change may supersede it; only the landing outcome finishes it.
-const landingBatchStates: ReadonlySet<QueueBatchState> = new Set<QueueBatchState>([
+export const landingBatchStates: ReadonlySet<QueueBatchState> = new Set<QueueBatchState>([
   "landing",
   "receipt_pending",
 ]);
@@ -109,6 +109,9 @@ export const queueLifecycleReasons = [
   "batch_landed",
   "max_bypass_invalid",
   "operator_cancelled",
+  "ref_publish_failed",
+  "landing_refused",
+  "queue_mode_changed",
   "shutdown",
 ] as const;
 
@@ -135,6 +138,8 @@ const queueBisectionReasons = [
   "interaction",
   "multiple_failing_halves",
   "ambiguous_check_result",
+  "no_required_checks",
+  "candidate_sha_mismatch",
 ] as const;
 export type QueueBisectionReason = (typeof queueBisectionReasons)[number];
 
@@ -159,6 +164,8 @@ export const queueEventKinds = [
   "batch_assembly_failed",
   "batch_testing_started",
   "batch_checks_passed",
+  "batch_canary_passed",
+  "batch_interaction",
   "batch_checks_failed",
   "batch_checks_missing",
   "batch_bisection_started",
@@ -167,6 +174,7 @@ export const queueEventKinds = [
   "batch_landed",
   "batch_receipt_pending",
   "batch_cancelled",
+  "batch_superseded",
 ] as const;
 export type QueueEventKind = (typeof queueEventKinds)[number];
 
@@ -246,6 +254,18 @@ export interface BatchAssemblyStartedPayload {
 }
 
 export const shadowQueueAttemptKind = "shadow_ort";
+export const speculativeQueueAttemptKinds = {
+  initial: "speculative",
+  retry: "speculative_retry",
+  interaction: "speculative_interaction",
+} as const;
+
+export function isSpeculativeQueueBatch(batch: QueueBatchRecord): boolean {
+  return (
+    !batch.simulated &&
+    Object.values<string>(speculativeQueueAttemptKinds).includes(batch.attemptKind)
+  );
+}
 
 const assemblyStepOutcomes = ["clean", "conflict", "technical_error"] as const;
 
@@ -281,6 +301,8 @@ export interface BatchSignalPayload {
 export type BatchSignalKind =
   | "batch_testing_started"
   | "batch_checks_passed"
+  | "batch_canary_passed"
+  | "batch_interaction"
   | "batch_checks_failed"
   | "batch_checks_missing"
   | "batch_bisection_started"
@@ -300,13 +322,20 @@ export type QueueEventBody =
       readonly kind: "batch_conflicted" | "batch_assembly_failed";
       readonly payload: BatchAssemblyEndedPayload;
     }
-  | { readonly kind: "batch_cancelled"; readonly payload: BatchCancelledPayload }
+  | {
+      readonly kind: "batch_cancelled" | "batch_superseded";
+      readonly payload: BatchCancelledPayload;
+    }
   | {
       readonly kind: "batch_split";
       readonly payload: BatchSignalPayload & { readonly reason?: QueueBisectionReason };
     }
   | {
-      readonly kind: Exclude<BatchSignalKind, "batch_split">;
+      readonly kind: "batch_checks_missing";
+      readonly payload: BatchSignalPayload & { readonly reason?: "check_never_reported" };
+    }
+  | {
+      readonly kind: Exclude<BatchSignalKind, "batch_split" | "batch_checks_missing">;
       readonly payload: BatchSignalPayload;
     };
 
@@ -597,6 +626,7 @@ class QueueStep {
   ): void {
     const terminal =
       terminalQueueBatchStates.has(to) ||
+      (to === "passed" && this.#event.kind === "batch_canary_passed") ||
       (to === "built" && batch.simulated && batch.attemptKind === shadowQueueAttemptKind);
     const next: QueueBatchRecord = {
       ...batch,
@@ -859,6 +889,8 @@ const batchProgress: Readonly<Record<BatchProgressKind, BatchProgressRule>> = {
   batch_assembly_failed: { from: ["assembling"], to: "technical_error" },
   batch_testing_started: { from: ["built"], to: "testing" },
   batch_checks_passed: { from: ["testing"], to: "passed" },
+  batch_canary_passed: { from: ["testing"], to: "passed" },
+  batch_interaction: { from: ["testing"], to: "split" },
   batch_checks_failed: { from: ["testing"], to: "failed" },
   // Missing checks end the attempt without bisection and without blaming any member.
   batch_checks_missing: { from: ["testing"], to: "checks_missing" },
@@ -868,6 +900,7 @@ const batchProgress: Readonly<Record<BatchProgressKind, BatchProgressRule>> = {
   batch_landed: { from: ["landing", "receipt_pending"], to: "landed" },
   batch_receipt_pending: { from: ["landing"], to: "receipt_pending" },
   batch_cancelled: { from: "unfinished", to: "cancelled" },
+  batch_superseded: { from: "unfinished", to: "superseded" },
 };
 
 function planBatchProgress(step: QueueStep): QueueStepPlan {
@@ -910,10 +943,12 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
       { ortDurationMs: event.payload.ortDurationMs },
       event.payload.steps,
     );
-  } else if (event.kind === "batch_cancelled") {
+  } else if (event.kind === "batch_cancelled" || event.kind === "batch_superseded") {
     step.moveBatch(batch, rule.to, event.payload.reason);
-  } else if (event.kind === "batch_split") {
+  } else if (event.kind === "batch_split" || event.kind === "batch_checks_missing") {
     step.moveBatch(batch, rule.to, event.payload.reason ?? null);
+  } else if (event.kind === "batch_interaction") {
+    step.moveBatch(batch, rule.to, "interaction");
   } else {
     step.moveBatch(batch, rule.to, null);
   }
@@ -1146,6 +1181,10 @@ class PayloadReader {
     throw new Error(`queue event payload ${this.#kind} is invalid`);
   }
 
+  has(key: string): boolean {
+    return Object.hasOwn(this.#record, key);
+  }
+
   text(key: string): string {
     const value = this.#record[key];
     return typeof value === "string" && value.length > 0 ? value : this.fail();
@@ -1359,12 +1398,22 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
         },
       };
     }
-    case "batch_cancelled": {
+    case "batch_cancelled":
+    case "batch_superseded": {
       const reader = new PayloadReader(kind, payload, ["batchId", "reason"]);
       return {
         kind,
         payload: { batchId: reader.text("batchId"), reason: reader.reason("reason") },
       };
+    }
+    case "batch_checks_missing": {
+      const reader = new PayloadReader(kind, payload, ["batchId"], ["reason"]);
+      const batchId = reader.text("batchId");
+      if (!reader.has("reason")) return { kind, payload: { batchId } };
+      if (reader.reason("reason") !== "check_never_reported") {
+        reader.fail();
+      }
+      return { kind, payload: { batchId, reason: "check_never_reported" } };
     }
     case "batch_split": {
       const reader = new PayloadReader(kind, payload, ["batchId"], ["reason"]);

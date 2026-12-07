@@ -116,7 +116,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 5);
+      assert.equal(database.pragma("user_version", { simple: true }), 6);
       const tables = (
         database
           .prepare(
@@ -136,6 +136,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
         "queue_items",
         "queue_outbox",
         "queue_ownership",
+        "queue_pending_refs",
         "queue_transitions",
         "schema_migrations",
       ]);
@@ -174,7 +175,7 @@ test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", 
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 5);
+        assert.equal(database.pragma("user_version", { simple: true }), 6);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
@@ -752,7 +753,7 @@ test("migration 0005 adds a strict outbox with structural checks on a v4 ledger"
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 5);
+        assert.equal(database.pragma("user_version", { simple: true }), 6);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_outbox'")
@@ -787,6 +788,73 @@ test("migration 0005 adds a strict outbox with structural checks on a v4 ledger"
       }
     } finally {
       await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("migration 0006 seeds cleanup for older batches that reached testing", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const repository = await openQueueRepository(path);
+    try {
+      commit(repository, prObserved(1_000, 1, "b"));
+      commit(repository, prObserved(1_001, 2, "c"));
+      for (const [index, batchId] of ["tested", "built-only"].entries()) {
+        const at = 2_000 + index * 10;
+        const batch = (atMs: number, body: QueueEventBody) =>
+          commit(repository, { ...queueEvent(atMs, body), simulated: false });
+        batch(at, {
+          kind: "batch_assembly_started",
+          payload: {
+            batchId,
+            targetRef: "main",
+            scenarioId: "canary",
+            attemptKind: "speculative",
+            laneKey: "global",
+            parentBatchId: null,
+            baseSha: sha("a"),
+            memberItemIds: [item(index + 1)],
+            depth: 0,
+            authorDateMs: at,
+          },
+        });
+        batch(at + 1, {
+          kind: "batch_built",
+          payload: { batchId, treeSha: sha("e"), batchSha: sha("f"), ortDurationMs: 1 },
+        });
+        if (batchId === "tested")
+          batch(at + 2, { kind: "batch_testing_started", payload: { batchId } });
+        batch(at + 3, {
+          kind: "batch_superseded",
+          payload: { batchId, reason: "queue_mode_changed" },
+        });
+      }
+    } finally {
+      await repository.close();
+    }
+
+    // Re-create the v5 layout while keeping its event and batch history.
+    withRawDatabase(path, (database) => {
+      database.exec("DROP TABLE queue_pending_refs");
+      database.prepare("DELETE FROM schema_migrations WHERE version = 6").run();
+      database.pragma("user_version = 5");
+    });
+    const upgraded = await openQueueRepository(path);
+    try {
+      assert.deepEqual(upgraded.listFinishedPendingRefs(repositoryId, "main"), [
+        { id: "tested", laneKey: "global", batchSha: sha("f") },
+      ]);
+      upgraded.clearPendingRef("tested");
+    } finally {
+      await upgraded.close();
+    }
+    const reopened = await openQueueRepository(path);
+    try {
+      assert.deepEqual(reopened.listFinishedPendingRefs(repositoryId, "main"), []);
+    } finally {
+      await reopened.close();
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });

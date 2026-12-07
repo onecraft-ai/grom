@@ -1376,3 +1376,82 @@ test("stray non-locale Cyrillic never creeps outside explicit Russian-locale fil
     .filter((path) => !allowedCyrillicFiles.has(path));
   assert.deepEqual(unexpected, []);
 });
+
+test("queue mode runners hold only their own capabilities", () => {
+  const forbidImports = (path: string, modules: readonly string[], includeTypes: boolean) => {
+    const source = readFileSync(path, "utf8");
+    const imports = runtimeImportSpecifiers(source);
+    if (includeTypes) {
+      for (const match of source.matchAll(/\bfrom\s+["']([^"']+)["']/gu)) {
+        if (match[1] !== undefined) imports.push(match[1]);
+      }
+    }
+    for (const module of modules) {
+      assert.ok(
+        !imports.some((specifier) => specifier.endsWith(`/${module}.js`)),
+        `${path} imports ${module}`,
+      );
+    }
+    return source;
+  };
+
+  const shadow = forbidImports(
+    "src/queue-shadow-runner.ts",
+    [
+      "queue-landing",
+      "queue-speculation",
+      "queue-ephemeral-ref",
+      "queue-check-run",
+      "github-app",
+      "github-publication",
+    ],
+    true,
+  );
+  assert.doesNotMatch(shadow, /\b(?:refPublisher|publisher|lander|checkRuns)\b/u);
+
+  for (const path of ["src/queue-canary-runner.ts", "src/queue-speculation.ts"]) {
+    const source = forbidImports(path, ["queue-landing", "github-app"], true);
+    assert.doesNotMatch(source, /\b(?:QueueLander|selectFastPath)\b|\.\s*land\s*\(/u, path);
+  }
+
+  forbidImports(
+    "src/queue-runner.ts",
+    [
+      "queue-landing",
+      "github-app",
+      "github-publication",
+      "queue-check-run",
+      "queue-shadow-runner",
+      "queue-canary-runner",
+      "queue-active-runner",
+    ],
+    false,
+  );
+});
+
+test("queue write capabilities are constructed only at runtime startup", () => {
+  const production = sourceFiles("src").filter(
+    (path) => !path.endsWith(".test.ts") && !path.endsWith("test-helper.ts"),
+  );
+  for (const [pattern, owner] of [
+    [
+      /\bnew\s+(?:QueueLander|QueueEphemeralRefPublisher|QueueLandingTokenProvider|GitHubQueueRefTransport)\s*\(/u,
+      "src/queue-runtime.ts",
+    ],
+    [/\.\s*(?:land|selectFastPath)\s*\(/u, "src/queue-active-runner.ts"],
+  ] as const) {
+    assert.deepEqual(
+      production.filter((path) => pattern.test(readFileSync(path, "utf8"))),
+      [owner],
+    );
+  }
+});
+
+test("retired queue scaffolding never returns", () => {
+  const retired =
+    /\b(?:GROM_QUEUE_MODE|serveQueueShadow|QueueShadowRunner|QueueCanary|createQueueCanary|createQueueLander|testSpeculativeQueueBatch|isQueueLandingActive)\b/u;
+  for (const path of [...repositoryFiles("src"), "README.md", ...repositoryFiles("docs")]) {
+    if (path !== "src/architecture.test.ts")
+      assert.doesNotMatch(readFileSync(path, "utf8"), retired, path);
+  }
+});

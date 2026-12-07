@@ -1,3 +1,4 @@
+import { partitionQueueLanes, type QueueLaneItem } from "./queue-lanes.js";
 import type { queueBlockedReasons, queueUnknownReasons } from "./queue-state-machine.js";
 
 interface CheckIdentity {
@@ -158,4 +159,42 @@ export function sizeQueueBatchScenario(
           Math.max(minBatch, Math.round(1 / Math.sqrt(failureProbability))),
         );
   return { size, failureProbability, sampleSize: sample.length };
+}
+
+// Plan the next batch for one target ref. Global order decides which lane can run first
+// and where a barrier cuts off selection. Only skips within the selected lane accrue bypasses.
+export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneItem>(
+  items: readonly T[],
+  options: {
+    readonly batch: { readonly maxSize: number };
+    readonly lanes?: Parameters<typeof partitionQueueLanes>[1];
+    readonly nowMs: number;
+    readonly agingStepMs: number;
+    readonly maxBypass?: number;
+  },
+) {
+  const { maxSize } = options.batch;
+  if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+    throw new RangeError("Invalid speculative batch size");
+  }
+
+  const candidates = partitionQueueLanes(items, options.lanes).flatMap((lane) =>
+    lane.items.map((item) => ({ ...item, item, laneKey: lane.key, barrier: lane.barrier })),
+  );
+  const { members: beforeBarrier } = planQueueBatch(candidates, {
+    ...options,
+    size: Math.max(1, candidates.length),
+  });
+  const head = beforeBarrier[0];
+  if (!head) return { laneKey: null, members: [], bypassed: [] };
+
+  const members = beforeBarrier.filter(({ laneKey }) => laneKey === head.laneKey).slice(0, maxSize);
+  const selected = new Set(members);
+  return {
+    laneKey: head.laneKey,
+    members: members.map(({ item }) => item),
+    bypassed: candidates
+      .filter((entry) => entry.laneKey === head.laneKey && !selected.has(entry))
+      .map(({ prNumber, bypassCount }) => ({ prNumber, bypassCount: bypassCount + 1 })),
+  };
 }

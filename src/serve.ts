@@ -44,7 +44,7 @@ import {
   terminalRunLogLevel,
   writeLog,
 } from "./logger.js";
-import { openHostedQueueRuntime } from "./queue-shadow-runner.js";
+import { openHostedQueueRuntime } from "./queue-runtime.js";
 import { QuotaAwareEngine } from "./quota-aware-engine.js";
 import {
   loadRepositoryRegistry,
@@ -1181,7 +1181,7 @@ export async function startGromServe(
     },
     onError: reportError,
   });
-  // The queue is opt-in per operator: without GROM_QUEUE_MODE nothing below changes, and its
+  // The queue is opt-in per operator: the repository variables select the hosted queue, and its
   // deliveries never alter how Review and Triage admit their own. It is also a separate failure
   // domain: an unusable queue ledger or configuration stops only the queue, never the start of
   // Review and Triage.

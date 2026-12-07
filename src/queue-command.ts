@@ -1,12 +1,9 @@
 import { statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
-import type { GromConfig } from "./grom-config.js";
-import { QueueCanary, type QueueRefPublisher } from "./queue-canary.js";
 import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
 import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
-import { isQueueLandingActive, QueueLander, type QueueLanderOptions } from "./queue-landing.js";
 import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
 import { verifyQueueReplay } from "./queue-state-machine.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
@@ -23,22 +20,6 @@ const usage = `Usage:
   grom queue report --since <duration> [--json]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
 `;
-
-export function createQueueCanary(
-  policy: Pick<GromConfig["queue"], "enabled" | "mode" | "batch" | "lanes">,
-  publisher: QueueRefPublisher,
-): QueueCanary | null {
-  return policy.enabled && policy.mode === "canary" ? new QueueCanary(publisher, policy) : null;
-}
-
-// Only the resolved `active` mode, which both the instance and the repository must opt into,
-// may construct the component that advances a target branch.
-export function createQueueLander(
-  policy: Pick<GromConfig["queue"], "enabled" | "mode">,
-  options: QueueLanderOptions,
-): QueueLander | null {
-  return isQueueLandingActive(policy) ? new QueueLander(options) : null;
-}
 
 async function replay(): Promise<number> {
   const configured = process.env.GROM_HOST_STATE_PATH;
@@ -168,14 +149,14 @@ export async function runQueueCommand(args: readonly string[]): Promise<number> 
   try {
     if (command === "serve" && options.length === 0) {
       const { loadQueueConfig } = await import("./queue-config.js");
-      const { serveQueueShadow } = await import("./queue-shadow-runner.js");
+      const { serveQueue } = await import("./queue-runtime.js");
       const config = loadQueueConfig();
       const controller = new AbortController();
       const shutdown = () => controller.abort();
       process.on("SIGTERM", shutdown);
       process.on("SIGINT", shutdown);
       try {
-        await serveQueueShadow(config, controller.signal);
+        await serveQueue(config, controller.signal);
       } finally {
         process.off("SIGTERM", shutdown);
         process.off("SIGINT", shutdown);

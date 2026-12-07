@@ -5,10 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
-import { parseGromConfig, resolveGromConfig } from "./grom-config.js";
-import { QueueCanary } from "./queue-canary.js";
 import { evaluateQueueCiGate, type QueueCiObservation } from "./queue-ci-gate.js";
-import { createQueueLander } from "./queue-command.js";
+import { queueEphemeralRef } from "./queue-ephemeral-ref.js";
+import { queueLandingChecks } from "./queue-github-observations.js";
 import { QueueGitHubPoller, type QueueGitHubResponse } from "./queue-github-poller.js";
 import {
   createGitHubQueueLandingObserver,
@@ -22,9 +21,9 @@ import {
   type QueueLandingMemberState,
   type QueueLandingObserver,
   type QueueLandingRequest,
+  type QueueLandingTargetState,
   QueueLandingTokenProvider,
   QueueLandingTokenRejected,
-  queueLandingChecks,
   type QueueRefTransport,
   type QueueRefUpdate,
   type QueueRefUpdateResult,
@@ -59,6 +58,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   readonly statuses = new Map<string, readonly StatusCheck[]>();
   readonly updates: QueueRefUpdate[] = [];
   linearHistoryRequired: boolean | null = false;
+  requiredChecks: QueueLandingTargetState["requiredChecks"] = [build];
   // Runs inside the ref update before the compare-and-swap, as a concurrent push would.
   beforeUpdate: (() => void | Promise<void>) | undefined;
   updateFailure: "before_apply" | "after_apply" | "refuse" | undefined;
@@ -107,7 +107,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
     return {
       tipSha: this.refs.get(main) ?? null,
       linearHistoryRequired: this.linearHistoryRequired,
-      requiredChecks: [build],
+      requiredChecks: this.requiredChecks,
     };
   }
 
@@ -247,28 +247,6 @@ async function withLedger(
 function lander(ledger: SqliteQueueRepository, github: FakeGitHub, now = () => 5_000) {
   return new QueueLander({ repositoryId, ledger, transport: github, observer: github, now });
 }
-
-test("only the resolved active mode constructs a lander", async () => {
-  await withLedger(async (open) => {
-    const github = new FakeGitHub();
-    const options = { repositoryId, ledger: await open(), transport: github, observer: github };
-    const config = (mode: string, enabled = true) =>
-      parseGromConfig(`version: 1\nqueue:\n  enabled: ${enabled}\n  mode: ${mode}\n`);
-    const active = config("active");
-    assert.ok(createQueueLander(resolveGromConfig(active, active).config.queue, options));
-    for (const [instance, repository] of [
-      [active, config("canary")],
-      [config("canary"), active],
-      [active, config("active", false)],
-      [active, undefined],
-    ] as const) {
-      assert.equal(
-        createQueueLander(resolveGromConfig(instance, repository).config.queue, options),
-        null,
-      );
-    }
-  });
-});
 
 test("a single green up-to-date pull request lands at its head without speculative CI", async () => {
   await withLedger(async (open) => {
@@ -470,16 +448,27 @@ test("the fast path is refused unless exactly one current head is green on the c
     assert.deepEqual(await select(single, external), { eligible: false, reason: "base_moved" });
     assert.deepEqual(await select(single), { eligible: false, reason: "behind_base" });
     github.descends(head, base);
-    assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
+    github.requiredChecks = [];
+    assert.deepEqual(await select(single), { eligible: false, reason: "no_required_checks" });
+    github.requiredChecks = null;
+    assert.deepEqual(await select(single), {
+      eligible: false,
+      reason: "required_checks_unreadable",
+    });
+    github.requiredChecks = [build];
+    assert.deepEqual(await select(single), { eligible: false, reason: "check_never_reported" });
     github.checkRuns.set(head, [{ ...build, conclusion: "pending" }]);
-    assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
+    assert.deepEqual(await select(single), { eligible: false, reason: "required_check_pending" });
     github.checkRuns.set(head, [{ ...build, appId: 8, conclusion: "success" }]);
-    assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
+    assert.deepEqual(await select(single), { eligible: false, reason: "check_never_reported" });
     // A green check run never masks a commit status of the same name that is not green.
     github.green(head);
     for (const conclusion of ["pending", "failure"] as const) {
       github.statuses.set(head, [{ name: "build", conclusion }]);
-      assert.deepEqual(await select(single), { eligible: false, reason: "checks_not_green" });
+      assert.deepEqual(await select(single), {
+        eligible: false,
+        reason: `required_check_${conclusion === "pending" ? "pending" : "failed"}`,
+      });
     }
     github.statuses.set(head, [{ name: "build", conclusion: "success" }]);
     assert.deepEqual(await select(single), { eligible: true, candidateSha: head });
@@ -879,14 +868,8 @@ test("reconciliation classifies unapplied, overtaken, and preempted intents from
 test("ephemeral refs stay inside the queue namespace and are created and deleted by CAS", async () => {
   const github = new FakeGitHub();
   const publisher = new QueueEphemeralRefPublisher(github);
-  const canary = new QueueCanary(publisher);
-  const ref = await canary.publish({
-    lane: "services/a",
-    batchId: "7",
-    candidateSha: batch,
-    missingDeadlineMs: 100,
-    staleAtMs: 200,
-  });
+  const ref = queueEphemeralRef("services/a", "7");
+  await publisher.create(ref, batch);
   assert.equal(github.refs.get(ref), batch);
   assert.deepEqual(github.updates.at(-1), {
     ref,
@@ -894,8 +877,7 @@ test("ephemeral refs stay inside the queue namespace and are created and deleted
     afterOid: batch,
     force: false,
   });
-  canary.supersede(ref);
-  await canary.cleanup(0);
+  await publisher.delete(ref, batch);
   assert.equal(github.refs.has(ref), false);
   assert.deepEqual(github.updates.at(-1), { ref, beforeOid: batch, afterOid: zero, force: true });
 
@@ -1194,5 +1176,6 @@ test("linear history or disabled merge commits block landing, unreadable policy 
   assert.equal(policy(null, false, true), null);
   assert.equal(policy([], true, true), null);
   assert.equal(policy([], null, true), null);
-  assert.equal(policy([], false, null), null);
+  assert.equal(policy([], false, null), false);
+  assert.equal(policy(null, false, null), null);
 });

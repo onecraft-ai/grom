@@ -79,6 +79,10 @@ export const queueOutboxStatuses = {
   notApplied: "not_applied",
 } as const;
 
+export function queueLandingIntentId(repositoryId: string, batchId: string): string {
+  return `land:${repositoryId}:${batchId}`;
+}
+
 export type QueueOutboxStatus = (typeof queueOutboxStatuses)[keyof typeof queueOutboxStatuses];
 
 export type QueueOutboxResolution = Exclude<QueueOutboxStatus, "pending" | "receipt_pending">;
@@ -190,6 +194,12 @@ export interface QueueCiObservationRecord {
   readonly observedAtMs: number;
 }
 
+export interface QueuePendingRef {
+  readonly id: string;
+  readonly laneKey: string;
+  readonly batchSha: string;
+}
+
 // The GROM Queue ledger. Events are the source of truth; item and batch rows are their
 // materialization and must always equal a replay of the events (`verifyQueueReplay`).
 export interface QueueRepository extends QueueReplaySource {
@@ -227,6 +237,9 @@ export interface QueueRepository extends QueueReplaySource {
   recordOutboxIntent(input: RecordQueueOutboxIntentInput): QueueOutboxIntentResult;
   getOutboxIntent(id: string): QueueOutboxRecord | undefined;
   getBatch(id: string): QueueBatchComposition | undefined;
+  getPendingRef(batchId: string): QueuePendingRef | undefined;
+  listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[];
+  clearPendingRef(batchId: string): void;
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[];
   // The mutation was attempted but its outcome is unknown. The intent stays unresolved.
   markOutboxReceiptPending(id: string, atMs: number): boolean;

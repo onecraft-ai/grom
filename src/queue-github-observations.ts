@@ -1,5 +1,7 @@
+import type { QueueCiObservation } from "./queue-ci-gate.js";
 import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
+import { isQueueInfraFailureReason } from "./queue-state-machine.js";
 import type { QueueCiObservationRecord } from "./storage/queue-repository.js";
 
 export function object(value: unknown): Record<string, unknown> {
@@ -346,17 +348,67 @@ function parseRun(body: unknown, oid: string) {
   };
 }
 
-export async function observeCi(api: QueueGitHubPoller, root: string, oid: string) {
+export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: string, oid: string) {
   const checks = await api.pages(`${root}/commits/${oid}/check-runs?filter=latest`, (body) =>
     parseCheckRuns(body, oid),
   );
   const statuses = await api.pages(`${root}/commits/${oid}/statuses`, (body) =>
     parseStatuses(body, oid),
   );
+  const latest = new Map<string, CiFact>();
+  for (const fact of checks.items.sort((a, b) => (b.checkRunId ?? 0) - (a.checkRunId ?? 0))) {
+    const identity = JSON.stringify([fact.name, fact.appId]);
+    if (!latest.has(identity)) latest.set(identity, fact);
+  }
+  const readinessChecks: QueueReadinessInput["checks"] = [...latest.values()].flatMap((fact) =>
+    fact.appId === null
+      ? []
+      : [
+          {
+            name: fact.name,
+            appId: fact.appId,
+            conclusion:
+              fact.status !== "completed"
+                ? "pending"
+                : fact.conclusion === "success" ||
+                    fact.conclusion === "neutral" ||
+                    fact.conclusion === "skipped"
+                  ? fact.conclusion
+                  : "failure",
+          },
+        ],
+  );
+  const gateChecks: QueueCiObservation["checks"] = readinessChecks.map((check) => {
+    const conclusion = latest.get(JSON.stringify([check.name, check.appId]))?.conclusion;
+    return check.conclusion === "failure" && isQueueInfraFailureReason(conclusion)
+      ? { ...check, conclusion }
+      : check;
+  });
+  // GitHub lists statuses newest first, so the first entry per context is its current state.
+  const statusChecks = new Map<string, "success" | "pending" | "failure">();
+  for (const fact of statuses.items) {
+    if (statusChecks.has(fact.name)) continue;
+    const state = fact.conclusion;
+    statusChecks.set(
+      fact.name,
+      state === "success" ? "success" : state === "pending" ? "pending" : "failure",
+    );
+  }
+  return {
+    facts: [...checks.items, ...statuses.items],
+    readinessChecks,
+    gateChecks,
+    statusChecks: [...statusChecks].map(([name, conclusion]) => ({ name, conclusion })),
+    checksComplete: checks.complete && statuses.complete,
+  };
+}
+
+export async function observeCi(api: QueueGitHubPoller, root: string, oid: string) {
+  const commit = await observeQueueCommitChecks(api, root, oid);
   const runs = await api.pages(`${root}/actions/runs?head_sha=${oid}`, (body) =>
     array(object(body).workflow_runs).map((entry) => parseRun(entry, oid)),
   );
-  const facts = [...checks.items, ...statuses.items];
+  const facts = [...commit.facts];
   let complete = runs.complete;
   for (const latest of runs.items) {
     const path = `${root}/actions/runs/${latest.workflowRunId}/attempts`;
@@ -396,44 +448,23 @@ export async function observeCi(api: QueueGitHubPoller, root: string, oid: strin
       });
     }
   }
-  const latest = new Map<string, CiFact>();
-  for (const fact of checks.items.sort((a, b) => (b.checkRunId ?? 0) - (a.checkRunId ?? 0))) {
-    const identity = JSON.stringify([fact.name, fact.appId]);
-    if (!latest.has(identity)) latest.set(identity, fact);
-  }
-  const readinessChecks: QueueReadinessInput["checks"] = [...latest.values()].flatMap((fact) =>
-    fact.appId === null
-      ? []
-      : [
-          {
-            name: fact.name,
-            appId: fact.appId,
-            conclusion:
-              fact.status !== "completed"
-                ? "pending"
-                : fact.conclusion === "success" ||
-                    fact.conclusion === "neutral" ||
-                    fact.conclusion === "skipped"
-                  ? fact.conclusion
-                  : "failure",
-          },
-        ],
-  );
-  // GitHub lists statuses newest first, so the first entry per context is its current state.
-  const statusChecks = new Map<string, "success" | "pending" | "failure">();
-  for (const fact of statuses.items) {
-    if (statusChecks.has(fact.name)) continue;
-    const state = fact.conclusion;
-    statusChecks.set(
-      fact.name,
-      state === "success" ? "success" : state === "pending" ? "pending" : "failure",
-    );
-  }
-  return {
-    facts,
-    readinessChecks,
-    statusChecks: [...statusChecks].map(([name, conclusion]) => ({ name, conclusion })),
-    complete: complete && checks.complete && statuses.complete,
-    checksComplete: checks.complete && statuses.complete,
-  };
+  return { ...commit, facts, complete: complete && commit.checksComplete };
+}
+
+// GitHub satisfies a required check by name from either a check run or a commit status, so a
+// green check run must never mask a commit status of the same name that is not green yet.
+export function queueLandingChecks(
+  checkRuns: QueueCiObservation["checks"],
+  statuses: readonly {
+    readonly name: string;
+    readonly conclusion: "success" | "pending" | "failure";
+  }[],
+): QueueCiObservation["checks"] {
+  const statusOf = new Map(statuses.map(({ name, conclusion }) => [name, conclusion]));
+  return checkRuns.map((check) => {
+    const status = statusOf.get(check.name);
+    if (status === undefined || status === "success") return check;
+    const passing = ["success", "neutral", "skipped"].includes(check.conclusion);
+    return passing ? { ...check, conclusion: status } : check;
+  });
 }
