@@ -64,14 +64,17 @@ function fixture(
     poller,
     now: () => now,
     pausedUntil: () => pausedUntil,
-    verifyRequests: (tokenPosts = 1) => {
+    verifyRequests: (tokenPosts = 1, repositoryId?: number) => {
       assert.deepEqual(violations, []);
       assert.deepEqual(
         nonGets,
         Array.from({ length: tokenPosts }, () => `POST ${tokenPath}`),
       );
       for (const body of tokenBodies) {
-        assert.deepEqual(JSON.parse(String(body)), { permissions: readPermissions });
+        assert.deepEqual(JSON.parse(String(body)), {
+          permissions: readPermissions,
+          ...(repositoryId === undefined ? {} : { repository_ids: [repositoryId] }),
+        });
       }
     },
     advance: (ms: number) => {
@@ -165,8 +168,8 @@ test("pagination follows independent ETags and refuses cross-origin links", asyn
           },
         });
   });
-  assert.deepEqual(await poller.pages("/items", parse), { items: [1, 2], complete: false });
-  assert.deepEqual(await poller.pages("/items", parse), { items: [1, 2], complete: false });
+  assert.deepEqual(await poller.pages("/items", parse), { items: [1, 2], complete: true });
+  assert.deepEqual(await poller.pages("/items", parse), { items: [1, 2], complete: true });
   assert.deepEqual(await poller.pages("/blocked-link", parse), { items: [9], complete: false });
   assert.deepEqual(requests, [null, null, '"first"', '"second"', null]);
   assert.deepEqual(pageSizes, ["100", "100", "100", "100", "100"]);
@@ -192,6 +195,7 @@ test("repository pagination only follows HTTPS links for the same resource", asy
     number: (pull: { number: number }) => pull.number,
     updatedAtMs: (pull: { updatedAtMs: number }) => pull.updatedAtMs,
   };
+  poller.scopeToRepository(51);
   const crawl = () => poller.pages(`${firstPath}?state=closed`, pullNumbers, window);
   const complete = await crawl();
   assert.equal(complete.complete, true);
@@ -205,6 +209,8 @@ test("repository pagination only follows HTTPS links for the same resource", asy
     valid.replace("https:", "http:"),
     valid.replace("api.github.com", "user@api.github.com"),
     valid.replace("/51/", "/sample/"),
+    valid.replace("/51/", "/52/"),
+    `https://api.github.com/repos/fixture/another/pulls?state=closed&per_page=100&page=2`,
     valid.replace("/pulls?", "/issues?"),
   ]) {
     next = foreign;
@@ -216,7 +222,31 @@ test("repository pagination only follows HTTPS links for the same resource", asy
     );
     assert.deepEqual(requests.splice(0), [firstPath]);
   }
-  verifyRequests();
+  verifyRequests(1, 51);
+});
+
+test("pagination rejects a failed second page or a truncated reported count", async () => {
+  const count = 2;
+  let second = Response.json({}, { status: 502 });
+  const { poller } = fixture(["/items"], (url) =>
+    url.searchParams.has("page")
+      ? second
+      : Response.json(
+          { total_count: count, items: [1] },
+          {
+            headers: { link: `<${url.href}&page=2>; rel="next"` },
+          },
+        ),
+  );
+  const crawl = () =>
+    poller.pages("/items", (body) => (body as { items: number[] }).items, {
+      totalCount: (body) => (body as { total_count: number }).total_count,
+    });
+  assert.deepEqual(await crawl(), { items: [1], complete: false });
+  second = Response.json({ total_count: count, items: [] });
+  assert.deepEqual(await crawl(), { items: [1], complete: false });
+  second = Response.json({ total_count: count, items: [2] });
+  assert.deepEqual(await crawl(), { items: [1, 2], complete: true });
 });
 
 test("updated pagination rejects overlaps and out-of-order pages and accepts list exhaustion", async () => {

@@ -282,7 +282,12 @@ test("a command binds only to a head recorded before the comment and unchanged s
   assert.equal(commandSawHead([at(head, 1), at(head, commentAt, true)], commentAt, head), false);
 });
 
-function commandDelivery(id: string, body: string, prNumber = 7): QueueDeliveryRecord {
+function commandDelivery(
+  id: string,
+  body: string,
+  prNumber = 7,
+  createdAt = commentAt,
+): QueueDeliveryRecord {
   return {
     id,
     githubDeliveryId: `github-${id}`,
@@ -297,7 +302,7 @@ function commandDelivery(id: string, body: string, prNumber = 7): QueueDeliveryR
       comment: {
         id: 501,
         body,
-        created_at: "2026-03-01T10:00:00Z",
+        created_at: new Date(createdAt).toISOString(),
         user: { id: 30003, login: "maintainer", type: "User" },
       },
     }),
@@ -341,6 +346,47 @@ test("a restart restores the ordered commands, and restored opt-ins authorize no
   // A restored opt-in has no bound head, so on its own it never admits code.
   assert.deepEqual(decide(9, []), { eligible: false, reason: "stale_head_sha" });
   assert.deepEqual(decide(9, ["queue"]), { eligible: true, via: "label", headSha: head });
+});
+
+test("a retried earlier enqueue cannot supersede a later opt-out live or after restart", async () => {
+  const live = new QueueCommandLedger();
+  const { api } = permissionApi("write");
+  const apply = (command: QueueCommandDelivery) =>
+    live.apply({
+      api,
+      commandActors: [],
+      command,
+      currentHeadSha: head,
+      headHistory: sawHead,
+    });
+  const later = command({
+    deliveryId: "a-remove",
+    command: "remove",
+    commentCreatedAtMs: commentAt + 1_000,
+  });
+  const earlier = command({ deliveryId: "z-enqueue" });
+  await apply(later);
+  await apply(earlier);
+
+  const restarted = new QueueCommandLedger();
+  restarted.restore([
+    commandDelivery(later.deliveryId, "/grom dequeue", 7, later.commentCreatedAtMs),
+    commandDelivery(earlier.deliveryId, "/grom queue"),
+  ]);
+  for (const ledger of [live, restarted]) {
+    assert.equal(ledger.facts(7).at(-1)?.command, "remove");
+    assert.deepEqual(
+      gateQueueReadiness({
+        policy: policy(),
+        open: true,
+        headSha: head,
+        labels: ["queue"],
+        commands: ledger.facts(7),
+        readiness: { status: "eligible" },
+      }).optIn,
+      { eligible: false, reason: "opted_out" },
+    );
+  }
 });
 
 function recordingPublisher() {

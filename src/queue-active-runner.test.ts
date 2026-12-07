@@ -212,3 +212,10 @@ test("a fast-path candidate that is refused or out of attempts never stalls the 
 speculativeQueueScenario("land");
 speculativeQueueScenario("receipt");
 speculativeQueueScenario("land_prefix");
+speculativeQueueScenario("fast_land");
+speculativeQueueScenario("fast_opt_out");
+speculativeQueueScenario("speculative_opt_out");
+speculativeQueueScenario("workflow");
+speculativeQueueScenario("unsupported_rule");
+speculativeQueueScenario("conflicting_suite");
+speculativeQueueScenario("hung");

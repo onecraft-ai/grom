@@ -30,12 +30,18 @@ const fastPathAttempts = 3;
 function candidateRefusal(outcome: QueueLandingOutcome): string | null {
   switch (outcome.status) {
     case "blocked":
-      return outcome.reason === "missing_approval" ? "blocked:missing_approval" : null;
+      return outcome.reason === "missing_approval" ||
+        outcome.reason === "workflow_permission_required"
+        ? `blocked:${outcome.reason}`
+        : null;
     case "superseded":
     case "invalid_candidate":
       return `${outcome.status}:${outcome.reason}`;
     case "not_ready":
-      return outcome.reason === "merge_policy_unreadable" ? null : `not_ready:${outcome.reason}`;
+      return outcome.reason === "merge_policy_unreadable" ||
+        outcome.reason === "landing_authority_unavailable"
+        ? null
+        : `not_ready:${outcome.reason}`;
     case "checks_unsatisfied":
       return `checks_unsatisfied:${outcome.gate.status}`;
     default:

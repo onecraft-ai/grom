@@ -128,7 +128,7 @@ A pull request joins the queue when it carries the `queue.optIn.label` label or 
 
 A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands.
 
-The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `assembling`, `testing`, `landed`, `evicted`, `blocked`, or `shadow_observed`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
+The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `testing`, `landed`, `evicted`, or `blocked`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 
 ## Publication Mode & GitHub Check Conclusion Matrix
 

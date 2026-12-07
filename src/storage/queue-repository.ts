@@ -241,6 +241,7 @@ export interface QueueRepository extends QueueReplaySource {
   listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[];
   clearPendingRef(batchId: string): void;
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[];
+  listLandedOutbox(repositoryId: string, targetRef: string): QueueOutboxRecord[];
   // The mutation was attempted but its outcome is unknown. The intent stays unresolved.
   markOutboxReceiptPending(id: string, atMs: number): boolean;
   // Records the final, evidence-backed outcome once. Returns false if already resolved or absent.

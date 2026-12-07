@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -105,6 +105,12 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
   }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "queue-runtime-test-"));
     t.after(() => rm(root, { force: true, recursive: true }));
+    const credentials = join(root, "queue", "git-credentials", "100");
+    for (const name of ["fetch-stale", "push-stale"]) {
+      const stale = join(credentials, name);
+      await mkdir(stale, { recursive: true });
+      await writeFile(join(stale, "git-credentials"), "fixture");
+    }
     const keyPath = join(root, "queue.pem");
     const configPath = join(root, "grom.yaml");
     const yaml =
@@ -129,7 +135,7 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
     };
     const base = "a".repeat(40);
     const configReads: string[] = [];
-    const tokenExchanges: string[] = [];
+    const tokenExchanges: { path: string; body: unknown }[] = [];
     const mutations: string[] = [];
     const requestedMirror = Promise.withResolvers<void>();
     const controller = new AbortController();
@@ -143,10 +149,10 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
     t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
       const target = new URL(input);
       if (target.pathname.endsWith("/access_tokens")) {
-        tokenExchanges.push(target.pathname);
         const body = JSON.parse(String(init?.body)) as {
           permissions: Record<string, string>;
         };
+        tokenExchanges.push({ path: target.pathname, body });
         if (Object.values(body.permissions).includes("write")) {
           mutations.push("write token");
         }
@@ -210,10 +216,26 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
     }
 
     assert.deepEqual(configReads, scenario === "standalone" ? [] : [base]);
+    const tokenPath = `/app/installations/${scenario === "standalone" ? "3" : "8"}/access_tokens`;
     assert.deepEqual(tokenExchanges, [
-      `/app/installations/${scenario === "standalone" ? "3" : "8"}/access_tokens`,
+      { path: tokenPath, body: { permissions: { metadata: "read" } } },
+      {
+        path: tokenPath,
+        body: {
+          repository_ids: [100],
+          permissions: {
+            metadata: "read",
+            contents: "read",
+            pull_requests: "read",
+            checks: "read",
+            statuses: "read",
+            actions: "read",
+          },
+        },
+      },
     ]);
     assert.deepEqual(mutations, []);
+    assert.deepEqual(await readdir(credentials), []);
     const database = new Database(join(root, "queue", "grom-queue.sqlite"), { readonly: true });
     try {
       const row = database.prepare("SELECT detail_json FROM poll_cycles").get() as {

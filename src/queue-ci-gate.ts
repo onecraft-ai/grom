@@ -37,6 +37,8 @@ export type QueueCiGateResult =
         | "candidate_sha_mismatch";
     };
 
+const defaultMaxWaitMs = 60 * 60_000;
+
 export function evaluateQueueCiGate(input: {
   readonly candidateSha: string;
   // The target branch policy maps ruleset context and integration_id to name and appId.
@@ -44,6 +46,8 @@ export function evaluateQueueCiGate(input: {
   readonly observation: QueueCiObservation;
   readonly nowMs: number;
   readonly missingDeadlineMs: number;
+  readonly startedAtMs?: number;
+  readonly maxWaitMs?: number;
 }): QueueCiGateResult {
   const { candidateSha, requiredChecks, observation, nowMs, missingDeadlineMs } = input;
   if (observation.sha !== candidateSha) {
@@ -96,7 +100,16 @@ export function evaluateQueueCiGate(input: {
       else if (conclusion !== "success") ambiguous = true;
     }
   }
-  if (pending) return { status: "pending", reason: "required_check_pending" };
+  if (pending) {
+    const maxWaitMs = input.maxWaitMs ?? defaultMaxWaitMs;
+    if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0) {
+      throw new RangeError("Queue CI wait must be a non-negative finite duration");
+    }
+    const startedAtMs = input.startedAtMs ?? missingDeadlineMs;
+    return nowMs - startedAtMs >= maxWaitMs
+      ? { status: "infra_failure", reason: "timed_out" }
+      : { status: "pending", reason: "required_check_pending" };
+  }
   // A required failure can cause sibling jobs to be skipped or cancelled.
   if (failed) return { status: "failed", reason: "required_check_failed" };
   if (ambiguous) return { status: "inconclusive", reason: "ambiguous_check_result" };

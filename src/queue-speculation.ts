@@ -51,6 +51,7 @@ export class QueueSpeculation {
       readonly owner: string;
       readonly name: string;
       readonly targetRef: string;
+      readonly maxWaitMs?: number;
       readonly api: QueueGitHubPoller;
       readonly mirror: QueueGitMirror;
       readonly refPublisher: QueueRefPublisher;
@@ -228,6 +229,8 @@ export class QueueSpeculation {
       },
       nowMs: this.#now(),
       missingDeadlineMs: batch.createdAtMs + missingCheckWaitMs,
+      startedAtMs: batch.createdAtMs,
+      ...(this.options.maxWaitMs === undefined ? {} : { maxWaitMs: this.options.maxWaitMs }),
     });
     report(gate.status, "reason" in gate ? gate.reason : undefined);
     if (gate.status === "pending") return "stop";

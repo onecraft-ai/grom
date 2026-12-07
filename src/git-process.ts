@@ -106,9 +106,13 @@ export async function withTemporaryGitCredentials<T>(
     { mode: 0o600, flag: "wx" },
   );
   try {
+    // Git evaluates the helper through a shell.
+    const helperPath = /^[\w./-]+$/u.test(credentialsPath)
+      ? credentialsPath
+      : `'${credentialsPath.replaceAll("'", "'\\''")}'`;
     return await run([
       "-c",
-      `credential.helper=store --file=${credentialsPath}`,
+      `credential.helper=store --file=${helperPath}`,
       "-c",
       "credential.useHttpPath=true",
     ]);

@@ -1197,7 +1197,11 @@ export async function startGromServe(
     repository,
     ...(queueRuntime === undefined
       ? {}
-      : { queueRepository: queueRuntime.repository, onQueueDelivery: queueRuntime.notify }),
+      : {
+          queueRepository: queueRuntime.repository,
+          queueTarget: queueRuntime.target,
+          onQueueDelivery: queueRuntime.notify,
+        }),
     webhookSecret,
     installationId: configuration.githubInstallationId,
     repositoryId: configuration.githubRepositoryId,

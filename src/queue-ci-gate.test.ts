@@ -131,3 +131,21 @@ test("unreadable policy, no required checks and incomplete coverage cannot prove
     reason: "coverage_partial",
   });
 });
+
+test("running checks time out after the batch's finite CI budget", () => {
+  const pending = { ...build, conclusion: "pending" } as const;
+  const startedAtMs = 100;
+  const maxWaitMs = 60 * 60_000;
+  assert.deepEqual(evaluate([pending], { startedAtMs, nowMs: startedAtMs + maxWaitMs - 1 }), {
+    status: "pending",
+    reason: "required_check_pending",
+  });
+  assert.deepEqual(evaluate([pending], { startedAtMs, nowMs: startedAtMs + maxWaitMs }), {
+    status: "infra_failure",
+    reason: "timed_out",
+  });
+  assert.deepEqual(evaluate([pending], { startedAtMs, maxWaitMs: 200, nowMs: 300 }), {
+    status: "infra_failure",
+    reason: "timed_out",
+  });
+});

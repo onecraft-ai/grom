@@ -104,12 +104,10 @@ test("queue check run uses checks write permission only", () => {
 test("queue check run payloads are deterministic for every state", () => {
   const expected = {
     queued: { status: "queued", conclusion: undefined },
-    assembling: { status: "in_progress", conclusion: undefined },
     testing: { status: "in_progress", conclusion: undefined },
     landed: { status: "completed", conclusion: "success" },
     evicted: { status: "completed", conclusion: "failure" },
     blocked: { status: "completed", conclusion: "action_required" },
-    shadow_observed: { status: "completed", conclusion: "neutral" },
   } as const;
   assert.deepEqual(Object.keys(expected), [...queueCheckRunStates]);
   const titles = new Set<string>();
