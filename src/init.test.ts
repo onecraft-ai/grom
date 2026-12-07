@@ -67,6 +67,37 @@ test("init config selects API-key credentials for both providers and resolves", 
   }
 });
 
+test("the deployment templates show valid, disabled merge queue settings", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root);
+    for (const [configPath, envPath] of [
+      [resolve(root, "config/grom.yaml"), resolve(root, ".env.example")],
+      ["deploy/reference/grom.example.yaml", "deploy/reference/.env.example"],
+    ] as const) {
+      const config = readFileSync(configPath, "utf8");
+      const { queue } = parseGromConfig(config);
+      assert.equal(queue, undefined);
+      const queueExample = /^# queue:\n(?:^# {3,}[^\n]*\n)+/mu.exec(config)?.[0];
+      assert.ok(queueExample);
+      const uncommented = queueExample.replace(/^# /gmu, "");
+      assert.deepEqual(parseGromConfig(`version: 1\n${uncommented}`).queue, {
+        enabled: false,
+        mode: "shadow",
+        optIn: { commands: true, label: "queue" },
+        batch: { minSize: 1, maxSize: 3 },
+        lanes: { depth: 2, barrierGlobs: [] },
+        checkRun: { enabled: false },
+      });
+      const environment = readFileSync(envPath, "utf8");
+      assert.match(environment, /^# GROM_QUEUE_REPO_OWNER=$/mu);
+      assert.match(environment, /^# GROM_QUEUE_REPO_NAME=$/mu);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("init config shows the Claude runtime next to the credential and both runtimes resolve", () => {
   const root = mkdtempSync(join(tmpdir(), "grom-init-"));
   try {

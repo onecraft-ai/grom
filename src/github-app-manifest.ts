@@ -48,7 +48,7 @@ export interface GitHubAppInitOptions {
   readonly timeoutMs: number;
 }
 
-// Exactly what `grom doctor` requires from an installation token (src/operator.ts).
+// Installation permissions for Review, Triage, and Queue, as checked by `grom doctor`.
 export const githubAppManifestPermissions: Readonly<Record<string, "read" | "write">> =
   Object.freeze({
     issues: "write",
@@ -56,15 +56,22 @@ export const githubAppManifestPermissions: Readonly<Record<string, "read" | "wri
     checks: "write",
     contents: "write",
     metadata: "read",
+    statuses: "read",
+    actions: "read",
   });
 
-// Exactly the events the webhook server accepts (src/github-webhook-server.ts).
+// Webhook subscriptions for Review, Triage, and Queue.
 export const githubAppManifestEvents: readonly string[] = Object.freeze([
   "pull_request",
   "issue_comment",
   "issues",
   "sub_issues",
   "issue_dependencies",
+  "pull_request_review",
+  "check_run",
+  "check_suite",
+  "status",
+  "push",
 ]);
 
 const placeholderWebhookUrl = "https://example.invalid/webhooks/github";
