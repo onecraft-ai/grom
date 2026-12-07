@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-07
+
+### Fixed
+- **Claude OAuth `system/init` regression (`unsafe_init`):** Fixed `unsafeInitReason()` in `src/engines/claude-review-runner.ts` so Claude reviews using `CLAUDE_CODE_OAUTH_TOKEN` (where `@anthropic-ai/claude-agent-sdk@0.3.337` omits `WebFetch` from `system/init.tools` while keeping `WebSearch`) pass initialization and emit explicit secret-free `diagnostic` details on real `unsafe_init` rejections.
+- **Container acceptance coverage:** Added a `CI/security-container` regression test in `src/security-acceptance.test.ts` that builds `docker/claude.Dockerfile` and verifies `claude-review-entry.js` initialization under `CLAUDE_CODE_OAUTH_TOKEN` in an offline container.
+
 ## [0.20.0] - 2026-12-07
 
 ### Changed
