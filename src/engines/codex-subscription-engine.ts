@@ -509,7 +509,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
     this.descriptor = Object.freeze({
       protocolVersion: engineAdapterProtocolVersion,
       adapterId: "codex-subscription",
-      adapterVersion: "0.156.1",
+      adapterVersion: "0.174.0",
       model: options.model,
       credentialMode: credential === "api_key" ? "openai_api_key" : "chatgpt_subscription",
       quotaVisibility: credential === "api_key" ? "unreadable" : "readable",

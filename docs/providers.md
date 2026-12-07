@@ -13,7 +13,7 @@ To add another provider, see [`contributing-providers.md`](contributing-provider
 ### 1. Codex (`docker/codex.Dockerfile`)
 - **Image:** Prebuilt multi-arch image `ghcr.io/onecraft-ai/grom-codex`, built from `docker/codex.Dockerfile`. Pin it by the digest listed in the GitHub Release notes and `docker pull` it explicitly (see [`self-hosting.md`](self-hosting.md#3-pull-the-container-images)).
 - **Default models:** `gpt-6.2-sol` (`triage`, `specification`, `review`), effort `high`
-- **Runtime:** `@openai/codex` (`codex-cli 0.156.1`) via `codex app-server`
+- **Runtime:** `@openai/codex` (`codex-cli 0.174.0`) via `codex app-server`
 - **Hosted web:** Native live web search (`web_search: "live"`) normalized through structured provider events
 - **Credential modes (`engine.providers.codex.credential`):**
   - **`api_key` (recommended for GitHub App deployments):** Set `OPENAI_API_KEY` in the coordinator environment; `GROM_CODEX_HOME` is not needed. The Codex control-plane container logs in from the variable into an in-memory (tmpfs) Codex home, starts the app-server without the variable, disables the provider shell tool, and denies the model access to that home. `CODEX_HOME` and its `auth.json` stay in the container tmpfs and are never written into a host-mounted `codex-home`. The key still reaches host storage another way: Docker Engine persists each container's environment configuration, so treat the host Docker daemon state as containing secrets. The container's init wrapper also still holds the variable, so the boundary is that the model has no shell or file tool inside the control-plane container. ChatGPT quota is not readable in this mode, so the `quota.unreadable` invocation limits apply.
