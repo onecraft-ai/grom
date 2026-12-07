@@ -304,6 +304,16 @@ Terminate public webhook HTTPS with **Caddy 2.10 or newer** (built with Go 1.24+
   openssl s_client -connect <host>:443 -groups X25519MLKEM768 -brief
   ```
 
+Measured container TLS baseline (Node `26.14.0` / OpenSSL `3.5.9`, Debian Trixie `git 2.47.3` / `libgnutls30t64 3.8.9`, `@anthropic-ai/claude-agent-sdk 0.3.337`, `@openai/codex 0.174.0`):
+
+| Client / Stack | Endpoint | TLS Version | Negotiated Group | Cipher |
+| --- | --- | --- | --- | --- |
+| Coordinator (`Node 26.14.0` / `OpenSSL 3.5.9`) | `api.github.com:443` | `TLSv1.3` | `X25519` | `TLS_AES_128_GCM_SHA256` |
+| Coordinator (`git 2.47.3` / `libgnutls30t64 3.8.9`) | `github.com:443` | `TLSv1.3` | `ECDHE` | `ECDHE_RSA_AES_128_GCM_SHA256` |
+| Claude image (`Node 26.14.0` / `OpenSSL 3.5.9`, `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`) | `api.anthropic.com:443` | `TLSv1.3` | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` |
+| Codex image (`Node 26.14.0` / `OpenSSL 3.5.9`) | `api.openai.com:443` | `TLSv1.3` | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` |
+| Webhook reverse proxy (`Caddy v2.11.4`) | `<webhook-host>:443` | `TLSv1.3` | `X25519MLKEM768` | `TLS_AES_128_GCM_SHA256` |
+
 ### Secret Rotation, State Encryption & Host Administration
 
 - **Zero-downtime GitHub App private key rotation:**
