@@ -290,10 +290,20 @@ test("validateConfiguration checks queue settings and registry membership", (t) 
   assert.equal(result.warnings, undefined);
   const legacy = validateConfiguration({
     ...environment,
-    GROM_QUEUE_REPO_NAME: "unregistered",
+    GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+    GROM_QUEUE_REPO_NAME: queueRegistration.name,
   }) as typeof result;
   assert.deepEqual(legacy.repositories, repositories);
   assert.match(legacy.warnings?.[0] ?? "", /GROM_QUEUE_REPO_\* is deprecated/u);
+  assert.throws(
+    () =>
+      validateConfiguration({
+        ...environment,
+        GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+        GROM_QUEUE_REPO_NAME: "unregistered",
+      }),
+    /must be listed in repositories\.json/u,
+  );
   assert.equal((validateConfiguration(queueEnvironment(directory)) as typeof result).valid, true);
   // Restore the multi-repo registration for the remaining checks.
   queueEnvironment(directory, repositories);
@@ -304,8 +314,9 @@ test("validateConfiguration checks queue settings and registry membership", (t) 
         GROM_GITHUB_REPOSITORIES_PATH: undefined,
         GROM_GITHUB_INSTALLATION_ID: queueRegistration.installationId,
         GROM_GITHUB_REPOSITORY_ID: queueRegistration.repositoryId,
+        GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
       }),
-    /requires named repositories in repositories\.json/u,
+    /GROM_QUEUE_REPO_NAME/u,
   );
   assert.throws(
     () => validateConfiguration({ ...environment, GROM_QUEUE_POLL_INTERVAL_SECONDS: "0" }),
@@ -563,7 +574,6 @@ test("doctor checks every registered mirror and reads a shared live ledger", asy
   prepareDoctor(t, directory);
   const environment = {
     ...queueEnvironment(directory, [queueRegistration, secondQueueRegistration]),
-    GROM_QUEUE_REPO_OWNER: "deprecated-owner",
     OPENAI_API_KEY: undefined,
     ANTHROPIC_API_KEY: undefined,
   };
@@ -602,7 +612,17 @@ test("doctor checks every registered mirror and reads a shared live ledger", asy
     assert.equal(report.queue?.gitVersion, "2.38.0");
     assert.equal(readFileSync(gitCalls, "utf8"), "probe\n");
     assert.equal(existsSync(secondMirror), false);
-    assert.match(report.warnings?.[0] ?? "", /GROM_QUEUE_REPO_\* is deprecated/u);
+    assert.equal(report.warnings, undefined);
+    const filtered = (await runDoctor({
+      ...environment,
+      GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+      GROM_QUEUE_REPO_NAME: queueRegistration.name,
+    })) as DoctorReport;
+    assert.deepEqual(
+      filtered.queue?.repositories.map(({ repositoryId }) => repositoryId),
+      ["200000001"],
+    );
+    assert.match(filtered.warnings?.[0] ?? "", /GROM_QUEUE_REPO_\* is deprecated/u);
     writeFileSync(secondMirror, "not a directory");
     await assert.rejects(
       runDoctor(environment),

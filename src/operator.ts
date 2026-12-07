@@ -61,9 +61,8 @@ function validateQueueConfiguration(
   return loadHostedQueueConfigs(
     {
       ...environment,
-      GROM_QUEUE_REPOSITORIES: "registered",
-      GROM_QUEUE_REPO_OWNER: undefined,
-      GROM_QUEUE_REPO_NAME: undefined,
+      GROM_GITHUB_INSTALLATION_ID:
+        environment.GROM_GITHUB_INSTALLATION_ID ?? configuration.githubInstallationId,
     },
     configuration.githubRepositories ?? [],
   );
