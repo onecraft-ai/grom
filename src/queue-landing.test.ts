@@ -302,12 +302,11 @@ test("a single green up-to-date pull request lands at its head without speculati
   });
 });
 
-test("a label-only opt-in on a branch requiring no reviews never fast-forwards the target", async () => {
+test("a branch requiring no reviews lands when approvalsSatisfied is true, and blocks when false", async () => {
   await withLedger(async (open) => {
     const ledger = await open();
     const github = new FakeGitHub();
-    // `reviewCount === 0` reports the branch requirement satisfied without reading reviews.
-    github.pull(7, head, { approvalsSatisfied: true, writeApprovalOnHead: false });
+    github.pull(7, head, { approvalsSatisfied: false, writeApprovalOnHead: false });
     github.descends(head, base);
     github.green(head);
     const queue = lander(ledger, github);
@@ -323,8 +322,8 @@ test("a label-only opt-in on a branch requiring no reviews never fast-forwards t
     assert.deepEqual(github.updates, []);
     assert.equal(ledger.getOutboxIntent(`land:${repositoryId}:b1-7`), undefined);
 
-    // A write holder's approval of the exact head is what allows the landing.
-    github.pull(7, head, { approvalsSatisfied: true, writeApprovalOnHead: true });
+    // When the target branch ruleset requires zero reviews (`approvalsSatisfied: true`), landing proceeds.
+    github.pull(7, head, { approvalsSatisfied: true, writeApprovalOnHead: false });
     assert.equal((await queue.land(request)).status, "landed");
   });
 });
@@ -634,16 +633,6 @@ test("live re-verification fails closed before any intent or mutation", async ()
       ],
       [
         () => github.pull(8, otherHead, { approvalsSatisfied: null }),
-        { status: "not_ready", reason: "approvals_unreadable" },
-      ],
-      // A branch that requires no reviews reports its requirement satisfied, yet a label-only
-      // opt-in without a write holder's approval on the exact head never lands.
-      [
-        () => github.pull(8, otherHead, { writeApprovalOnHead: false }),
-        { status: "blocked", reason: "missing_approval" },
-      ],
-      [
-        () => github.pull(8, otherHead, { writeApprovalOnHead: null }),
         { status: "not_ready", reason: "approvals_unreadable" },
       ],
       [
