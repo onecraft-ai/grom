@@ -93,7 +93,7 @@ test("coordinator package and image exclude test-only payload with one schema al
 test("provider images pin both subscription runtimes and isolated runners", () => {
   const codex = readFileSync("docker/codex.Dockerfile", "utf8");
   const claude = readFileSync("docker/claude.Dockerfile", "utf8");
-  assert.match(codex, /codex-cli 0\.156\.1/);
+  assert.match(codex, /codex-cli 0\.174\.0/);
   assert.match(claude, /claude-agent-sdk[^\n]+0\.3\.281/);
   assert.match(codex, /docker\/codex\/package-lock\.json/);
   assert.match(claude, /docker\/claude\/package-lock\.json/);
