@@ -1200,6 +1200,7 @@ export class SqliteQueueRepository implements QueueRepository {
 
 export function verifyStoredQueueReplay(
   databasePath: string,
+  repositoryId: string | null = null,
   onStep?: Parameters<typeof verifyQueueReplay>[1],
 ): ReturnType<typeof verifyQueueReplay> {
   if (statSync(databasePath, { throwIfNoEntry: false }) === undefined) {
@@ -1208,7 +1209,7 @@ export function verifyStoredQueueReplay(
   const database = new Database(databasePath, { readonly: true, fileMustExist: true });
   try {
     database.pragma("temp_store = MEMORY");
-    return new SqliteQueueRepository(database).verifyReplay(null, onStep);
+    return new SqliteQueueRepository(database).verifyReplay(repositoryId, onStep);
   } finally {
     database.close();
   }

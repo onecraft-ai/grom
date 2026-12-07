@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -22,6 +30,7 @@ import {
   restoreDatabasePath,
   verifyDatabasePath,
 } from "./storage/operator-storage.js";
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 // A backup saved under the snapshot parent would be removed on startup along with the only copy of
 // the database.
@@ -240,19 +249,27 @@ const queueRegistration = {
   repositoryId: "200000001",
   installationId: "100000001",
 };
+const secondQueueRegistration = {
+  ...queueRegistration,
+  name: "second-repo",
+  repositoryId: "200000002",
+};
 
-function queueEnvironment(directory: string): NodeJS.ProcessEnv {
+function queueEnvironment(
+  directory: string,
+  repositories = [queueRegistration],
+): NodeJS.ProcessEnv {
   const registryPath = join(directory, "repositories.json");
-  writeFileSync(registryPath, JSON.stringify({ version: 1, repositories: [queueRegistration] }), {
+  writeFileSync(registryPath, JSON.stringify({ version: 1, repositories }), {
     mode: 0o600,
   });
+  const instance = apiKeyInstanceEnvironment(directory);
+  appendFileSync(join(directory, "grom.yaml"), "\nqueue:\n  enabled: true\n");
   return {
-    ...apiKeyInstanceEnvironment(directory),
+    ...instance,
     GROM_GITHUB_INSTALLATION_ID: undefined,
     GROM_GITHUB_REPOSITORY_ID: undefined,
     GROM_GITHUB_REPOSITORIES_PATH: registryPath,
-    GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
-    GROM_QUEUE_REPO_NAME: queueRegistration.name,
     OPENAI_API_KEY: "sk-fake",
     ANTHROPIC_API_KEY: "sk-ant-fake",
   };
@@ -261,25 +278,58 @@ function queueEnvironment(directory: string): NodeJS.ProcessEnv {
 test("validateConfiguration checks queue settings and registry membership", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "grom-operator-queue-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const environment = queueEnvironment(directory);
-  const result = validateConfiguration(environment) as { valid: boolean };
+  const repositories = [queueRegistration, secondQueueRegistration];
+  const environment = queueEnvironment(directory, repositories);
+  const result = validateConfiguration(environment) as {
+    valid: boolean;
+    repositories: typeof repositories;
+    warnings?: string[];
+  };
   assert.equal(result.valid, true);
+  assert.deepEqual(result.repositories, repositories);
+  assert.equal(result.warnings, undefined);
+  const legacy = validateConfiguration({
+    ...environment,
+    GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+    GROM_QUEUE_REPO_NAME: queueRegistration.name,
+  }) as typeof result;
+  assert.deepEqual(legacy.repositories, repositories);
+  assert.match(legacy.warnings?.[0] ?? "", /GROM_QUEUE_REPO_\* is deprecated/u);
   assert.throws(
-    () => validateConfiguration({ ...environment, GROM_QUEUE_REPO_OWNER: undefined }),
-    /missing GROM_QUEUE_REPO_OWNER/u,
+    () =>
+      validateConfiguration({
+        ...environment,
+        GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+        GROM_QUEUE_REPO_NAME: "unregistered",
+      }),
+    /must be listed in repositories\.json/u,
   );
+  assert.equal((validateConfiguration(queueEnvironment(directory)) as typeof result).valid, true);
+  // Restore the multi-repo registration for the remaining checks.
+  queueEnvironment(directory, repositories);
   assert.throws(
-    () => validateConfiguration({ ...environment, GROM_QUEUE_REPO_NAME: "" }),
-    /missing GROM_QUEUE_REPO_NAME/u,
+    () =>
+      validateConfiguration({
+        ...environment,
+        GROM_GITHUB_REPOSITORIES_PATH: undefined,
+        GROM_GITHUB_INSTALLATION_ID: queueRegistration.installationId,
+        GROM_GITHUB_REPOSITORY_ID: queueRegistration.repositoryId,
+        GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+      }),
+    /GROM_QUEUE_REPO_NAME/u,
   );
   assert.throws(
     () => validateConfiguration({ ...environment, GROM_QUEUE_POLL_INTERVAL_SECONDS: "0" }),
     /GROM_QUEUE_POLL_INTERVAL_SECONDS/u,
   );
-  assert.throws(
-    () => validateConfiguration({ ...environment, GROM_QUEUE_REPO_NAME: "unregistered" }),
-    /Queue repository octocat\/unregistered must be listed in repositories\.json/u,
-  );
+  const disabled = validateConfiguration({
+    ...environment,
+    GROM_CONFIG_PATH: undefined,
+    GROM_QUEUE_REPO_OWNER: "",
+    GROM_QUEUE_POLL_INTERVAL_SECONDS: "0",
+  }) as typeof result;
+  assert.equal(disabled.valid, true);
+  assert.match(disabled.warnings?.[0] ?? "", /is deprecated/u);
 });
 
 test("validateConfiguration accepts API-key providers without credential homes", () => {
@@ -419,7 +469,15 @@ function prepareDoctor(
           name: queueRegistration.name,
           default_branch: "main",
         });
+      case "/repositories/200000002":
+        return Response.json({
+          id: 200000002,
+          owner: { login: secondQueueRegistration.owner },
+          name: secondQueueRegistration.name,
+          default_branch: "main",
+        });
       case "/repos/octocat/hello-world/branches/main":
+      case "/repos/octocat/second-repo/branches/main":
         return Response.json({ commit: { sha: "a".repeat(40) } });
       case "/app/installations/100000001/access_tokens":
         return Response.json(
@@ -449,12 +507,18 @@ type DoctorReport = {
   readonly ready: boolean;
   readonly queue?: {
     readonly configurationValid: boolean;
-    readonly repository: string;
-    readonly repositoryRegistered: boolean;
-    readonly mirrorDirectory: string;
-    readonly mirrorStatus: string;
     readonly gitVersion: string;
+    readonly ledger: { readonly databasePath: string; readonly quickCheck: string };
+    readonly repositories: readonly {
+      readonly repository: string;
+      readonly repositoryId: string;
+      readonly installationId: string;
+      readonly repositoryRegistered: boolean;
+      readonly mirrorDirectory: string;
+      readonly mirrorStatus: string;
+    }[];
   };
+  readonly warnings?: string[];
   readonly providers: Record<string, unknown>;
   readonly quotaVisibility: string;
   readonly quota: unknown;
@@ -469,28 +533,30 @@ test("doctor checks the configured queue and reports mirror directory readiness"
     OPENAI_API_KEY: undefined,
     ANTHROPIC_API_KEY: undefined,
   };
-  const mirrorDirectory = join(directory, "queue", "mirrors");
+  const mirrorDirectory = join(directory, "queue", "mirrors", "200000001.git");
   const report = (await runDoctor(environment)) as DoctorReport;
   assert.match(report.queue?.gitVersion ?? "", /^\d+\.\d+/u);
   assert.deepEqual(report.queue, {
     configurationValid: true,
-    repository: "octocat/hello-world",
-    repositoryRegistered: true,
-    mirrorDirectory,
-    mirrorStatus: "creatable",
     gitVersion: report.queue?.gitVersion,
+    ledger: { databasePath: join(directory, "queue", "grom-queue.sqlite"), quickCheck: "missing" },
+    repositories: [
+      {
+        repository: "octocat/hello-world",
+        repositoryId: queueRegistration.repositoryId,
+        installationId: queueRegistration.installationId,
+        repositoryRegistered: true,
+        mirrorDirectory,
+        mirrorStatus: "creatable",
+      },
+    ],
   });
   assert.equal(existsSync(mirrorDirectory), false);
+  assert.equal(existsSync(join(directory, "queue", "grom-queue.sqlite")), false);
   mkdirSync(mirrorDirectory, { recursive: true });
-  assert.equal(((await runDoctor(environment)) as DoctorReport).queue?.mirrorStatus, "writable");
-
-  await assert.rejects(
-    runDoctor({ ...environment, GROM_QUEUE_REPO_NAME: undefined }),
-    /missing GROM_QUEUE_REPO_NAME/u,
-  );
-  await assert.rejects(
-    runDoctor({ ...environment, GROM_QUEUE_REPO_NAME: "unregistered" }),
-    /must be listed in repositories\.json/u,
+  assert.equal(
+    ((await runDoctor(environment)) as DoctorReport).queue?.repositories[0]?.mirrorStatus,
+    "writable",
   );
   await assert.rejects(
     runDoctor({ ...environment, GROM_QUEUE_MIRROR_DIR: join(directory, "repositories.json") }),
@@ -500,6 +566,71 @@ test("doctor checks the configured queue and reports mirror directory readiness"
     runDoctor({ ...environment, GROM_QUEUE_MIRROR_DIR: `${directory}-outside-state` }),
     /Queue mirror directory must be inside GROM_HOST_STATE_PATH/u,
   );
+});
+
+test("doctor checks every registered mirror and reads a shared live ledger", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-queue-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const environment = {
+    ...queueEnvironment(directory, [queueRegistration, secondQueueRegistration]),
+    OPENAI_API_KEY: undefined,
+    ANTHROPIC_API_KEY: undefined,
+  };
+  const gitCalls = join(directory, "git-calls");
+  writeFileSync(
+    join(directory, "git"),
+    `#!/bin/sh\necho probe >> "${gitCalls}"\necho 'git version 2.38.0'\n`,
+    { mode: 0o700 },
+  );
+  const previousPath = process.env.PATH;
+  process.env.PATH = directory;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+  const root = join(directory, "queue", "mirrors");
+  const firstMirror = join(root, "200000001.git");
+  const secondMirror = join(root, "200000002.git");
+  mkdirSync(firstMirror, { recursive: true });
+  const databasePath = join(directory, "queue", "grom-queue.sqlite");
+  const repository = await openQueueRepository(databasePath);
+  try {
+    const report = (await runDoctor(environment)) as DoctorReport;
+    assert.deepEqual(
+      report.queue?.repositories.map(({ repositoryId, mirrorDirectory, mirrorStatus }) => ({
+        repositoryId,
+        mirrorDirectory,
+        mirrorStatus,
+      })),
+      [
+        { repositoryId: "200000001", mirrorDirectory: firstMirror, mirrorStatus: "writable" },
+        { repositoryId: "200000002", mirrorDirectory: secondMirror, mirrorStatus: "creatable" },
+      ],
+    );
+    assert.equal(report.queue?.ledger.quickCheck, "ok");
+    assert.equal(report.queue?.gitVersion, "2.38.0");
+    assert.equal(readFileSync(gitCalls, "utf8"), "probe\n");
+    assert.equal(existsSync(secondMirror), false);
+    assert.equal(report.warnings, undefined);
+    const filtered = (await runDoctor({
+      ...environment,
+      GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+      GROM_QUEUE_REPO_NAME: queueRegistration.name,
+    })) as DoctorReport;
+    assert.deepEqual(
+      filtered.queue?.repositories.map(({ repositoryId }) => repositoryId),
+      ["200000001"],
+    );
+    assert.match(filtered.warnings?.[0] ?? "", /GROM_QUEUE_REPO_\* is deprecated/u);
+    writeFileSync(secondMirror, "not a directory");
+    await assert.rejects(
+      runDoctor(environment),
+      /Queue mirror directory must be writable or creatable/u,
+    );
+  } finally {
+    await repository.close();
+  }
 });
 
 test("doctor rejects Git versions older than 2.38 for the configured queue", async (t) => {

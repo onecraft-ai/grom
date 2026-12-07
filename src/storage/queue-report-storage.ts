@@ -255,58 +255,53 @@ const emptyFacts: QueueReportFacts = {
 
 function readFacts(
   database: Database.Database,
+  repositoryId: string,
   sinceMs: number,
   untilMs: number,
 ): QueueReportFacts {
-  const tables = new Set(
-    database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all(),
-  );
-  // A file the ledger never migrated holds no facts yet.
-  if (tables.size === 0) return emptyFacts;
-  if (requiredTables.some((table) => !tables.has(table))) {
-    throw new Error("the database is not a GROM Queue ledger");
-  }
   const lastFullReconcile = database
     .prepare(`SELECT MAX(finished_at_ms) FROM poll_cycles
-      WHERE scope = ? AND partial = 0 AND finished_at_ms < ?`)
+      WHERE repository_id = ? AND scope = ? AND partial = 0 AND finished_at_ms < ?`)
     .pluck()
-    .get(queuePollScopes.reconcile, untilMs);
+    .get(repositoryId, queuePollScopes.reconcile, untilMs);
   return {
     pollCycles: database
       .prepare(`SELECT repository_id AS repositoryId, target_ref AS targetRef,
           started_at_ms AS startedAtMs, finished_at_ms AS finishedAtMs, outcome, partial
-        FROM poll_cycles WHERE started_at_ms >= ? AND started_at_ms < ?
+        FROM poll_cycles WHERE repository_id = ? AND started_at_ms >= ? AND started_at_ms < ?
         ORDER BY repository_id, target_ref, started_at_ms, id`)
-      .all(sinceMs, untilMs) as PollCycleRow[],
+      .all(repositoryId, sinceMs, untilMs) as PollCycleRow[],
     lastFullReconcileAtMs: typeof lastFullReconcile === "number" ? lastFullReconcile : null,
     prObservations: database
       .prepare(`SELECT repository_id AS repositoryId, pr_number AS prNumber,
           head_sha AS headSha, (readiness_reason IS ? OR mergeable_state IS ?) AS behind,
           observed_at_ms AS observedAtMs, 1 AS snapshot
-        FROM pr_snapshots WHERE observed_at_ms < ?
+        FROM pr_snapshots WHERE repository_id = ? AND observed_at_ms < ?
         UNION ALL
         SELECT repository_id, json_extract(payload_json, '$.prNumber'),
           json_extract(payload_json, '$.headSha'),
           json_extract(payload_json, '$.readinessReason') IS ?, observed_at_ms, 0
-        FROM queue_events WHERE kind = ? AND observed_at_ms < ?
+        FROM queue_events WHERE repository_id = ? AND kind = ? AND observed_at_ms < ?
         ORDER BY repositoryId, prNumber, observedAtMs, snapshot`)
       .all(
         behindBaseReason,
         githubBehindMergeableState,
+        repositoryId,
         untilMs,
         behindBaseReason,
+        repositoryId,
         prObservedKind,
         untilMs,
       ) as PrObservationRow[],
     prClosures: database
       .prepare(`SELECT repository_id AS repositoryId, pr_number AS prNumber,
           merged_at_ms AS mergedAtMs, observed_at_ms AS observedAtMs
-        FROM pr_snapshots WHERE observed_at_ms < ? AND merged_at_ms IS NOT NULL
+        FROM pr_snapshots WHERE repository_id = ? AND observed_at_ms < ? AND merged_at_ms IS NOT NULL
         UNION ALL
         SELECT repository_id, json_extract(payload_json, '$.prNumber'),
           json_extract(payload_json, '$.mergedAtMs'), observed_at_ms
-        FROM queue_events WHERE kind = ? AND observed_at_ms < ?`)
-      .all(untilMs, prClosedKind, untilMs) as PrClosureRow[],
+        FROM queue_events WHERE repository_id = ? AND kind = ? AND observed_at_ms < ?`)
+      .all(repositoryId, untilMs, repositoryId, prClosedKind, untilMs) as PrClosureRow[],
     itemTransitions: database
       .prepare(`SELECT transition.entity_id AS entityId, item.repository_id AS repositoryId,
           item.pr_number AS prNumber, item.base_ref AS baseRef, transition.from_state AS fromState,
@@ -315,9 +310,10 @@ function readFacts(
         FROM queue_transitions AS transition
         JOIN queue_items AS item ON item.id = transition.entity_id
         JOIN queue_events AS event ON event.seq = transition.event_seq
-        WHERE transition.entity_type = ? AND transition.at_ms < ?
+        WHERE item.repository_id = ? AND event.repository_id = item.repository_id
+          AND transition.entity_type = ? AND transition.at_ms < ?
         ORDER BY transition.seq`)
-      .all(itemEntityType, untilMs) as ItemTransitionRow[],
+      .all(repositoryId, itemEntityType, untilMs) as ItemTransitionRow[],
     // The ORT outcome is the first assembly result recorded before the as-of instant: the batch
     // row only holds the current state, which may postdate the window.
     batches: database
@@ -334,7 +330,9 @@ function readFacts(
         FROM queue_batches AS batch
         LEFT JOIN queue_transitions AS result ON result.seq = (
           SELECT transition.seq FROM queue_transitions AS transition
+          JOIN queue_events AS assembly ON assembly.seq = transition.event_seq
           WHERE transition.entity_type = ? AND transition.entity_id = batch.id
+            AND assembly.repository_id = batch.repository_id
             AND transition.at_ms < ? AND transition.to_state IN (?, ?, ?)
           ORDER BY transition.seq LIMIT 1
         )
@@ -344,13 +342,14 @@ function readFacts(
           JOIN queue_events AS outcome ON outcome.seq = transition.event_seq
           WHERE batch.simulated = 0 AND batch.scenario_id IN ('canary', 'active')
             AND transition.entity_type = ? AND transition.entity_id = batch.id
+            AND outcome.repository_id = batch.repository_id
             AND transition.at_ms < ? AND transition.from_state = 'testing'
             AND (outcome.kind IN ('batch_checks_passed', 'batch_canary_passed',
                 'batch_interaction', 'batch_checks_failed')
               OR (outcome.kind = 'batch_cancelled' AND transition.reason = 'required_check_failed'))
           ORDER BY transition.seq LIMIT 1
         )
-        WHERE batch.created_at_ms < ?
+        WHERE batch.repository_id = ? AND batch.created_at_ms < ?
         ORDER BY batch.id`)
       .all(
         batchEntityType,
@@ -360,6 +359,7 @@ function readFacts(
         technicalErrorOrtState,
         batchEntityType,
         untilMs,
+        repositoryId,
         untilMs,
       ) as BatchRow[],
     ciObservations: database
@@ -367,29 +367,23 @@ function readFacts(
           workflow_run_id AS workflowRunId, run_attempt AS runAttempt, name, status, conclusion,
           head_sha AS headSha, started_at_ms AS startedAtMs, completed_at_ms AS completedAtMs,
           observed_at_ms AS observedAtMs
-        FROM ci_observations WHERE observed_at_ms < ? ORDER BY observed_at_ms, id`)
-      .all(untilMs) as CiObservationRow[],
+        FROM ci_observations WHERE repository_id = ? AND observed_at_ms < ?
+        ORDER BY observed_at_ms, id`)
+      .all(repositoryId, untilMs) as CiObservationRow[],
   };
 }
 
-function readQueueReportFacts(path: string, sinceMs: number, untilMs: number): QueueReportFacts {
-  // The reader uses SQLite's normal snapshot coordination without acquiring the queue writer lock.
-  const database = new Database(path, { readonly: true, fileMustExist: true });
-  try {
-    database.pragma("temp_store = MEMORY");
-    // One read transaction pins one WAL snapshot: separate reads would let a concurrent append
-    // land in some sections and not others, producing an internally impossible report.
-    database.exec("BEGIN DEFERRED");
-    try {
-      const facts = readFacts(database, sinceMs, untilMs);
-      database.exec("COMMIT");
-      return facts;
-    } finally {
-      if (database.inTransaction) database.exec("ROLLBACK");
-    }
-  } finally {
-    database.close();
-  }
+function reportRepositoryIds(database: Database.Database): string[] {
+  return database
+    .prepare(`SELECT repository_id FROM poll_cycles
+      UNION SELECT repository_id FROM pr_snapshots
+      UNION SELECT repository_id FROM queue_events
+      UNION SELECT repository_id FROM queue_items
+      UNION SELECT repository_id FROM queue_batches
+      UNION SELECT repository_id FROM ci_observations
+      ORDER BY repository_id`)
+    .pluck()
+    .all() as string[];
 }
 
 function rounded(value: number, digits: number): number {
@@ -1006,23 +1000,75 @@ function summarizeQueueReport(
   };
 }
 
-// Builds the report over `[as_of - since, as_of)` from one read-only snapshot. A ledger that does
-// not exist yet is reported as empty rather than created.
-export function buildQueueReport(options: {
+interface QueueReportOptions {
   readonly databasePath: string;
   readonly since: string;
   readonly asOfMs?: number;
-}): QueueReport {
+}
+
+interface ScopedQueueReport {
+  readonly repositoryId: string | null;
+  readonly report: QueueReport;
+}
+
+export function buildQueueReport(options: QueueReportOptions): QueueReport {
+  return buildQueueReports(options)[0].report;
+}
+
+// Scope discovery and every report in the window share one read-only WAL snapshot.
+export function buildQueueReports(
+  options: QueueReportOptions,
+  repositoryIds: readonly string[] = [],
+): [ScopedQueueReport, ...ScopedQueueReport[]] {
   const windowMs = parseReportDuration(options.since);
   const untilMs = options.asOfMs ?? Date.now();
   if (!Number.isSafeInteger(untilMs) || untilMs - windowMs < 0 || untilMs > 8.64e15) {
     throw new Error("queue report as-of time is invalid");
   }
   const sinceMs = untilMs - windowMs;
-  const facts = statSync(options.databasePath, { throwIfNoEntry: false })
-    ? readQueueReportFacts(options.databasePath, sinceMs, untilMs)
-    : emptyFacts;
-  return summarizeQueueReport(facts, sinceMs, untilMs);
+  const selected = [...new Set(repositoryIds)];
+  const buildReports = (
+    scopes: readonly string[],
+    database?: Database.Database,
+  ): [ScopedQueueReport, ...ScopedQueueReport[]] => {
+    const build = (repositoryId: string | null): ScopedQueueReport => {
+      const facts =
+        repositoryId === null || database === undefined
+          ? emptyFacts
+          : readFacts(database, repositoryId, sinceMs, untilMs);
+      return { repositoryId, report: summarizeQueueReport(facts, sinceMs, untilMs) };
+    };
+    const [first = null, ...rest] = scopes;
+    return [build(first), ...rest.map(build)];
+  };
+  if (statSync(options.databasePath, { throwIfNoEntry: false }) === undefined) {
+    return buildReports(selected);
+  }
+  const database = new Database(options.databasePath, { readonly: true, fileMustExist: true });
+  try {
+    database.pragma("temp_store = MEMORY");
+    return database
+      .transaction(() => {
+        const tables = new Set(
+          database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all(),
+        );
+        if (tables.size === 0) return buildReports(selected);
+        if (requiredTables.some((table) => !tables.has(table))) {
+          throw new Error("the database is not a GROM Queue ledger");
+        }
+        if (selected.length > 0) return buildReports(selected, database);
+        const observed = reportRepositoryIds(database);
+        if (observed.length > 1) {
+          throw new Error(
+            `The queue ledger contains multiple repositories; use --repo (IDs: ${observed.join(", ")})`,
+          );
+        }
+        return buildReports(observed, database);
+      })
+      .deferred();
+  } finally {
+    database.close();
+  }
 }
 
 export function formatQueueReportJson(report: QueueReport): string {

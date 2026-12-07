@@ -4,22 +4,81 @@ import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
 import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
 import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
+import { loadRepositoryRegistry } from "./repository-registry.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
 import {
-  buildQueueReport,
+  buildQueueReports,
   formatQueueReportJson,
   formatQueueReportText,
 } from "./storage/queue-report-storage.js";
 import { verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
 const usage = `Usage:
-  grom queue report --since <duration> [--json]
-  grom queue replay --verify
+  grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
+  grom queue replay --verify [--repo <owner/name|id>]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
 `;
 
-function replay(): number {
-  const report = verifyStoredQueueReplay(queueDatabasePath(), (seq, event, plan) => {
+const repositoryIdPattern = /^[1-9][0-9]*$/u;
+const repositoryNamePattern = /^[\w.-]{1,100}\/[\w.-]{1,100}$/u;
+
+function isRepositorySelector(value: string | undefined): value is string {
+  return (
+    value !== undefined && (repositoryIdPattern.test(value) || repositoryNamePattern.test(value))
+  );
+}
+
+function resolveRepositoryIds(selectors: readonly string[]): string[] {
+  let registry: ReturnType<typeof loadRepositoryRegistry> | undefined;
+  return selectors.map((selector) => {
+    if (repositoryIdPattern.test(selector)) return selector;
+    if (registry === undefined) {
+      const path = process.env.GROM_GITHUB_REPOSITORIES_PATH;
+      if (path === undefined) {
+        throw new Error("Selecting by owner/name requires GROM_GITHUB_REPOSITORIES_PATH");
+      }
+      assertHostVisiblePath(
+        path,
+        existingHostStatePath(),
+        "Repository registry",
+        "outside-snapshots",
+      );
+      registry = loadRepositoryRegistry(path);
+    }
+    const repository = registry.repositories.find(
+      ({ owner, name }) => `${owner}/${name}`.toLowerCase() === selector.toLowerCase(),
+    );
+    if (repository === undefined) {
+      throw new Error(
+        `Repository ${selector} is absent from repositories.json; use its numeric ID`,
+      );
+    }
+    return repository.repositoryId;
+  });
+}
+
+function parseReplayArguments(args: readonly string[]) {
+  let verify = false;
+  let repository: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const value = args[index + 1];
+    if (arg === "--verify" && !verify) {
+      verify = true;
+    } else if (arg === "--repo" && repository === undefined && isRepositorySelector(value)) {
+      repository = value;
+      index += 1;
+    } else {
+      return null;
+    }
+  }
+  return verify ? { repository } : null;
+}
+
+function replay(repository: string | undefined): number {
+  const databasePath = queueDatabasePath();
+  const [repositoryId = null] = resolveRepositoryIds(repository === undefined ? [] : [repository]);
+  const report = verifyStoredQueueReplay(databasePath, repositoryId, (seq, event, plan) => {
     process.stderr.write(
       `Expected transition record: ${serializeQueueFlightRecord({ seq, event, plan })}\n`,
     );
@@ -95,6 +154,7 @@ async function plan({ path, baseSha, pulls }: NonNullable<ReturnType<typeof pars
 function parseReportArguments(args: readonly string[]) {
   let since: string | undefined;
   let json = false;
+  const repositories: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     const value = args[index + 1];
@@ -103,11 +163,21 @@ function parseReportArguments(args: readonly string[]) {
     } else if (arg === "--since" && since === undefined && value && !value.startsWith("-")) {
       since = value;
       index += 1;
+    } else if (arg === "--repo" && isRepositorySelector(value)) {
+      repositories.push(value);
+      index += 1;
     } else {
       return null;
     }
   }
-  return since === undefined ? null : { since, json };
+  return since === undefined ? null : { since, json, repositories };
+}
+
+function existingHostStatePath(): string | null {
+  const configured = process.env.GROM_HOST_STATE_PATH;
+  return configured && statSync(configured, { throwIfNoEntry: false })
+    ? resolveHostStatePath()
+    : null;
 }
 
 function queueDatabasePath(): string {
@@ -116,14 +186,36 @@ function queueDatabasePath(): string {
     throw new Error("GROM_HOST_STATE_PATH must be set to an absolute path");
   }
   const database = join(configured, "queue", "grom-queue.sqlite");
-  const statePath = statSync(configured, { throwIfNoEntry: false }) ? resolveHostStatePath() : null;
-  assertHostVisiblePath(database, statePath, "Queue database");
+  assertHostVisiblePath(database, existingHostStatePath(), "Queue database");
   return database;
 }
 
-function printReport({ since, json }: NonNullable<ReturnType<typeof parseReportArguments>>): void {
-  const result = buildQueueReport({ databasePath: queueDatabasePath(), since });
-  process.stdout.write(json ? formatQueueReportJson(result) : formatQueueReportText(result));
+function printReport({
+  since,
+  json,
+  repositories,
+}: NonNullable<ReturnType<typeof parseReportArguments>>): void {
+  const reports = buildQueueReports(
+    { databasePath: queueDatabasePath(), since },
+    resolveRepositoryIds(repositories),
+  );
+  const [first, ...rest] = reports;
+  if (rest.length === 0) {
+    process.stdout.write(
+      json ? formatQueueReportJson(first.report) : formatQueueReportText(first.report),
+    );
+  } else {
+    process.stdout.write(
+      json
+        ? `${JSON.stringify({ repositories: reports }, null, 2)}\n`
+        : reports
+            .map(
+              ({ repositoryId, report }) =>
+                `Repository ${repositoryId}\n${formatQueueReportText(report)}`,
+            )
+            .join("\n"),
+    );
+  }
 }
 
 export async function runQueueCommand(args: readonly string[]): Promise<number> {
@@ -133,8 +225,9 @@ export async function runQueueCommand(args: readonly string[]): Promise<number> 
     return 0;
   }
   try {
-    if (command === "replay" && options.length === 1 && options[0] === "--verify") {
-      return replay();
+    if (command === "replay") {
+      const input = parseReplayArguments(options);
+      if (input !== null) return replay(input.repository);
     }
     if (command === "report") {
       const input = parseReportArguments(options);
