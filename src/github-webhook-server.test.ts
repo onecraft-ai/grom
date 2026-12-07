@@ -74,7 +74,11 @@ async function close(server: ReturnType<typeof createGitHubWebhookServer>): Prom
   });
 }
 
-async function queueWebhookFixture(t: TestContext, enableQueue = true) {
+async function queueWebhookFixture(
+  t: TestContext,
+  enableQueue = true,
+  servedRepositoryIds = new Set(["200000001"]),
+) {
   const directory = mkdtempSync(join(tmpdir(), "grom-webhook-queue-"));
   const databasePath = join(directory, "grom.sqlite");
   const repository = await openCoordinatorRepository(databasePath);
@@ -82,9 +86,10 @@ async function queueWebhookFixture(t: TestContext, enableQueue = true) {
   const queue = await openQueueRepository(queuePath);
   const callbacks = { reviews: 0, commands: 0, queue: 0 };
   const errors: unknown[] = [];
+  const queueNotifications: string[] = [];
   const server = createGitHubWebhookServer({
     repository,
-    ...(enableQueue ? { queueRepository: queue, queueTarget: "acme/work" } : {}),
+    ...(enableQueue ? { queueRepository: queue, servedRepositoryIds } : {}),
     webhookSecret: secret,
     installationId: "100000001",
     repositoryId: "200000001",
@@ -99,7 +104,8 @@ async function queueWebhookFixture(t: TestContext, enableQueue = true) {
     onReviewCommandDelivery: () => {
       callbacks.commands += 1;
     },
-    onQueueDelivery: () => {
+    onQueueDelivery: (repositoryId) => {
+      queueNotifications.push(repositoryId);
       callbacks.queue += 1;
     },
   });
@@ -140,7 +146,7 @@ async function queueWebhookFixture(t: TestContext, enableQueue = true) {
     await new Promise((resolve) => setImmediate(resolve));
     return response.statusCode;
   };
-  return { send, queue, queuePath, databasePath, callbacks, errors };
+  return { send, queue, queuePath, databasePath, callbacks, errors, queueNotifications };
 }
 
 test("queue-only webhook deliveries require signature, delivery ID and repository authority", async (t) => {
@@ -311,6 +317,27 @@ test("webhooks for other registered repositories never enter the Queue ledger", 
     database.close();
   }
   assert.equal(callbacks.queue, 0);
+});
+
+test("queue webhooks record and notify by the authorized repository ID", async (t) => {
+  const served = new Set(["200000001", "200000002"]);
+  const { send, queue, queueNotifications } = await queueWebhookFixture(t, true, served);
+  assert.equal(await send("status", { sha: "a".repeat(40) }), 202);
+  assert.deepEqual(queueNotifications, ["200000001"]);
+  assert.equal(
+    await send("pull_request", {
+      repository: { id: 200000002, full_name: "Acme/Other" },
+      action: "opened",
+      number: 42,
+      pull_request: { number: 42, head: { sha: "b".repeat(40) } },
+    }),
+    202,
+  );
+  assert.deepEqual(queueNotifications, ["200000001", "200000002"]);
+  assert.deepEqual(
+    queue.listPendingDeliveries().map(({ repositoryId }) => repositoryId),
+    ["200000001", "200000002"],
+  );
 });
 
 test("queue-only events remain unsupported without a queue repository", async (t) => {

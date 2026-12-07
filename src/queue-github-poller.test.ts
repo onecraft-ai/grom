@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { pullNumbers } from "./queue-github-observations.js";
-import { QueueGitHubPaused, QueueGitHubPoller, QueueTokenRejected } from "./queue-github-poller.js";
+import {
+  QueueGitHubInstallationGate,
+  QueueGitHubPaused,
+  QueueGitHubPoller,
+  QueueTokenRejected,
+} from "./queue-github-poller.js";
+
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const tokenPath = "/app/installations/17/access_tokens";
@@ -31,9 +41,12 @@ function fixture(
     installationId: "17",
     privateKey,
     now: () => now,
-    onPause: (deadline) => {
-      pausedUntil = deadline;
-    },
+    installationGate: new QueueGitHubInstallationGate("17", {
+      loadGitHubPause: () => pausedUntil,
+      recordGitHubPause: (_installationId, deadline) => {
+        pausedUntil = deadline;
+      },
+    }),
     fetch: async (target, init = {}) => {
       const url = new URL(String(target));
       const request = `${init.method} ${url.pathname}`;
@@ -316,3 +329,85 @@ test("secondary and primary rate limits set separate deadlines and prevent reque
   assert.equal(calls, 3);
   verifyRequests();
 });
+
+for (const status of [403, 429]) {
+  test(`an installation shares and restores a ${status} pause across repository pollers`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "queue-github-pause-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const database = join(directory, "queue.sqlite");
+    let now = Date.parse("2026-03-01T10:00:00Z");
+    const started = Promise.withResolvers<void>();
+    const limited = Promise.withResolvers<Response>();
+    const requests: string[] = [];
+    const makePoller = (repositoryId: number, installationGate: QueueGitHubInstallationGate) => {
+      const poller = new QueueGitHubPoller({
+        appId: "3",
+        installationId: "17",
+        installationGate,
+        privateKey,
+        now: () => now,
+        fetch: async (target) => {
+          const { pathname } = new URL(String(target));
+          requests.push(pathname);
+          if (pathname === tokenPath) {
+            return Response.json({
+              token: "fixture-token",
+              expires_at: new Date(now + 3_600_000).toISOString(),
+              permissions: readPermissions,
+            });
+          }
+          if (pathname === "/repos/acme/a") {
+            started.resolve();
+            return limited.promise;
+          }
+          assert.equal(pathname, "/repos/acme/b");
+          return Response.json({});
+        },
+      });
+      poller.scopeToRepository(repositoryId);
+      return poller;
+    };
+
+    const ledger = await openQueueRepository(database);
+    try {
+      const gate = new QueueGitHubInstallationGate("17", ledger);
+      const a = makePoller(1, gate);
+      const b = makePoller(2, gate);
+      await b.get("/repos/acme/b"); // Warm B's token so its GET competes directly with A's GET.
+      requests.length = 0;
+      const response = a.get("/repos/acme/a");
+      await started.promise;
+      const blocked = assert.rejects(b.get("/repos/acme/b"), QueueGitHubPaused);
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(requests, [tokenPath, "/repos/acme/a"]);
+      } finally {
+        limited.resolve(
+          status === 403
+            ? Response.json({ message: "Secondary rate limit" }, { status })
+            : Response.json({}, { status, headers: { "Retry-After": "60" } }),
+        );
+      }
+      assert.equal((await response).status, status);
+      await blocked;
+      assert.equal(b.pauseUntilMs, now + 60_000);
+      assert.deepEqual(requests, [tokenPath, "/repos/acme/a"]);
+      assert.equal(ledger.loadGitHubPause("17"), b.pauseUntilMs);
+    } finally {
+      await ledger.close();
+    }
+
+    const reopened = await openQueueRepository(database);
+    try {
+      const restarted = makePoller(2, new QueueGitHubInstallationGate("17", reopened));
+      requests.length = 0;
+      await assert.rejects(restarted.get("/repos/acme/b"), QueueGitHubPaused);
+      assert.deepEqual(requests, []);
+      now += 60_000;
+      assert.equal((await restarted.get("/repos/acme/b")).status, 200);
+      assert.deepEqual(requests, [tokenPath, "/repos/acme/b"]);
+    } finally {
+      await reopened.close();
+    }
+  });
+}

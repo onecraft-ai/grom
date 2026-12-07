@@ -1,4 +1,5 @@
 import { isAbsolute, join } from "node:path";
+import type { RepositoryRegistration } from "./repository-registry.js";
 
 export interface QueueConfig {
   readonly owner: string;
@@ -60,4 +61,52 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     statePath,
     mirrorDirectory: absolutePath("GROM_QUEUE_MIRROR_DIR", join(statePath, "queue", "mirrors")),
   };
+}
+
+export type HostedQueueConfig = QueueConfig & Pick<RepositoryRegistration, "repositoryId">;
+
+export function loadHostedQueueConfigs(
+  env: NodeJS.ProcessEnv,
+  repositories: readonly RepositoryRegistration[],
+): HostedQueueConfig[] {
+  const {
+    GROM_QUEUE_REPOSITORIES: selection,
+    GROM_QUEUE_REPO_OWNER: owner,
+    GROM_QUEUE_REPO_NAME: name,
+  } = env;
+  if (selection === undefined && owner === undefined && name === undefined) return [];
+  if (selection !== undefined) {
+    if (selection !== "registered" || owner !== undefined || name !== undefined) {
+      throw new Error(
+        "GROM_QUEUE_REPOSITORIES must be registered and used without GROM_QUEUE_REPO_OWNER or GROM_QUEUE_REPO_NAME",
+      );
+    }
+    if (repositories.length === 0 || repositories.some((entry) => entry.owner === "*")) {
+      throw new Error(
+        "GROM_QUEUE_REPOSITORIES=registered requires named repositories in repositories.json",
+      );
+    }
+    return repositories.map((entry) => {
+      const config = loadQueueConfig({
+        ...env,
+        GROM_QUEUE_REPO_OWNER: entry.owner,
+        GROM_QUEUE_REPO_NAME: entry.name,
+      });
+      if (entry.installationId !== config.installationId) {
+        throw new Error("Queue repository is outside the configured installation");
+      }
+      return { ...config, repositoryId: entry.repositoryId };
+    });
+  }
+  const config = loadQueueConfig(env);
+  const target = `${config.owner}/${config.name}`;
+  const registration = repositories.find(
+    (entry) =>
+      entry.installationId === config.installationId &&
+      (entry.owner === "*" ||
+        `${entry.owner}/${entry.name}`.toLowerCase() === target.toLowerCase()),
+  );
+  if (!registration)
+    throw new Error(`Queue repository ${target} must be listed in repositories.json`);
+  return [{ ...config, repositoryId: registration.repositoryId }];
 }

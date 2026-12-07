@@ -146,6 +146,44 @@ test("deliveries for one repository coalesce into a single debounced wake", () =
   assert.equal(pending.length, 0);
 });
 
+test("a busy runner retains its command window while another repository wakes", () => {
+  const clock = { now: 0 };
+  const { repository, add, marked } = ledger();
+  const queue = consumer(repository, clock, { repositoryIds: ["20", "21"] });
+  const command = add({
+    eventName: "issue_comment",
+    action: "created",
+    payloadJson: commentPayload("/grom queue"),
+  });
+  const other = add({ repositoryId: "21" });
+  const readyAt = (repositoryId: string) => (repositoryId === "20" ? 7_000 : 0);
+  assert.deepEqual(queue.poll(), { claimed: 2, ignored: 0 });
+  clock.now = 1_000;
+  const [wake, ...rest] = queue.takeDue(readyAt);
+  assert.ok(wake);
+  assert.deepEqual(rest, []);
+  assert.equal(wake.repositoryId, "21");
+  assert.deepEqual(wake.deliveryIds, [other]);
+  queue.settle(wake);
+  assert.equal(queue.nextDeadlineMs(readyAt), 7_000);
+
+  clock.now = 6_000;
+  const synchronize = add({ receivedAtMs: 6_000, headSha: headB });
+  queue.poll();
+  clock.now = 7_000;
+  const [delayed, ...remaining] = queue.takeDue(readyAt);
+  assert.ok(delayed);
+  assert.deepEqual(remaining, []);
+  assert.equal(delayed.repositoryId, "20");
+  assert.deepEqual(delayed.deliveryIds, [command, synchronize]);
+  assert.equal(delayed.commands[0]?.headChangedAfterCommand, true);
+  queue.settle(delayed);
+  assert.deepEqual(
+    marked.map(({ reasonCode }) => reasonCode),
+    ["wake_triggered", "wake_triggered", "wake_coalesced"],
+  );
+});
+
 test("a busy delivery stream cannot postpone a wake past the maximum debounce", () => {
   const clock = { now: 0 };
   const { repository, add } = ledger();

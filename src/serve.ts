@@ -1216,6 +1216,7 @@ export async function startGromServe(
     appId: configuration.githubAppId,
     installationId: configuration.githubInstallationId,
     privateKeyPath: configuration.githubAppPrivateKeyPath,
+    repositories: registeredRepositories,
   }).catch((error: unknown) => {
     logger.error("queue.runtime_stopped", { error, reasonCode: "queue_runtime_unavailable" });
     return undefined;
@@ -1226,7 +1227,7 @@ export async function startGromServe(
       ? {}
       : {
           queueRepository: queueRuntime.repository,
-          queueTarget: queueRuntime.target,
+          servedRepositoryIds: queueRuntime.servedRepositoryIds,
           onQueueDelivery: queueRuntime.notify,
         }),
     webhookSecret,
@@ -1234,14 +1235,7 @@ export async function startGromServe(
     repositoryId: configuration.githubRepositoryId,
     appSlug: appIdentity.slug,
     commandActors: instanceDefaults.admission.commandActors,
-    repositories: configuration.githubRepositories ?? [
-      {
-        installationId: configuration.githubInstallationId,
-        repositoryId: configuration.githubRepositoryId,
-        owner: "*",
-        name: "*",
-      },
-    ],
+    repositories: registeredRepositories,
     onError: reportError,
     onLifecycleEvent: (event) =>
       logger.info(event.event, {
