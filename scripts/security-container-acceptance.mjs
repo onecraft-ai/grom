@@ -5,7 +5,7 @@ const workspace = process.cwd();
 assert.equal(workspace.includes(","), false, "workspace path cannot contain a comma");
 
 const dockerfile = `FROM docker:29.1.3-cli@sha256:4fa0ee1f3a7e4354c4ea34558b6d4ee32859baf4973d4c8ccc8e7fe3dd730c04 AS docker_cli
-FROM node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
 COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
 `;
 const build = spawnSync("docker", ["build", "--quiet", "-"], {

@@ -49,7 +49,7 @@ test("CI runs an enforced sharded gate after a dependency-free preflight", () =>
   const agentContract = /^ {2}agent-contract:\n([\s\S]*?)(?=^ {2}[a-z-]+:)/m.exec(workflow)?.[1];
   assert.ok(agentContract);
   assert.doesNotMatch(agentContract, /npm ci|npm run build|cache:/);
-  assert.match(agentContract, /node-version: 24$/m);
+  assert.match(agentContract, /node-version: 26$/m);
   const smoke = /^ {2}smoke:\n([\s\S]*?)(?=^ {2}[a-z-]+:)/m.exec(workflow)?.[1];
   assert.ok(smoke);
   assert.match(smoke, /needs: agent-contract/);
@@ -76,7 +76,7 @@ test("coordinator package and image exclude test-only payload with one schema al
     assert.equal(packageJson.files.includes(path), false);
   }
   const packageSchemas = packageJson.files.filter((path) => path.startsWith("schemas/")).sort();
-  const productionStage = dockerfile.slice(dockerfile.lastIndexOf("\nFROM node:24-trixie-slim"));
+  const productionStage = dockerfile.slice(dockerfile.lastIndexOf("\nFROM node:26-trixie-slim"));
   const imageSchemas = [...productionStage.matchAll(/^COPY (schemas\/\S+) \.\/schemas\/\S+$/gmu)]
     .map((match) => match[1])
     .filter((path): path is string => path !== undefined)
@@ -101,7 +101,7 @@ test("provider images pin both subscription runtimes and isolated runners", () =
   assert.match(claude, /claude-auth-status\.js/);
   const coordinator = readFileSync("Dockerfile", "utf8");
   // Review checkout extracts archives with the system tar, so the base image must include it.
-  assert.match(coordinator, /node:24-trixie-slim@/);
+  assert.match(coordinator, /node:26-trixie-slim@/);
 });
 
 test("reference Compose bounds local logs and operator runbook uses one-shot CLI containers", () => {

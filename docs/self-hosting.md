@@ -14,7 +14,7 @@ Two outbound paths are separate, and only one of them is yours to restrict (see 
 ## Prerequisites
 
 - **OS:** Linux host (Docker Engine / Docker Compose v2)
-- **Node.js:** not needed to run GROM; `24.x` (`>=24.18.1 <25`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
+- **Node.js:** not needed to run GROM; `26.x` (`>=26 <27`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
 - **Public HTTPS endpoint:** Reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) forwarding `POST /webhooks/github` to `127.0.0.1:8787`
 - **Provider credentials:** An OpenAI API key (`OPENAI_API_KEY`, Codex) and/or an Anthropic API key (`ANTHROPIC_API_KEY`, Claude). For Claude, an operator-controlled Anthropic-compatible gateway (`credential: gateway`) is the alternative, and `engine.providers.claude.runtime` selects between the default `agent_sdk` runtime and the `messages_api` runtime. Read [`compliance.md`](compliance.md) before choosing a credential mode; all modes are described in [`providers.md`](providers.md).
 
