@@ -1,4 +1,4 @@
-import { sign, type KeyLike } from "node:crypto";
+import { createPrivateKey, type KeyLike, type KeyObject, sign } from "node:crypto";
 import { GROM_VERSION } from "./version.js";
 
 interface CreateGitHubAppJwtInput {
@@ -26,6 +26,30 @@ interface GitHubInstallationTokenProviderOptions {
 interface GitHubAppIdentity {
   readonly id: string;
   readonly slug: string;
+}
+
+// GitHub signs App JWTs only with RS256 and generates 2048-bit App keys; refusing anything else
+// at load time turns a later opaque authentication failure into a startup diagnostic.
+const minimumGitHubAppKeyBits = 2048;
+
+export function loadGitHubAppPrivateKey(pem: string): KeyObject {
+  let key: KeyObject;
+  try {
+    key = createPrivateKey(pem);
+  } catch (cause) {
+    throw new Error("GitHub App private key is not a valid PEM private key", { cause });
+  }
+  const keyType = key.asymmetricKeyType ?? "an unknown key type";
+  if (keyType !== "rsa") {
+    throw new Error(`GitHub App private key must be an RSA key, found ${keyType}`);
+  }
+  const modulusLength = key.asymmetricKeyDetails?.modulusLength;
+  if (modulusLength === undefined || modulusLength < minimumGitHubAppKeyBits) {
+    const minimum = String(minimumGitHubAppKeyBits);
+    const found = modulusLength === undefined ? "an unknown size" : `${String(modulusLength)} bits`;
+    throw new Error(`GitHub App private key must be at least ${minimum} bits, found ${found}`);
+  }
+  return key;
 }
 
 function encode(value: unknown): string {

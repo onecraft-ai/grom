@@ -1,4 +1,3 @@
-import { createPrivateKey } from "node:crypto";
 import { accessSync, constants, lstatSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { analysisImagePresence, type openAnalysisContainerSession } from "./analysis-container.js";
@@ -11,7 +10,11 @@ import {
   claudeImageRuntimeLabel,
   claudeImageRuntimeMismatch,
 } from "./engines/local-review-engine.js";
-import { GitHubInstallationTokenProvider, observeGitHubAppIdentity } from "./github-app.js";
+import {
+  GitHubInstallationTokenProvider,
+  loadGitHubAppPrivateKey,
+  observeGitHubAppIdentity,
+} from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
 import { loadQueueConfig, type QueueConfig } from "./queue-config.js";
@@ -205,7 +208,7 @@ export async function runDoctor(
     configuration.githubAppPrivateKeyPath,
     "GitHub App private key",
   );
-  const privateKey = createPrivateKey(privateKeyPem);
+  const privateKey = loadGitHubAppPrivateKey(privateKeyPem);
   const identity = await observeGitHubAppIdentity({
     appId: configuration.githubAppId,
     privateKey,
@@ -500,6 +503,11 @@ export async function restoreDatabase(
   return { database: target, ...verifyDatabasePath(target) };
 }
 
+// Feedback refresh only reads review-comment reactions on registered repositories, so the report
+// token is narrowed to those repositories and read access; doctor keeps the full installation
+// token because it verifies the installation's granted permissions.
+const reportFeedbackTokenPermissions = { metadata: "read", pull_requests: "read" } as const;
+
 export async function createReport(
   options: {
     readonly sinceMs: number;
@@ -517,17 +525,22 @@ export async function createReport(
   let repositories: ReturnType<typeof loadServeConfiguration>["githubRepositories"];
   if (options.refreshFeedback) {
     const configuration = loadServeConfiguration(environment);
-    const privateKey = createPrivateKey(
+    const privateKey = loadGitHubAppPrivateKey(
       protectedFile(configuration.githubAppPrivateKeyPath, "GitHub App private key"),
     );
+    repositories = configuration.githubRepositories ?? [];
     api = new InstallationGitHubRestApi(
       new GitHubInstallationTokenProvider({
         appId: configuration.githubAppId,
         installationId: configuration.githubInstallationId,
         privateKey,
+        repositoryIds:
+          repositories.length === 0
+            ? [configuration.githubRepositoryId]
+            : repositories.map(({ repositoryId }) => repositoryId),
+        permissions: reportFeedbackTokenPermissions,
       }),
     );
-    repositories = configuration.githubRepositories ?? [];
   }
   const nowMs = options.nowMs ?? Date.now();
   const built = await buildReport({

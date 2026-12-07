@@ -1,4 +1,3 @@
-import { createPrivateKey } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,7 +14,11 @@ import {
   createGitHubGitReviewSourceFactory,
   createGitHubGitSnapshotSourceFactory,
 } from "./git-review-source.js";
-import { GitHubInstallationTokenProvider, observeGitHubAppIdentity } from "./github-app.js";
+import {
+  GitHubInstallationTokenProvider,
+  loadGitHubAppPrivateKey,
+  observeGitHubAppIdentity,
+} from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import {
   GitHubRunStatusCommentPublisher,
@@ -353,7 +356,7 @@ export async function startGromServe(
     "GitHub webhook secret",
   ).replace(/\r?\n$/, "");
   if (webhookSecret.length === 0) throw new Error("GitHub webhook secret must not be empty");
-  const privateKey = createPrivateKey(privateKeyPem);
+  const privateKey = loadGitHubAppPrivateKey(privateKeyPem);
   let logFileSink: RotatingFileSink | undefined;
   let reportLogSinkFailure: ((error: unknown) => void) | undefined;
   if (dependencies.logger === undefined && configuration.logFile !== undefined) {

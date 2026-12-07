@@ -8,12 +8,14 @@ import Database from "better-sqlite3";
 import type { AnalysisContainerSession } from "./analysis-container.js";
 import {
   backupDatabase,
+  createReport,
   type DoctorDependencies,
   restoreDatabase,
   runDoctor,
   validateConfiguration,
 } from "./operator.js";
 import { runFixtureReviewFlow } from "./review-delivery.test-helper.js";
+import { applyMigrations } from "./storage/migrations.js";
 import {
   backupDatabasePath,
   readSupportBundle,
@@ -1096,4 +1098,95 @@ test("validateConfiguration applies the messages_api gateway rule", () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("doctor refuses a non-RSA GitHub App key before contacting GitHub", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-key-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  writeFileSync(
+    join(directory, "github-key.pem"),
+    privateKey.export({ type: "pkcs8", format: "pem" }),
+    { mode: 0o600 },
+  );
+  const requests: string[] = [];
+  const stubbedFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    requests.push(String(input));
+    return stubbedFetch(input, init);
+  };
+  await assert.rejects(
+    runDoctor(apiKeyInstanceEnvironment(directory)),
+    /^Error: GitHub App private key must be an RSA key, found ec$/u,
+  );
+  assert.deepEqual(requests, []);
+});
+
+test("report feedback refresh uses a repository-scoped read-only installation token", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-report-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const environment = queueEnvironment(directory);
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(
+    join(directory, "github-key.pem"),
+    privateKey.export({ type: "pkcs8", format: "pem" }),
+    { mode: 0o600 },
+  );
+  const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
+  const database = new Database(join(directory, "grom.sqlite"));
+  try {
+    applyMigrations(database);
+    database
+      .prepare(
+        `INSERT INTO finding_inline_artifacts (finding_id, installation_id, repository_id,
+          subject_number, head_sha, review_id, comment_id, state, updated_at_ms)
+        VALUES ('finding-1', ?, ?, 7, ?, 'review-1', '300000001', 'active', ?)`,
+      )
+      .run(
+        queueRegistration.installationId,
+        queueRegistration.repositoryId,
+        "a".repeat(40),
+        nowMs - 1000,
+      );
+  } finally {
+    database.close();
+  }
+  const tokenRequests: unknown[] = [];
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = async (input, init) => {
+    switch (new URL(String(input)).pathname) {
+      case "/app/installations/100000001/access_tokens":
+        tokenRequests.push(JSON.parse(String(init?.body)));
+        return Response.json(
+          {
+            token: "installation-token",
+            expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+            permissions: { metadata: "read", pull_requests: "read" },
+          },
+          { status: 201 },
+        );
+      case "/repos/octocat/hello-world/pulls/comments/300000001":
+        return Response.json({ reactions: { "+1": 2, "-1": 1, confused: 0 } });
+      default:
+        throw new Error(`Unexpected GitHub request: ${String(input)}`);
+    }
+  };
+  const report = JSON.parse(
+    await createReport(
+      { sinceMs: 60_000, format: "json", refreshFeedback: true, nowMs },
+      environment,
+    ),
+  ) as { feedback?: { useful?: number; false_positive?: number } };
+  assert.deepEqual(tokenRequests, [
+    {
+      repository_ids: [Number(queueRegistration.repositoryId)],
+      permissions: { metadata: "read", pull_requests: "read" },
+    },
+  ]);
+  assert.equal(report.feedback?.useful, 2);
+  assert.equal(report.feedback?.false_positive, 1);
 });
