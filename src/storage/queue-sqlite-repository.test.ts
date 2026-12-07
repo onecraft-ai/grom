@@ -951,6 +951,11 @@ test("a v0.19.0 ledger opens without migrating history, unresolved intents, or p
       before.close();
     }
 
+    assert.deepEqual(verifyStoredQueueReplay(path, repositoryId), {
+      eventCount: 6,
+      transitionCount: 8,
+      mismatches: [],
+    });
     const repository = await openQueueRepository(path);
     try {
       assert.deepEqual(repository.verifyReplay(repositoryId), {
