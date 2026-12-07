@@ -6,6 +6,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/codex/package.json docker/codex/package-lock.json .npmrc ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
-    && test "$(node_modules/.bin/codex --version)" = "codex-cli 0.156.1"
+    && test "$(node_modules/.bin/codex --version)" = "codex-cli 0.174.0"
 COPY LICENSE NOTICE ./
 ENV PATH="/opt/grom/node_modules/.bin:${PATH}"

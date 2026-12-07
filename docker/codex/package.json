@@ -6,6 +6,6 @@
     "node": ">=24.18.1 <25"
   },
   "dependencies": {
-    "@openai/codex": "0.156.1"
+    "@openai/codex": "0.174.0"
   }
 }
