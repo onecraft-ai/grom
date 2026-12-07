@@ -1510,9 +1510,14 @@ test("tracked repository files contain no key material or private key blocks", (
     ],
   );
 
-  const trackedPaths = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
-    .split("\0")
-    .filter((entry) => entry.length > 0);
+  let trackedPaths: string[];
+  try {
+    trackedPaths = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
+      .split("\0")
+      .filter((entry) => entry.length > 0);
+  } catch {
+    trackedPaths = repositoryFiles(".", true);
+  }
   const entries = trackedPaths.map((path) => {
     const dot = path.lastIndexOf(".");
     const ext = dot >= 0 ? path.slice(dot).toLowerCase() : "";
