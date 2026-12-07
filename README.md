@@ -100,11 +100,11 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 
 ### Progressive Rollout Modes
 
-| Mode | What It Does | GitHub Writes |
-| :--- | :--- | :--- |
-| **`shadow`** | Polls/receives webhooks, runs `git merge-tree --write-tree -z` on `B=1` / `B=3` batches, records CI observations, and computes counterfactual savings | None (read-only narrowed token; fails closed on any `write` grant) |
-| **`canary`** | Pushes assembled candidate trees to ephemeral `grom-queue/*` branches and verifies required checks `(name, app_id)` against the branch ruleset | Ephemeral refs + `grom/queue` Check Run (`main` untouched) |
-| **`active`** | Lands verified batches to `main` via compare-and-swap (`updateRefs` / `--force-with-lease`), with a **fast-path** for PRs already green on current `main`, durable `queue_outbox`, and `O(log B)` prefix bisection (`B <= 3`) | Full CAS landing + `grom/queue` Check Run |
+| Mode | Status on `feat/grom-queue` | What It Does | GitHub Writes |
+| :--- | :--- | :--- | :--- |
+| **`shadow`** | **Wired end-to-end** | Polls/receives webhooks, runs `git merge-tree --write-tree -z` on `B=1` / `B=3` batches, records CI observations, and computes counterfactual savings | None (read-only narrowed token; fails closed on any `write` grant) |
+| **`canary`** | **Library components implemented** (`createQueueCanary`) | Pushes assembled candidate trees to ephemeral `grom-queue/*` branches and verifies required checks `(name, app_id)` against the branch ruleset (not yet wired into the runner loop) | Ephemeral refs + `grom/queue` Check Run (`main` untouched) |
+| **`active`** | **Library components implemented** (`createQueueLander`) | Lands verified batches to `main` via compare-and-swap (`updateRefs` / `--force-with-lease`), with a **fast-path** for PRs already green on current `main`, durable `queue_outbox`, and `O(log B)` prefix bisection (`B <= 3`) (not yet wired into the runner loop) | Full CAS landing + `grom/queue` Check Run |
 
 ### Key Guarantees
 
@@ -114,8 +114,9 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 - **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` replays stored ledger events through the pure reducer to prove state parity.
 
 <p align="center">
-  <img src="docs/assets/screenshots/queue-check-run.png" alt="grom/queue Check Run showing batch verification and CAS landing" width="880" />
+  <img src="docs/assets/screenshots/queue-check-run.png" alt="grom/queue Check Run format (active mode)" width="880" />
 </p>
+<p align="center"><em><code>grom/queue</code> Check Run card rendered by <code>src/queue-check-run.ts</code> (published when <code>queue.mode: active</code> and <code>queue.checkRun.enabled: true</code>).</em></p>
 
 <p align="center">
   <img src="docs/assets/screenshots/queue-shadow-report.png" alt="grom queue report --since 12h terminal output separating Observed and Scenario metrics" width="880" />
@@ -474,7 +475,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | `/grom triage` | Issue | Run issue triage analysis and draft an implementation specification if `ready_for_specification` |
 | `/grom queue` | Pull Request | Opt the pull request into the merge queue at its current head SHA |
 | `/grom queue remove` / `cancel` | Pull Request | Opt the pull request out (overrides the opt-in label until re-queued) |
-| `/grom queue status` | Pull Request | Report the pull request's current queue state without mutating it |
+| `/grom queue status` | Pull Request | Refresh the `grom/queue` Check Run (no visible output outside `active` mode with `queue.checkRun.enabled: true`) |
 
 ## Documentation
 
