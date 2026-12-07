@@ -6,8 +6,6 @@ import {
   orderQueueCandidates,
   planQueueBatch,
   planSpeculativeQueueBatch,
-  shadowBatchSizes,
-  sizeQueueBatchScenario,
 } from "./queue-policy.js";
 
 test("readiness requires exact check provenance, complete evidence and repository approvals", () => {
@@ -112,28 +110,6 @@ test("all pinned items precede higher-priority work and the barrier is applied a
   );
 });
 
-test("scenario sizing uses the rolling attributable sample, Beta prior and pilot bounds", () => {
-  assert.deepEqual(shadowBatchSizes, [1, 3]);
-  assert.deepEqual(sizeQueueBatchScenario([]), {
-    size: 4,
-    failureProbability: 0.05,
-    sampleSize: 0,
-  });
-  assert.deepEqual(
-    sizeQueueBatchScenario(["culprit", "passed", "flake", "passed", "infra_failure"], {
-      window: 2,
-    }),
-    { size: 5, failureProbability: 1 / 22, sampleSize: 2 },
-  );
-  assert.equal(sizeQueueBatchScenario(Array<"passed">(60).fill("passed")).size, 6);
-  assert.equal(sizeQueueBatchScenario([], { ciConcurrency: 2 }).size, 2);
-  assert.equal(
-    sizeQueueBatchScenario(Array<"culprit">(10).fill("culprit"), { minBatch: 2 }).size,
-    1,
-  );
-  assert.throws(() => sizeQueueBatchScenario([], { window: 0 }), RangeError);
-});
-
 function speculativeMember(prNumber: number, directory = "src/api", bypassCount = 0) {
   return {
     prNumber,
@@ -157,7 +133,7 @@ test("speculation obeys batch configuration, lane boundaries and global barrier 
     planSpeculativeQueueBatch([...extra, ...members], {
       nowMs: 0,
       agingStepMs: 1,
-      batch: { maxSize },
+      batch: { minSize: 1, maxSize },
     });
   const prs = (result: ReturnType<typeof plan>) => result.members.map(({ prNumber }) => prNumber);
 
@@ -179,7 +155,7 @@ test("speculation obeys batch configuration, lane boundaries and global barrier 
 });
 
 test("a skipped item is pinned at the head once it hits the bypass limit", () => {
-  const options = { nowMs: 0, agingStepMs: 1, batch: { maxSize: 1 }, maxBypass: 2 };
+  const options = { nowMs: 0, agingStepMs: 1, batch: { minSize: 1, maxSize: 1 }, maxBypass: 2 };
   const skipped = speculativeMember(2, "src/api", 1);
   const first = planSpeculativeQueueBatch([speculativeMember(1), skipped], options);
   assert.deepEqual(first.bypassed, [{ prNumber: 2, bypassCount: 2 }]);
@@ -189,4 +165,20 @@ test("a skipped item is pinned at the head once it hits the bypass limit", () =>
     options,
   );
   assert.deepEqual(next.members, [pinned]);
+});
+
+test("speculation waits for the minimum in the leading lane without counting bypasses", () => {
+  const options = { nowMs: 0, agingStepMs: 1, batch: { minSize: 2, maxSize: 3 } };
+  const head = speculativeMember(1);
+  const otherLane = speculativeMember(2, "src/ui");
+  const peer = speculativeMember(3);
+  assert.deepEqual(planSpeculativeQueueBatch([head, otherLane], options), {
+    laneKey: null,
+    members: [],
+    bypassed: [],
+  });
+  assert.deepEqual(planSpeculativeQueueBatch([head, otherLane, peer], options).members, [
+    head,
+    peer,
+  ]);
 });

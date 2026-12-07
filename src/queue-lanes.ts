@@ -115,13 +115,11 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
   items: readonly T[],
   options: {
     readonly depth?: number;
-    readonly prefixes?: readonly { readonly prefix: string; readonly key: string }[];
     readonly barrierGlobs?: readonly string[];
   } = {},
 ): QueueLane<T>[] {
   const depth = options.depth ?? 2;
   if (!Number.isSafeInteger(depth) || depth < 1) throw new RangeError("Invalid lane depth");
-  const rules = [...(options.prefixes ?? [])].sort((a, b) => b.prefix.length - a.prefix.length);
   const globs = [...defaultBarrierGlobs, ...(options.barrierGlobs ?? [])].map((glob) =>
     glob.split("/"),
   );
@@ -180,11 +178,9 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
     }
     const keys = paths.map((path) => {
       const segments = path.split("/");
-      const rule = rules.find(({ prefix }) => path === prefix || path.startsWith(`${prefix}/`));
       const directory = segments.slice(0, Math.min(depth, segments.length - 1)).join("/") || "/";
-      const prefix = rule?.key ?? directory;
       // The global barrier owns this ID even when a regular directory is named "global".
-      const key = prefix === "global" ? "global/" : prefix;
+      const key = directory === "global" ? "global/" : directory;
       pathKeys.set(path, key);
       return key;
     });

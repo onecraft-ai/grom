@@ -1,86 +1,54 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import { loadQueueConfig } from "./queue-config.js";
 import { type QueueFetchInput, QueueGitMirror } from "./queue-git-mirror.js";
-import { openHostedQueueRuntime, serveQueue } from "./queue-runtime.js";
+import { openHostedQueueRuntime } from "./queue-runtime.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
-test("queue serve exits nonzero for missing repository", () => {
-  const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
-  const result = spawnSync(process.execPath, [cli, "queue", "serve"], {
-    encoding: "utf8",
-    env: { ...process.env, GROM_QUEUE_GITHUB_APP_ID: "2", GROM_QUEUE_REPO_NAME: "" },
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Invalid or missing GROM_QUEUE_REPO_NAME/u);
-});
-
-test("queue serve drains an in-flight request and releases the writer lock on SIGTERM", {
+test("closing the hosted queue aborts an in-flight request and releases the writer lock", {
   timeout: 10_000,
 }, async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "queue-shadow-shutdown-"));
+  const root = await mkdtemp(join(tmpdir(), "queue-host-shutdown-"));
   t.after(() => rm(root, { force: true, recursive: true }));
-  const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
   const keyPath = join(root, "queue.pem");
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   await writeFile(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
-  const preloader = String.raw`
-    globalThis.fetch = async (target, init) => {
-      if (!String(target).endsWith("/access_tokens") || init.method !== "POST") {
-        throw new Error("unexpected request");
-      }
-      process.stdout.write("token pending\n");
-      const keepAlive = setInterval(() => {}, 1000);
-      try {
-        await new Promise((resolve) => init.signal.addEventListener("abort", resolve, { once: true }));
-        init.signal.throwIfAborted();
-      } finally {
-        clearInterval(keepAlive);
-      }
-    };
-  `;
-  const child = spawn(
-    process.execPath,
-    ["--import", `data:text/javascript,${encodeURIComponent(preloader)}`, cli, "queue", "serve"],
+
+  const requested = Promise.withResolvers<void>();
+  let requestSignal: AbortSignal | undefined;
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    assert.match(String(input), /\/access_tokens$/u);
+    assert.equal(init?.method, "POST");
+    const signal = init?.signal;
+    assert.ok(signal);
+    requestSignal = signal;
+    requested.resolve();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    signal.throwIfAborted();
+  });
+  const host = await openHostedQueueRuntime(
+    { appId: "7", installationId: "8", privateKeyPath: keyPath },
     {
-      env: {
-        ...process.env,
-        GROM_QUEUE_GITHUB_APP_ID: "2",
-        GROM_GITHUB_APP_ID: "1",
-        GROM_QUEUE_GITHUB_INSTALLATION_ID: "3",
-        GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: keyPath,
-        GROM_HOST_STATE_PATH: root,
-        GROM_QUEUE_REPO_OWNER: "fixture",
-        GROM_QUEUE_REPO_NAME: "sample",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
+      GROM_HOST_STATE_PATH: root,
+      GROM_QUEUE_REPO_OWNER: "fixture",
+      GROM_QUEUE_REPO_NAME: "sample",
     },
   );
-  t.after(() => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-    stdout += chunk;
-    if (stdout.includes("token pending")) child.kill("SIGTERM");
-  });
-  const [code, signal] = await once(child, "close");
-  assert.match(stdout, /token pending/u, stderr);
-  assert.equal(signal, null);
-  assert.equal(code, 0, stderr);
+  assert.ok(host);
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([requested.promise, stopped.promise]);
+  } finally {
+    await host.close();
+  }
+  assert.equal(requestSignal?.aborted, true);
   const reopened = await openQueueRepository(join(root, "queue", "grom-queue.sqlite"));
   await reopened.close();
 });
@@ -99,7 +67,7 @@ test("hosted queue starts only when a repository is configured and requires both
   );
 });
 
-for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const) {
+for (const scenario of ["hosted", "hosted_without_node"] as const) {
   test(`queue runtime starts with the expected capabilities: ${scenario}`, {
     timeout: 10_000,
   }, async (t) => {
@@ -129,16 +97,12 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
       GROM_HOST_STATE_PATH: root,
       GROM_QUEUE_REPO_OWNER: "fixture",
       GROM_QUEUE_REPO_NAME: "sample",
-      GROM_QUEUE_GITHUB_APP_ID: "2",
-      GROM_QUEUE_GITHUB_INSTALLATION_ID: "3",
-      GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: keyPath,
     };
     const base = "a".repeat(40);
     const configReads: string[] = [];
     const tokenExchanges: { path: string; body: unknown }[] = [];
     const mutations: string[] = [];
     const requestedMirror = Promise.withResolvers<void>();
-    const controller = new AbortController();
     const repoPath = "/repos/fixture/sample";
     const stop = Promise.withResolvers<never>();
     t.mock.method(QueueGitMirror.prototype, "fetch", async (input: QueueFetchInput) => {
@@ -193,30 +157,20 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
       }
     });
 
-    if (scenario === "standalone") {
-      const running = serveQueue(loadQueueConfig(env), controller.signal);
-      try {
-        await Promise.race([requestedMirror.promise, running]);
-      } finally {
-        controller.abort();
-        await running;
-      }
-    } else {
-      const host = await openHostedQueueRuntime(
-        { appId: "7", installationId: "8", privateKeyPath: keyPath },
-        env,
-      );
-      assert.ok(host);
-      try {
-        host.start((error) => stop.reject(error));
-        await Promise.race([requestedMirror.promise, stop.promise]);
-      } finally {
-        await host.close();
-      }
+    const host = await openHostedQueueRuntime(
+      { appId: "7", installationId: "8", privateKeyPath: keyPath },
+      env,
+    );
+    assert.ok(host);
+    try {
+      host.start((error) => stop.reject(error));
+      await Promise.race([requestedMirror.promise, stop.promise]);
+    } finally {
+      await host.close();
     }
 
-    assert.deepEqual(configReads, scenario === "standalone" ? [] : [base]);
-    const tokenPath = `/app/installations/${scenario === "standalone" ? "3" : "8"}/access_tokens`;
+    assert.deepEqual(configReads, [base]);
+    const tokenPath = "/app/installations/8/access_tokens";
     assert.deepEqual(tokenExchanges, [
       { path: tokenPath, body: { permissions: { metadata: "read" } } },
       {
@@ -243,7 +197,7 @@ for (const scenario of ["standalone", "hosted", "hosted_without_node"] as const)
       };
       assert.ok(row);
       const detail = JSON.parse(row.detail_json);
-      assert.equal(detail.queuePolicy, scenario === "standalone" ? "shadow" : "active");
+      assert.equal(detail.queuePolicy, "active");
       assert.equal(detail.landingReady, scenario === "hosted" ? true : undefined);
       assert.equal(
         detail.queueModeDegraded,

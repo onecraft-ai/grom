@@ -20,6 +20,7 @@ import {
   type StoredQueueEvent,
   type StoredQueueTransition,
   validateQueueEvent,
+  verifyQueueReplay,
 } from "../queue-state-machine.js";
 import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
 import {
@@ -296,17 +297,17 @@ function releaseWriterLock(lock: WriterLock): void {
 
 export class SqliteQueueRepository implements QueueRepository {
   readonly #database: Database.Database;
-  readonly #writerLock: WriterLock;
+  readonly #writerLock: WriterLock | undefined;
   #closed = false;
 
-  constructor(database: Database.Database, writerLock: WriterLock) {
+  constructor(database: Database.Database, writerLock?: WriterLock) {
     this.#database = database;
     this.#writerLock = writerLock;
   }
 
   #assertWritable(): void {
     if (this.#closed) throw new Error("the queue repository is closed");
-    if (!this.#writerLock.holder.open || !this.#writerLock.holder.inTransaction) {
+    if (!this.#writerLock?.holder.open || !this.#writerLock.holder.inTransaction) {
       throw new Error("queue writer lock is no longer held");
     }
   }
@@ -1104,6 +1105,10 @@ export class SqliteQueueRepository implements QueueRepository {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    if (this.#writerLock === undefined) {
+      this.#database.close();
+      return;
+    }
     try {
       try {
         this.#database
@@ -1115,6 +1120,25 @@ export class SqliteQueueRepository implements QueueRepository {
     } finally {
       releaseWriterLock(this.#writerLock);
     }
+  }
+}
+
+export function verifyStoredQueueReplay(
+  databasePath: string,
+  onStep?: Parameters<typeof verifyQueueReplay>[1],
+): ReturnType<typeof verifyQueueReplay> {
+  if (statSync(databasePath, { throwIfNoEntry: false }) === undefined) {
+    return { eventCount: 0, transitionCount: 0, mismatches: [] };
+  }
+  const database = new Database(databasePath, { readonly: true, fileMustExist: true });
+  try {
+    database.pragma("temp_store = MEMORY");
+    // All replay inputs must describe the same ledger revision while the writer is running.
+    return database
+      .transaction(() => verifyQueueReplay(new SqliteQueueRepository(database), onStep))
+      .deferred();
+  } finally {
+    database.close();
   }
 }
 

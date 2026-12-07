@@ -4,9 +4,9 @@ These are product boundaries, not a snapshot of the current implementation. Only
 
 ## What GROM Is
 
-GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification, and code review. Its goal is to work like a senior engineer who knows the repository as a system: understanding the intent of a change, exploring related unmodified code independently, and verifying claims against observed evidence rather than paraphrasing diffs.
+GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification drafting, pull request review, and merge queue management. Its goal is to work like a senior engineer who knows the repository as a system: understanding the intent of a change, exploring related unmodified code independently, and verifying claims against observed evidence rather than paraphrasing diffs.
 
-GitHub is GROM's product interface. The only other entry is an operator-invoked local review of a local checkout, used to evaluate GROM before or outside a GitHub installation. Team policies and domain decisions come from the reviewed repository; GROM does not embed a hidden workflow model for a specific team or replace a project's own processes.
+GitHub is GROM's product interface. Operators can evaluate review on a local checkout and inspect queue state through local diagnostics. The merge queue integrates approved changes by testing exact candidate commits and verifying live repository authority before landing. Team policies and domain decisions come from the reviewed repository; GROM does not embed a hidden workflow model for a specific team or replace a project's own processes.
 
 ## Principles
 

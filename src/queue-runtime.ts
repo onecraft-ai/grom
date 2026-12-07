@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
-import { defaultGromConfig, loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
+import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
@@ -88,9 +88,9 @@ export async function openHostedQueueRuntime(
     return undefined;
   const config = loadQueueConfig({
     ...environment,
-    GROM_QUEUE_GITHUB_APP_ID: app.appId,
-    GROM_QUEUE_GITHUB_INSTALLATION_ID: app.installationId,
-    GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH: app.privateKeyPath,
+    GROM_GITHUB_APP_ID: app.appId,
+    GROM_GITHUB_INSTALLATION_ID: app.installationId,
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: app.privateKeyPath,
   });
   const repository = await openQueueRepository(await prepareQueueDatabase(config));
   const wake = new QueueWakeSignal();
@@ -101,8 +101,7 @@ export async function openHostedQueueRuntime(
     repository,
     notify: () => wake.notify(),
     start(onStopped) {
-      const host = { repository, wake };
-      running ??= serveQueue(config, controller.signal, host).catch(onStopped);
+      running ??= runHostedQueue(config, controller.signal, repository, wake).catch(onStopped);
     },
     async close() {
       controller.abort();
@@ -115,18 +114,11 @@ export async function openHostedQueueRuntime(
   };
 }
 
-/** Hosts the queue runtime inside a process that already owns the ledger and receives webhooks. */
-export interface QueueRuntimeHost {
-  /** The ledger owned by the host process; the runtime neither opens nor closes it. */
-  readonly repository: QueueRepository;
-  /** Notified by the webhook receiver whenever a pending queue delivery is recorded. */
-  readonly wake: QueueWakeSignal;
-}
-
-export async function serveQueue(
+async function runHostedQueue(
   config: QueueConfig,
   signal: AbortSignal,
-  host?: QueueRuntimeHost,
+  repository: QueueRepository,
+  wake: QueueWakeSignal,
 ): Promise<void> {
   const logger = createLogger();
   const instanceConfig = loadInstanceConfig();
@@ -142,7 +134,6 @@ export async function serveQueue(
   }
   if (privateKey.asymmetricKeyType !== "rsa")
     throw new Error("Queue requires an RSA App private key");
-  const database = await prepareQueueDatabase(config);
   const statePath = resolveHostStatePath({ GROM_HOST_STATE_PATH: config.statePath });
   const directory = queueFlightLogDirectory(config.statePath);
   assertHostVisiblePath(directory, statePath, "Queue flight recorder");
@@ -152,7 +143,6 @@ export async function serveQueue(
     "Queue mirror directory",
     "outside-snapshots",
   );
-  const repository = host?.repository ?? (await openQueueRepository(database));
   let flight: QueueFlightRecorder | undefined;
   try {
     let counts = { http200: 0, http304: 0, httpErr: 0 };
@@ -215,28 +205,24 @@ export async function serveQueue(
       onFailure: () => logger.warn("queue.flight_recorder_failed"),
     });
     const repositoryId = String(identity.repositoryId);
-    // The standalone pilot never writes to GitHub, so it has no write-capable client at all. A
-    // hosted runtime mints its `checks: write` token lazily, only once a policy allows a write.
-    let checkRuns: QueueCheckRunSync | undefined;
-    if (host !== undefined) {
-      const checkRunApi = new InstallationGitHubRestApi(
-        new GitHubInstallationTokenProvider({
-          appId: config.appId,
-          installationId: config.installationId,
-          privateKey,
-          repositoryIds: [repositoryId],
-          permissions: queueCheckRunPermissions,
-        }),
-      );
-      checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
-        publishQueueCheckRun(checkRunApi, {
-          ...content,
-          config: { queue: policy },
-          repository: { owner: config.owner, name: config.name },
-          appId: Number(config.appId),
-        }),
-      );
-    }
+    // The check-run client mints its write token only when policy permits publication.
+    const checkRunApi = new InstallationGitHubRestApi(
+      new GitHubInstallationTokenProvider({
+        appId: config.appId,
+        installationId: config.installationId,
+        privateKey,
+        repositoryIds: [repositoryId],
+        permissions: queueCheckRunPermissions,
+      }),
+    );
+    const checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
+      publishQueueCheckRun(checkRunApi, {
+        ...content,
+        config: { queue: policy },
+        repository: { owner: config.owner, name: config.name },
+        appId: Number(config.appId),
+      }),
+    );
     const resources = {
       owner: config.owner,
       name: config.name,
@@ -258,48 +244,46 @@ export async function serveQueue(
     let runner: QueueRunner;
     let lander: QueueLander | undefined;
     let speculation: QueueSpeculation | undefined;
-    if (host !== undefined) {
-      if (!identity.repositoryNodeId) {
-        logger.warn("queue.landing_degraded", { reasonCode: "repository_node_id_missing" });
-      } else {
-        const tokens = new QueueLandingTokenProvider({
-          appId: config.appId,
-          installationId: config.installationId,
-          privateKey,
-          repositoryId,
-        });
-        const transport = new GitHubQueueRefTransport({
-          tokens,
-          reader: createGitHubQueueRefReader(api, root),
+    if (!identity.repositoryNodeId) {
+      logger.warn("queue.landing_degraded", { reasonCode: "repository_node_id_missing" });
+    } else {
+      const tokens = new QueueLandingTokenProvider({
+        appId: config.appId,
+        installationId: config.installationId,
+        privateKey,
+        repositoryId,
+      });
+      const transport = new GitHubQueueRefTransport({
+        tokens,
+        reader: createGitHubQueueRefReader(api, root),
+        owner: config.owner,
+        name: config.name,
+        repositoryNodeId: identity.repositoryNodeId,
+      });
+      lander = new QueueLander({
+        repositoryId,
+        ledger: repository,
+        transport,
+        observer: createGitHubQueueLandingObserver(api, root),
+        verifyAuthority: (request) => runner.verifyLandingAuthority(request),
+      });
+      const refPublisher = new QueueEphemeralRefPublisher(transport, {
+        push: createGitQueueRefPush({
+          repositoryPath: mirror.path,
+          credentialDirectory: mirror.credentialDirectory,
           owner: config.owner,
           name: config.name,
-          repositoryNodeId: identity.repositoryNodeId,
-        });
-        lander = new QueueLander({
-          repositoryId,
-          ledger: repository,
-          transport,
-          observer: createGitHubQueueLandingObserver(api, root),
-          verifyAuthority: (request) => runner.verifyLandingAuthority(request),
-        });
-        const refPublisher = new QueueEphemeralRefPublisher(transport, {
-          push: createGitQueueRefPush({
-            repositoryPath: mirror.path,
-            credentialDirectory: mirror.credentialDirectory,
-            owner: config.owner,
-            name: config.name,
-            tokens,
-          }),
-        });
-        speculation = new QueueSpeculation({ ...resources, refPublisher });
-        modes.canary = new CanaryQueueRunner(speculation, repository);
-        modes.active = new ActiveQueueRunner({
-          ...resources,
-          lander,
-          speculation,
-          onLanding: ({ status }) => logLanding(status),
-        });
-      }
+          tokens,
+        }),
+      });
+      speculation = new QueueSpeculation({ ...resources, refPublisher });
+      modes.canary = new CanaryQueueRunner(speculation, repository);
+      modes.active = new ActiveQueueRunner({
+        ...resources,
+        lander,
+        speculation,
+        onLanding: ({ status }) => logLanding(status),
+      });
     }
     const commands = new QueueCommandLedger();
     const { commandAuthorized } = queueDeliveryReasonCodes;
@@ -325,18 +309,15 @@ export async function serveQueue(
               }
             },
           }),
-      queuePolicy:
-        host === undefined
-          ? { resolve: async () => ({ ...defaultGromConfig.queue, enabled: true, mode: "shadow" }) }
-          : new QueueExactBasePolicy({
-              api: queueReadOnlyApi(api),
-              owner: config.owner,
-              name: config.name,
-              instanceConfig,
-            }),
+      queuePolicy: new QueueExactBasePolicy({
+        api: queueReadOnlyApi(api),
+        owner: config.owner,
+        name: config.name,
+        instanceConfig,
+      }),
       commands,
       commandActors,
-      ...(checkRuns === undefined ? {} : { checkRuns }),
+      checkRuns,
       recentClosedMs: config.reconcileIntervalMs,
       onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
       reconciledFromMs: repository.lastCompleteReconcile(
@@ -349,18 +330,13 @@ export async function serveQueue(
       }),
     });
     await runner.finishInterruptedAttempts();
-    // Only a host that receives webhooks has a delivery stream whose silence means anything.
-    let consumer: QueueDeliveryConsumer | undefined;
-    if (host !== undefined) {
-      consumer = new QueueDeliveryConsumer({
-        repository,
-        repositoryIds: [repositoryId],
-        debounceMs: config.webhookDebounceMs,
-        maxDebounceMs: config.webhookMaxDebounceMs,
-        webhookGapMs: config.webhookGapMs,
-      });
-    }
-    const wake = host?.wake ?? new QueueWakeSignal();
+    const consumer = new QueueDeliveryConsumer({
+      repository,
+      repositoryIds: [repositoryId],
+      debounceMs: config.webhookDebounceMs,
+      maxDebounceMs: config.webhookMaxDebounceMs,
+      webhookGapMs: config.webhookGapMs,
+    });
     let nextReconcile = 0;
     let nextPoll = 0;
     let lastStartMs = Number.NEGATIVE_INFINITY;
@@ -370,11 +346,11 @@ export async function serveQueue(
         await wait(pause);
         continue;
       }
-      consumer?.poll();
+      consumer.poll();
       const start = Date.now();
       // Webhooks only bring the next read forward; X-Poll-Interval still spaces cycle starts.
       const spaced = start >= lastStartMs + api.pollIntervalMs;
-      const wakes: QueueWake[] = spaced ? (consumer?.takeDue() ?? []) : [];
+      const wakes: QueueWake[] = spaced ? consumer.takeDue() : [];
       if (start >= nextPoll || wakes.length > 0) {
         const reconcile = start >= nextReconcile || wakes.some((item) => item.reconcile);
         for (const item of wakes) {
@@ -399,17 +375,17 @@ export async function serveQueue(
             if (paused) break;
           }
           // Commit command decisions before they can authorize a landing.
-          consumer?.settleSome(settlements);
+          consumer.settleSome(settlements);
           if (paused) {
-            for (const item of wakes) consumer?.release(item);
+            for (const item of wakes) consumer.release(item);
             continue;
           }
           counts = { http200: 0, http304: 0, httpErr: 0 };
           api.resetPollInterval();
           await runner.cycle(reconcile, counts);
-          for (const item of wakes) consumer?.settle(item, settlements, deferred);
+          for (const item of wakes) consumer.settle(item, settlements, deferred);
         } catch (error) {
-          for (const item of wakes) consumer?.release(item);
+          for (const item of wakes) consumer.release(item);
           throw error;
         }
         lastStartMs = start;
@@ -418,7 +394,7 @@ export async function serveQueue(
         // Space cycle starts even when GitHub gives many identical installations the same interval.
         nextPoll = start + interval + Math.floor(Math.random() * interval * 0.1);
       }
-      const due = consumer?.nextDeadlineMs() ?? null;
+      const due = consumer.nextDeadlineMs();
       let wakeAt = nextPoll;
       if (due !== null) wakeAt = Math.min(wakeAt, Math.max(due, lastStartMs + api.pollIntervalMs));
       await wake.wait(Math.max(0, wakeAt - Date.now()), signal);
@@ -426,10 +402,6 @@ export async function serveQueue(
   } catch (error) {
     if (!signal.aborted) throw error;
   } finally {
-    try {
-      flight?.close();
-    } finally {
-      if (host === undefined) await repository.close();
-    }
+    flight?.close();
   }
 }

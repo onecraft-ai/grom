@@ -1,6 +1,6 @@
 # GROM Repository Instructions
 
-GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification, and code review. GitHub is the product interface; the only other entry is the operator-invoked `grom review-local` test-drive of a local checkout, in which GROM makes no GitHub API request. Review policy comes from the inspected repository's instructions and configuration, not from GROM's source code.
+GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification drafting, pull request review, and merge queue management. GitHub is the product interface; the only other entry is the operator-invoked `grom review-local` test-drive of a local checkout, in which GROM makes no GitHub API request. Review policy comes from the inspected repository's instructions and configuration, not from GROM's source code.
 
 The highest authority is `CONSTITUTION.md`. Any change violating a constitutional principle is rejected even if everything else passes.
 
@@ -38,12 +38,22 @@ All source code, comments, documentation, commit messages, PR descriptions, and 
 
 The behavioral review contract lives in `docs/product/review-invariants.md`. **Read it in full before changing review behavior**—neither Codex nor Claude expands Markdown links automatically.
 
+## Repository Map
+
+| Path | Responsibility |
+| --- | --- |
+| `src/cli.ts`, `src/serve.ts` | CLI dispatch and hosted GitHub App runtime |
+| `src/queue-*.ts` | Merge queue policy, state machine, GitHub transport, local Git assembly, mode runners, and operator commands |
+| `src/storage/queue-*.ts` | Queue ledger, writer ownership, and read-only reports and replay |
+| `migrations/queue/` | Append-only migration stream for the queue ledger |
+
 ## Documents
 
 - Constitution: `CONSTITUTION.md`
 - Review invariants: `docs/product/review-invariants.md`
 - Issue flow: `docs/product/issue-flow.md`
 - Request lifecycle: `docs/product/request-lifecycle.md`
+- Merge queue: `docs/decisions/grom-queue-architecture.md` and `docs/specs/grom-queue/README.md`
 - Architecture & trust model: `docs/architecture.md`
 - Self-hosting & reference deployment: `docs/self-hosting.md` & `deploy/reference/README.md`
 - Configuration reference: `docs/configuration.md`

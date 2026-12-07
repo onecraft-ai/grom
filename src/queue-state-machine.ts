@@ -180,7 +180,6 @@ export const queueEventKinds = [
 export type QueueEventKind = (typeof queueEventKinds)[number];
 
 export const queueEffectKinds = ["fetch_mirror", "assemble_batch", "record_scenario"] as const;
-export type QueueEffectKind = (typeof queueEffectKinds)[number];
 
 export const pendingBatchMemberOutcome = "pending";
 
@@ -329,7 +328,9 @@ export type QueueEventBody =
     }
   | {
       readonly kind: "batch_split";
-      readonly payload: BatchSignalPayload & { readonly reason?: QueueBisectionReason };
+      readonly payload: BatchSignalPayload & {
+        readonly reason: QueueBisectionReason | "required_check_failed";
+      };
     }
   | {
       readonly kind: "batch_checks_missing";
@@ -946,7 +947,9 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
     );
   } else if (event.kind === "batch_cancelled" || event.kind === "batch_superseded") {
     step.moveBatch(batch, rule.to, event.payload.reason);
-  } else if (event.kind === "batch_split" || event.kind === "batch_checks_missing") {
+  } else if (event.kind === "batch_split") {
+    step.moveBatch(batch, rule.to, event.payload.reason);
+  } else if (event.kind === "batch_checks_missing") {
     step.moveBatch(batch, rule.to, event.payload.reason ?? null);
   } else if (event.kind === "batch_interaction") {
     step.moveBatch(batch, rule.to, "interaction");
@@ -1277,10 +1280,11 @@ class PayloadReader {
     return this.#record[key] === null ? null : this.text(key);
   }
 
-  bisectionReason(): { readonly reason?: QueueBisectionReason } {
-    if (!Object.hasOwn(this.#record, "reason")) return {};
+  bisectionReason(): QueueBisectionReason | "required_check_failed" {
     const reason = this.#record.reason;
-    return includes(queueBisectionReasons, reason) ? { reason } : this.fail();
+    return reason === "required_check_failed" || includes(queueBisectionReasons, reason)
+      ? reason
+      : this.fail();
   }
 }
 
@@ -1417,8 +1421,11 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
       return { kind, payload: { batchId, reason: "check_never_reported" } };
     }
     case "batch_split": {
-      const reader = new PayloadReader(kind, payload, ["batchId"], ["reason"]);
-      return { kind, payload: { batchId: reader.text("batchId"), ...reader.bisectionReason() } };
+      const reader = new PayloadReader(kind, payload, ["batchId", "reason"]);
+      return {
+        kind,
+        payload: { batchId: reader.text("batchId"), reason: reader.bisectionReason() },
+      };
     }
     default: {
       const reader = new PayloadReader(kind, payload, ["batchId"]);

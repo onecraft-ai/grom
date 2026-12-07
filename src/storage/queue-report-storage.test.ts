@@ -8,7 +8,11 @@ import type { TestContext } from "node:test";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PrObservedPayload, QueueEvent, QueueEventBody } from "../queue-state-machine.js";
-import { planRecordedQueueStep, queueItemId } from "../queue-state-machine.js";
+import {
+  planRecordedQueueStep,
+  queueItemId,
+  speculativeQueueAttemptKinds,
+} from "../queue-state-machine.js";
 import type { QueueReport } from "./queue-report-storage.js";
 import {
   buildQueueReport,
@@ -297,6 +301,7 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
         occupancy_ms: 0,
         attempt_duration_ms: noDistribution,
         individual_failure_rate: noRatio,
+        speculative_ci_failure_rate: noRatio,
       },
       latency: {
         cohort_size: 0,
@@ -328,8 +333,6 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
       ci_runs: { b1: 0, b3_best_case: 0, b3_worst_case: 0 },
       ci_runs_avoided: { min: 0, max: 0 },
       ci_minutes_saved: { min: 0, max: 0 },
-      speculative_ci_failure_rate: null,
-      speculative_ci_failure_rate_status: "not_measured_in_shadow",
     },
   };
   assert.deepEqual(empty, expected);
@@ -338,7 +341,7 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
   const text = formatQueueReportText(empty);
   assert.match(text, /^Window: \[2026-01-01T12:00:00\.000Z, 2026-01-02T12:00:00\.000Z\) UTC/mu);
   assert.match(text, /Latency: n=0, p50 N\/A, p95 N\/A/u);
-  assert.match(text, /Speculative CI failure rate: N\/A \(shadow\)/u);
+  assert.match(text, /Speculative CI failure rate: 0\/0 = N\/A/u);
 });
 
 test("the report reads a live ledger without taking its writer lock or writing to it", async (t) => {
@@ -789,6 +792,7 @@ test("CI occupancy uses check intervals and scenarios calibrate against earlier 
     occupancy_ms: 32 * minute,
     attempt_duration_ms: { n: 3, p50: 10 * minute, p95: 19 * minute },
     individual_failure_rate: { numerator: 1, denominator: 2, value: 0.5 },
+    speculative_ci_failure_rate: noRatio,
   });
   assert.deepEqual(report.observed.latency, {
     cohort_size: 3,
@@ -825,8 +829,6 @@ test("CI occupancy uses check intervals and scenarios calibrate against earlier 
     ci_runs: { b1: 3, b3_best_case: 1, b3_worst_case: 2.75 },
     ci_runs_avoided: { min: 0.25, max: 2 },
     ci_minutes_saved: { min: 2.5, max: 20 },
-    speculative_ci_failure_rate: null,
-    speculative_ci_failure_rate_status: "not_measured_in_shadow",
   });
   const text = formatQueueReportText(report);
   assert.match(text, /Wall-clock occupancy \(union of intervals\): 1920000 ms/u);
@@ -927,11 +929,11 @@ test("grom queue report reads the ledger under the state path and validates its 
   assert.equal(parsed.schema_version, "grom-queue-report.v1");
   assert.equal(parsed.window.duration_ms, 7 * 24 * 60 * minute);
   assert.equal(parsed.observed.pull_requests.observed, 0);
-  assert.equal(parsed.scenario.speculative_ci_failure_rate, null);
+  assert.deepEqual(parsed.observed.ci.speculative_ci_failure_rate, noRatio);
   const text = run("--since", "12h");
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /^GROM Queue report \(grom-queue-report\.v1\)$/mu);
-  assert.match(text.stdout, /Speculative CI failure rate: N\/A \(shadow\)/u);
+  assert.match(text.stdout, /Speculative CI failure rate: 0\/0 = N\/A/u);
   assert.equal(run().status, 2);
   assert.equal(run("--since").status, 2);
   assert.equal(run("--since", "--json").status, 2);
@@ -957,4 +959,83 @@ test("grom queue report reads the ledger under the state path and validates its 
   const report = JSON.parse(populated.stdout) as QueueReport;
   assert.equal(report.window.duration_ms, 12 * 60 * minute);
   assert.equal(report.observed.coverage.poll_cycles.total, 1);
+});
+
+test("the report counts recorded speculative gate verdicts and verified landings", async (t) => {
+  const repositoryId = "41001";
+  const path = await ledger(t, (repository) => {
+    for (const [pr, mode] of [
+      [1, "active"],
+      [2, "canary"],
+      [3, "canary"],
+      [4, "canary"],
+    ] as const) {
+      const time = pr * 10;
+      const batchId = `batch-${String(pr)}`;
+      const payload = { batchId };
+      const record = (offset: number, body: QueueEventBody) =>
+        commit(repository, {
+          ...queueEvent(repositoryId, at(time + offset), body),
+          simulated: false,
+        });
+      record(0, prObserved(repositoryId, at(time), pr));
+      record(1, {
+        kind: "batch_assembly_started",
+        payload: {
+          ...payload,
+          targetRef: "main",
+          scenarioId: mode,
+          attemptKind: speculativeQueueAttemptKinds.initial,
+          laneKey: "global",
+          parentBatchId: null,
+          baseSha: sha("0"),
+          memberItemIds: [queueItemId(repositoryId, pr, 1)],
+          depth: 0,
+          authorDateMs: at(time + 1),
+        },
+      });
+      record(2, {
+        kind: "batch_built",
+        payload: {
+          ...payload,
+          treeSha: sha("e"),
+          batchSha: sha("d"),
+          ortDurationMs: 1,
+        },
+      });
+      record(3, { kind: "batch_testing_started", payload });
+      if (pr === 1) {
+        record(4, { kind: "batch_checks_passed", payload });
+        record(5, { kind: "batch_landing_started", payload });
+        record(6, { kind: "batch_landed", payload });
+      } else if (pr === 2) {
+        record(4, { kind: "batch_canary_passed", payload });
+      } else if (pr === 3) {
+        record(4, {
+          kind: "batch_cancelled",
+          payload: { ...payload, reason: "required_check_failed" },
+        });
+      } else {
+        record(4, {
+          kind: "batch_checks_missing",
+          payload: { ...payload, reason: "check_never_reported" },
+        });
+      }
+    }
+  });
+  const report = hourReport(path);
+  assert.deepEqual(report.observed.ci.speculative_ci_failure_rate, {
+    numerator: 1,
+    denominator: 3,
+    value: 0.3333,
+  });
+  assert.equal(report.observed.pull_requests.merges.total, 1);
+  assert.equal(report.observed.latency.landed, 1);
+  assert.equal(report.observed.latency.exited_without_landing, 0);
+  assert.deepEqual(report.observed.latency.eligible_to_landed_ms, {
+    n: 1,
+    p50: 6 * minute,
+    p95: 6 * minute,
+  });
+  assert.match(formatQueueReportText(report), /Speculative CI failure rate: 1\/3 = 0\.3333/u);
 });

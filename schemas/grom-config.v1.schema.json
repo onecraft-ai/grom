@@ -392,12 +392,12 @@
             "minSize": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 20
+              "maximum": 3
             },
             "maxSize": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 20
+              "maximum": 3
             }
           }
         },

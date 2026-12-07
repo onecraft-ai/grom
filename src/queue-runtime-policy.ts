@@ -233,7 +233,7 @@ export function parseQueueLabels(body: unknown): readonly string[] {
 
 /**
  * Applies the repository's opt-in policy to an observed readiness. A disabled queue keeps the
- * Night 1 shadow behavior where every pull request is observed; an enabled queue only admits pull
+ * read-only observation of every pull request; an enabled queue only admits pull
  * requests whose current head was opted in.
  */
 export function gateQueueReadiness(input: {

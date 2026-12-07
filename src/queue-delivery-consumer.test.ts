@@ -6,16 +6,16 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import {
   QueueDeliveryConsumer,
-  queueDeliveryReasonCodes,
   type QueueDeliverySettlement,
   QueueWakeSignal,
+  queueDeliveryReasonCodes,
 } from "./queue-delivery-consumer.js";
 import { recordQueueWebhookDelivery } from "./queue-webhook.js";
 import {
   type QueueDeliveryDisposition,
-  queueDeliveryDispositions,
   type QueueDeliveryRecord,
   type QueueRepository,
+  queueDeliveryDispositions,
 } from "./storage/queue-repository.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
@@ -123,7 +123,6 @@ test("deliveries for one repository coalesce into a single debounced wake", () =
     trigger: "webhook",
     reconcile: false,
     deliveryIds: [first, second],
-    prNumbers: [7, 9],
     commands: [],
   });
   // Claimed deliveries stay pending until the wake completes.
@@ -205,7 +204,6 @@ test("a silent webhook stream triggers one reconciliation per gap", () => {
       trigger: "webhook_gap",
       reconcile: true,
       deliveryIds: [],
-      prNumbers: [],
       commands: [],
     },
   ]);

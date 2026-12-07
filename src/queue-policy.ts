@@ -126,55 +126,26 @@ export function planQueueBatch<T extends QueueCandidate>(
   };
 }
 
-// Outcomes arrive in chronological order for a single lane.
-export function sizeQueueBatchScenario(
-  outcomes: readonly ("passed" | "culprit" | "infra_failure" | "flake")[],
-  options: {
-    readonly window?: number;
-    readonly minBatch?: number;
-    readonly maxBatch?: number;
-    readonly ciConcurrency?: number;
-  } = {},
-): { size: number; failureProbability: number; sampleSize: number } {
-  const { window = 50, minBatch = 1, maxBatch = 6, ciConcurrency = maxBatch } = options;
-  if (
-    [window, minBatch, maxBatch, ciConcurrency].some(
-      (value) => !Number.isSafeInteger(value) || value < 1,
-    ) ||
-    minBatch > maxBatch
-  ) {
-    throw new RangeError("Invalid batch scenario bounds");
-  }
-  const sample = outcomes
-    .filter((outcome) => outcome === "passed" || outcome === "culprit")
-    .slice(-window);
-  const failures = sample.filter((outcome) => outcome === "culprit").length;
-  const failureProbability = (1 + failures) / (20 + sample.length);
-  const size =
-    failureProbability >= 0.3066
-      ? 1
-      : Math.min(
-          maxBatch,
-          ciConcurrency,
-          Math.max(minBatch, Math.round(1 / Math.sqrt(failureProbability))),
-        );
-  return { size, failureProbability, sampleSize: sample.length };
-}
-
 // Plan the next batch for one target ref. Global order decides which lane can run first
 // and where a barrier cuts off selection. Only skips within the selected lane accrue bypasses.
 export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneItem>(
   items: readonly T[],
   options: {
-    readonly batch: { readonly maxSize: number };
+    readonly batch: { readonly minSize: number; readonly maxSize: number };
     readonly lanes?: Parameters<typeof partitionQueueLanes>[1];
     readonly nowMs: number;
     readonly agingStepMs: number;
     readonly maxBypass?: number;
   },
 ) {
-  const { maxSize } = options.batch;
-  if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+  const { minSize, maxSize } = options.batch;
+  if (
+    !Number.isSafeInteger(minSize) ||
+    !Number.isSafeInteger(maxSize) ||
+    minSize < 1 ||
+    minSize > maxSize ||
+    maxSize > 3
+  ) {
     throw new RangeError("Invalid speculative batch size");
   }
 
@@ -189,6 +160,7 @@ export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneIt
   if (!head) return { laneKey: null, members: [], bypassed: [] };
 
   const members = beforeBarrier.filter(({ laneKey }) => laneKey === head.laneKey).slice(0, maxSize);
+  if (members.length < minSize) return { laneKey: null, members: [], bypassed: [] };
   const selected = new Set(members);
   return {
     laneKey: head.laneKey,

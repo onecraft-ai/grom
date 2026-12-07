@@ -870,7 +870,7 @@ test("queue configuration validates a closed schema", () => {
       "    label: merge-queue",
       "  batch:",
       "    minSize: 2",
-      "    maxSize: 20",
+      "    maxSize: 3",
       "  lanes:",
       "    depth: 8",
       "    barrierGlobs: [package-lock.json, migrations/**]",
@@ -891,7 +891,8 @@ test("queue configuration validates a closed schema", () => {
     `queue:\n  optIn:\n    label: ${"x".repeat(101)}\n`,
     "queue:\n  optIn:\n    extra: 1\n",
     "queue:\n  batch:\n    minSize: 0\n",
-    "queue:\n  batch:\n    maxSize: 21\n",
+    "queue:\n  batch:\n    minSize: 4\n",
+    "queue:\n  batch:\n    maxSize: 4\n",
     "queue:\n  batch:\n    maxSize: 1.5\n",
     "queue:\n  batch:\n    extra: 1\n",
     "queue:\n  lanes:\n    depth: 0\n",
@@ -982,11 +983,11 @@ test("queue merge fails closed across instance and repository", () => {
 
   const batch = (minSize: number, maxSize: number) =>
     `  batch:\n    minSize: ${String(minSize)}\n    maxSize: ${String(maxSize)}\n`;
-  assert.deepEqual(queue(batch(2, 10), batch(1, 5)).batch, { minSize: 2, maxSize: 5 });
-  assert.deepEqual(queue(batch(1, 4), batch(3, 20)).batch, { minSize: 3, maxSize: 4 });
-  assert.deepEqual(queue(undefined, "  batch:\n    maxSize: 20\n").batch, {
+  assert.deepEqual(queue(batch(2, 3), batch(1, 2)).batch, { minSize: 2, maxSize: 2 });
+  assert.deepEqual(queue(batch(1, 3), batch(3, 3)).batch, { minSize: 3, maxSize: 3 });
+  assert.deepEqual(queue(undefined, "  batch:\n    maxSize: 2\n").batch, {
     minSize: 1,
-    maxSize: 3,
+    maxSize: 2,
   });
   assert.deepEqual(queue(undefined, "  batch:\n    minSize: 2\n").batch, {
     minSize: 2,
@@ -1015,14 +1016,14 @@ test("queue merge rejects a resolved batch minimum above the resolved maximum", 
       instance === undefined ? undefined : parseGromConfig(`version: 1\nqueue:\n${instance}`),
       repository === undefined ? undefined : parseGromConfig(`version: 1\nqueue:\n${repository}`),
     );
-  const error = /\/queue\/batch\/minSize 4 exceeds \/queue\/batch\/maxSize 3/u;
-  assert.throws(() => resolve(undefined, "  batch:\n    minSize: 4\n"), error);
+  const error = /\/queue\/batch\/minSize 3 exceeds \/queue\/batch\/maxSize 2/u;
+  assert.throws(() => resolve("  batch:\n    maxSize: 2\n", "  batch:\n    minSize: 3\n"), error);
   assert.throws(
-    () => resolve("  batch:\n    minSize: 4\n    maxSize: 8\n", "  batch:\n    maxSize: 3\n"),
+    () => resolve("  batch:\n    minSize: 3\n    maxSize: 3\n", "  batch:\n    maxSize: 2\n"),
     error,
   );
   assert.throws(
-    () => resolve("  batch:\n    minSize: 5\n    maxSize: 2\n", undefined),
+    () => resolve("  batch:\n    minSize: 3\n    maxSize: 2\n", undefined),
     GromConfigError,
   );
 });
