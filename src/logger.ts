@@ -236,7 +236,11 @@ const allowedLowercaseErrorCodes = new Set([
 ]);
 
 function sanitizeText(value: string, knownSecrets: readonly string[]): string {
-  let sanitized = value
+  let sanitized = value;
+  for (const secret of knownSecrets) {
+    if (secret.length > 0) sanitized = sanitized.replaceAll(secret, "[REDACTED]");
+  }
+  sanitized = sanitized
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, "[REDACTED]")
     // The whole line and its continuations: the value carries its own commas, and a folded header carries line breaks.
     .replace(/\b(authorization|bearer|token)\b[^\n]*(?:\n[ \t][^\n]*)*/gi, "$1 [REDACTED]")
@@ -247,9 +251,6 @@ function sanitizeText(value: string, knownSecrets: readonly string[]): string {
       return code <= 0x1f || code === 0x7f ? " " : character;
     })
     .join("");
-  for (const secret of knownSecrets) {
-    if (secret.length > 0) sanitized = sanitized.replaceAll(secret, "[REDACTED]");
-  }
   return sanitized.slice(0, 256);
 }
 
