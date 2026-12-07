@@ -435,3 +435,136 @@ speculativeQueueScenario("receipt_disabled");
 speculativeQueueScenario("canary_to_active");
 speculativeQueueScenario("ref_publish_failed");
 speculativeQueueScenario("mode_retry_cap");
+
+test("dormant applyCommands authorizes opt-out commands so labeled PRs stay opted out on re-enable", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-dormant-optout-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 54;
+  const repoPath = "/repos/fixture/sample";
+  const base = "c".repeat(40);
+  const head = "1".repeat(40);
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/collaborators/maintainer/permission") {
+        return Response.json({ permission: "write", user: { id: 30003, login: "maintainer" } });
+      }
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          url.searchParams.get("state") === "closed"
+            ? []
+            : [{ number: 1, updated_at: new Date(now).toISOString() }],
+        );
+      }
+      if (path === "/pulls/1") {
+        return Response.json({
+          number: 1,
+          state: "open",
+          draft: false,
+          head: { sha: head },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          mergeable: true,
+          mergeable_state: "clean",
+          merged_at: null,
+          merge_commit_sha: null,
+          labels: [{ name: "queue" }],
+          updated_at: new Date(now).toISOString(),
+        });
+      }
+      if (path === `/commits/${head}/check-runs`) return Response.json({ check_runs: [] });
+      if (path === `/commits/${head}/statuses`) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const readiness = () => {
+    const latest = new Map<number, string>();
+    for (const { event } of repository.listEvents(String(repositoryId))) {
+      if (event.kind !== "pr_observed") continue;
+      const { prNumber, readiness: status, readinessReason } = event.payload;
+      latest.set(prNumber, readinessReason === null ? status : `${status}:${readinessReason}`);
+    }
+    return Object.fromEntries(latest);
+  };
+  const commands = new QueueCommandLedger();
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => {
+        throw new Error("the mirror is not part of this test");
+      },
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: { resolve: async () => ({ ...defaultGromConfig.queue, enabled: true }) },
+      commands,
+    });
+    const command = (deliveryId: string, name: "enqueue" | "remove") => ({
+      deliveryId,
+      repositoryId: String(repositoryId),
+      prNumber: 1,
+      command: name,
+      commentId: deliveryId,
+      actorId: "30003",
+      actorLogin: "maintainer",
+      actorType: "User",
+      commentCreatedAtMs: now + 60_000,
+      headBeforeCommand: null,
+      headChangedAfterCommand: false,
+    });
+    const dormant = await runner.applyCommands(
+      [command("dormant-enqueue", "enqueue"), command("dormant-remove", "remove")],
+      false,
+    );
+    assert.deepEqual(Object.fromEntries(dormant.settlements), {
+      "dormant-enqueue": { disposition: "ignored", reasonCode: "queue_disabled" },
+      "dormant-remove": { disposition: "processed", reasonCode: "command_authorized" },
+    });
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.equal(commands.facts(1).at(-1)?.command, "remove");
+    assert.equal(readiness()[1], "blocked:not_opted_in");
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});

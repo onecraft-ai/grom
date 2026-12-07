@@ -466,7 +466,7 @@ export class QueueRunner {
     for (const command of [...commands].sort(compareQueueCommands)) {
       signal?.throwIfAborted();
       if (command.repositoryId !== this.#repositoryId) continue;
-      if (!enabled) {
+      if (!enabled && command.command !== "remove" && command.command !== "cancel") {
         settlements.set(command.deliveryId, {
           disposition: queueDeliveryDispositions.ignored,
           reasonCode: queueDeliveryReasonCodes.queueDisabled,
