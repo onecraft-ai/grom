@@ -28,7 +28,7 @@ import { assertNoGitHubCredentialMaterial, createAnalysisEnvironment } from "./a
 import { RepositoryToolBroker } from "./repository-tool-broker.js";
 
 const canonicalImage =
-  "node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446";
+  "node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389";
 const analysisContainerModule = fileURLToPath(new URL("./analysis-container.js", import.meta.url));
 
 test("analysis container trusts only the supported Docker executable chain", {

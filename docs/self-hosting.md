@@ -14,7 +14,7 @@ Two outbound paths are separate, and only one of them is yours to restrict (see 
 ## Prerequisites
 
 - **OS:** Linux host (Docker Engine / Docker Compose v2)
-- **Node.js:** not needed to run GROM; `24.x` (`>=24.18.1 <25`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
+- **Node.js:** not needed to run GROM; `26.x` (`>=26 <27`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
 - **Public HTTPS endpoint:** Reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) forwarding `POST /webhooks/github` to `127.0.0.1:8787`
 - **Provider credentials:** An OpenAI API key (`OPENAI_API_KEY`, Codex) and/or an Anthropic API key (`ANTHROPIC_API_KEY`, Claude). For Claude, an operator-controlled Anthropic-compatible gateway (`credential: gateway`) is the alternative, and `engine.providers.claude.runtime` selects between the default `agent_sdk` runtime and the `messages_api` runtime. Read [`compliance.md`](compliance.md) before choosing a credential mode; all modes are described in [`providers.md`](providers.md).
 
@@ -60,7 +60,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --webhook-url https://your-domain.example/webhooks/github
 ```
 
-On a host with Node.js 24 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
+On a host with Node.js 26 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
 
 ```sh
 grom init --directory ./grom-instance --github-app --webhook-url https://grom.example.com/webhooks/github
