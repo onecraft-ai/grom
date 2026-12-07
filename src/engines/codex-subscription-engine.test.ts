@@ -923,7 +923,7 @@ test("Codex subscription mode keeps the readable quota contract and a credential
     forbiddenCredentialValues: [],
   });
   assert.equal(adapter.descriptor.adapterId, "codex-subscription");
-  assert.equal(adapter.descriptor.adapterVersion, "0.156.1");
+  assert.equal(adapter.descriptor.adapterVersion, "0.174.0");
   assert.equal(adapter.descriptor.credentialMode, "chatgpt_subscription");
   assert.equal(adapter.descriptor.quotaVisibility, "readable");
   assert.deepEqual(adapter.descriptor.requiredEnvironmentNames, ["CODEX_HOME"]);
@@ -958,7 +958,7 @@ test("Codex API-key mode declares unreadable quota and exposes no quota observer
     },
   });
   assert.equal(adapter.descriptor.adapterId, "codex-subscription");
-  assert.equal(adapter.descriptor.adapterVersion, "0.156.1");
+  assert.equal(adapter.descriptor.adapterVersion, "0.174.0");
   assert.equal(adapter.descriptor.credentialMode, "openai_api_key");
   assert.equal(adapter.descriptor.quotaVisibility, "unreadable");
   assert.deepEqual(adapter.descriptor.requiredEnvironmentNames, ["OPENAI_API_KEY"]);
