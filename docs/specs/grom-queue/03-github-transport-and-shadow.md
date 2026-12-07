@@ -1,8 +1,8 @@
-# Spec 03 — GitHub ETag Transport, `shadow` Mode, `report` CLI, and Phase 2 `active`
+# Spec 03 — GitHub ETag Transport, `shadow` Mode, `report` CLI, and Hosted Speculation
 
 ## 1. Conditional-GET GitHub Transport (`src/queue-github-poller.ts`)
 
-`InstallationGitHubRestApi.request` in `src/github-publication.ts` throws on `!response.ok` (breaking `304`) and discards response headers (`ETag`, `Link`, `Retry-After`, `X-Poll-Interval`, `X-RateLimit-*`). S3 adds a dedicated conditional-GET client without altering publication behavior.
+`InstallationGitHubRestApi.request` in `src/github-publication.ts` throws on `!response.ok` (breaking `304`) and discards response headers (`ETag`, `Link`, `Retry-After`, `X-Poll-Interval`, `X-RateLimit-*`). The queue uses a dedicated conditional-GET client for observation.
 
 ### 1.1 Auth & Read-Only Enforcement
 - Reuse `GitHubInstallationTokenProvider` (`src/github-app.ts`) with **GROM's single GitHub App**. The product shares one App, one webhook receiver, one `.grom/grom.yaml`, and one `grom serve`. Queue isolation comes from separate state: the `queue/grom-queue.sqlite` ledger and its writer lock, the rotating `grom-queue.jsonl` log, and the bare mirror.
@@ -27,18 +27,18 @@
   - Read `X-RateLimit-Remaining` and `X-RateLimit-Reset` from responses; never poll `/rate_limit` before every request.
   - Distinguish primary exhaustion (`X-RateLimit-Remaining: 0`) from secondary rate limits (`403`/`429` with `Retry-After` or abuse message). Honor `Retry-After`, or default to `>= 60s` backoff when absent. Persist active pause deadlines across restarts.
   - Budget capacity for a **cold crawl** (assuming all pages return `200`).
-- **Night 1 Cadence:**
+- **Default cadence:**
   - Every `60s`: target branch tip (`GET /branches/<base>`, reading `commit.sha`). `<base>` is one URL-encoded path segment, so `release/stable` becomes `release%2Fstable`. This endpoint supports `ETag`, while `GET /git/ref/heads/<base>` answers with `X-Poll-Interval: 300`. Also: open PR list (`pulls?state=open&base=<base>&per_page=100`), per-PR detail for `mergeable_state`/reviews, and check-runs/statuses on active PR heads.
   - Every `10m`: full reconciliation crawl (including recent closed/merged PRs so PRs opened and merged between 60s ticks are not lost, and branch rulesets via `GET /rules/branches/<base>` when accessible).
 
 ---
 
-## 2. Night 1 `shadow` Mode Lifecycle (`src/queue-shadow-runner.ts`)
+## 2. `shadow` Mode Lifecycle (`src/queue-shadow-runner.ts`)
 
 1. **Zero mutations:** Never create/delete GitHub refs, PRs, comments, labels, or checks.
 2. **Readiness evaluation:**
    - Classify each open PR as `eligible`, `blocked(reason)`, or `unknown(reason)`.
-   - Because Night 1 has no `/grom queue` opt-in commands, evaluate readiness using repository branch rules + PR state (`!draft`, `mergeable`, required checks green or behind-base simulation).
+   - Evaluate readiness using repository branch rules, PR state, and opt-in by label or authorized command. Standalone shadow uses the default `queue` label.
    - Detect real-world landing from PR API `merged_at` and `merge_commit_sha` (never from `git merge-base --is-ancestor`, which fails on squash merges).
 3. **Local ORT batching:**
    - Fetch exact `base_sha` and eligible `head_sha`s into the local bare mirror.
@@ -53,7 +53,7 @@
      The first offending path, in diff order, is reported.
    - Record `clean`, `conflict(paths)`, `technical_error`, and `ort_duration_ms` in `queue_batches` / `queue_batch_members`.
 4. **Honest Counterfactual Methodology (`CONSTITUTION.md` § 7):**
-   - **Never claim speculative CI outcomes as measured:** Night 1 never runs CI on unpublished `batch_sha`s, so speculative semantic CI failure rate is `N/A`.
+   - **Never claim speculative CI outcomes as measured:** Shadow never runs CI on unpublished `batch_sha`s, so speculative semantic CI failure rate is `N/A`.
    - **Measured vs. Scenario:**
      - **Observed:** actual CI attempts `(repo, workflow_run_id, run_attempt)`, rebase/sync-triggered reruns, CI wall-clock occupancy (union of `[started_at, completed_at]` intervals—never sum parallel jobs), and real local ORT conflict rate `conflicts / (clean + conflicts)` (with `technical_error` reported separately).
      - **Scenario (`B=1` vs `B=3`):** bounded band `[best_case, worst_case]` under a named `assumption_set` (e.g. `best_case`: `p_speculative_fail = 0`; `worst_case`: observed individual failure rate + bisection overhead), using only information available at `eligible_at` (no future-peeking).
@@ -75,14 +75,13 @@
 
 ---
 
-## 4. Phase 2 `active` Mode Requirements (Deferred from Night 1)
+## 4. Hosted `canary` and `active` Modes
 
-Phase 2 may only be enabled per repository via exact-base `.grom/grom.yaml` policy (`CONSTITUTION.md` §§ 2, 8) and requires all of the following gates:
+The instance and the repository's exact-base `.grom/grom.yaml` jointly authorize hosted canary or active mode (`CONSTITUTION.md` §§ 2, 8).
 
-1. **Equivalent CI Trigger on GitHub Team (No `merge_group`):**
+1. **Equivalent CI on GitHub:**
    - Many workflows gate jobs on `github.event_name == 'pull_request'` or exclude `push` branches.
-   - **Preferred:** Ephemeral `refs/heads/grom-queue/<lane>/batch-<id>` + a shared reusable integration workflow triggered on `push` to `grom-queue/**` that passes exact `base_sha`, `candidate_sha`, and computes the union of changed paths.
-   - **Alternative (when workflows cannot be edited):** Draft tracking PR targeting `main` (must verify workflow runs on the exact candidate SHA rather than a mismatched synthetic `refs/pull/N/merge`, and must never elevate privileges for fork PRs).
+   - Use ephemeral `refs/heads/grom-queue/<lane>/batch-<id>` + a shared reusable integration workflow triggered on `push` to `grom-queue/**` that passes exact `base_sha`, `candidate_sha`, and computes the union of changed paths.
 2. **Check Integrity:**
    - Match `(check_name, app_id)` against repository rulesets (`integration_id`).
    - Reject `skipped` / `neutral` conclusions on required gates; enforce a missing-check deadline (`check_never_reported`) without bisecting.
@@ -97,7 +96,9 @@ Phase 2 may only be enabled per repository via exact-base `.grom/grom.yaml` poli
    - A speculative landing is bound to the immutable ledger batch before any mutation: the batch must be a non-simulated speculative attempt on the same target and base whose recorded `batch_sha` equals the candidate and whose ordered member heads equal the request; anything else is `invalid_candidate`. A required check passes only when its check run is green and any commit status of the same name is green too. Every member also needs, as the latest non-dismissed review of a human collaborator with `write`, `maintain`, or `admin` permission, an approval of its exact head; this holds even where the branch requires no reviews, so a label-only opt-in never lands on its own (`blocked(missing_approval)`).
    - Landings and reconciliations of one target branch never overlap in a process; a concurrent call reports `in_flight` instead of settling an intent whose compare-and-swap may still be in progress. Retrying a recorded landing reports its saved outcome after checking that the plan is identical.
    - Fast path: a single eligible PR whose head already contains the current `base_sha` and whose required `(name, app_id)` checks are green on that head lands at its own head, without publishing a speculative batch ref.
-   - Wiring: only the runtime hosted by `grom serve` constructs a lander; standalone `grom queue serve` stays read-only. The hosted runtime reconciles unresolved intents at startup, and each cycle whose exact-base policy is `active` reconciles again and assembles or lands nothing until reconciliation is complete. It then lands at most one queued PR per cycle on the fast path; a `rejected` or `not_applied` fast-path landing allows at most two further attempts on the same base and head. A candidate out of attempts, or refused for reasons of its own (missing approval, superseded, checks, ancestry), is skipped so the next queued PR can still land in the same cycle; an outcome about the target itself ends the cycle.
+   - Wiring: `queue-runtime.ts` constructs write clients only for hosted mode. The coordinator reconciles landing intents before active work and also reconciles open `landing` or `receipt_pending` batches after a mode downgrade. An unresolved receipt stops the cycle. Other mismatched speculative batches are superseded with `queue_mode_changed`.
+   - Active mode lands at most one queued PR per cycle on the fast path. A `rejected` or `not_applied` fast-path landing allows two further attempts on the same base and head. A candidate out of attempts, or refused for a candidate-specific reason, is skipped so the next candidate can proceed. A target-wide outcome ends the cycle.
+   - Before publishing an ephemeral ref, the testing event records a durable cleanup obligation. Canary and active attempt deletion before a terminal batch event. A failed deletion stays pending for the next writable cycle. Shadow and disabled cycles leave the ref untouched, and a subsequent writable cycle sweeps pending refs from finished batches.
 5. **Bisection & Flake Guard:**
    - Prefix bisection (`H1 = [1..m]`, `H2 = [1..n]`) guarantees `ceil(log2 B)` runs only for a single monotonic defect. If `H1` and `H2` both pass individually while `H1+H2` fails, classify as `interaction` rather than blaming one PR.
-   - Single-PR infra retry budget (`0..1` on `cancelled`/`timed_out`/`startup_failure`/`stale`). Quarantine flaky checks before enabling automated eviction.
+   - Infrastructure failures allow at most one retry per batch lineage. A batch composition permits three attempts for ref publication failure, missing checks, or a mode change.

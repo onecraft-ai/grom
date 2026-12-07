@@ -12,8 +12,8 @@ import {
   QueueCommandLedger,
   QueueExactBasePolicy,
   type QueuePolicy,
+  queueCheckRunsAllowed,
   queueCommandClockMarginMs,
-  queueMutationsAllowed,
   queueReadOnlyApi,
 } from "./queue-runtime-policy.js";
 import type { QueueDeliveryRecord, QueuePrHeadObservation } from "./storage/queue-repository.js";
@@ -34,12 +34,13 @@ function policy(overrides: Partial<QueuePolicy> = {}): QueuePolicy {
 
 const active = policy({ mode: "active", checkRun: { enabled: true } });
 
-test("only an enabled active queue with its check run enabled may mutate GitHub", () => {
-  assert.equal(queueMutationsAllowed(active), true);
-  assert.equal(queueMutationsAllowed(defaultGromConfig.queue), false);
-  assert.equal(queueMutationsAllowed({ ...active, enabled: false }), false);
-  assert.equal(queueMutationsAllowed({ ...active, mode: "shadow" }), false);
-  assert.equal(queueMutationsAllowed({ ...active, checkRun: { enabled: false } }), false);
+test("only enabled canary and active queues may publish an enabled Check Run", () => {
+  assert.equal(queueCheckRunsAllowed(active), true);
+  assert.equal(queueCheckRunsAllowed({ ...active, mode: "canary" }), true);
+  assert.equal(queueCheckRunsAllowed(defaultGromConfig.queue), false);
+  assert.equal(queueCheckRunsAllowed({ ...active, enabled: false }), false);
+  assert.equal(queueCheckRunsAllowed({ ...active, mode: "shadow" }), false);
+  assert.equal(queueCheckRunsAllowed({ ...active, checkRun: { enabled: false } }), false);
 });
 
 test("the read-only adapter refuses mutations and maps HTTP failures", async () => {
@@ -94,14 +95,14 @@ test("queue policy comes from the exact-base repository config and is cached per
   const { api, paths } = contentsApi(new Map([[base, repositoryYaml]]));
   const source = new QueueExactBasePolicy({ api, owner: "acme", name: "grom", instanceConfig });
   const resolved = await source.resolve(base);
-  assert.equal(queueMutationsAllowed(resolved), true);
+  assert.equal(queueCheckRunsAllowed(resolved), true);
   assert.equal(resolved.optIn.label, "merge-me");
   await source.resolve(base);
   assert.deepEqual(paths, [`/repos/acme/grom/contents/.grom/grom.yaml?ref=${base}`]);
   // A base without repository config keeps the queue disabled: either side alone keeps it off.
   const missing = await source.resolve(head);
   assert.equal(missing.enabled, false);
-  assert.equal(queueMutationsAllowed(missing), false);
+  assert.equal(queueCheckRunsAllowed(missing), false);
 });
 
 test("an invalid exact-base queue config fails instead of falling back", async () => {

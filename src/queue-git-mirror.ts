@@ -11,6 +11,8 @@ import {
   withTemporaryGitCredentials,
 } from "./git-process.js";
 
+import type { QueueAssemblyStep, QueueEventBody } from "./queue-state-machine.js";
+
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 export function isQueueGitOid(value: string): boolean {
@@ -299,6 +301,49 @@ export class QueueGitMirror {
         ortDurationMs: ortStarted === undefined ? 0 : Math.round(performance.now() - ortStarted),
       };
     }
+  }
+
+  async assembleBatch(
+    batchId: string,
+    baseSha: string,
+    candidates: readonly { readonly prNumber: number; readonly headSha: string }[],
+    authorDateMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<
+    Extract<QueueEventBody, { kind: "batch_built" | "batch_conflicted" | "batch_assembly_failed" }>
+  > {
+    const steps: QueueAssemblyStep[] = [];
+    let tip = baseSha;
+    let treeSha = baseSha;
+    let ortDurationMs = 0;
+    for (const [position, member] of candidates.entries()) {
+      const result = await this.assembleStep({
+        baseSha: tip,
+        headSha: member.headSha,
+        batchId,
+        authorDateMs,
+        prNumbers: candidates.slice(0, position + 1).map(({ prNumber }) => prNumber),
+        ...(signal && { signal }),
+      });
+      ortDurationMs += result.ortDurationMs;
+      steps.push({
+        outcome: result.status,
+        ortDurationMs: result.ortDurationMs,
+        ...(result.status === "conflict" ? { conflictPaths: result.paths } : {}),
+      });
+      if (result.status !== "clean") {
+        return {
+          kind: result.status === "conflict" ? "batch_conflicted" : "batch_assembly_failed",
+          payload: { batchId, ortDurationMs, steps },
+        };
+      }
+      tip = result.commitOid;
+      treeSha = result.treeOid;
+    }
+    return {
+      kind: "batch_built",
+      payload: { batchId, treeSha, batchSha: tip, ortDurationMs, steps },
+    };
   }
 
   assembleStep(input: {

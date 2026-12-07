@@ -100,11 +100,18 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 
 ### Progressive Rollout Modes
 
-| Mode | Status on `feat/grom-queue` | What It Does | GitHub Writes |
-| :--- | :--- | :--- | :--- |
-| **`shadow`** | **Wired end-to-end** | Polls/receives webhooks, runs `git merge-tree --write-tree -z` on `B=1` / `B=3` batches, records CI observations, and computes counterfactual savings | None (read-only narrowed token; fails closed on any `write` grant) |
-| **`canary`** | **Library components implemented** (`createQueueCanary`) | Pushes assembled candidate trees to ephemeral `grom-queue/*` branches and verifies required checks `(name, app_id)` against the branch ruleset (not yet wired into the hosted runner loop) | Ephemeral refs (`main` untouched) |
-| **`active`** | **Fast-path wired in `grom serve`** (`QueueLander`) | Lands PRs already green on current `main` via compare-and-swap (`updateRefs` / `--force-with-lease`) with durable `queue_outbox` and `grom/queue` Check Run; speculative multi-PR batch CI and `O(log B)` prefix bisection (`B <= 3`) are library components (`testSpeculativeQueueBatch`) not yet wired into the hosted runner loop | Full CAS landing + `grom/queue` Check Run |
+Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue in `grom serve`. The instance configuration and the selected repository's exact-base `.grom/grom.yaml` jointly determine the mode.
+
+| Mode | What It Does | GitHub Writes |
+| :--- | :--- | :--- |
+| Disabled | Observes the base branch, pull requests, and CI. | None |
+| **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly and estimates batching savings. | None |
+| **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs and optional `grom/queue` Check Runs |
+| **`active`** | Tries the single-PR fast path first. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
+
+Standalone `grom queue serve` uses the read-only shadow policy with the default `queue` opt-in label.
+
+The hosted queue polls CI across cycles and resumes in-flight batches from SQLite. Required checks must run on `grom-queue/**` and report on the exact candidate SHA. Speculative refs are built from opted-in PRs with branches in the target repository. Monotonic failures take up to `ceil(log2 B)` prefix probes. Canary can test the remaining suffix separately to confirm an interaction. An infrastructure failure gets at most one retry per batch lineage, and a required check that never reports expires after ten minutes.
 
 ### Key Guarantees
 
@@ -116,7 +123,7 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 <p align="center">
   <img src="docs/assets/screenshots/queue-check-run.png" alt="grom/queue Check Run format (active mode)" width="880" />
 </p>
-<p align="center"><em><code>grom/queue</code> Check Run card rendered by <code>src/queue-check-run.ts</code> (published when <code>queue.mode: active</code> and <code>queue.checkRun.enabled: true</code>).</em></p>
+<p align="center"><em><code>grom/queue</code> Check Run card rendered by <code>src/queue-check-run.ts</code> (published in <code>canary</code> or <code>active</code> mode with <code>queue.checkRun.enabled: true</code>).</em></p>
 
 <p align="center">
   <img src="docs/assets/screenshots/queue-shadow-report.png" alt="grom queue report --since 12h terminal output separating Observed and Scenario metrics" width="880" />

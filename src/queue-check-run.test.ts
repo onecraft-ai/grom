@@ -177,13 +177,13 @@ test("queue check run rejects malformed identity and reason codes", () => {
   }
 });
 
-test("queue check run publication never writes unless the queue is active", async () => {
+test("queue check run publication requires canary or active mode and explicit enablement", async () => {
   for (const [config, reason] of [
     [{ queue: defaultGromConfig.queue }, "queue_disabled"],
     [activeConfig({ enabled: false }), "queue_disabled"],
     [activeConfig({ mode: "shadow" }), "not_active"],
     [activeConfig({ mode: "shadow", checkRun: { enabled: false } }), "not_active"],
-    [activeConfig({ mode: "canary" }), "not_active"],
+    [activeConfig({ mode: "canary", checkRun: { enabled: false } }), "check_run_disabled"],
     [activeConfig({ checkRun: { enabled: false } }), "check_run_disabled"],
   ] as const) {
     assert.deepEqual(
@@ -204,17 +204,20 @@ test("queue check run publication requires a valid App ID", async () => {
 });
 
 test("queue check run publication verifies the repository and creates a missing check run", async () => {
-  const github = fakeGitHub();
-  assert.deepEqual(await publishQueueCheckRun(github.api, publishInput()), {
-    status: "created",
-    checkRunId: "9001",
-  });
-  assert.deepEqual(github.requests, [
-    `GET ${listPath}`,
-    "GET /repos/acme/grom",
-    "POST /repos/acme/grom/check-runs",
-  ]);
-  assert.deepEqual(github.bodies, [{ ...buildQueueCheckRun(publishInput()), head_sha: head }]);
+  for (const mode of ["active", "canary"] as const) {
+    const github = fakeGitHub();
+    const input = publishInput({ config: activeConfig({ mode }), state: "testing" });
+    assert.deepEqual(await publishQueueCheckRun(github.api, input), {
+      status: "created",
+      checkRunId: "9001",
+    });
+    assert.deepEqual(github.requests, [
+      `GET ${listPath}`,
+      "GET /repos/acme/grom",
+      "POST /repos/acme/grom/check-runs",
+    ]);
+    assert.deepEqual(github.bodies, [{ ...buildQueueCheckRun(input), head_sha: head }]);
+  }
 });
 
 test("a withdrawal only updates an existing owned check run and never creates one", async () => {
@@ -433,4 +436,26 @@ test("publications for different heads are not serialized behind each other", as
   assert.equal(other.status, "created");
   release();
   assert.equal((await blocked).status, "created");
+});
+
+test("opt-out eviction check runs conclude as neutral instead of failure", () => {
+  for (const reasonCode of ["not_opted_in", "opted_out"]) {
+    const payload = buildQueueCheckRun({
+      repositoryId: "20002",
+      prNumber: 42,
+      headSha: head,
+      state: "evicted",
+      reasonCode,
+    });
+    assert.equal(payload.status, "completed");
+    assert.equal(payload.conclusion, "neutral");
+  }
+  const failed = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "evicted",
+    reasonCode: "required_check_failed",
+  });
+  assert.equal(failed.conclusion, "failure");
 });

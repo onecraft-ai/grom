@@ -15,26 +15,26 @@ import type {
 import {
   parseQueueCommandDelivery,
   type QueueCommandDelivery,
-  queueDeliveryReasonCodes,
   type QueueDeliverySettlement,
+  queueDeliveryReasonCodes,
 } from "./queue-delivery-consumer.js";
 import type { QueueGitHubResponse } from "./queue-github-poller.js";
 import type { evaluateQueueEligibility } from "./queue-policy.js";
 import {
-  queueDeliveryDispositions,
   type QueueDeliveryRecord,
   type QueuePrHeadObservation,
+  queueDeliveryDispositions,
 } from "./storage/queue-repository.js";
 
 export type QueuePolicy = GromConfig["queue"];
 export type QueueReadiness = ReturnType<typeof evaluateQueueEligibility>;
 
 /**
- * The single gate for every GitHub write the queue runtime performs. Shadow mode, a disabled
- * queue, or a disabled check run keeps the runtime strictly read-only.
+ * The gate for queue Check Run publication. Shadow mode, a disabled
+ * queue, or a disabled check run suppresses publication.
  */
-export function queueMutationsAllowed(queue: QueuePolicy): boolean {
-  return queue.enabled && queue.mode === "active" && queue.checkRun.enabled;
+export function queueCheckRunsAllowed(queue: QueuePolicy): boolean {
+  return queue.enabled && queue.mode !== "shadow" && queue.checkRun.enabled;
 }
 
 /**
@@ -275,20 +275,23 @@ export class QueueCheckRunSync {
     readonly headSha: string;
     readonly optIn: QueueOptInDecision | null;
     readonly readiness: QueueReadiness;
+    readonly testing?: boolean;
     /**
      * Re-reads live GitHub state immediately before a write and confirms it still matches the
      * decision. Internal state never overrides fresher GitHub state.
      */
     readonly verify: () => Promise<boolean>;
   }): Promise<PublishQueueCheckRunResult | null> {
-    if (!queueMutationsAllowed(input.policy)) return null;
+    if (!queueCheckRunsAllowed(input.policy)) return null;
     const key = `${String(input.prNumber)}:${input.headSha}`;
     const optedIn = input.optIn?.eligible === true;
     // A pull request outside the queue must not keep showing an earlier queue state, including
     // one published before a restart, so its existing check run is withdrawn. Without one, none
     // is created.
     const view = optedIn
-      ? queueCheckRunStateFor(input.readiness)
+      ? input.testing
+        ? { state: "testing" as const, reasonCode: undefined }
+        : queueCheckRunStateFor(input.readiness)
       : { state: "evicted" as const, reasonCode: "not_opted_in" };
     if (view === null) return null;
     const fingerprint = `${view.state}:${view.reasonCode ?? ""}`;

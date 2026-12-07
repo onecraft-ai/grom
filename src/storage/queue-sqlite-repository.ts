@@ -29,19 +29,20 @@ import {
   type QueueBatchComposition,
   type QueueCiObservationRecord,
   type QueueDeliveryDisposition,
-  queueDeliveryDispositions,
   type QueueDeliveryRecord,
   type QueueDeliveryRecordResult,
   type QueueOutboxIntentResult,
   type QueueOutboxRecord,
   type QueueOutboxResolution,
-  queueOutboxKinds,
-  queueOutboxStatuses,
+  type QueuePendingRef,
   type QueuePollCycleRecord,
-  queuePollScopes,
   type QueuePrHeadObservation,
   type QueuePrSnapshotRecord,
   type QueueRepository,
+  queueDeliveryDispositions,
+  queueOutboxKinds,
+  queueOutboxStatuses,
+  queuePollScopes,
   type RecordQueueDeliveryInput,
   type RecordQueueOutboxIntentInput,
 } from "./queue-repository.js";
@@ -470,6 +471,15 @@ export class SqliteQueueRepository implements QueueRepository {
       }
       const seq = Number(inserted.lastInsertRowid);
       for (const transition of plan.transitions) this.#applyTransition(seq, transition);
+      if (
+        checked.kind === "batch_testing_started" &&
+        !checked.simulated &&
+        plan.ignoredReason === null
+      ) {
+        this.#database
+          .prepare("INSERT INTO queue_pending_refs (batch_id) VALUES (?)")
+          .run(checked.payload.batchId);
+      }
       return { status: "appended", seq, plan };
     });
     return append.immediate();
@@ -977,6 +987,29 @@ export class SqliteQueueRepository implements QueueRepository {
       .prepare(`SELECT ${outboxColumns} FROM queue_outbox WHERE id = ?`)
       .get(id) as OutboxRow | undefined;
     return row === undefined ? undefined : outboxFromRow(row);
+  }
+
+  getPendingRef(batchId: string): QueuePendingRef | undefined {
+    return this.#database
+      .prepare(`SELECT b.id, b.lane_key AS laneKey, b.batch_sha AS batchSha
+        FROM queue_pending_refs AS r JOIN queue_batches AS b ON b.id = r.batch_id
+        WHERE b.id = ? AND b.batch_sha IS NOT NULL`)
+      .get(batchId) as QueuePendingRef | undefined;
+  }
+
+  listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[] {
+    return this.#database
+      .prepare(`SELECT b.id, b.lane_key AS laneKey, b.batch_sha AS batchSha
+        FROM queue_pending_refs AS r JOIN queue_batches AS b ON b.id = r.batch_id
+        WHERE b.repository_id = ? AND b.target_ref = ?
+          AND b.batch_sha IS NOT NULL AND b.finished_at_ms IS NOT NULL
+        ORDER BY b.created_at_ms, b.id`)
+      .all(repositoryId, targetRef) as QueuePendingRef[];
+  }
+
+  clearPendingRef(batchId: string): void {
+    this.#assertWritable();
+    this.#database.prepare("DELETE FROM queue_pending_refs WHERE batch_id = ?").run(batchId);
   }
 
   getBatch(id: string): QueueBatchComposition | undefined {

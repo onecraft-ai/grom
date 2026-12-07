@@ -124,11 +124,16 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
     ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
   ].join("\n\n");
+  const conclusion =
+    input.state === "evicted" &&
+    (input.reasonCode === "not_opted_in" || input.reasonCode === "opted_out")
+      ? "neutral"
+      : view.conclusion;
   return {
     name: queueCheckRunName,
     external_id: queueCheckRunExternalId(input),
     status: view.status,
-    ...(view.conclusion === undefined ? {} : { conclusion: view.conclusion }),
+    ...(conclusion === undefined ? {} : { conclusion }),
     output: { title: view.title, summary },
   };
 }
@@ -271,8 +276,8 @@ async function publishSerialized(
 
 /**
  * Publishes one `grom/queue` check run per pull request head. Republishing the same state is a
- * no-op, and a new state updates the existing check run in place. Only active mode publishes
- * the `grom/queue` check run.
+ * no-op, and a new state updates the existing check run in place. Canary and active modes
+ * can publish the `grom/queue` check run.
  */
 export async function publishQueueCheckRun(
   api: GitHubRestApi,
@@ -280,7 +285,7 @@ export async function publishQueueCheckRun(
 ): Promise<PublishQueueCheckRunResult> {
   const { queue } = input.config;
   if (!queue.enabled) return { status: "skipped", reason: "queue_disabled" };
-  if (queue.mode !== "active") return { status: "skipped", reason: "not_active" };
+  if (queue.mode === "shadow") return { status: "skipped", reason: "not_active" };
   if (!queue.checkRun.enabled) return { status: "skipped", reason: "check_run_disabled" };
   if (!Number.isSafeInteger(input.appId) || input.appId <= 0) {
     throw new Error("queue check run App ID is invalid");

@@ -1,11 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createRotatingFileSink, type LogFileOptions, type RotatingFileSink } from "./log-sink.js";
 import type {
   QueueEffect,
   QueueEvent,
+  QueueEventBody,
   QueueStepPlan,
   QueueTransition,
 } from "./queue-state-machine.js";
+
+import type { QueueRepository } from "./storage/queue-repository.js";
 
 export const queueFlightSchemaVersion = "grom-queue-flight.v1";
 export const queueFlightFileStem = "grom-queue";
@@ -97,4 +101,38 @@ export function createQueueFlightRecorder(
       sink.close();
     },
   };
+}
+
+export interface QueueEventResources {
+  readonly repositoryId: number;
+  readonly repository: QueueRepository;
+  readonly flight: QueueFlightRecorder;
+  readonly now?: () => number;
+}
+
+export class QueueEventRecorder {
+  constructor(
+    private readonly resources: QueueEventResources,
+    private readonly simulated: boolean,
+  ) {}
+
+  event(body: QueueEventBody, eventId: string = randomUUID()): QueueEvent {
+    return {
+      ...body,
+      eventId,
+      observedAtMs: (this.resources.now ?? Date.now)(),
+      repositoryId: String(this.resources.repositoryId),
+      simulated: this.simulated,
+    };
+  }
+
+  record(body: QueueEventBody): void {
+    this.append(this.event(body));
+  }
+
+  append(event: QueueEvent, expectedPlan?: QueueStepPlan): void {
+    const { repository, flight } = this.resources;
+    const result = repository.appendEvent(event, expectedPlan);
+    if (result.status === "appended") flight.record({ seq: result.seq, event, plan: result.plan });
+  }
 }

@@ -1,0 +1,437 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import Database from "better-sqlite3";
+import { execFileAsync, gitEnvironment } from "./git-process.js";
+import { defaultGromConfig } from "./grom-config.js";
+import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
+import { QueueGitMirror } from "./queue-git-mirror.js";
+import { QueueGitHubPoller } from "./queue-github-poller.js";
+import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
+import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
+import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+
+test("exact-base queue policy gates opt-in and controls check run publication", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-policy-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 53;
+  const repoPath = "/repos/fixture/sample";
+  const base = "c".repeat(40);
+  const heads = new Map([
+    [1, "1".repeat(40)],
+    [2, "2".repeat(40)],
+  ]);
+  const requests: string[] = [];
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      requests.push(`${init?.method} ${url.pathname}`);
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/collaborators/maintainer/permission") {
+        return Response.json({ permission: "write", user: { id: 30003, login: "maintainer" } });
+      }
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() })),
+        );
+      }
+      if (path === "/pulls/78") return Response.json({}, { status: 502 });
+      if (path === "/pulls/79") return Response.json({}, { status: 404 });
+      if (path === "/pulls/77") {
+        return Response.json(
+          { message: "rate limited" },
+          { status: 429, headers: { "retry-after": "60" } },
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        return Response.json({
+          number,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          labels: number === 1 ? [{ name: "queue" }] : [],
+          head: { sha: heads.get(number) },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const published: string[] = [];
+  const checkRuns = new QueueCheckRunSync(async ({ prNumber, state }) => {
+    published.push(`${String(prNumber)}:${state}`);
+    return { status: "created", checkRunId: String(prNumber) };
+  });
+  const enabled: QueuePolicy = { ...defaultGromConfig.queue, enabled: true };
+  let policy: QueuePolicy | Error = enabled;
+  const resolvedBases: string[] = [];
+  const readiness = () => {
+    const latest = new Map<number, string>();
+    for (const { event } of repository.listEvents()) {
+      if (event.kind !== "pr_observed") continue;
+      const { prNumber, readiness: status, readinessReason } = event.payload;
+      latest.set(prNumber, readinessReason === null ? status : `${status}:${readinessReason}`);
+    }
+    return Object.fromEntries(latest);
+  };
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => {
+        throw new Error("the mirror is not part of this test");
+      },
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: {
+        resolve: async (baseSha) => {
+          resolvedBases.push(baseSha);
+          if (policy instanceof Error) throw policy;
+          return policy;
+        },
+      },
+      commands: new QueueCommandLedger(),
+      checkRuns,
+    });
+    const counts = () => ({ http200: 0, http304: 0, httpErr: 0 });
+
+    // Shadow mode with an enabled queue: only the labeled pull request is opted in.
+    await runner.cycle(false, counts());
+    assert.deepEqual(readiness(), { 1: "eligible", 2: "blocked:not_opted_in" });
+
+    const enqueue = (deliveryId: string, prNumber: number, commentCreatedAtMs: number) => ({
+      deliveryId,
+      repositoryId: String(repositoryId),
+      prNumber,
+      command: "enqueue" as const,
+      commentId: "501",
+      actorId: "30003",
+      actorLogin: "maintainer",
+      actorType: "User",
+      commentCreatedAtMs,
+      headBeforeCommand: null,
+      headChangedAfterCommand: false,
+    });
+    // The first poll saw PR 2's head at `now`. A comment no later than that sighting cannot be
+    // shown to cover it; a comment a minute after it binds to the head its author saw.
+    const applied = await runner.applyCommands([
+      enqueue("delivery-early", 2, now),
+      enqueue("delivery-command", 2, now + 60_000),
+    ]);
+    assert.equal(applied.paused, false);
+    assert.deepEqual(Object.fromEntries(applied.settlements), {
+      "delivery-early": { disposition: "ignored", reasonCode: "command_stale_head" },
+      "delivery-command": { disposition: "processed", reasonCode: "command_authorized" },
+    });
+    await runner.cycle(false, counts());
+    assert.deepEqual(readiness(), { 1: "eligible", 2: "eligible" });
+    assert.deepEqual(published, []);
+
+    // Active mode publishes when the check run is enabled.
+    policy = { ...enabled, mode: "active", checkRun: { enabled: true } };
+    await runner.cycle(false, counts());
+    assert.deepEqual(published, ["1:queued", "2:queued"]);
+
+    // An unreadable policy fails closed: nothing is eligible and nothing is published.
+    policy = new Error("unreadable policy");
+    await runner.cycle(false, counts());
+    assert.deepEqual(readiness(), { 1: "eligible", 2: "eligible" });
+    assert.deepEqual(published, ["1:queued", "2:queued"]);
+    // One resolution per cycle, plus a live re-resolution before each of the two writes.
+    assert.deepEqual(resolvedBases, [base, base, base, base, base, base]);
+    const prTwoReads = requests.filter((request) => request === `GET ${repoPath}/pulls/2`);
+    // The first three cycles each read PR 2; the commands read it twice; the write re-read it once.
+    assert.equal(prTwoReads.length, 6);
+
+    // The runtime itself never sent anything but reads; only the token exchange is a POST.
+    const writes = requests.filter(
+      (request) => !request.startsWith("GET ") && !request.endsWith("/access_tokens"),
+    );
+    assert.deepEqual(writes, []);
+    const db = new Database(database, { readonly: true });
+    try {
+      // Every cycle shares one clock reading, so insertion order identifies the cycle.
+      const rows = db.prepare("SELECT detail_json FROM poll_cycles ORDER BY rowid").all();
+      const details = rows.map((row) => JSON.parse((row as { detail_json: string }).detail_json));
+      const policies = details.map((detail) => detail.queuePolicy);
+      assert.deepEqual(policies, ["shadow", "shadow", "active", "unavailable"]);
+      assert.ok(details[3]?.coverageGaps.includes("queue_config"));
+      assert.equal(details[2]?.queueModeDegraded, "runner_unavailable");
+      assert.deepEqual(details[2]?.checkRuns, { created: 2 });
+    } finally {
+      db.close();
+    }
+
+    // Only GitHub's answer that a pull request is gone settles a command for good. A transient
+    // read failure decides nothing, so that delivery stays pending for a later wake.
+    const reads = await runner.applyCommands([
+      enqueue("delivery-transient", 78, now + 60_000),
+      enqueue("delivery-missing", 79, now + 60_000),
+    ]);
+    assert.equal(reads.paused, false);
+    assert.deepEqual([...reads.deferred], ["delivery-transient"]);
+    assert.deepEqual(Object.fromEntries(reads.settlements), {
+      "delivery-missing": { disposition: "ignored", reasonCode: "command_subject_unavailable" },
+    });
+
+    // A rate limit while reading a command's pull request leaves the command undecided, so its
+    // delivery stays pending until the pause ends instead of being dropped.
+    const limited = await runner.applyCommands([enqueue("delivery-limited", 77, now + 60_000)]);
+    assert.deepEqual(limited, { settlements: new Map(), deferred: new Set(), paused: true });
+    assert.ok(api.pauseUntilMs > now);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+test("only an active exact-base policy reconciles and lands an eligible pull request on the fast path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-landing-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  await mkdir(join(work, "src"), { recursive: true });
+  await gitWork("init", "--initial-branch=main");
+  await gitWork("commit", "--allow-empty", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  await gitWork("switch", "-c", "pull-1", base);
+  await writeFile(join(work, "src", "feature.ts"), "pull 1\n");
+  await gitWork("add", ".");
+  await gitWork("commit", "-m", "pull 1");
+  const head = await gitWork("rev-parse", "HEAD");
+  await gitWork("switch", "main");
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 54;
+  const repoPath = "/repos/fixture/sample";
+  const requests: string[] = [];
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "94",
+    privateKey,
+    now: () => now,
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      requests.push(`${init?.method} ${url.pathname}`);
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          url.searchParams.get("state") === "open"
+            ? [{ number: 1, updated_at: new Date(now).toISOString() }]
+            : [],
+        );
+      }
+      if (path === "/pulls/1") {
+        return Response.json({
+          number: 1,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          labels: [{ name: "queue" }],
+          head: { sha: head },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const calls: string[] = [];
+  const requested: QueueLandingRequest[] = [];
+  let ready = false;
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      calls.push("reconcile");
+      return { ready, outcomes: [] };
+    },
+    async selectFastPath(input) {
+      calls.push(`select:${input.members.map(({ prNumber }) => prNumber).join(",")}`);
+      return { eligible: true, candidateSha: input.members[0]?.headSha ?? "" };
+    },
+    async land(request) {
+      calls.push(`land:${request.mode}`);
+      requested.push(request);
+      return { status: "landed", intentId: "landed-intent", landedSha: request.candidateSha };
+    },
+  };
+  const landed: string[] = [];
+  let policy: QueuePolicy = { ...defaultGromConfig.queue, enabled: true };
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: { resolve: async () => policy },
+      commands: new QueueCommandLedger(),
+      lander,
+      onLanding: (outcome) => landed.push(outcome.status),
+    });
+    const counts = () => ({ http200: 0, http304: 0, httpErr: 0 });
+
+    // Shadow mode never consults the lander, and shadow assembly runs as before.
+    await runner.cycle(false, counts());
+    assert.deepEqual(calls, []);
+
+    // Active mode reconciles first. While an intent is unresolved, nothing is assembled or landed.
+    policy = { ...policy, mode: "active" };
+    await runner.cycle(false, counts());
+    assert.deepEqual(calls, ["reconcile"]);
+
+    // Once reconciled, the single eligible pull request lands at its own head on the live base.
+    ready = true;
+    await runner.cycle(false, counts());
+    assert.deepEqual(calls, ["reconcile", "reconcile", "select:1", "land:fast_path"]);
+    assert.equal(requested.length, 1);
+    const [request] = requested;
+    assert.match(request?.batchId ?? "", /^fast-path-[0-9a-f]{64}-1$/u);
+    assert.deepEqual(
+      { ...request, batchId: undefined },
+      {
+        batchId: undefined,
+        targetBranch: "main",
+        baseSha: base,
+        candidateSha: head,
+        mode: "fast_path",
+        members: [{ prNumber: 1, headSha: head }],
+      },
+    );
+    assert.deepEqual(landed, ["landed"]);
+
+    // The runtime itself sent only reads; the landing mutation belongs to the lander.
+    const writes = requests.filter(
+      (entry) => !entry.startsWith("GET ") && !entry.endsWith("/access_tokens"),
+    );
+    assert.deepEqual(writes, []);
+    const db = new Database(database, { readonly: true });
+    try {
+      const rows = db.prepare("SELECT detail_json FROM poll_cycles ORDER BY rowid").all();
+      const details = rows.map((row) => JSON.parse((row as { detail_json: string }).detail_json));
+      assert.deepEqual(
+        details.map((detail) => [detail.queuePolicy, detail.landingReady, detail.lanes?.length]),
+        [
+          ["shadow", undefined, 1],
+          ["active", false, undefined],
+          ["active", true, 1],
+        ],
+      );
+      assert.equal(details[2]?.landing.outcome.status, "landed");
+    } finally {
+      db.close();
+    }
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+
+speculativeQueueScenario("shadow_downgrade");
+speculativeQueueScenario("disabled_downgrade");
+speculativeQueueScenario("receipt_shadow");
+speculativeQueueScenario("receipt_disabled");
+speculativeQueueScenario("canary_to_active");
+speculativeQueueScenario("ref_publish_failed");
+speculativeQueueScenario("mode_retry_cap");

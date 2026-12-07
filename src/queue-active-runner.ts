@@ -1,0 +1,202 @@
+import { createHash } from "node:crypto";
+import { type QueueLander, type QueueLandingOutcome, queueLandingModes } from "./queue-landing.js";
+import { planQueueBatch } from "./queue-policy.js";
+import type { QueueCandidateInLane, QueueModeCycle, QueueModeRunner } from "./queue-runner.js";
+import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
+import {
+  type QueueBatchComposition,
+  type QueueRepository,
+  queueLandingIntentId,
+  queueOutboxStatuses,
+} from "./storage/queue-repository.js";
+
+type ActiveLander = Pick<QueueLander, "selectFastPath" | "land">;
+
+interface FastPathAttempt {
+  readonly prNumber?: number;
+  readonly outcome?: QueueLandingOutcome;
+  readonly skipped: readonly { readonly prNumber: number; readonly reason: string }[];
+}
+
+// Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
+// skipped until the base or the head moves.
+const fastPathAttempts = 3;
+
+/**
+ * The reason a landing refusal concerns only its own candidate, so the next queued pull request
+ * may still land in this cycle; null when the outcome is about the target branch itself (it
+ * moved, its state is unknown, its policy forbids landing, or GitHub refused the update).
+ */
+function candidateRefusal(outcome: QueueLandingOutcome): string | null {
+  switch (outcome.status) {
+    case "blocked":
+      return outcome.reason === "missing_approval" ? "blocked:missing_approval" : null;
+    case "superseded":
+    case "invalid_candidate":
+      return `${outcome.status}:${outcome.reason}`;
+    case "not_ready":
+      return outcome.reason === "merge_policy_unreadable" ? null : `not_ready:${outcome.reason}`;
+    case "checks_unsatisfied":
+      return `checks_unsatisfied:${outcome.gate.status}`;
+    default:
+      return null;
+  }
+}
+export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdict {
+  readonly mode = "active";
+
+  constructor(
+    private readonly options: {
+      readonly repositoryId: number;
+      readonly repository: QueueRepository;
+      readonly targetRef: string;
+      readonly signal?: AbortSignal;
+      readonly lander: ActiveLander;
+      readonly speculation: QueueSpeculation;
+      readonly onLanding?: (outcome: QueueLandingOutcome) => void;
+    },
+  ) {}
+
+  settle(cycle: QueueModeCycle): Promise<boolean> {
+    return this.options.speculation.settle(cycle, this);
+  }
+
+  async advance(cycle: QueueModeCycle): Promise<void> {
+    const prepared = await cycle.prepareCandidates();
+    if (prepared === null) return;
+    const landed = await cycle.attemptRead("landing", () =>
+      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs),
+    );
+    if (landed === null) return;
+    cycle.detail.landing = landed;
+    // An outcome about the target ends the cycle, including a moved base or unknown receipt.
+    if (
+      landed.outcome !== undefined ||
+      landed.skipped.some(({ reason }) => reason === "base_moved")
+    )
+      return;
+    await this.options.speculation.advance(cycle, this.mode);
+  }
+
+  async passed({ batch, members }: QueueBatchComposition, cycle: QueueModeCycle): Promise<"stop"> {
+    const { speculation, lander, targetRef, onLanding } = this.options;
+    const { id: batchId, batchSha } = batch;
+    if (batchSha === null) throw new Error("Missing built queue batch SHA");
+    const payload = { batchId };
+    if (batch.state === "testing") speculation.record({ kind: "batch_checks_passed", payload });
+    speculation.record({ kind: "batch_landing_started", payload });
+    const outcome = await lander.land({
+      batchId,
+      targetBranch: targetRef,
+      baseSha: cycle.baseSha,
+      candidateSha: batchSha,
+      mode: queueLandingModes.speculative,
+      members: members.map(({ prNumber, headSha }) => ({ prNumber, headSha })),
+    });
+    onLanding?.(outcome);
+    cycle.detail.speculativeLanding = outcome;
+    if (outcome.status === "receipt_pending") {
+      speculation.record({ kind: "batch_receipt_pending", payload });
+      return "stop";
+    }
+    await speculation.cleanBeforeFinish(batchId, cycle.detail);
+    if (outcome.status === "landed") {
+      speculation.record({ kind: "batch_landed", payload });
+    } else if (
+      outcome.status === "preempted_by_external_merge" ||
+      outcome.status === "superseded"
+    ) {
+      speculation.record({
+        kind: "batch_superseded",
+        payload: {
+          batchId,
+          reason: outcome.status === "superseded" ? outcome.reason : "base_moved",
+        },
+      });
+    } else {
+      speculation.record({
+        kind: "batch_cancelled",
+        payload: {
+          batchId,
+          reason: outcome.status === "checks_unsatisfied" ? outcome.gate.reason : "landing_refused",
+        },
+      });
+    }
+    return "stop";
+  }
+
+  /**
+   * The landing identity for a fast-path attempt on `(base, pull request, head)`. A refusal or an
+   * update that never reached GitHub allows a bounded number of new attempts; any other recorded
+   * landing is reported again instead of being retried. Null once every attempt was refused.
+   */
+  #fastPathBatchId(baseSha: string, member: QueueCandidateInLane): string | null {
+    const { repository, repositoryId, targetRef } = this.options;
+    const digest = createHash("sha256")
+      .update(
+        JSON.stringify([String(repositoryId), targetRef, baseSha, member.prNumber, member.headSha]),
+      )
+      .digest("hex");
+    for (let attempt = 1; attempt <= fastPathAttempts; attempt++) {
+      const batchId = `fast-path-${digest}-${attempt}`;
+      const prior = repository.getOutboxIntent(queueLandingIntentId(String(repositoryId), batchId));
+      if (
+        prior === undefined ||
+        (prior.status !== queueOutboxStatuses.notApplied &&
+          prior.status !== queueOutboxStatuses.rejected)
+      ) {
+        return batchId;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Lands at most one queued pull request per cycle on the fast path: a single member already
+   * green on the current base lands at its own head. Each landing re-verifies GitHub live. A
+   * candidate whose attempts are exhausted, or whose landing was refused for reasons of its own,
+   * is skipped so it never stalls the rest of the queue; an outcome about the target ends the
+   * cycle.
+   */
+  async #landFastPath(
+    baseSha: string,
+    candidates: readonly QueueCandidateInLane[],
+    nowMs: number,
+  ): Promise<FastPathAttempt> {
+    const { lander, targetRef, signal, onLanding } = this.options;
+    const skipped: { prNumber: number; reason: string }[] = [];
+    let remaining = candidates;
+    while (remaining.length > 0) {
+      signal?.throwIfAborted();
+      const [member] = planQueueBatch(remaining, { nowMs, agingStepMs: 60_000, size: 1 }).members;
+      if (member === undefined) break;
+      remaining = remaining.filter(({ id }) => id !== member.id);
+      const batchId = this.#fastPathBatchId(baseSha, member);
+      if (batchId === null) {
+        skipped.push({ prNumber: member.prNumber, reason: "attempts_exhausted" });
+        continue;
+      }
+      const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
+      const selection = await lander.selectFastPath({ targetBranch: targetRef, baseSha, members });
+      if (!selection.eligible) {
+        skipped.push({ prNumber: member.prNumber, reason: selection.reason });
+        // Every later candidate would see the same moved base.
+        if (selection.reason === "base_moved") break;
+        continue;
+      }
+      const outcome = await lander.land({
+        batchId,
+        targetBranch: targetRef,
+        baseSha,
+        candidateSha: selection.candidateSha,
+        mode: queueLandingModes.fastPath,
+        members,
+      });
+      onLanding?.(outcome);
+      const own = candidateRefusal(outcome);
+      if (own === null) return { prNumber: member.prNumber, outcome, skipped };
+      skipped.push({ prNumber: member.prNumber, reason: own });
+    }
+    return { skipped };
+  }
+}
