@@ -232,9 +232,8 @@ export function parseQueueLabels(body: unknown): readonly string[] {
 }
 
 /**
- * Applies the repository's opt-in policy to an observed readiness. A disabled queue keeps the
- * read-only observation of every pull request; an enabled queue only admits pull
- * requests whose current head was opted in.
+ * Applies the repository's opt-in policy to observed readiness. Only an enabled queue can
+ * admit a pull request, and only when its current head was opted in.
  */
 export function gateQueueReadiness(input: {
   readonly policy: QueuePolicy;

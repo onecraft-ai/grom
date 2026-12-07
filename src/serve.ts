@@ -1208,15 +1208,14 @@ export async function startGromServe(
     },
     onError: reportError,
   });
-  // The queue is opt-in per operator: the repository variables select the hosted queue, and its
-  // deliveries never alter how Review and Triage admit their own. It is also a separate failure
-  // domain: an unusable queue ledger or configuration stops only the queue, never the start of
-  // Review and Triage.
+  // An unusable queue ledger or configuration stops only the queue. Review and Triage keep serving.
   const queueRuntime = await openHostedQueueRuntime({
     appId: configuration.githubAppId,
     installationId: configuration.githubInstallationId,
     privateKeyPath: configuration.githubAppPrivateKeyPath,
     repositories: registeredRepositories,
+    instanceConfig,
+    logger,
   }).catch((error: unknown) => {
     logger.error("queue.runtime_stopped", { error, reasonCode: "queue_runtime_unavailable" });
     return undefined;

@@ -17,6 +17,7 @@ export const queueDeliveryReasonCodes = {
   commandStaleHead: "command_stale_head",
   commandSubjectUnavailable: "command_subject_unavailable",
   commandStatusOnly: "command_status_only",
+  queueDisabled: "queue_disabled",
 } as const;
 
 export type QueueDeliveryReasonCode =
@@ -69,6 +70,7 @@ export interface QueueDeliveryConsumerOptions {
   readonly maxDebounceMs: number;
   /** Silence after which the webhook stream is presumed to have a gap. */
   readonly webhookGapMs: number;
+  readonly isUrgent?: (delivery: QueueDeliveryRecord) => boolean;
   readonly batchLimit?: number;
   readonly now?: () => number;
 }
@@ -225,6 +227,9 @@ export class QueueDeliveryConsumer {
   }
 
   #dueAtMs(window: WakeWindow): number {
+    if (this.#options.isUrgent && window.deliveries.some(this.#options.isUrgent)) {
+      return window.firstAtMs;
+    }
     return Math.min(
       window.lastAtMs + this.#options.debounceMs,
       window.firstAtMs + this.#options.maxDebounceMs,
