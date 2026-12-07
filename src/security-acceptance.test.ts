@@ -859,3 +859,103 @@ setInterval(() => {}, 1000);
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("analysis container: grom-claude agent_sdk init passes safeInit under CLAUDE_CODE_OAUTH_TOKEN", {
+  skip: process.env.GROM_SECURITY_CONTAINER_ACCEPTANCE !== "1",
+}, () => {
+  const build = spawnSync("docker", ["build", "--quiet", "-f", "docker/claude.Dockerfile", "."], {
+    encoding: "utf8",
+  });
+  assert.equal(build.status, 0, build.stderr);
+  const imageId = build.stdout.trim();
+  assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
+  try {
+    const request = {
+      type: "request",
+      model: "claude-opus-5-5",
+      effort: "medium",
+      baseInstructions: "Review the diff.",
+      prompt: "Say hello.",
+      review_completion_authorized: false,
+      tools: [
+        {
+          name: "repo_info",
+          description: "Inspect repository metadata.",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      outputSchema: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+    };
+    const script = `
+const http = require("node:http");
+const { spawn } = require("node:child_process");
+const srv = http.createServer((_req, res) => {
+  res.writeHead(400, { "content-type": "application/json" });
+  res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "init_probe_400" } }));
+});
+srv.listen(0, "127.0.0.1", () => {
+  const { port } = srv.address();
+  const child = spawn("node", ["/opt/grom/dist/engines/claude-review-entry.js"], {
+    env: { ...process.env, ANTHROPIC_BASE_URL: "http://127.0.0.1:" + String(port) },
+    stdio: ["pipe", "inherit", "inherit"],
+  });
+  child.stdin.end(${JSON.stringify(JSON.stringify(request))} + "\\n");
+  child.on("exit", (code) => { srv.close(); process.exit(code ?? 1); });
+});
+`;
+    const run = spawnSync(
+      "docker",
+      [
+        "run",
+        "--rm",
+        "--network=none",
+        "--tmpfs",
+        "/workspace:rw",
+        "-e",
+        "CLAUDE_CODE_OAUTH_TOKEN=dummy-oauth-token",
+        "-e",
+        "ANTHROPIC_AUTH_TOKEN=dummy-auth-token",
+        "-e",
+        "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1",
+        "--entrypoint",
+        "node",
+        imageId,
+        "-e",
+        script,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 60_000,
+      },
+    );
+    const lines = run.stdout
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    assert.ok(lines.length > 0, `expected terminal line, stderr=${run.stderr}`);
+    const terminal = JSON.parse(lines[lines.length - 1] ?? "{}") as {
+      type?: string;
+      outcome?: string;
+      failureCode?: string;
+      diagnostic?: string;
+    };
+    assert.equal(terminal.type, "terminal");
+    assert.notEqual(
+      terminal.failureCode,
+      "unsafe_init",
+      `real SDK init rejected: ${terminal.diagnostic ?? ""}`,
+    );
+    assert.match(
+      terminal.diagnostic ?? "",
+      /init_probe_400/,
+      `expected SDK to pass init and hit 400 probe, got: ${terminal.diagnostic ?? ""}`,
+    );
+  } finally {
+    spawnSync("docker", ["rmi", "-f", imageId], { encoding: "utf8" });
+  }
+});
