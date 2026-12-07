@@ -101,11 +101,11 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 
 ### Progressive Rollout Modes
 
-Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue for one repository and its default branch in `grom serve`. The instance configuration and the selected repository's exact-base `.grom/grom.yaml` jointly determine the mode.
+Set `queue.enabled: true` in the instance configuration to host queues for repositories in `repositories.json`. Each repository opts in by setting `queue.enabled: true` in its `.grom/grom.yaml` at the exact default-branch head. The less permissive configured mode wins. Existing deployments can temporarily keep the [deprecated repository filter](docs/configuration.md#merge-queue-participation) while [migrating to multiple repositories](docs/self-hosting.md#migrating-from-the-single-repository-filter).
 
 | Mode | What It Does | GitHub Writes |
 | :--- | :--- | :--- |
-| Disabled | Observes the base branch, pull requests, and CI. | None |
+| Dormant | Conditionally polls the default-branch head. A `304` reuses cached policy from `.grom/grom.yaml`. A push to the default branch wakes the runner to check for updated policy. | None |
 | **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly and estimates batching savings. | None |
 | **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs and optional `grom/queue` Check Runs |
 | **`active`** | Tries the single-PR fast path first. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
@@ -117,7 +117,7 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 - **Local ORT assembly** uses bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
 - **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
 - **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
-- **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` verifies event and materialized state parity from a read-only snapshot of the live ledger.
+- **Honest telemetry & deterministic replay:** Queue reports keep **Observed** facts separate from bounded **Scenario** estimates, and replay verifies event and materialized state parity from a read-only snapshot of the live ledger.
 
 <p align="center">
   <img src="docs/assets/screenshots/queue-check-run.png" alt="Live grom/queue Check Run on PR #55 showing Landed by the merge queue" width="880" />
@@ -132,10 +132,14 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 ### Queue CLI Commands
 
 ```bash
-grom queue report --since 12h [--json]                  # Single-snapshot Observed vs Scenario report
-grom queue replay --verify                              # Verify state parity from a read-only SQLite snapshot
+grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
+grom queue replay --verify [--repo <owner/name|id>]
 grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partitioning and B=1/B=3 plan
 ```
+
+Without `--repo`, `report` uses the only repository in a single-repository ledger and requires a selector when it finds data for multiple repositories, including dormant repositories with recorded polls. Repeat `--repo` to get separate reports from one snapshot. With `--json`, multiple reports are returned in a `repositories` array.
+
+Without `--repo`, `replay` verifies the whole ledger, whether it contains one repository or several. Supply one selector to verify a single repository. For either command, names resolve through `GROM_GITHUB_REPOSITORIES_PATH`. Numeric GitHub repository IDs also work for historical repositories outside the current registry.
 
 ## How GROM Compares
 
@@ -164,8 +168,8 @@ flowchart LR
   Claude -->|Typed structured output| Core
   Codex -->|Typed structured output| Core
   Core -->|Outbox publication| GHOut["GitHub Checks,\nPR Reviews & Issue Comments"]
-  Core -->|Queue webhook wakeups| Queue["Merge Queue\n(Exact-base policy, SQLite ledger, bare mirror)"]
-  Queue -->|Observe live PRs and required checks| GHState["GitHub repository"]
+  Core -->|Queue webhook wakeups| Queue["Merge Queue\n(Per-repository policy and mirrors, shared SQLite ledger)"]
+  Queue -->|Observe live PRs and required checks| GHState["Registered GitHub repositories"]
   Queue -->|Canary and active candidate refs| GHState
   Queue -->|Active compare-and-swap landing| GHState
   Queue -->|Optional grom/queue check| GHOut

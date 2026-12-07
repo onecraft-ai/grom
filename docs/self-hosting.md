@@ -255,11 +255,22 @@ To write the file by hand instead, use this format:
 
 ### Merge Queue
 
-1. Set `queue.enabled: true` in the instance's `config/grom.yaml`. Set both `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` in `.env` and include that repository in `config/repositories.json`.
-2. Set `queue.enabled: true` in the repository's `.grom/grom.yaml` on the target branch. Start in `shadow` mode to observe the queue. The [queue configuration](configuration.md#merge-queue-participation) describes the requirements for `canary` and `active`.
+1. Set `queue.enabled: true` in the instance's `config/grom.yaml` and list the repositories in `config/repositories.json`.
+2. Set `queue.enabled: true` in each participating repository's `.grom/grom.yaml` on its default branch. GROM reads the file at the exact base SHA. Start in `shadow` mode to observe the queue. The [queue configuration](configuration.md#merge-queue-participation) describes the requirements for `canary` and `active`.
 3. Configure the required CI workflows to run on `push` to `grom-queue/**` so they test the speculative batch commits. Check workflow filters as well as branch triggers.
 4. Before enabling `active` mode, add the GitHub App to the target branch ruleset bypass list so it can push the verified batch directly to the target branch.
-5. Monitor queue throughput and latency with `grom queue report --since 12h` and verify SQLite ledger parity anytime with `grom queue replay --verify`.
+5. Monitor queue throughput and latency with `grom queue report --since 12h --repo owner/name` and verify SQLite ledger parity anytime with `grom queue replay --verify --repo owner/name`. In Compose, pass the same arguments after `docker compose run --rm --no-deps grom`. See [Queue CLI Commands](../README.md#queue-cli-commands) for all options and the behavior when `--repo` is omitted.
+
+Registered repositories that leave the queue disabled stay dormant. GROM conditionally polls their default-branch heads and reuses the saved `.grom/grom.yaml` policy on `304 Not Modified`. A default-branch push wakes the runner to check the exact-base policy again.
+
+#### Migrating from the Single-Repository Filter
+
+The optional pair `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` still limits the hosted queue to one repository. An enabled instance logs `queue.config_deprecated` when it sees the filter.
+
+1. Before removing either variable, audit `.grom/grom.yaml` on the default branch of every repository in `config/repositories.json`. Confirm that only intended repositories opt in and that each resolves to the intended mode. For an older registration that supplies only a repository ID, add a named entry to `config/repositories.json` with the same repository ID and its installation ID.
+2. Back up `state/queue/grom-queue.sqlite` (`<GROM_HOST_STATE_PATH>/queue/grom-queue.sqlite`) using SQLite's online backup facility or a consistent filesystem copy after stopping the coordinator, including any remaining WAL file. Record a scoped report for each repository with existing history and verify it with `grom queue replay --verify --repo <id>`.
+3. Remove both variables from `.env` and recreate the coordinator with the updated environment. Keep the existing state volume. Use scoped reports and replay again to verify that each repository's existing history is still readable and replay has zero mismatches.
+4. Verify a second repository in its intended `shadow` or `active` mode. With an opted-in PR, confirm a shadow assembly in the scoped report or verify exact-candidate CI and landing for an active queue. Check that the first repository still reports independently.
 
 ## 5. Validate, Start & Verify
 
@@ -276,7 +287,7 @@ docker compose run --rm --no-deps grom doctor
 A healthy `doctor` check confirms:
 - GitHub App identity and required installation permissions (`issues:write`, `pull_requests:write`, `checks:write`, `contents:write`, `metadata:read`, `statuses:read`, `actions:read`)
 - Repository authority and default branch resolution
-- When a queue repository is configured, valid queue settings, registry membership, a writable mirror directory or one that can be created under state, and Git 2.38 or newer
+- When the instance queue is enabled for registered repositories, valid queue settings, a writable mirror directory or one that can be created under state, and Git 2.38 or newer
 - SQLite quick check and zero foreign-key violations
 - Enabled provider image availability and auth/quota status; for `credential: api_key`, and for both credentials of the Claude `messages_api` runtime, only that the provider inside the image loaded the credential (`verification: "local_configuration"`, `authenticated: null`), not that it is valid or has credit or model access
 - That `GROM_CLAUDE_IMAGE` fits `engine.providers.claude.runtime`, by its `org.onecraft-ai.grom.claude-runtime` label: a failure names `claude_image_missing`, `claude_image_inspect_failed`, `claude_runtime_mismatch`, or `claude_auth_unavailable`

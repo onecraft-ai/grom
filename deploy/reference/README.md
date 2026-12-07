@@ -41,6 +41,12 @@ docker compose run --rm --no-deps coordinator doctor
 
 For `credential: api_key`, `doctor` checks inside each enabled provider image that the provider CLI loaded the key and reports `verification: "local_configuration"` with `authenticated: null`. It never calls the provider API, so it does not prove that a key is valid, has credit, or can access the configured models.
 
+### Enable GROM Queue
+
+Set `queue.enabled: true` in `config/grom.yaml`. Each repository in `config/repositories.json` opts in separately by setting `queue.enabled: true` in `.grom/grom.yaml` on its default branch. GROM reads the file at the exact base SHA. Repositories with disabled policy stay dormant: a conditional default-branch head read returning `304` reuses cached policy, and a push to the default branch wakes the runner to check again.
+
+Existing deployments can keep the optional, deprecated `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` pair during the [migration to multiple repositories](../../docs/self-hosting.md#migrating-from-the-single-repository-filter). It restricts the hosted queue to one repository and logs `queue.config_deprecated` at startup when the instance queue is enabled.
+
 ## Day-2 Operations
 
 Always run administrative commands in one-shot containers instead of `docker compose exec`, so the configured entrypoint, UID/GID, and environment apply consistently:
@@ -57,6 +63,15 @@ docker compose run --rm --no-deps coordinator restore --input /srv/grom/state/ba
 docker compose logs --no-color --since 1h coordinator | jq -R 'fromjson? // empty'
 jq -R 'fromjson? // empty' /srv/grom/state/logs/grom.jsonl
 ```
+
+For queue diagnostics, use the same one-shot service:
+
+```sh
+docker compose run --rm --no-deps coordinator queue report --since 12h --repo owner/name
+docker compose run --rm --no-deps coordinator queue replay --verify --repo owner/name
+```
+
+See [Queue CLI Commands](../../README.md#queue-cli-commands) for all options and how the commands handle an omitted `--repo`.
 
 ### Graceful Upgrades & Config Changes
 

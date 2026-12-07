@@ -90,8 +90,7 @@ test("the deployment templates show valid, disabled merge queue settings", () =>
         checkRun: { enabled: false },
       });
       const environment = readFileSync(envPath, "utf8");
-      assert.match(environment, /^# GROM_QUEUE_REPO_OWNER=$/mu);
-      assert.match(environment, /^# GROM_QUEUE_REPO_NAME=$/mu);
+      assert.doesNotMatch(environment, /GROM_QUEUE_REPO_(?:OWNER|NAME)/u);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

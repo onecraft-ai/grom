@@ -48,9 +48,11 @@ flowchart TB
 
 ## Merge Queue
 
-The coordinator runs the hosted queue for one registered repository. It records queue deliveries, batch state, and landing intents in a separate SQLite WAL ledger at `queue/grom-queue.sqlite` under the state directory. GitHub remains the authority for live state.
+With instance `queue.enabled: true`, the coordinator runs a queue runner for each registered repository's default branch. Each runner resolves opt-in from `.grom/grom.yaml` at the exact base SHA. A runner with disabled policy stays dormant: it conditionally polls the default-branch head, reuses cached policy on `304`, and wakes on a push to that branch to resolve policy at the live head. The [deprecated repository filter](configuration.md#merge-queue-participation) can limit the hosted queue to one runner during migration.
 
-The poller uses a read-only installation token, including `statuses: read` and `actions: read`, to observe CI. Queue branch writes use a separate installation token restricted to the configured repository with `contents: write`. Landing requires `active` mode from both the instance and the repository's exact-base policy. The coordinator records the intent, rechecks live GitHub state, and advances the target only if its tip still matches the expected SHA.
+Runners share one SQLite WAL ledger at `queue/grom-queue.sqlite` under the state directory, separate from the review database. Queue deliveries, batch state, and landing intents are scoped by repository ID. GitHub remains the authority for live state. The [queue CLI](../README.md#queue-cli-commands) reads reports and verifies replay from read-only snapshots of that ledger.
+
+The poller uses a repository-scoped read-only installation token, including `statuses: read` and `actions: read`, to observe CI. Queue branch writes use a separate installation token restricted to that repository with `contents: write`. Landing requires `active` mode from both the instance and the repository's exact-base policy. The coordinator records the intent, rechecks live GitHub state, and advances the target only if its tip still matches the expected SHA.
 
 ## Key Architectural Guarantees
 

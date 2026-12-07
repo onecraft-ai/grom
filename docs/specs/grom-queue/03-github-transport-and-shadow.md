@@ -2,11 +2,13 @@
 
 ## Reads and webhook wakeups
 
-The queue shares the hosted GitHub App. Initial lookup uses metadata read access. After resolving the configured repository and its default branch, the poller scopes installation credentials to that repository and requests read permissions for contents, pull requests, checks, statuses, and Actions. It rejects unexpected write grants.
+The queue shares the hosted GitHub App. With the instance queue enabled, each registered repository has its own runner. Initial lookup uses metadata read access. After resolving a registered repository and its default branch, its poller scopes installation credentials to that repository and requests read permissions for contents, pull requests, checks, statuses, and Actions. It rejects unexpected write grants.
 
 `src/queue-github-poller.ts` caches conditional GET results by installation, scope, method, and URL. It reuses cached bodies on `304`, retries a cacheless `304` unconditionally, marks incomplete pages as partial coverage, and respects GitHub polling and rate-limit headers. A recorded pause survives a process restart.
 
 The signed webhook receiver records queue deliveries by GitHub delivery ID. Delivery debounce and webhook silence can bring a read or reconciliation cycle forward. Periodic full reconciliation includes recently closed PRs so missed events do not turn into evidence that work is absent. Live reads determine state even when webhooks arrive out of order.
+
+When exact-base policy leaves a repository disabled, its runner stays dormant. It polls the default-branch head conditionally and reuses policy from the exact-base `.grom/grom.yaml` while the head is unchanged. A default-branch push wakes the runner to recheck policy. When policy enables participation, the runner performs a full reconciliation.
 
 ## Participation and feedback
 
@@ -23,6 +25,6 @@ GitHub provides check and approval provenance. Required candidate checks use the
 
 ## Reports
 
-`grom queue report --since <duration> [--json]` reads a single SQLite snapshot. The report's `[since, as_of)` window covers poll coverage, real ORT outcomes, workflow attempts, CI occupancy, and eligibility-to-landing latency. A verified batch landing provides a landing timestamp when the GitHub PR merge timestamp is absent. The observed `ci.speculative_ci_failure_rate` uses failed versus passed exact-candidate gate verdicts recorded in the window. Missing checks and infrastructure failures provide no verdict for that ratio.
+`grom queue report --since <duration> [--json] [--repo <owner/name|id>]...` reads a single SQLite snapshot and produces a separate report for each selected repository. If the ledger has data for several repositories, at least one selector is required. The report's `[since, as_of)` window covers poll coverage, real ORT outcomes, workflow attempts, CI occupancy, and eligibility-to-landing latency. A verified batch landing provides a landing timestamp when the GitHub PR merge timestamp is absent. The observed `ci.speculative_ci_failure_rate` uses failed versus passed exact-candidate gate verdicts recorded in the window. Missing checks and infrastructure failures provide no verdict for that ratio.
 
 The `shadow_bounded_v2` scenario estimates the difference between singleton CI and size-three grouping from eligible episodes, prior individual CI outcomes, prior simulated assembly outcomes, and explicit packing and bisection assumptions. These estimates are independent of the observed speculative CI rate.
