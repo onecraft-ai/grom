@@ -863,12 +863,15 @@ setInterval(() => {}, 1000);
 test("analysis container: grom-claude agent_sdk init passes safeInit under CLAUDE_CODE_OAUTH_TOKEN", {
   skip: process.env.GROM_SECURITY_CONTAINER_ACCEPTANCE !== "1",
 }, () => {
-  const build = spawnSync("docker", ["build", "--quiet", "-f", "docker/claude.Dockerfile", "."], {
-    encoding: "utf8",
-  });
+  const imageTag = `grom-claude:acceptance-${String(process.pid)}-${String(Date.now())}`;
+  const build = spawnSync(
+    "docker",
+    ["build", "--quiet", "-t", imageTag, "-f", "docker/claude.Dockerfile", "."],
+    {
+      encoding: "utf8",
+    },
+  );
   assert.equal(build.status, 0, build.stderr);
-  const imageId = build.stdout.trim();
-  assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
   try {
     const request = {
       type: "request",
@@ -924,7 +927,7 @@ srv.listen(0, "127.0.0.1", () => {
         "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1",
         "--entrypoint",
         "node",
-        imageId,
+        imageTag,
         "-e",
         script,
       ],
@@ -952,10 +955,10 @@ srv.listen(0, "127.0.0.1", () => {
     );
     assert.match(
       terminal.diagnostic ?? "",
-      /init_probe_400/,
+      /^subtype=success; terminal_reason=api_error; .*init_probe_400/,
       `expected SDK to pass init and hit 400 probe, got: ${terminal.diagnostic ?? ""}`,
     );
   } finally {
-    spawnSync("docker", ["rmi", "-f", imageId], { encoding: "utf8" });
+    spawnSync("docker", ["rmi", imageTag], { encoding: "utf8" });
   }
 });
