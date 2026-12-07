@@ -60,7 +60,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --webhook-url https://your-domain.example/webhooks/github
 ```
 
-On a host with Node.js 24 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
+On a host with Node.js 26 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
 
 ```sh
 grom init --directory ./grom-instance --github-app --webhook-url https://grom.example.com/webhooks/github

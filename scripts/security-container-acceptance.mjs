@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 const workspace = process.cwd();
 assert.equal(workspace.includes(","), false, "workspace path cannot contain a comma");
 
-const dockerfile = `FROM docker:29.1.3-cli@sha256:4fa0ee1f3a7e4354c4ea34558b6d4ee32859baf4973d4c8ccc8e7fe3dd730c04 AS docker_cli
+const dockerfile = `FROM docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 AS docker_cli
 FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
 COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
 `;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -1271,6 +1272,7 @@ function repositoryFiles(directory = ".", includeBinary = false): string[] {
     const dot = entry.name.lastIndexOf(".");
     const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : "";
     if (
+      entry.name === ".git" ||
       entry.name.includes(".sqlite") ||
       entry.name === ".env" ||
       (entry.name.startsWith(".env.") && entry.name !== ".env.example") ||
@@ -1454,4 +1456,76 @@ test("retired queue scaffolding never returns", () => {
     if (path !== "src/architecture.test.ts")
       assert.doesNotMatch(readFileSync(path, "utf8"), retired, path);
   }
+});
+
+const forbiddenKeyExtensions = new Set([".pem", ".key", ".crt", ".p12", ".pfx"]);
+const forbiddenKeyPrefixes = ["id_rsa", "id_ecdsa", "id_ed25519"];
+const allowedPemPatternFiles = new Set([
+  "src/discover-repos.test.ts",
+  "src/github-app.test.ts",
+  "src/logger.ts",
+  "src/repository-tool-broker.ts",
+  "src/review-validation.ts",
+]);
+const pemPrivateKeyPattern = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u;
+
+function keyMaterialViolations(
+  entries: ReadonlyArray<{ path: string; content?: string }>,
+): string[] {
+  const violations: string[] = [];
+  for (const entry of entries) {
+    const normalized = entry.path.replaceAll("\\", "/");
+    const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
+    const dot = base.lastIndexOf(".");
+    const ext = dot >= 0 ? base.slice(dot) : "";
+    if (
+      forbiddenKeyExtensions.has(ext) ||
+      forbiddenKeyPrefixes.some((prefix) => base.startsWith(prefix))
+    ) {
+      violations.push(`tracked key/certificate file: ${entry.path}`);
+      continue;
+    }
+    if (
+      entry.content !== undefined &&
+      !allowedPemPatternFiles.has(normalized) &&
+      pemPrivateKeyPattern.test(entry.content)
+    ) {
+      violations.push(`private key block in tracked file: ${entry.path}`);
+    }
+  }
+  return violations;
+}
+
+test("tracked repository files contain no key material or private key blocks", () => {
+  const syntheticBlock = `${"-----BEGIN "}RSA PRIVATE KEY${"-----"}\nMIIE...\n`;
+  assert.deepEqual(
+    keyMaterialViolations([
+      { path: "secrets/github-app.pem" },
+      { path: "deploy/id_ed25519" },
+      { path: "src/example.ts", content: syntheticBlock },
+    ]),
+    [
+      "tracked key/certificate file: secrets/github-app.pem",
+      "tracked key/certificate file: deploy/id_ed25519",
+      "private key block in tracked file: src/example.ts",
+    ],
+  );
+
+  let trackedPaths: string[];
+  try {
+    trackedPaths = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
+      .split("\0")
+      .filter((entry) => entry.length > 0);
+  } catch {
+    trackedPaths = repositoryFiles(".", true);
+  }
+  const entries = trackedPaths.map((path) => {
+    const dot = path.lastIndexOf(".");
+    const ext = dot >= 0 ? path.slice(dot).toLowerCase() : "";
+    if (binaryRepoExtensions.has(ext)) {
+      return { path };
+    }
+    return { path, content: readFileSync(path, "utf8") };
+  });
+  assert.deepEqual(keyMaterialViolations(entries), []);
 });

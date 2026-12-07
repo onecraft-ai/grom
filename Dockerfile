@@ -39,7 +39,7 @@ RUN npm test
 RUN npm run lint
 RUN npm run format:check
 
-FROM docker:29.1.3-cli@sha256:4fa0ee1f3a7e4354c4ea34558b6d4ee32859baf4973d4c8ccc8e7fe3dd730c04 AS docker-cli
+FROM docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 AS docker-cli
 
 FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
 LABEL org.opencontainers.image.title="GROM" org.opencontainers.image.version="0.19.0" org.opencontainers.image.source="https://github.com/onecraft-ai/grom" org.opencontainers.image.licenses="Apache-2.0"

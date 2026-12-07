@@ -11,6 +11,6 @@ This is an advisory reference list, not a policy or allowlist. Before relying on
 - Claude Agent SDK `WebSearch`/`WebFetch` and permissions:
   https://code.claude.com/docs/en/agent-sdk/agent-loop and
   https://code.claude.com/docs/en/agent-sdk/permissions
-- Node.js 24 API: https://nodejs.org/download/release/latest-v24.x/docs/api/
+- Node.js 26 API: https://nodejs.org/download/release/latest-v26.x/docs/api/
 - SQLite STRICT tables and `better-sqlite3` API: https://www.sqlite.org/stricttables.html and
   https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md

@@ -7,7 +7,7 @@
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
     <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.19.0-0969DA?style=flat-square" alt="Version 0.19.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2DA44E?style=flat-square" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/node-24-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 24" />
+    <img src="https://img.shields.io/badge/node-26-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 26" />
     <img src="https://img.shields.io/badge/containers-Docker%20hardened-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker hardened" />
     <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/DCO-required-6E40C9?style=flat-square" alt="DCO sign-off required" /></a>
   </p>
@@ -155,7 +155,7 @@ grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partition
 
 ```mermaid
 flowchart LR
-  GH["GitHub Webhooks\n(Issues, PRs, /grom comments)"] -->|HMAC-SHA256 verified| Core["GROM Coordinator\n(Node.js 24 + SQLite)"]
+  GH["GitHub Webhooks\n(Issues, PRs, /grom comments)"] -->|HMAC-SHA256 verified| Core["GROM Coordinator\n(Node.js 26 + SQLite)"]
   Core -->|Triage, specification, and PR review| Work["Analysis workflows"]
   Work -->|Exact-head detached snapshot| Snap["Ephemeral Workspace\n(Secrets scrubbed)"]
   Work -->|Stage & lease run| Engine["Neutral Engine Adapter"]
@@ -250,7 +250,7 @@ Codex with your own ChatGPT subscription, for a personal local run on your own m
 
 ### Run from a Source Checkout
 
-With Node.js 24 on the host, from a GROM checkout:
+With Node.js 26 on the host, from a GROM checkout:
 
 ```bash
 npm ci && npm run build
@@ -430,7 +430,7 @@ docker compose run --rm --no-deps grom doctor
 
 ### 5. Evaluate Review Quality Locally
 
-This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 24 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`; `GROM_STAND_CLAUDE_RUNTIME=messages_api` selects the Claude Messages runtime instead of the default `agent_sdk`):
+This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 26 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`; `GROM_STAND_CLAUDE_RUNTIME=messages_api` selects the Claude Messages runtime instead of the default `agent_sdk`):
 
 ```bash
 npm run stand -- <base-sha> <head-sha> --repo-root=/path/to/repo --stage=source
@@ -514,7 +514,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 
 We welcome issues, bug reports, and pull requests! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a PR. [`ROADMAP.md`](ROADMAP.md) shows where the project is heading, and [`docs/contributing-providers.md`](docs/contributing-providers.md) explains how to add a provider adapter.
 
-Contributors need Node.js 24. All commits require a Developer Certificate of Origin sign-off (`git commit -s`), and local changes must pass:
+Contributors need Node.js 26. All commits require a Developer Certificate of Origin sign-off (`git commit -s`), and local changes must pass:
 
 ```bash
 npm run agent:check && npm test && npm run lint && npm run format:check
