@@ -366,7 +366,7 @@ export function collectServeOutputSecrets(
     environment.CLAUDE_CODE_OAUTH_TOKEN,
     environment.ANTHROPIC_API_KEY,
     environment.OPENAI_API_KEY,
-    ...anthropicGatewayHeaderSecrets(environment, "all"),
+    ...anthropicGatewayHeaderSecrets(environment, "credential_headers"),
   ]
     .map((value) => value?.trim() ?? "")
     .filter((value) => value.length > 0);

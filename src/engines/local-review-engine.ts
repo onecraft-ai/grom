@@ -188,9 +188,11 @@ export function resolveLocalReviewProvider(input: {
 
 // Local reviews and the stand use the standard auth headers by default. Hosted deployments also
 // protect custom gateway credentials carried by arbitrary header names.
+const credentialHeaderNamePattern = /(?:auth|key|token|secret|password|cookie|session)/iu;
+
 export function anthropicGatewayHeaderSecrets(
   environment: NodeJS.ProcessEnv,
-  scope: "authentication" | "all" = "authentication",
+  scope: "authentication" | "credential_headers" = "authentication",
 ): string[] {
   let headers: Record<string, string>;
   try {
@@ -200,10 +202,10 @@ export function anthropicGatewayHeaderSecrets(
   }
   return Object.entries(headers).flatMap(([name, value]) => {
     const lower = name.toLowerCase();
-    if (
-      value.length === 0 ||
-      (scope === "authentication" && lower !== "x-api-key" && lower !== "authorization")
-    ) {
+    const isAuthHeader = lower === "x-api-key" || lower === "authorization";
+    const included =
+      isAuthHeader || (scope === "credential_headers" && credentialHeaderNamePattern.test(lower));
+    if (value.length === 0 || !included) {
       return [];
     }
     // Protect the bare authorization credential even when the scheme is absent from the output.

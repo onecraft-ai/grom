@@ -674,7 +674,8 @@ test("serve redacts custom gateway header values in logs and rejects them in rev
     OPENAI_API_KEY: "openai-api-credential",
     ANTHROPIC_CUSTOM_HEADERS:
       "X-Api-Key: gateway-key-fixture\r\n\r\n" +
-      "authorization: Bearer bearer-fixture\nX-Gateway-Auth:  custom:\tcredential  \nX-Empty:",
+      "authorization: Bearer bearer-fixture\nX-Gateway-Auth:  custom:\tcredential  \n" +
+      "X-Route: review\nX-Env: prod\nanthropic-beta: context-1m-2025-08-07\nX-Empty:",
   });
   assert.deepEqual(knownSecrets, [
     "github-pem",
