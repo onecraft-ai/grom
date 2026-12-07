@@ -2,7 +2,11 @@ import { createPrivateKey } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { claudeMessagesGatewayReady } from "./engines/claude-auth-status.js";
+import {
+  claudeMessagesGatewayReady,
+  isValidAnthropicBaseUrl,
+  parseAnthropicCustomHeaders,
+} from "./engines/claude-auth-status.js";
 import {
   ClaudeSubscriptionEngine,
   observeClaudeSubscriptionAuth,
@@ -144,6 +148,13 @@ export function claudeProvisioningFailure(
 ): string | undefined {
   if (configuration.claudeImage === undefined)
     return "enabled Claude provider requires GROM_CLAUDE_IMAGE";
+  const baseUrl = environment.ANTHROPIC_BASE_URL;
+  if (credential === "gateway" && baseUrl && !isValidAnthropicBaseUrl(baseUrl)) {
+    return (
+      "ANTHROPIC_BASE_URL must be a valid HTTPS URL or an HTTP URL on 127.0.0.1, localhost, or [::1], " +
+      "without credentials, a query, or a fragment"
+    );
+  }
   if (runtime === "messages_api") {
     if (credential === "subscription") {
       return "Claude messages_api runtime does not support the subscription credential";
@@ -158,8 +169,13 @@ export function claudeProvisioningFailure(
     if (credential === "subscription" && configuration.claudeHomePath === undefined) {
       return "Claude subscription credential requires GROM_CLAUDE_HOME";
     }
-    if (credential === "gateway" && !environment.ANTHROPIC_BASE_URL) {
-      return "Claude gateway credential requires ANTHROPIC_BASE_URL";
+    if (credential === "gateway") {
+      if (!baseUrl) return "Claude gateway credential requires ANTHROPIC_BASE_URL";
+      try {
+        parseAnthropicCustomHeaders(environment.ANTHROPIC_CUSTOM_HEADERS);
+      } catch {
+        return "ANTHROPIC_CUSTOM_HEADERS must hold one valid `Name: Value` HTTP header per line with non-empty authentication values";
+      }
     }
   }
   if (credential === "api_key" && (environment.ANTHROPIC_API_KEY ?? "").trim().length === 0) {
@@ -340,6 +356,23 @@ function closeServer(server: Server): Promise<void> {
   });
 }
 
+export function collectServeOutputSecrets(
+  privateKeyPem: string,
+  webhookSecret: string,
+  environment: NodeJS.ProcessEnv,
+): string[] {
+  const providerOutputSecrets = [
+    environment.ANTHROPIC_AUTH_TOKEN,
+    environment.CLAUDE_CODE_OAUTH_TOKEN,
+    environment.ANTHROPIC_API_KEY,
+    environment.OPENAI_API_KEY,
+    ...anthropicGatewayHeaderSecrets(environment, "all"),
+  ]
+    .map((value) => value?.trim() ?? "")
+    .filter((value) => value.length > 0);
+  return [privateKeyPem, webhookSecret, ...providerOutputSecrets];
+}
+
 export async function startGromServe(
   configuration: ServeConfiguration,
   dependencies: StartGromServeDependencies = {},
@@ -362,16 +395,7 @@ export async function startGromServe(
       onFailure: (error) => reportLogSinkFailure?.(error),
     });
   }
-  const providerOutputSecrets = [
-    process.env.ANTHROPIC_AUTH_TOKEN,
-    process.env.CLAUDE_CODE_OAUTH_TOKEN,
-    process.env.ANTHROPIC_API_KEY,
-    process.env.OPENAI_API_KEY,
-    ...anthropicGatewayHeaderSecrets(process.env),
-  ]
-    .map((value) => value?.trim() ?? "")
-    .filter((value) => value.length > 0);
-  const outputKnownSecrets = [privateKeyPem, webhookSecret, ...providerOutputSecrets];
+  const outputKnownSecrets = collectServeOutputSecrets(privateKeyPem, webhookSecret, process.env);
   const logger =
     dependencies.logger ??
     createLogger({

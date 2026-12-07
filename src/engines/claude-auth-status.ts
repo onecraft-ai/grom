@@ -37,13 +37,15 @@ const headerNameToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 
 export function isValidAnthropicBaseUrl(raw: string | undefined): boolean {
   const trimmed = (raw ?? "").trim();
-  if (trimmed.length === 0 || trimmed.includes("?") || trimmed.includes("#")) return false;
+  if (!/^https?:\/\/[^/\\]/iu.test(trimmed) || trimmed.includes("?") || trimmed.includes("#")) {
+    return false;
+  }
   try {
     const parsed = new URL(trimmed);
+    if (parsed.username.length > 0 || parsed.password.length > 0) return false;
     return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      parsed.username.length === 0 &&
-      parsed.password.length === 0
+      parsed.protocol === "https:" ||
+      (parsed.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname))
     );
   } catch {
     return false;

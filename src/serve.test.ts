@@ -8,9 +8,12 @@ import { createAnalysisEnvironment } from "./analysis-process.js";
 import { claudeProviderAccess } from "./engines/claude-agent-turn.js";
 import { EngineExecutionError } from "./engines/contract.js";
 import { codedError } from "./github-run-status-comment.js";
+import { createLogger } from "./logger.js";
+import { secretFreeReviewOutput } from "./review-validation.js";
 import {
   claudeProvisioningFailure,
   codexProvisioningFailure,
+  collectServeOutputSecrets,
   drainReviewProcessorPool,
   loadServeConfiguration,
   startGromServe,
@@ -649,20 +652,9 @@ test("Claude gateway passthrough tokens stay out of container forbiddenCredentia
 // containers and coordinator outputs are guarded by the separate, complete secret list.
 test("both serve engines guard compute with every known provider secret", () => {
   const source = readFileSync("src/serve.ts", "utf8");
-  const knownSecrets = /const providerOutputSecrets = \[([\s\S]*?)\]/u.exec(source)?.[1] ?? "";
-  for (const name of [
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-  ]) {
-    assert.match(knownSecrets, new RegExp(`process\\.env\\.${name},`, "u"), name);
-  }
-  // A Messages gateway may carry its credential in ANTHROPIC_CUSTOM_HEADERS instead of a token.
-  assert.match(knownSecrets, /\.\.\.anthropicGatewayHeaderSecrets\(process\.env\),/u);
   assert.match(
     source,
-    /const outputKnownSecrets = \[privateKeyPem, webhookSecret, \.\.\.providerOutputSecrets\];/u,
+    /const outputKnownSecrets = collectServeOutputSecrets\(privateKeyPem, webhookSecret, process\.env\);/u,
   );
   for (const engine of ["CodexSubscriptionEngine", "ClaudeSubscriptionEngine"]) {
     const construction = new RegExp(`new ${engine}\\(\\{([\\s\\S]*?)\\n\\s*\\}\\),`, "u").exec(
@@ -672,6 +664,40 @@ test("both serve engines guard compute with every known provider secret", () => 
     assert.match(construction, /\bforbiddenCredentialValues,/u, engine);
     assert.match(construction, /computeForbiddenCredentialValues: outputKnownSecrets,/u, engine);
   }
+});
+
+test("serve redacts custom gateway header values in logs and rejects them in review output", () => {
+  const knownSecrets = collectServeOutputSecrets("github-pem", "webhook-credential", {
+    ANTHROPIC_AUTH_TOKEN: "gateway-auth-credential",
+    CLAUDE_CODE_OAUTH_TOKEN: "claude-oauth-credential",
+    ANTHROPIC_API_KEY: "anthropic-api-credential",
+    OPENAI_API_KEY: "openai-api-credential",
+    ANTHROPIC_CUSTOM_HEADERS:
+      "X-Api-Key: gateway-key-fixture\r\n\r\n" +
+      "authorization: Bearer bearer-fixture\nX-Gateway-Auth:  custom:\tcredential  \nX-Empty:",
+  });
+  assert.deepEqual(knownSecrets, [
+    "github-pem",
+    "webhook-credential",
+    "gateway-auth-credential",
+    "claude-oauth-credential",
+    "anthropic-api-credential",
+    "openai-api-credential",
+    "gateway-key-fixture",
+    "Bearer bearer-fixture",
+    "bearer-fixture",
+    "custom:\tcredential",
+  ]);
+  const logs: string[] = [];
+  const logger = createLogger({ knownSecrets, sink: (line) => logs.push(line) });
+  for (const secret of ["gateway-key-fixture", "bearer-fixture", "custom:\tcredential"]) {
+    const message = `Request failed with ${secret}`;
+    logger.warn("runtime.error", { error: new Error(message) });
+    assert.equal(secretFreeReviewOutput({ summary: message }, knownSecrets), false);
+  }
+  assert.equal(logs.length, 3);
+  for (const line of logs) assert.match(line, /Request failed with \[REDACTED\]"/u);
+  assert.equal(secretFreeReviewOutput({ summary: "Request failed" }, knownSecrets), true);
 });
 
 test("provider provisioning names the missing input for every credential mode", () => {
@@ -768,6 +794,60 @@ test("provider provisioning names the missing input for every credential mode", 
       "Claude api_key credential requires ANTHROPIC_API_KEY",
     );
   }
+});
+
+test("Claude gateway provisioning restricts HTTP to loopback in both runtimes", () => {
+  const configuration = { claudeImage: `sha256:${"a".repeat(64)}` };
+  for (const runtime of ["agent_sdk", "messages_api"] as const) {
+    for (const baseUrl of [
+      "https://gateway.example.invalid:8443/anthropic",
+      "http://127.0.0.1:8080/anthropic",
+      "http://localhost:8080",
+      "http://[::1]:8080",
+    ]) {
+      const environment = {
+        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_AUTH_TOKEN: "gateway-credential",
+      };
+      assert.equal(
+        claudeProvisioningFailure(configuration, "gateway", environment, runtime),
+        undefined,
+        baseUrl,
+      );
+    }
+    for (const baseUrl of [
+      "http://gateway.example.invalid",
+      "http://localhost.example.invalid",
+      "http://192.0.2.1:8080",
+      "ftp://localhost:8080",
+      "gateway.example.invalid",
+      "https://",
+      "https:gateway.example.invalid",
+      "https://[::1",
+      " ",
+    ]) {
+      const environment = {
+        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_AUTH_TOKEN: "gateway-credential",
+      };
+      assert.match(
+        claudeProvisioningFailure(configuration, "gateway", environment, runtime) ?? "",
+        /^ANTHROPIC_BASE_URL must be a valid HTTPS URL or an HTTP URL on 127\.0\.0\.1, localhost, or \[::1\]/u,
+        baseUrl,
+      );
+    }
+  }
+});
+
+test("Agent SDK gateway provisioning rejects malformed custom headers without exposing their values", () => {
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: `sha256:${"a".repeat(64)}` }, "gateway", {
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+      ANTHROPIC_AUTH_TOKEN: "gateway-credential",
+      ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Auth: gateway-fixture\nmalformed-line",
+    }),
+    "ANTHROPIC_CUSTOM_HEADERS must hold one valid `Name: Value` HTTP header per line with non-empty authentication values",
+  );
 });
 
 type ServeLogRecord = {
@@ -959,11 +1039,6 @@ test("Claude provisioning applies the Messages gateway rule only to the messages
     {
       environment: { ANTHROPIC_AUTH_TOKEN: "gateway-token-placeholder" },
       agentSdk: "Claude gateway credential requires ANTHROPIC_BASE_URL",
-      messagesApi: messagesGateway,
-    },
-    {
-      environment: { ANTHROPIC_BASE_URL: " ", ANTHROPIC_AUTH_TOKEN: "gateway-token-placeholder" },
-      agentSdk: undefined,
       messagesApi: messagesGateway,
     },
   ];

@@ -186,11 +186,12 @@ export function resolveLocalReviewProvider(input: {
   return Object.freeze({ provider, credential });
 }
 
-// A gateway may authenticate through an x-api-key or authorization header instead of
-// ANTHROPIC_AUTH_TOKEN. Non-auth headers (for example X-Route: review) are excluded because
-// common words treated as secrets reject valid reviews during secret validation. An authorization
-// value is also listed without its scheme, because a leak usually repeats the bare token.
-export function anthropicGatewayHeaderSecrets(environment: NodeJS.ProcessEnv): string[] {
+// Local reviews and the stand use the standard auth headers by default. Hosted deployments also
+// protect custom gateway credentials carried by arbitrary header names.
+export function anthropicGatewayHeaderSecrets(
+  environment: NodeJS.ProcessEnv,
+  scope: "authentication" | "all" = "authentication",
+): string[] {
   let headers: Record<string, string>;
   try {
     headers = parseAnthropicCustomHeaders(environment.ANTHROPIC_CUSTOM_HEADERS);
@@ -199,7 +200,13 @@ export function anthropicGatewayHeaderSecrets(environment: NodeJS.ProcessEnv): s
   }
   return Object.entries(headers).flatMap(([name, value]) => {
     const lower = name.toLowerCase();
-    if ((lower !== "x-api-key" && lower !== "authorization") || value.length === 0) return [];
+    if (
+      value.length === 0 ||
+      (scope === "authentication" && lower !== "x-api-key" && lower !== "authorization")
+    ) {
+      return [];
+    }
+    // Protect the bare authorization credential even when the scheme is absent from the output.
     const credential = lower === "authorization" ? /^\S+\s+(\S.*)$/u.exec(value)?.[1] : undefined;
     return credential === undefined ? [value] : [value, credential];
   });
