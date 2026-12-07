@@ -38,7 +38,7 @@ Pull requests without DCO sign-off on all commits cannot be merged.
 
 ## Development Setup
 
-- **Node.js:** `24.x` (`>=24.18.1 <25`, see `.mise.toml` and `package.json`)
+- **Node.js:** `26.x` (`>=26 <27`, see `.mise.toml` and `package.json`)
 - **Docker:** Required for `npm run test:security-container` and `npm run stand`
 - **Package manager:** `npm` (`npm ci` installs exact pinned dependencies without running lifecycle scripts)
 
