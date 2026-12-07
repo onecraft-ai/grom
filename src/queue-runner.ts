@@ -718,10 +718,9 @@ export class QueueRunner {
           checks: observed?.readinessChecks ?? [],
           simulateBehindBase: true,
         });
-        if (
-          readiness.status === "eligible" &&
-          (pull.mergeableState === "blocked" || pull.mergeableState === "unstable")
-        ) {
+        // GitHub reports `unstable` when a non-required check (such as `grom/queue` itself) is
+        // non-passing while all required checks are green; only `blocked` withholds eligibility.
+        if (readiness.status === "eligible" && pull.mergeableState === "blocked") {
           readiness = { status: "unknown", reason: "mergeability_pending" };
         }
         const gated = gateQueueReadiness({
