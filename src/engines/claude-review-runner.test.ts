@@ -650,8 +650,9 @@ test("an unrecognized MCP server or built-in tool stops the turn", async () => {
   });
   assert.equal(foreignServer.outcome, "failed");
   assert.equal(foreignServer.failureCode, "unsafe_init");
+  assert.match(foreignServer.diagnostic ?? "", /mcp_servers=atlassian/);
 
-  const missingHostedTool = await runClaudeReviewTurn({
+  const oauthWithoutWebFetch = await runClaudeReviewTurn({
     request: reviewRequest,
     bridge: new ToolBridge(() => undefined),
     executable: "/opt/grom/claude",
@@ -660,8 +661,20 @@ test("an unrecognized MCP server or built-in tool stops the turn", async () => {
         init: { tools: ["mcp__grom__repo_read", "WebSearch", "StructuredOutput"] },
       })) as never,
   });
+  assert.equal(oauthWithoutWebFetch.outcome, "completed");
+
+  const missingHostedTool = await runClaudeReviewTurn({
+    request: reviewRequest,
+    bridge: new ToolBridge(() => undefined),
+    executable: "/opt/grom/claude",
+    query: (() =>
+      messages({
+        init: { tools: ["mcp__grom__repo_read", "StructuredOutput"] },
+      })) as never,
+  });
   assert.equal(missingHostedTool.outcome, "failed");
   assert.equal(missingHostedTool.failureCode, "unsafe_init");
+  assert.match(missingHostedTool.diagnostic ?? "", /missing_hosted_web/);
 
   const builtinTool = await runClaudeReviewTurn({
     request: reviewRequest,
@@ -671,6 +684,27 @@ test("an unrecognized MCP server or built-in tool stops the turn", async () => {
   });
   assert.equal(builtinTool.outcome, "failed");
   assert.equal(builtinTool.failureCode, "unsafe_init");
+  assert.match(builtinTool.diagnostic ?? "", /unexpected_tools=Bash/);
+
+  const badApiKeySource = await runClaudeReviewTurn({
+    request: reviewRequest,
+    bridge: new ToolBridge(() => undefined),
+    executable: "/opt/grom/claude",
+    query: (() => messages({ init: { apiKeySource: "apiKey" } })) as never,
+  });
+  assert.equal(badApiKeySource.outcome, "failed");
+  assert.equal(badApiKeySource.failureCode, "unsafe_init");
+  assert.match(badApiKeySource.diagnostic ?? "", /apiKeySource=apiKey/);
+
+  const fastModeOn = await runClaudeReviewTurn({
+    request: reviewRequest,
+    bridge: new ToolBridge(() => undefined),
+    executable: "/opt/grom/claude",
+    query: (() => messages({ init: { fast_mode_state: "on" } })) as never,
+  });
+  assert.equal(fastModeOn.outcome, "failed");
+  assert.equal(fastModeOn.failureCode, "unsafe_init");
+  assert.match(fastModeOn.diagnostic ?? "", /fast_mode_state=on/);
 });
 
 test("the provider's stop reason maps to an engine failure code", async () => {

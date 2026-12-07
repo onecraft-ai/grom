@@ -122,20 +122,34 @@ function terminalFailureCode(result: Record<string, unknown>): string {
   return "provider_unavailable";
 }
 
-function safeInit(message: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+function unsafeInitReason(
+  message: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): string | null {
   const servers = Array.isArray(message.mcp_servers) ? message.mcp_servers : [];
   const serverNames = servers.map((server) =>
     String(schemaRecord(server, "mcp server").name ?? ""),
   );
   const tools = Array.isArray(message.tools) ? message.tools.map((name) => String(name)) : [];
-  return (
-    ["none", "oauth"].includes(String(message.apiKeySource)) &&
-    message.fast_mode_state !== "on" &&
-    serverNames.length === 1 &&
-    serverNames[0] === mcpServerName &&
-    tools.every((name) => allowed.has(name)) &&
-    hostedWebTools.every((name) => tools.includes(name))
-  );
+  const reasons: string[] = [];
+  if (!["none", "oauth"].includes(String(message.apiKeySource))) {
+    reasons.push(`apiKeySource=${String(message.apiKeySource)}`);
+  }
+  if (message.fast_mode_state === "on") {
+    reasons.push("fast_mode_state=on");
+  }
+  if (serverNames.length !== 1 || serverNames[0] !== mcpServerName) {
+    reasons.push(`mcp_servers=${serverNames.join(",") || "none"}`);
+  }
+  const unexpectedTools = tools.filter((name) => !allowed.has(name));
+  if (unexpectedTools.length > 0) {
+    reasons.push(`unexpected_tools=${unexpectedTools.join(",")}`);
+  }
+  // Claude CLI with CLAUDE_CODE_OAUTH_TOKEN omits WebFetch from system/init.tools while keeping WebSearch.
+  if (!hostedWebTools.some((name) => tools.includes(name))) {
+    reasons.push("missing_hosted_web");
+  }
+  return reasons.length === 0 ? null : redact(reasons.join("; "));
 }
 
 type ClaudeQuery = (parameters: Parameters<typeof query>[0]) => AsyncIterable<unknown>;
@@ -291,11 +305,13 @@ export async function runClaudeReviewTurn(input: {
     for await (const raw of stream) {
       const message = schemaRecord(raw, "claude sdk message");
       if (message.type === "system" && message.subtype === "init") {
-        if (!safeInit(message, allowed)) {
+        const unsafeReason = unsafeInitReason(message, allowed);
+        if (unsafeReason !== null) {
           return Object.freeze({
             type: "terminal",
             outcome: "failed",
             failureCode: "unsafe_init",
+            diagnostic: unsafeReason,
             stablePrefixChars: stablePrefix.length,
           });
         }
