@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
@@ -100,10 +100,13 @@ export class QueueGitMirror {
   // Instances of the same mirror share one operation queue under the coordinator's writer lock.
   static readonly #pending = new Map<string, Promise<unknown>>();
 
-  private constructor(readonly path: string) {}
+  private constructor(
+    readonly path: string,
+    readonly credentialDirectory: string,
+  ) {}
 
   static async inspect(path: string): Promise<Pick<QueueGitMirror, "changedPaths">> {
-    const mirror = new QueueGitMirror(await realpath(path));
+    const mirror = new QueueGitMirror(await realpath(path), "");
     if ((await mirror.#git(["rev-parse", "--is-bare-repository"])).trim() !== "true") {
       throw new Error("Queue mirror must be bare");
     }
@@ -118,7 +121,16 @@ export class QueueGitMirror {
     requirePositiveId(repositoryId);
     const root = mirrorDirectory;
     await mkdir(root, { mode: 0o700, recursive: true });
-    const mirror = new QueueGitMirror(join(await realpath(root), `${repositoryId}.git`));
+    const credentialDirectory = resolve(
+      statePath,
+      "queue",
+      "git-credentials",
+      String(repositoryId),
+    );
+    const mirror = new QueueGitMirror(
+      join(await realpath(root), `${repositoryId}.git`),
+      credentialDirectory,
+    );
     await mirror.#serialize(async () => {
       await requireQueueGitVersion(mirror.path);
       await mkdir(mirror.path, { mode: 0o700, recursive: true });
@@ -243,8 +255,8 @@ export class QueueGitMirror {
         ) {
           throw new Error("Queue credentials require the matching GitHub repository URL");
         }
-        // The shared credential helper is a Git shell command. Use a shell-safe temporary path.
-        const scratch = await mkdtemp("/tmp/grom-queue-fetch-");
+        await mkdir(this.credentialDirectory, { mode: 0o700, recursive: true });
+        const scratch = await mkdtemp(join(this.credentialDirectory, "fetch-"));
         try {
           return await withTemporaryGitCredentials({ root: scratch, ...credentials }, fetchPinned);
         } finally {
@@ -434,6 +446,32 @@ export class QueueGitMirror {
         return splitNul(output);
       } catch {
         return null;
+      }
+    });
+  }
+
+  async sweepCredentials(): Promise<void> {
+    const directory = this.credentialDirectory;
+    await mkdir(directory, { mode: 0o700, recursive: true });
+    if (!(await lstat(directory)).isDirectory())
+      throw new Error("Invalid Queue credential directory");
+    await chmod(directory, 0o700);
+    for (const entry of await readdir(directory)) {
+      if (/^(fetch|push)-[a-zA-Z0-9]+$/u.test(entry)) {
+        await rm(join(directory, entry), { recursive: true, force: true });
+      }
+    }
+  }
+
+  sweepPullPins(retained: ReadonlySet<number>): Promise<void> {
+    return this.#serialize(async () => {
+      const prefix = "refs/grom-queue/pull/";
+      const refs = await this.#git(["for-each-ref", "--format=%(refname)", prefix]);
+      for (const ref of refs.trim().split("\n")) {
+        const match = /^refs\/grom-queue\/pull\/([1-9]\d*)$/u.exec(ref);
+        if (match !== null && !retained.has(Number(match[1]))) {
+          await this.#git(["update-ref", "-d", ref]);
+        }
       }
     });
   }

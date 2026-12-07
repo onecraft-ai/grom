@@ -9,15 +9,7 @@ export const queueCheckRunName = "grom/queue";
  */
 export const queueCheckRunPermissions = Object.freeze({ checks: "write" } as const);
 
-export const queueCheckRunStates = [
-  "queued",
-  "assembling",
-  "testing",
-  "landed",
-  "evicted",
-  "blocked",
-  "shadow_observed",
-] as const;
+export const queueCheckRunStates = ["queued", "testing", "landed", "evicted", "blocked"] as const;
 
 export type QueueCheckRunState = (typeof queueCheckRunStates)[number];
 
@@ -60,11 +52,6 @@ const presentation: Readonly<
     title: "Waiting in the merge queue",
     summary: "is waiting in the merge queue.",
   },
-  assembling: {
-    status: "in_progress",
-    title: "Assembling a merge batch",
-    summary: "is being assembled into a merge batch.",
-  },
   testing: {
     status: "in_progress",
     title: "Testing the merge batch",
@@ -87,13 +74,6 @@ const presentation: Readonly<
     conclusion: "action_required",
     title: "Blocked in the merge queue",
     summary: "cannot proceed in the merge queue until the blocking condition is resolved.",
-  },
-  // Shadow mode never gates a merge, so its observation is always neutral.
-  shadow_observed: {
-    status: "completed",
-    conclusion: "neutral",
-    title: "Observed by the merge queue in shadow mode",
-    summary: "was observed by the merge queue in shadow mode; GROM did not land anything.",
   },
 };
 

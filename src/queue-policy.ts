@@ -42,10 +42,10 @@ export function evaluateQueueEligibility(
     return { status: "unknown", reason: "approvals_unreadable" } as const;
   if (!input.approvalsSatisfied) return { status: "blocked", reason: "missing_approval" } as const;
 
-  const conclusions = input.requiredChecks.map(
-    ({ name, appId }) =>
-      input.checks.find((check) => check.name === name && check.appId === appId)?.conclusion,
-  );
+  const conclusions = input.requiredChecks.flatMap(({ name, appId }) => {
+    const matching = input.checks.filter((check) => check.name === name && check.appId === appId);
+    return matching.length === 0 ? [undefined] : matching.map(({ conclusion }) => conclusion);
+  });
   if (
     conclusions.includes("failure") ||
     conclusions.includes("skipped") ||

@@ -71,6 +71,13 @@ export function makeTestQueueRunner(options: RunnerOptions) {
 
 const speculativeScenarios = [
   "land",
+  "fast_land",
+  "fast_opt_out",
+  "speculative_opt_out",
+  "workflow",
+  "unsupported_rule",
+  "conflicting_suite",
+  "hung",
   "receipt",
   "land_prefix",
   "preempt",
@@ -109,17 +116,19 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     await runGit(work, "init", "--initial-branch=main");
     await runGit(work, "commit", "--allow-empty", "-m", "base");
     const base = await runGit(work, "rev-parse", "HEAD");
+    const fast = scenario === "fast_land" || scenario === "fast_opt_out" || scenario === "workflow";
     const heads = new Map<number, string>();
-    for (const number of [1, 2]) {
+    for (const number of fast ? [1] : [1, 2]) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
-      await mkdir(join(work, "src"), { recursive: true });
-      await writeFile(join(work, "src", `feature-${number}.ts`), `pull ${number}\n`);
+      const directory = scenario === "workflow" ? ".github/workflows" : "src";
+      await mkdir(join(work, directory), { recursive: true });
+      await writeFile(join(work, directory, `feature-${number}.txt`), `pull ${number}\n`);
       await runGit(work, "add", ".");
       await runGit(work, "commit", "-m", `pull ${number}`);
       heads.set(number, await runGit(work, "rev-parse", "HEAD"));
     }
     await runGit(work, "switch", "main");
-    await runGit(work, "commit", "--allow-empty", "-m", "new base");
+    if (!fast) await runGit(work, "commit", "--allow-empty", "-m", "new base");
     const advancedBase = await runGit(work, "rev-parse", "HEAD");
     await runGit(work, "clone", "--bare", ".", remote);
     const target = "refs/heads/main";
@@ -167,6 +176,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const checks = new Map([...heads.values()].map((head) => [head, "success"]));
     const optedIn = new Set([1, 2]);
     let merged = false;
+    let ruleType: string | null = null;
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const api = new QueueGitHubPoller({
       appId: "90",
@@ -199,6 +209,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               type: "required_status_checks",
               parameters: { required_status_checks: [{ context: "build", integration_id: 7 }] },
             },
+            ...(ruleType === null ? [] : [{ type: ruleType }]),
           ]);
         }
         if (path === "/pulls") {
@@ -217,7 +228,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             state: merged ? "closed" : "open",
             draft: false,
             mergeable: true,
-            mergeable_state: "behind",
+            mergeable_state: fast ? "clean" : "behind",
             labels: optedIn.has(number) ? [{ name: "queue" }] : [],
             head: { sha: heads.get(number), repo: { id: repositoryId } },
             base: { ref: "main", sha: await readRef(target), repo: { id: repositoryId } },
@@ -228,22 +239,24 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         const check = /^\/commits\/([0-9a-f]{40})\/check-runs$/u.exec(path);
         if (check?.[1] !== undefined) {
           const conclusion = checks.get(check[1]);
+          const run = (id: number, suite: number, result: string) => ({
+            id,
+            check_suite: { id: suite },
+            head_sha: check[1],
+            name: "build",
+            app: { id: 7 },
+            status: result === "pending" ? "in_progress" : "completed",
+            conclusion: result === "pending" ? null : result,
+            started_at: null,
+            completed_at: null,
+          });
           return Response.json({
             check_runs:
               conclusion === undefined
                 ? []
-                : [
-                    {
-                      id: 1,
-                      head_sha: check[1],
-                      name: "build",
-                      app: { id: 7 },
-                      status: conclusion === "pending" ? "in_progress" : "completed",
-                      conclusion: conclusion === "pending" ? null : conclusion,
-                      started_at: null,
-                      completed_at: null,
-                    },
-                  ],
+                : conclusion === "conflicting_suite"
+                  ? [run(1, 11, "failure"), run(2, 22, "success")]
+                  : [run(1, 11, conclusion)],
           });
         }
         if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
@@ -253,6 +266,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     });
     const database = join(root, "queue.sqlite");
     let repository = await openQueueRepository(database);
+    const recordIntent = t.mock.method(
+      repository,
+      "recordOutboxIntent",
+      repository.recordOutboxIntent.bind(repository),
+    );
     t.after(() => repository.close());
     const flight = createQueueFlightRecorder({
       directory: join(root, "logs"),
@@ -264,6 +282,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const mirror = await QueueGitMirror.open(root, repositoryId);
     const push = createGitQueueRefPush({
       repositoryPath: mirror.path,
+      credentialDirectory: mirror.credentialDirectory,
       owner: "fixture",
       name: "sample",
       tokens: { token: async () => "fixture-token" },
@@ -282,6 +301,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       },
     });
     const observer = createGitHubQueueLandingObserver(api, repoPath);
+    let runner: QueueRunner;
+    let landingChecks = 0;
     const createLander = () =>
       new QueueLander({
         repositoryId: String(repositoryId),
@@ -289,6 +310,19 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         transport,
         observer: {
           ...observer,
+          async checks(oid) {
+            const result = await observer.checks(oid);
+            landingChecks++;
+            if (scenario === "fast_opt_out" && landingChecks === 2) optedIn.delete(1);
+            if (
+              scenario === "speculative_opt_out" &&
+              oid !== heads.get(1) &&
+              oid !== heads.get(2)
+            ) {
+              optedIn.delete(2);
+            }
+            return result;
+          },
           async member(prNumber) {
             const headSha = heads.get(prNumber);
             assert.ok(headSha);
@@ -308,15 +342,19 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             ),
         },
         now: () => now,
+        verifyAuthority: (request) => runner.verifyLandingAuthority(request),
       });
     const checkWrites: string[] = [];
-    const checkRuns = new QueueCheckRunSync(async ({ prNumber, state }) => {
-      checkWrites.push(`${prNumber}:${state}`);
+    const landedHeads: string[] = [];
+    const checkRuns = new QueueCheckRunSync(async ({ prNumber, state, headSha, reasonCode }) => {
+      checkWrites.push(`${prNumber}:${state}${scenario === "workflow" ? `:${reasonCode}` : ""}`);
+      if (state === "landed") landedHeads.push(headSha);
       return { status: "created", checkRunId: String(prNumber) };
     });
     let enabled = true;
     let mode: QueuePolicy["mode"] = "shadow";
     let mirrorReads = 0;
+    const landingOutcomes: QueueLandingOutcome[] = [];
     const makeRunner = () =>
       makeTestQueueRunner({
         owner: "fixture",
@@ -344,8 +382,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         refPublisher,
         checkRuns,
         lander: createLander(),
+        onLanding: (outcome) => landingOutcomes.push(outcome),
       });
-    let runner = makeRunner();
+    runner = makeRunner();
     const cycle = () => runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
     const batchFor = (oid: string) =>
       [...repository.loadSnapshot().batches.values()].find((batch) => batch.batchSha === oid);
@@ -365,6 +404,28 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         ? "canary"
         : "active";
     await cycle();
+    if (fast) {
+      const expected = scenario === "fast_land" ? heads.get(1) : advancedBase;
+      assert.equal(await readRef(target), expected);
+      assert.equal(publications.length, 0);
+      assert.equal(updates.length, scenario === "fast_land" ? 1 : 0);
+      if (scenario === "fast_land") {
+        assert.deepEqual(checkWrites, ["1:landed"]);
+        assert.deepEqual(landedHeads, [expected]);
+        merged = true;
+        await cycle();
+        assert.equal(await runGit(mirror.path, "for-each-ref", "refs/grom-queue/pull/"), "");
+      } else {
+        assert.equal(recordIntent.mock.callCount(), 0);
+        if (scenario === "workflow") {
+          assert.deepEqual(checkWrites, ["1:blocked:workflow_permission_required"]);
+          assert.equal(landingChecks, 0);
+        } else {
+          assert.equal(landingChecks, 2);
+        }
+      }
+      return;
+    }
     const [first] = publications;
     assert.ok(first);
     assert.match(first.ref, /^refs\/heads\/grom-queue\/.+\/batch-/u);
@@ -471,6 +532,36 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       assert.equal(await readRef(first.ref), null);
       assert.deepEqual(seenAtDeletion, ["testing"]);
       assert.equal(publications.length, 2);
+    } else if (
+      scenario === "speculative_opt_out" ||
+      scenario === "unsupported_rule" ||
+      scenario === "conflicting_suite" ||
+      scenario === "hung"
+    ) {
+      if (scenario === "unsupported_rule") ruleType = "required_signatures";
+      if (scenario === "hung") now += 60 * 60_000;
+      else checks.set(first.afterOid, scenario === "conflicting_suite" ? scenario : "success");
+      await cycle();
+      assert.equal(await readRef(target), advancedBase);
+      assert.equal(await readRef(first.ref), null);
+      assert.ok(updates.every(({ ref }) => ref !== target));
+      const reason =
+        scenario === "hung"
+          ? "timed_out"
+          : scenario === "conflicting_suite"
+            ? "ambiguous_check_result"
+            : undefined;
+      if (reason !== undefined) assert.equal(batchFor(first.afterOid)?.failureReason, reason);
+      assert.equal(recordIntent.mock.callCount(), 0);
+      if (scenario === "unsupported_rule") {
+        assert.deepEqual(landingOutcomes, [
+          {
+            status: "blocked",
+            reason: "unsupported_ruleset_rule",
+            ruleType: "required_signatures",
+          },
+        ]);
+      }
     } else if (scenario === "land" || losesReceipt) {
       checks.set(first.afterOid, "success");
       await cycle();
@@ -511,6 +602,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         { ref: first.ref, beforeOid: first.afterOid, afterOid: zero, force: true },
       ]);
       assert.equal(await readRef(target), first.afterOid);
+      assert.deepEqual(checkWrites, ["1:testing", "2:testing", "1:landed", "2:landed"]);
+      assert.deepEqual(landedHeads, [...heads.values()]);
       assert.deepEqual(seenAtDeletion, [scenario === "receipt" ? "receipt_pending" : "landing"]);
     } else if (scenario === "preempt" || scenario === "opt_out") {
       if (scenario === "preempt") await runGit(remote, "update-ref", target, base, advancedBase);

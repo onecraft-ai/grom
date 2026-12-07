@@ -113,17 +113,43 @@ export function commandSawHead(
  */
 const unboundHeadSha = "";
 
+type CommandOrder = Pick<QueueCommandDelivery, "commentCreatedAtMs" | "deliveryId">;
+
+export function compareQueueCommands(a: CommandOrder, b: CommandOrder): number {
+  return (
+    a.commentCreatedAtMs - b.commentCreatedAtMs ||
+    (a.deliveryId < b.deliveryId ? -1 : Number(a.deliveryId > b.deliveryId))
+  );
+}
+
 /**
- * Authorized `/grom queue` facts per pull request, in the order GitHub delivered them. A restart
+ * Authorized `/grom queue` facts per pull request, in comment order. A restart
  * restores the sequence from the delivery ledger: forgetting an opt-out would let the label
  * re-admit a pull request its author withdrew. Restored opt-ins are unbound, so after a restart
  * the author repeats the command or relies on the opt-in label.
  */
 export class QueueCommandLedger {
-  readonly #facts = new Map<number, QueueCommandFact[]>();
+  readonly #facts = new Map<number, Map<string, QueueCommandFact & CommandOrder>>();
+
+  #record(
+    command: CommandOrder & Pick<QueueCommandDelivery, "prNumber" | "command">,
+    boundHeadSha: string,
+  ): void {
+    const { prNumber, deliveryId, commentCreatedAtMs } = command;
+    const facts = this.#facts.get(prNumber) ?? new Map();
+    facts.set(deliveryId, {
+      command: command.command,
+      boundHeadSha,
+      commentCreatedAtMs,
+      deliveryId,
+    });
+    this.#facts.set(prNumber, facts);
+  }
 
   facts(prNumber: number): readonly QueueCommandFact[] {
-    return this.#facts.get(prNumber) ?? [];
+    return [...(this.#facts.get(prNumber)?.values() ?? [])]
+      .sort(compareQueueCommands)
+      .map(({ command, boundHeadSha }) => ({ command, boundHeadSha }));
   }
 
   /**
@@ -135,9 +161,7 @@ export class QueueCommandLedger {
     for (const delivery of authorized) {
       const command = parseQueueCommandDelivery(delivery);
       if (command === null || command.command === "status") continue;
-      const facts = this.#facts.get(command.prNumber) ?? [];
-      facts.push({ command: command.command, boundHeadSha: unboundHeadSha });
-      this.#facts.set(command.prNumber, facts);
+      this.#record(command, unboundHeadSha);
     }
   }
 
@@ -184,9 +208,7 @@ export class QueueCommandLedger {
       commandActors: input.commandActors,
     });
     if (!authorization.allowed) return ignored(queueDeliveryReasonCodes.commandUnauthorized);
-    const facts = this.#facts.get(command.prNumber) ?? [];
-    facts.push({ command: command.command, boundHeadSha: currentHeadSha });
-    this.#facts.set(command.prNumber, facts);
+    this.#record(command, currentHeadSha);
     return {
       disposition: queueDeliveryDispositions.processed,
       reasonCode: queueDeliveryReasonCodes.commandAuthorized,
@@ -264,8 +286,25 @@ export class QueueCheckRunSync {
   invalidate(prNumber: number): void {
     const prefix = `${String(prNumber)}:`;
     for (const key of this.#published.keys()) {
-      if (key.startsWith(prefix)) this.#published.delete(key);
+      if (key.startsWith(prefix) && this.#published.get(key) !== "landed:")
+        this.#published.delete(key);
     }
+  }
+
+  async landed(
+    input: Pick<QueueCheckRunContent, "repositoryId" | "prNumber" | "headSha"> & {
+      readonly policy: QueuePolicy;
+      readonly verify: () => Promise<boolean>;
+    },
+  ): Promise<boolean> {
+    const key = `${String(input.prNumber)}:${input.headSha}`;
+    if (this.#published.get(key) === "landed:") return true;
+    if (!queueCheckRunsAllowed(input.policy) || !(await input.verify())) return false;
+    const { verify: _verify, ...target } = input;
+    const result = await this.#publish({ ...target, state: "landed", createIfMissing: true });
+    if (result.status === "skipped") return false;
+    this.#published.set(key, "landed:");
+    return true;
   }
 
   async sync(input: {
@@ -284,6 +323,7 @@ export class QueueCheckRunSync {
   }): Promise<PublishQueueCheckRunResult | null> {
     if (!queueCheckRunsAllowed(input.policy)) return null;
     const key = `${String(input.prNumber)}:${input.headSha}`;
+    if (this.#published.get(key) === "landed:") return null;
     const optedIn = input.optIn?.eligible === true;
     // A pull request outside the queue must not keep showing an earlier queue state, including
     // one published before a restart, so its existing check run is withdrawn. Without one, none

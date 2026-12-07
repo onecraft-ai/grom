@@ -27,6 +27,7 @@ import {
   type QueueRefTransport,
   type QueueRefUpdate,
   type QueueRefUpdateResult,
+  queueLandingReceiptGraceMs,
   queueRefPushOutcome,
 } from "./queue-landing.js";
 import type { QueueEventBody } from "./queue-state-machine.js";
@@ -58,6 +59,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   readonly statuses = new Map<string, readonly StatusCheck[]>();
   readonly updates: QueueRefUpdate[] = [];
   linearHistoryRequired: boolean | null = false;
+  unsupportedRule: string | null = null;
   requiredChecks: QueueLandingTargetState["requiredChecks"] = [build];
   // Runs inside the ref update before the compare-and-swap, as a concurrent push would.
   beforeUpdate: (() => void | Promise<void>) | undefined;
@@ -106,6 +108,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   async target() {
     return {
       tipSha: this.refs.get(main) ?? null,
+      unsupportedRule: this.unsupportedRule,
       linearHistoryRequired: this.linearHistoryRequired,
       requiredChecks: this.requiredChecks,
     };
@@ -245,7 +248,14 @@ async function withLedger(
 }
 
 function lander(ledger: SqliteQueueRepository, github: FakeGitHub, now = () => 5_000) {
-  return new QueueLander({ repositoryId, ledger, transport: github, observer: github, now });
+  return new QueueLander({
+    repositoryId,
+    ledger,
+    transport: github,
+    observer: github,
+    now,
+    verifyAuthority: async () => "verified",
+  });
 }
 
 test("a single green up-to-date pull request lands at its head without speculative CI", async () => {
@@ -600,6 +610,12 @@ test("live re-verification fails closed before any intent or mutation", async ()
         { status: "preempted_by_external_merge", intentId: null, observedSha: external },
       ],
       [() => github.pull(8, head), { status: "superseded", reason: "member_head_changed" }],
+      ...["required_signatures", "future_rule"].map((ruleType): [() => void, unknown] => [
+        () => {
+          github.unsupportedRule = ruleType;
+        },
+        { status: "blocked", reason: "unsupported_ruleset_rule", ruleType },
+      ]),
       [
         () => github.pull(8, otherHead, { open: false }),
         { status: "superseded", reason: "member_withdrawn" },
@@ -666,6 +682,7 @@ test("live re-verification fails closed before any intent or mutation", async ()
     for (const [arrange, expected] of cases) {
       github.refs.set(main, base);
       github.linearHistoryRequired = false;
+      github.unsupportedRule = null;
       github.statuses.clear();
       readyBatch(github);
       arrange();
@@ -788,7 +805,7 @@ test("a lost response stays receipt_pending and is reconciled after a restart", 
     const github = new FakeGitHub();
     readyBatch(github);
     recordBatch(ledger, "b3-1");
-    github.updateFailure = "after_apply";
+    github.updateFailure = "before_apply";
     assert.deepEqual(await lander(ledger, github).land(speculative("b3-1")), {
       status: "receipt_pending",
       intentId: `land:${repositoryId}:b3-1`,
@@ -814,6 +831,12 @@ test("a lost response stays receipt_pending and is reconciled after a restart", 
     });
     github.readFailure = false;
     assert.deepEqual(await restarted.reconcile(), {
+      ready: false,
+      outcomes: [{ status: "receipt_pending", intentId: `land:${repositoryId}:b3-1` }],
+    });
+    // The accepted update becomes visible after the response timed out.
+    github.refs.set(main, batch);
+    assert.deepEqual(await restarted.reconcile(), {
       ready: true,
       outcomes: [{ status: "landed", intentId: `land:${repositoryId}:b3-1`, landedSha: batch }],
     });
@@ -827,13 +850,19 @@ test("reconciliation classifies unapplied, overtaken, and preempted intents from
     const ledger = await open();
     const github = new FakeGitHub();
     readyBatch(github);
-    const queue = lander(ledger, github);
+    let now = 5_000;
+    const queue = lander(ledger, github, () => now);
     const intent = (batchId: string) => `land:${repositoryId}:${batchId}`;
 
     // A crash before the update reached GitHub: the target never moved.
     recordBatch(ledger, "one");
     github.updateFailure = "before_apply";
     assert.equal((await queue.land(speculative("one"))).status, "receipt_pending");
+    now += queueLandingReceiptGraceMs - 1;
+    assert.deepEqual((await queue.reconcile()).outcomes, [
+      { status: "receipt_pending", intentId: intent("one") },
+    ]);
+    now++;
     assert.deepEqual((await queue.reconcile()).outcomes, [
       { status: "not_applied", intentId: intent("one") },
     ]);
@@ -966,6 +995,7 @@ test("the git push transport uploads local objects under a compare-and-swap leas
   const tokens: string[] = [];
   const push = createGitQueueRefPush({
     repositoryPath: local,
+    credentialDirectory: root,
     owner: "octo",
     name: "repo",
     tokens: {
@@ -1014,6 +1044,7 @@ test("the git push transport uploads local objects under a compare-and-swap leas
 
   const unreachable = createGitQueueRefPush({
     repositoryPath: local,
+    credentialDirectory: root,
     owner: "octo",
     name: "repo",
     tokens: { token: async () => "landing-token" },
@@ -1118,6 +1149,8 @@ test("the GitHub transport uses GraphQL updateRefs with beforeOid and classifies
   assert.deepEqual(await transport.updateRef(update), { status: "refused" });
   reply = () => Response.json({ message: "Validation Failed" }, { status: 422 });
   assert.deepEqual(await transport.updateRef(update), { status: "refused" });
+  reply = () => new Response(null, { status: 408 });
+  await assert.rejects(transport.updateRef(update), /HTTP 408/u);
   reply = () => new Response("bad gateway", { status: 502 });
   await assert.rejects(transport.updateRef(update), /unknown/u);
   reply = () => Response.json({ data: {} });

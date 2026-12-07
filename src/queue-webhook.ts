@@ -111,6 +111,15 @@ function isQueueCommandComment(body: unknown): boolean {
   return typeof body === "string" && parseGromQueueCommand(body) !== "unrecognized";
 }
 
+export function isQueueCommandWebhook(eventName: string | undefined, payload: JsonObject): boolean {
+  return (
+    eventName === "issue_comment" &&
+    payload.action === "created" &&
+    Object.hasOwn(object(payload.issue) ?? {}, "pull_request") &&
+    isQueueCommandComment(object(payload.comment)?.body)
+  );
+}
+
 export function recordQueueWebhookDelivery({
   repository,
   deliveryId,

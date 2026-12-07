@@ -84,12 +84,13 @@ async function queueWebhookFixture(t: TestContext, enableQueue = true) {
   const errors: unknown[] = [];
   const server = createGitHubWebhookServer({
     repository,
-    ...(enableQueue ? { queueRepository: queue } : {}),
+    ...(enableQueue ? { queueRepository: queue, queueTarget: "acme/work" } : {}),
     webhookSecret: secret,
     installationId: "100000001",
     repositoryId: "200000001",
     repositories: [
       { installationId: "100000001", repositoryId: "200000001", owner: "acme", name: "work" },
+      { installationId: "100000001", repositoryId: "200000002", owner: "acme", name: "other" },
     ],
     onError: (error) => errors.push(error),
     onEligiblePullRequestDelivery: () => {
@@ -271,13 +272,45 @@ test("shared webhooks retain review and command handling with independent queue 
   }
 
   const failure = new Error("queue write failed");
-  t.mock.method(queue, "recordDelivery", () => {
+  const failingWrite = t.mock.method(queue, "recordDelivery", () => {
     throw failure;
   });
   assert.equal(await send("pull_request", { ...pr, action: "synchronize" }), 202);
   assert.equal(await send("issue_comment", { ...command, action: "created" }), 202);
   assert.deepEqual(callbacks, { reviews: 2, commands: 3, queue: 3 });
-  assert.deepEqual(errors, [failure, failure]);
+  const retryId = { "x-github-delivery": randomUUID() };
+  assert.equal(await send("issue_comment", { ...queueCommand, action: "created" }, retryId), 503);
+  assert.deepEqual(errors, [failure, failure, failure]);
+  failingWrite.mock.restore();
+  assert.equal(await send("issue_comment", { ...queueCommand, action: "created" }, retryId), 202);
+  assert.ok(
+    queue
+      .listPendingDeliveries()
+      .some(({ githubDeliveryId }) => githubDeliveryId === retryId["x-github-delivery"]),
+  );
+});
+
+test("webhooks for other registered repositories never enter the Queue ledger", async (t) => {
+  const { send, queuePath, callbacks } = await queueWebhookFixture(t);
+  const repository = { id: 200000002, full_name: "Acme/Other" };
+  assert.equal(await send("push", { repository, after: "a".repeat(40) }), 204);
+  assert.equal(
+    await send("issue_comment", {
+      repository,
+      action: "created",
+      issue: { number: 42, pull_request: {} },
+      comment: { id: 12, body: "/grom queue remove" },
+      sender: { id: 18, login: "contributor", type: "User" },
+    }),
+    202,
+  );
+  const database = new Database(queuePath, { readonly: true });
+  try {
+    assert.deepEqual(database.prepare("SELECT id FROM queue_deliveries").all(), []);
+  } finally {
+    database.close();
+  }
+  assert.equal(callbacks.queue, 0);
 });
 
 test("queue-only events remain unsupported without a queue repository", async (t) => {

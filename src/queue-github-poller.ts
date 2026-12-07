@@ -2,6 +2,8 @@ import { createHash, type KeyLike } from "node:crypto";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
 import { GROM_VERSION } from "./version.js";
 
+const pageSize = 100;
+const maxPages = 100;
 const origin = "https://api.github.com";
 const permissions = {
   metadata: "read",
@@ -60,7 +62,8 @@ function seconds(value: string | null): number | undefined {
 }
 
 export class QueueGitHubPoller {
-  readonly #provider: GitHubInstallationTokenProvider;
+  #provider: GitHubInstallationTokenProvider;
+  #repositoryId: string | undefined;
   readonly #cache = new Map<string, CachedPage>();
   readonly #now: () => number;
   #tail: Promise<unknown> = Promise.resolve();
@@ -70,6 +73,7 @@ export class QueueGitHubPoller {
   constructor(
     private readonly options: {
       readonly appId: string;
+      readonly initialRepositoryLookup?: boolean;
       readonly installationId: string;
       readonly privateKey: KeyLike;
       readonly fetch?: typeof globalThis.fetch;
@@ -83,10 +87,29 @@ export class QueueGitHubPoller {
   ) {
     this.#now = options.now ?? Date.now;
     this.#pauseUntilMs = options.pauseUntilMs ?? 0;
-    this.#provider = new GitHubInstallationTokenProvider({
-      ...options,
+    this.#provider = this.#createProvider();
+  }
+
+  scopeToRepository(repositoryId: number): void {
+    if (this.#repositoryId !== undefined) throw new Error("Queue read token is already scoped");
+    if (!Number.isSafeInteger(repositoryId) || repositoryId < 1) {
+      throw new Error("Invalid Queue repository ID");
+    }
+    this.#repositoryId = String(repositoryId);
+    this.#provider = this.#createProvider();
+    this.#cache.clear();
+  }
+
+  #createProvider(): GitHubInstallationTokenProvider {
+    const repositoryId = this.#repositoryId;
+    return new GitHubInstallationTokenProvider({
+      ...this.options,
       nowMs: this.#now,
-      permissions,
+      permissions:
+        repositoryId === undefined && this.options.initialRepositoryLookup
+          ? { metadata: "read" }
+          : permissions,
+      ...(repositoryId === undefined ? {} : { repositoryIds: [repositoryId] }),
       fetch: async (url, init) => {
         const response = await this.#request(url, init);
         if (!response.ok && this.pauseUntilMs > this.#now()) throw new QueueGitHubPaused();
@@ -244,23 +267,26 @@ export class QueueGitHubPoller {
   async pages<T>(
     path: string,
     parse: (body: unknown) => T[],
-    updatedWindow?: {
-      readonly cutoffMs: number;
-      readonly number: (item: T) => number;
-      readonly updatedAtMs: (item: T) => number;
+    consistency?: {
+      readonly number?: (item: T) => number | undefined;
+      readonly cutoffMs?: number;
+      readonly updatedAtMs?: (item: T) => number;
+      readonly totalCount?: (body: unknown) => number | undefined;
     },
   ): Promise<{ items: T[]; complete: boolean }> {
     const first = allowedUrl(path);
-    first.searchParams.set("per_page", "100");
+    first.searchParams.set("per_page", String(pageSize));
     const resource = first.pathname.match(/^\/repos\/[^/]+\/[^/]+(\/.+)$/u)?.[1];
-    let repositoryPath: string | undefined;
+    const numericPath =
+      resource && this.#repositoryId ? `/repositories/${this.#repositoryId}${resource}` : null;
     let url: URL | null = first;
     const visited = new Set<string>();
     const items: T[] = [];
     const seenNumbers = new Set<number>();
     let lastUpdatedAtMs = Infinity;
+    let totalCount: number | undefined;
     while (url !== null) {
-      if (visited.has(url.href)) return { items, complete: false };
+      if (visited.size >= maxPages || visited.has(url.href)) return { items, complete: false };
       visited.add(url.href);
       try {
         const response = await this.get(url.href, parse);
@@ -269,39 +295,70 @@ export class QueueGitHubPoller {
         }
         const page = parse(response.body);
         items.push(...page);
-        if (updatedWindow) {
-          for (const item of page) {
-            const number = updatedWindow.number(item);
-            const updatedAtMs = updatedWindow.updatedAtMs(item);
-            if (seenNumbers.has(number) || updatedAtMs > lastUpdatedAtMs) {
-              return { items, complete: false };
-            }
-            seenNumbers.add(number);
-            lastUpdatedAtMs = updatedAtMs;
-          }
-          if (lastUpdatedAtMs < updatedWindow.cutoffMs) return { items, complete: true };
+        const total = consistency?.totalCount?.(response.body);
+        if (visited.size === 1) totalCount = total;
+        if (total !== totalCount || (total !== undefined && items.length > total)) {
+          return { items, complete: false };
         }
-        const link = response.headers.get("link");
-        const next = link?.match(/<([^>]+)>\s*;\s*rel="next"/iu)?.[1];
-        url = next ? allowedUrl(new URL(next, url).href) : null;
-        if (url !== null && url.pathname !== first.pathname) {
-          const suffix = url.pathname.match(/^\/repositories\/\d+(\/.+)$/u)?.[1];
+        for (const item of page) {
+          const number = consistency?.number?.(item);
+          const updatedAtMs = consistency?.updatedAtMs?.(item);
           if (
-            suffix === undefined ||
-            suffix !== resource ||
-            (repositoryPath && url.pathname !== repositoryPath)
+            (number !== undefined && seenNumbers.has(number)) ||
+            (updatedAtMs !== undefined && updatedAtMs > lastUpdatedAtMs)
           ) {
             return { items, complete: false };
           }
-          repositoryPath = url.pathname;
+          if (number !== undefined) seenNumbers.add(number);
+          if (updatedAtMs !== undefined) lastUpdatedAtMs = updatedAtMs;
         }
+        const link = response.headers.get("link");
+        const links = new Map<string, URL>();
+        for (const entry of link?.split(/,\s*(?=<)/u) ?? []) {
+          const match = /^<([^>]+)>\s*;\s*rel="([^"]+)"$/iu.exec(entry.trim());
+          if (!match?.[1] || !match[2]) return { items, complete: false };
+          const relation = match[2].toLowerCase();
+          if (links.has(relation)) return { items, complete: false };
+          const destination = allowedUrl(new URL(match[1], url).href);
+          if (destination.pathname !== first.pathname && destination.pathname !== numericPath) {
+            return { items, complete: false };
+          }
+          links.set(relation, destination);
+        }
+        const following: URL | undefined = links.get("next");
+        if (following !== undefined) {
+          for (const [key, value] of first.searchParams) {
+            if (key !== "page" && following.searchParams.get(key) !== value) {
+              return { items, complete: false };
+            }
+          }
+          const pageNumber = following.searchParams.get("page");
+          if (
+            pageNumber !== null &&
+            Number(pageNumber) !== Number(url.searchParams.get("page") ?? 1) + 1
+          ) {
+            return { items, complete: false };
+          }
+        }
+        if (consistency?.cutoffMs !== undefined && lastUpdatedAtMs < consistency.cutoffMs) {
+          return { items, complete: true };
+        }
+        if (following === undefined) {
+          const last = links.get("last");
+          const missingNext = last !== undefined && last.search !== url.search;
+          const truncated =
+            totalCount !== undefined
+              ? items.length !== totalCount
+              : link === null && page.length >= pageSize;
+          return { items, complete: !missingNext && !truncated };
+        }
+        if (page.length === 0) return { items, complete: false };
+        url = following;
       } catch (error) {
         if (error instanceof QueueGitHubFatal || this.options.signal?.aborted) throw error;
         return { items, complete: false };
       }
     }
-    // Reconcile accepts an ordered, duplicate-free window through the cutoff or list end.
-    // Other reads still lack snapshot isolation across offset pages.
-    return { items, complete: updatedWindow !== undefined || visited.size === 1 };
+    return { items, complete: false };
   }
 }

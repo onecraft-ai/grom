@@ -92,6 +92,8 @@ interface BranchPolicy {
   readonly reviewCount: number;
   readonly advancedReviews: boolean;
   readonly legacyProtection: boolean;
+  readonly ruleTypes: readonly string[];
+  readonly unsupportedRule: string | null;
 }
 
 export async function observeBranchPolicy(
@@ -132,6 +134,7 @@ export async function observeBranchPolicy(
   const requiredChecks = [...(legacy.checks ?? [])];
   let reviewCount = 0;
   let advancedReviews = false;
+  let unsupportedRule: string | null = null;
   for (const { type, parameters } of rules.items) {
     if (type === "required_status_checks") {
       for (const value of array(object(parameters).required_status_checks)) {
@@ -146,6 +149,12 @@ export async function observeBranchPolicy(
       }
     } else if (type === "pull_request") {
       const rule = object(parameters);
+      if (
+        rule.allowed_merge_methods !== undefined &&
+        !array(rule.allowed_merge_methods).map(string).includes("merge")
+      ) {
+        unsupportedRule ??= type;
+      }
       const count = rule.required_approving_review_count;
       reviewCount = Math.max(reviewCount, count === 0 ? 0 : id(count));
       advancedReviews ||=
@@ -154,12 +163,10 @@ export async function observeBranchPolicy(
         rule.required_review_thread_resolution === true ||
         (Array.isArray(rule.required_reviewers) && rule.required_reviewers.length > 0);
     } else if (
-      type === "workflows" ||
-      type === "required_deployments" ||
-      type === "code_scanning"
+      !["creation", "deletion", "non_fast_forward", "required_linear_history"].includes(type)
     ) {
-      // These gates cannot be inferred from head check contexts.
-      return { policy: null, complete: true };
+      // Only rules proved by the landing checks or by the shape of the CAS are supported.
+      unsupportedRule ??= type;
     }
   }
   return {
@@ -172,6 +179,8 @@ export async function observeBranchPolicy(
       reviewCount,
       advancedReviews,
       legacyProtection: legacy.enabled,
+      ruleTypes: rules.items.map(({ type }) => type),
+      unsupportedRule,
     },
     complete: true,
   };
@@ -290,13 +299,22 @@ export async function observeWriteApprovalOnHead(
 
 type CiFact = Omit<QueueCiObservationRecord, "id" | "repositoryId" | "observedAtMs">;
 
-function parseCheckRuns(body: unknown, oid: string): CiFact[] {
+type CheckRunFact = CiFact & { readonly checkSuiteId: number | null };
+
+function totalCount(body: unknown): number | undefined {
+  const count = object(body).total_count;
+  if (count === undefined) return undefined;
+  return count === 0 ? 0 : id(count);
+}
+
+function parseCheckRuns(body: unknown, oid: string): CheckRunFact[] {
   return array(object(body).check_runs).map((entry) => {
     const run = object(entry);
     if (sha(run.head_sha) !== oid) invalid();
     return {
       sha: oid,
       checkRunId: id(run.id),
+      checkSuiteId: run.check_suite == null ? null : id(object(run.check_suite).id),
       workflowRunId: null,
       runAttempt: null,
       name: string(run.name),
@@ -349,37 +367,49 @@ function parseRun(body: unknown, oid: string) {
 }
 
 export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: string, oid: string) {
-  const checks = await api.pages(`${root}/commits/${oid}/check-runs?filter=latest`, (body) =>
-    parseCheckRuns(body, oid),
+  const checks = await api.pages(
+    `${root}/commits/${oid}/check-runs?filter=all`,
+    (body) => parseCheckRuns(body, oid),
+    { number: (fact) => fact.checkRunId ?? undefined, totalCount },
   );
   const statuses = await api.pages(`${root}/commits/${oid}/statuses`, (body) =>
     parseStatuses(body, oid),
   );
-  const latest = new Map<string, CiFact>();
+  // Reruns replace a result within a suite. Distinct suites are independent CI evidence.
+  const latest = new Map<string, CheckRunFact>();
   for (const fact of checks.items.sort((a, b) => (b.checkRunId ?? 0) - (a.checkRunId ?? 0))) {
-    const identity = JSON.stringify([fact.name, fact.appId]);
+    const identity = JSON.stringify([
+      fact.name,
+      fact.appId,
+      fact.checkSuiteId,
+      fact.checkSuiteId === null ? fact.checkRunId : null,
+    ]);
     if (!latest.has(identity)) latest.set(identity, fact);
   }
-  const readinessChecks: QueueReadinessInput["checks"] = [...latest.values()].flatMap((fact) =>
+  const pairs = [...latest.values()].flatMap((fact) =>
     fact.appId === null
       ? []
       : [
           {
-            name: fact.name,
-            appId: fact.appId,
-            conclusion:
-              fact.status !== "completed"
-                ? "pending"
-                : fact.conclusion === "success" ||
-                    fact.conclusion === "neutral" ||
-                    fact.conclusion === "skipped"
-                  ? fact.conclusion
-                  : "failure",
+            fact,
+            check: {
+              name: fact.name,
+              appId: fact.appId,
+              conclusion:
+                fact.status !== "completed"
+                  ? "pending"
+                  : fact.conclusion === "success" ||
+                      fact.conclusion === "neutral" ||
+                      fact.conclusion === "skipped"
+                    ? fact.conclusion
+                    : "failure",
+            } satisfies QueueReadinessInput["checks"][number],
           },
         ],
   );
-  const gateChecks: QueueCiObservation["checks"] = readinessChecks.map((check) => {
-    const conclusion = latest.get(JSON.stringify([check.name, check.appId]))?.conclusion;
+  const readinessChecks = pairs.map(({ check }) => check);
+  const gateChecks: QueueCiObservation["checks"] = pairs.map(({ check, fact }) => {
+    const { conclusion } = fact;
     return check.conclusion === "failure" && isQueueInfraFailureReason(conclusion)
       ? { ...check, conclusion }
       : check;
@@ -395,7 +425,7 @@ export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: str
     );
   }
   return {
-    facts: [...checks.items, ...statuses.items],
+    facts: [...checks.items.map(({ checkSuiteId: _suite, ...fact }) => fact), ...statuses.items],
     readinessChecks,
     gateChecks,
     statusChecks: [...statusChecks].map(([name, conclusion]) => ({ name, conclusion })),

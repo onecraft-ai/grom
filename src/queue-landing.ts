@@ -1,5 +1,6 @@
 import type { KeyLike } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
 import {
   execFileAsync,
   gitArguments,
@@ -42,6 +43,7 @@ import {
 import { GROM_VERSION } from "./version.js";
 
 const githubApi = "https://api.github.com";
+export const queueLandingReceiptGraceMs = 60_000;
 const zeroOid = "0".repeat(40);
 const ephemeralRefPrefix = "refs/heads/grom-queue/";
 
@@ -263,8 +265,8 @@ export class GitHubQueueRefTransport implements QueueRefTransport {
         },
       }),
     });
-    // A server error may follow a processed request, so only client errors prove a refusal.
-    if (response.status >= 500) {
+    // A timeout or server error may follow a processed request.
+    if (response.status === 408 || response.status >= 500) {
       throw new Error(`GitHub ref update outcome is unknown after HTTP ${response.status}`);
     }
     if (!response.ok) return { status: "refused" };
@@ -276,8 +278,18 @@ export class GitHubQueueRefTransport implements QueueRefTransport {
     }
     const value = body !== null && typeof body === "object" ? body : null;
     const errors: unknown = value === null ? undefined : Reflect.get(value, "errors");
-    // `updateRefs` is atomic: a reported error means no ref of the request moved.
-    if (Array.isArray(errors) && errors.length > 0) return { status: "refused" };
+    if (Array.isArray(errors) && errors.length > 0) {
+      const transient = errors.some((entry) => {
+        const message =
+          entry !== null && typeof entry === "object" ? Reflect.get(entry, "message") : undefined;
+        return (
+          typeof message === "string" &&
+          /timed out|timeout|something went wrong|internal|unavailable/iu.test(message)
+        );
+      });
+      if (transient) throw new Error("GitHub ref update outcome is unknown");
+      return { status: "refused" };
+    }
     const data: unknown = value === null ? null : Reflect.get(value, "data");
     const result: unknown =
       data !== null && typeof data === "object" ? Reflect.get(data, "updateRefs") : null;
@@ -313,6 +325,7 @@ export function queueRefPushOutcome(stdout: string, ref: string): QueueRefUpdate
 export function createGitQueueRefPush(options: {
   // The bare mirror that holds the locally built objects.
   readonly repositoryPath: string;
+  readonly credentialDirectory: string;
   readonly owner: string;
   readonly name: string;
   readonly tokens: Pick<QueueLandingTokenProvider, "token">;
@@ -339,8 +352,8 @@ export function createGitQueueRefPush(options: {
   return async (update) => {
     assertRefUpdate(update);
     const { ref, beforeOid, afterOid } = update;
-    // The credential helper is a Git shell command, so the scratch path must be shell-safe.
-    const scratch = await mkdtemp("/tmp/grom-queue-push-");
+    await mkdir(options.credentialDirectory, { mode: 0o700, recursive: true });
+    const scratch = await mkdtemp(join(options.credentialDirectory, "push-"));
     try {
       // A lease alone would allow a forced update, so a non-forced update must be a
       // fast-forward. Without local proof nothing is pushed, which is a refusal.
@@ -437,6 +450,7 @@ export class QueueEphemeralRefPublisher implements QueueRefPublisher {
 
 export interface QueueLandingTargetState {
   readonly tipSha: string | null;
+  readonly unsupportedRule: string | null;
   // True when history must stay linear or merge commits are disallowed; null when unreadable.
   readonly linearHistoryRequired: boolean | null;
   readonly requiredChecks: QueueReadinessInput["requiredChecks"];
@@ -495,18 +509,15 @@ export function createGitHubQueueLandingObserver(
         sha(object(object(body).commit).sha),
       );
       const policy = await policyOf(branch);
-      const rules = await api.pages(`${root}/rules/branches/${encoded}`, (body) => {
-        if (!Array.isArray(body)) throw new Error("Invalid Queue GitHub observation");
-        return body.map((rule) => string(object(rule).type));
-      });
       const allowMergeCommit = await read(api, root, (body) => {
         const value = object(body).allow_merge_commit;
         return typeof value === "boolean" ? value : null;
       });
       return {
         tipSha,
+        unsupportedRule: policy?.unsupportedRule ?? null,
         linearHistoryRequired: linearHistoryRequirement({
-          ruleTypes: rules.complete ? rules.items : null,
+          ruleTypes: policy?.ruleTypes ?? null,
           legacyProtection: policy === null ? null : policy.legacyProtection,
           allowMergeCommit,
         }),
@@ -575,14 +586,28 @@ export type QueueLandingOutcome =
     }
   | { readonly status: "rejected"; readonly intentId: string }
   | { readonly status: "not_applied"; readonly intentId: string }
-  | { readonly status: "blocked"; readonly reason: "linear_history" | "missing_approval" }
+  | {
+      readonly status: "blocked";
+      readonly reason: "linear_history" | "missing_approval" | "workflow_permission_required";
+    }
+  | {
+      readonly status: "blocked";
+      readonly reason: "unsupported_ruleset_rule";
+      readonly ruleType: string;
+    }
   | {
       readonly status: "superseded";
-      readonly reason: "member_head_changed" | "member_withdrawn" | "base_retargeted";
+      readonly reason:
+        | "member_head_changed"
+        | "member_withdrawn"
+        | "base_retargeted"
+        | "not_opted_in";
     }
   | {
       readonly status: "not_ready";
       readonly reason:
+        | "landing_authority_unavailable"
+        | "changed_paths_unreadable"
         | "merge_policy_unreadable"
         | "approvals_unreadable"
         | "candidate_not_fast_forward"
@@ -665,6 +690,15 @@ export interface QueueLanderOptions {
   readonly ledger: QueueLandingLedger;
   readonly transport: QueueRefTransport;
   readonly observer: QueueLandingObserver;
+  readonly verifyAuthority: (
+    request: QueueLandingRequest,
+  ) => Promise<
+    | "verified"
+    | "not_opted_in"
+    | "landing_authority_unavailable"
+    | "workflow_permission_required"
+    | "changed_paths_unreadable"
+  >;
   readonly now?: () => number;
 }
 
@@ -707,6 +741,7 @@ export class QueueLander {
   readonly #ledger: QueueLandingLedger;
   readonly #transport: QueueRefTransport;
   readonly #observer: QueueLandingObserver;
+  readonly #verifyAuthority: QueueLanderOptions["verifyAuthority"];
   readonly #now: () => number;
 
   constructor(options: QueueLanderOptions) {
@@ -714,6 +749,7 @@ export class QueueLander {
     this.#ledger = options.ledger;
     this.#transport = options.transport;
     this.#observer = options.observer;
+    this.#verifyAuthority = options.verifyAuthority;
     this.#now = options.now ?? Date.now;
   }
 
@@ -797,6 +833,11 @@ export class QueueLander {
     }
     const refusal = await this.#verify(request);
     if (refusal !== null) return refusal;
+    const authority = await this.#verifyAuthority(request);
+    if (authority === "not_opted_in") return { status: "superseded", reason: authority };
+    if (authority === "workflow_permission_required")
+      return { status: "blocked", reason: authority };
+    if (authority !== "verified") return { status: "not_ready", reason: authority };
 
     const recorded = this.#ledger.recordOutboxIntent({ ...plan, createdAtMs: this.#now() });
     const intent = recorded.record;
@@ -864,6 +905,13 @@ export class QueueLander {
       if (binding !== null) return binding;
     }
     const target = await this.#observer.target(request.targetBranch);
+    if (target.unsupportedRule !== null) {
+      return {
+        status: "blocked",
+        reason: "unsupported_ruleset_rule",
+        ruleType: target.unsupportedRule,
+      };
+    }
     // Batch commits are merges, and the fast path replays the branch's own commits; neither is
     // allowed where history must stay linear or merge commits are disabled.
     if (target.linearHistoryRequired === null) {
@@ -933,6 +981,13 @@ export class QueueLander {
     }
     if (tip === intent.newSha) return this.#resolve(intent, queueOutboxStatuses.landed, tip);
     if (tip === intent.expectedOldSha) {
+      if (
+        basis === "unknown" &&
+        (intent.status === queueOutboxStatuses.pending ||
+          this.#now() - intent.updatedAtMs < queueLandingReceiptGraceMs)
+      ) {
+        return this.#receiptPending(intent);
+      }
       const status =
         basis === "refused" ? queueOutboxStatuses.rejected : queueOutboxStatuses.notApplied;
       return this.#resolve(intent, status, tip);
@@ -947,7 +1002,9 @@ export class QueueLander {
   }
 
   #receiptPending(intent: QueueOutboxRecord): QueueLandingOutcome {
-    this.#ledger.markOutboxReceiptPending(intent.id, this.#now());
+    if (intent.status === queueOutboxStatuses.pending) {
+      this.#ledger.markOutboxReceiptPending(intent.id, this.#now());
+    }
     return { status: "receipt_pending", intentId: intent.id };
   }
 

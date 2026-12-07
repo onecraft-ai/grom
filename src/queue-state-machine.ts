@@ -84,6 +84,7 @@ export const queueBlockedReasons = [
   "required_check_pending",
   "not_opted_in",
   "linear_history_unsupported",
+  "workflow_permission_required",
 ] as const;
 
 export const queueUnknownReasons = [

@@ -4,6 +4,7 @@ import { digestJson } from "./engines/contract.js";
 import { parseConfiguredActor, parseGromCommand } from "./github-command-routing.js";
 import {
   InvalidQueueWebhookPayloadError,
+  isQueueCommandWebhook,
   type QueueWebhookEventName,
   queueWebhookEvents,
   recordQueueWebhookDelivery,
@@ -18,6 +19,7 @@ export const maxGitHubWebhookBodyBytes = 5 * 1024 * 1024;
 interface GitHubWebhookServerOptions {
   readonly repository: CoordinatorRepository;
   readonly queueRepository?: QueueRepository;
+  readonly queueTarget?: string;
   readonly webhookSecret: string;
   readonly installationId: string;
   readonly repositoryId: string;
@@ -186,7 +188,7 @@ async function handleWebhook(
       | "commandActors"
     >
   > &
-    Pick<GitHubWebhookServerOptions, "queueRepository" | "onQueueDelivery">,
+    Pick<GitHubWebhookServerOptions, "queueRepository" | "queueTarget" | "onQueueDelivery">,
   onLifecycleEvent: (event: GitHubWebhookLifecycleEvent) => void,
   onError: (error: unknown) => void,
 ): Promise<"pull_request" | "issue" | "review_command" | null> {
@@ -211,7 +213,13 @@ async function handleWebhook(
   ]);
   const installation = payload.installation;
   const repository = payload.repository;
-  const { queueRepository, onQueueDelivery } = options;
+  const { queueRepository, queueTarget, onQueueDelivery } = options;
+  const isQueueTarget = (repositoryId: string): boolean =>
+    queueTarget === undefined
+      ? repositoryId === options.repositoryId
+      : isObject(repository) &&
+        typeof repository.full_name === "string" &&
+        repository.full_name.toLowerCase() === queueTarget.toLowerCase();
   const recordForQueue = (
     queueLedger: QueueRepository,
     eventName: QueueWebhookEventName,
@@ -240,6 +248,10 @@ async function handleWebhook(
         repository,
         options.repositories,
       );
+      if (!isQueueTarget(repositoryId)) {
+        sendEmpty(response, 204);
+        return null;
+      }
       const result = recordForQueue(queueRepository, eventName, options.nowMs());
       const pending = result.disposition === queueDeliveryDispositions.pending;
       onLifecycleEvent({
@@ -415,12 +427,14 @@ async function handleWebhook(
   const result = options.repository.recordDelivery(deliveryRecord, commandRoute);
   if (
     queueRepository !== undefined &&
+    isQueueTarget(repositoryId) &&
     (eventName === "pull_request" || eventName === "issue_comment")
   ) {
     try {
       recordForQueue(queueRepository, eventName, deliveryRecord.receivedAtMs);
     } catch (error) {
-      // Periodic reconcile polling recovers queue state from GitHub after a mirror write fails.
+      if (isQueueCommandWebhook(eventName, payload)) throw error;
+      // Periodic reconciliation recovers observation events from GitHub.
       onError(error);
     }
   }
@@ -593,6 +607,7 @@ export function createGitHubWebhookServer(options: GitHubWebhookServerOptions): 
   const configured = {
     repository: options.repository,
     ...(options.queueRepository === undefined ? {} : { queueRepository: options.queueRepository }),
+    ...(options.queueTarget === undefined ? {} : { queueTarget: options.queueTarget }),
     ...(options.onQueueDelivery === undefined ? {} : { onQueueDelivery: options.onQueueDelivery }),
     webhookSecret: options.webhookSecret,
     installationId: options.installationId,

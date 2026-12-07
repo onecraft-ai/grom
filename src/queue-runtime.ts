@@ -58,6 +58,7 @@ async function prepareQueueDatabase(config: Pick<QueueConfig, "statePath">): Pro
 
 /** A queue runtime hosted by `grom serve`, which owns the ledger and feeds it webhooks. */
 export interface HostedQueueRuntime {
+  readonly target: string;
   readonly repository: QueueRepository;
   /** Called by the webhook receiver after it records a pending queue delivery. */
   notify(): void;
@@ -96,6 +97,7 @@ export async function openHostedQueueRuntime(
   const controller = new AbortController();
   let running: Promise<void> | undefined;
   return {
+    target: `${config.owner}/${config.name}`,
     repository,
     notify: () => wake.notify(),
     start(onStopped) {
@@ -155,6 +157,7 @@ export async function serveQueue(
   try {
     let counts = { http200: 0, http304: 0, httpErr: 0 };
     const api = new QueueGitHubPoller({
+      initialRepositoryLookup: true,
       appId: config.appId,
       installationId: config.installationId,
       privateKey,
@@ -196,11 +199,14 @@ export async function serveQueue(
         await wait(delay);
       }
     }
+    api.scopeToRepository(identity.repositoryId);
     const mirror = await QueueGitMirror.open(
       config.statePath,
       identity.repositoryId,
       config.mirrorDirectory,
     );
+    assertHostVisiblePath(mirror.credentialDirectory, statePath, "Queue Git credentials");
+    await mirror.sweepCredentials();
     flight = createQueueFlightRecorder({
       directory,
       maxFileBytes: 32 * 1024 ** 2,
@@ -249,6 +255,7 @@ export async function serveQueue(
     } = { shadow: new ShadowQueueRunner(resources) };
     const logLanding = (status: string) =>
       logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
+    let runner: QueueRunner;
     let lander: QueueLander | undefined;
     let speculation: QueueSpeculation | undefined;
     if (host !== undefined) {
@@ -273,10 +280,12 @@ export async function serveQueue(
           ledger: repository,
           transport,
           observer: createGitHubQueueLandingObserver(api, root),
+          verifyAuthority: (request) => runner.verifyLandingAuthority(request),
         });
         const refPublisher = new QueueEphemeralRefPublisher(transport, {
           push: createGitQueueRefPush({
             repositoryPath: mirror.path,
+            credentialDirectory: mirror.credentialDirectory,
             owner: config.owner,
             name: config.name,
             tokens,
@@ -295,7 +304,7 @@ export async function serveQueue(
     const commands = new QueueCommandLedger();
     const { commandAuthorized } = queueDeliveryReasonCodes;
     commands.restore(repository.listDeliveriesWithReason(repositoryId, commandAuthorized));
-    const runner = new QueueRunner({
+    runner = new QueueRunner({
       ...resources,
       modes,
       ...(speculation === undefined ? {} : { speculation }),
@@ -389,9 +398,9 @@ export async function serveQueue(
             paused = applied.paused;
             if (paused) break;
           }
+          // Commit command decisions before they can authorize a landing.
+          consumer?.settleSome(settlements);
           if (paused) {
-            // Decided commands are final; the rest wait for the pause at the top of the loop.
-            consumer?.settleSome(settlements);
             for (const item of wakes) consumer?.release(item);
             continue;
           }

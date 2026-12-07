@@ -1049,6 +1049,22 @@ export class SqliteQueueRepository implements QueueRepository {
     return rows.map(outboxFromRow);
   }
 
+  listLandedOutbox(repositoryId: string, targetRef: string): QueueOutboxRecord[] {
+    const rows = this.#database
+      .prepare(
+        `SELECT ${outboxColumns} FROM queue_outbox
+        WHERE repository_id = ? AND target_ref = ? AND kind = ? AND status = ?
+        ORDER BY resolved_at_ms ASC, rowid ASC`,
+      )
+      .all(
+        repositoryId,
+        targetRef,
+        queueOutboxKinds.landRef,
+        queueOutboxStatuses.landed,
+      ) as OutboxRow[];
+    return rows.map(outboxFromRow);
+  }
+
   markOutboxReceiptPending(id: string, atMs: number): boolean {
     this.#assertWritable();
     // The timestamp never moves backwards, so a skewed clock cannot violate the row checks.

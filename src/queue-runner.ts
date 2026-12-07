@@ -5,6 +5,7 @@ import type { QueueCommandDelivery, QueueDeliverySettlement } from "./queue-deli
 import { QueueEventRecorder, type QueueEventResources } from "./queue-flight-recorder.js";
 import type { QueueGitMirror } from "./queue-git-mirror.js";
 import {
+  id,
   type ObservedPull,
   object,
   observeApprovals,
@@ -20,9 +21,11 @@ import {
   QueueGitHubPaused,
   type QueueGitHubPoller,
 } from "./queue-github-poller.js";
+import type { QueueLanderOptions, QueueLandingRequest } from "./queue-landing.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
 import { evaluateQueueEligibility } from "./queue-policy.js";
 import {
+  compareQueueCommands,
   gateQueueReadiness,
   parseQueueLabels,
   type QueueCheckRunSync,
@@ -99,6 +102,14 @@ type QueueModes = { readonly [K in QueueModeName]?: QueueModeRunner & { readonly
   readonly shadow: QueueModeRunner & { readonly mode: "shadow" };
 };
 
+const workflowBlocked = { status: "blocked", reason: "workflow_permission_required" } as const;
+
+function touchesWorkflow(paths: readonly string[]): boolean {
+  return paths.some(
+    (path) => path === ".github/workflows" || path.startsWith(".github/workflows/"),
+  );
+}
+
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
 // GitHub timestamps have second precision, and changes can become visible during the crawl.
 const closedReconcileOverlapMs = 5_000;
@@ -114,6 +125,8 @@ export class QueueRunner {
   readonly #observations: QueueEventRecorder;
   readonly #speculativeEvents: QueueEventRecorder;
   #lastBase: string | null = null;
+  readonly #publishedLandings = new Set<string>();
+  readonly #landingCheckRunSinceMs: number;
   #policy: BranchPolicy = null;
   #reconcileFromMs: number | null;
 
@@ -143,6 +156,7 @@ export class QueueRunner {
     this.#root = `/repos/${options.owner}/${options.name}`;
     this.#now = options.now ?? Date.now;
     this.#reconcileFromMs = options.reconciledFromMs ?? null;
+    this.#landingCheckRunSinceMs = (this.#reconcileFromMs ?? this.#now()) - options.recentClosedMs;
     this.#observations = new QueueEventRecorder(options, true);
     this.#speculativeEvents = new QueueEventRecorder(options, false);
   }
@@ -256,7 +270,13 @@ export class QueueRunner {
         batch.finishedAtMs === null,
     );
     const landing = batches.filter((batch) => landingBatchStates.has(batch.state));
-    if (landingReconciler !== undefined && (selected === "active" || landing.length > 0)) {
+    const hasUnresolvedLanding = repository
+      .listUnresolvedOutbox(this.#repositoryId)
+      .some((intent) => intent.targetRef === `refs/heads/${targetRef}`);
+    if (
+      landingReconciler !== undefined &&
+      (selected === "active" || landing.length > 0 || hasUnresolvedLanding)
+    ) {
       const result = await attemptRead("landing", () => landingReconciler.reconcile());
       if (result !== null) this.options.onLandingReconciled?.(result.outcomes);
       detail.landingReady = result?.ready === true;
@@ -327,18 +347,18 @@ export class QueueRunner {
     );
   }
 
-  async #livePolicy(baseSha: string): Promise<QueuePolicy | null> {
+  async #livePolicy(baseSha?: string): Promise<QueuePolicy | null> {
     const { api, queuePolicy, targetRef } = this.options;
     const branch = `${this.#root}/branches/${encodeURIComponent(targetRef)}`;
     const tip = await read(api, branch, (body) => sha(object(object(body).commit).sha));
-    return tip === baseSha ? queuePolicy.resolve(tip) : null;
+    return baseSha === undefined || tip === baseSha ? queuePolicy.resolve(tip) : null;
   }
 
   async #verifyMember(
     member: Pick<BatchMember, "prNumber" | "headSha">,
     policy: QueuePolicy,
     optedIn: boolean,
-    speculative = false,
+    landingMode?: QueueLandingRequest["mode"],
   ): Promise<boolean> {
     const { api, targetRef, commands } = this.options;
     const live = await read(api, `${this.#root}/pulls/${member.prNumber}`, (body) => ({
@@ -348,13 +368,13 @@ export class QueueRunner {
     }));
     if (
       !live.pull.open ||
+      (landingMode !== undefined && live.pull.draft) ||
       live.pull.prNumber !== member.prNumber ||
       live.pull.headSha !== member.headSha ||
       live.pull.baseRef !== targetRef ||
       live.pull.baseRepositoryId !== this.options.repositoryId ||
-      (speculative &&
-        (live.pull.draft ||
-          live.headRepository === null ||
+      (landingMode === "speculative" &&
+        (live.headRepository === null ||
           live.headRepository === undefined ||
           object(live.headRepository).id !== this.options.repositoryId))
     ) {
@@ -369,6 +389,45 @@ export class QueueRunner {
     return decision.eligible === optedIn;
   }
 
+  async verifyLandingAuthority(
+    request: QueueLandingRequest,
+  ): ReturnType<QueueLanderOptions["verifyAuthority"]> {
+    const { mirror, repository, signal, targetRef } = this.options;
+    if (request.targetBranch !== targetRef) return "landing_authority_unavailable";
+
+    for (const head of new Set([
+      request.candidateSha,
+      ...request.members.map(({ headSha }) => headSha),
+    ])) {
+      const paths = await mirror.changedPaths(request.baseSha, head, signal);
+      if (paths === null) return "changed_paths_unreadable";
+      if (touchesWorkflow(paths)) return "workflow_permission_required";
+    }
+
+    const policy = await this.#livePolicy(request.baseSha);
+    if (!policy?.enabled || policy.mode !== "active") return "landing_authority_unavailable";
+    for (const member of request.members) {
+      if (!(await this.#verifyMember(member, policy, true, request.mode))) {
+        return "not_opted_in";
+      }
+    }
+    const numbers = new Set(request.members.map(({ prNumber }) => prNumber));
+    if (
+      repository
+        .listPendingDeliveries()
+        .some(
+          (delivery) =>
+            delivery.repositoryId === this.#repositoryId &&
+            delivery.eventName === "issue_comment" &&
+            delivery.subjectNumber !== null &&
+            numbers.has(delivery.subjectNumber),
+        )
+    ) {
+      return "landing_authority_unavailable";
+    }
+    return "verified";
+  }
+
   async #verifySpeculation(
     baseSha: string,
     members: readonly BatchMember[],
@@ -377,7 +436,7 @@ export class QueueRunner {
     const policy = await this.#livePolicy(baseSha);
     if (!policy?.enabled || policy.mode !== mode) return false;
     for (const member of members) {
-      if (!(await this.#verifyMember(member, policy, true, true))) return false;
+      if (!(await this.#verifyMember(member, policy, true, "speculative"))) return false;
     }
     return true;
   }
@@ -400,7 +459,7 @@ export class QueueRunner {
     const { signal } = this.options;
     const settlements = new Map<string, QueueDeliverySettlement>();
     const deferred = new Set<string>();
-    for (const command of commands) {
+    for (const command of [...commands].sort(compareQueueCommands)) {
       signal?.throwIfAborted();
       if (command.repositoryId !== this.#repositoryId) continue;
       try {
@@ -444,6 +503,60 @@ export class QueueRunner {
       currentHeadSha,
       headHistory: repository.listPrHeadObservations(this.#repositoryId, command.prNumber),
     });
+  }
+
+  async #publishLandings(attemptRead: AttemptRead): Promise<void> {
+    const { repository, targetRef, checkRuns } = this.options;
+    if (checkRuns === undefined) return;
+    const receipts = repository
+      .listLandedOutbox(this.#repositoryId, `refs/heads/${targetRef}`)
+      .filter(
+        ({ id, resolvedAtMs }) =>
+          !this.#publishedLandings.has(id) &&
+          resolvedAtMs !== null &&
+          resolvedAtMs >= this.#landingCheckRunSinceMs,
+      );
+    if (receipts.length === 0) return;
+
+    const policy = await attemptRead("check_run", () => this.#livePolicy());
+    if (policy === null || !queueCheckRunsAllowed(policy)) return;
+    for (const receipt of receipts) {
+      await attemptRead("check_run", async () => {
+        const payload: unknown = JSON.parse(receipt.payloadJson);
+        const members = object(payload).members;
+        if (!Array.isArray(members) || members.length === 0) {
+          throw new Error("Missing landed Queue members");
+        }
+        let published = true;
+        for (const value of members) {
+          const member = object(value);
+          const settled = await checkRuns.landed({
+            policy,
+            repositoryId: this.#repositoryId,
+            prNumber: id(member.prNumber),
+            headSha: sha(member.headSha),
+            verify: async () => {
+              const live = await this.#livePolicy();
+              return live !== null && queueCheckRunsAllowed(live);
+            },
+          });
+          published &&= settled;
+        }
+        if (published) this.#publishedLandings.add(receipt.id);
+      });
+    }
+  }
+
+  async #sweepPullPins(): Promise<void> {
+    const retained = new Set(
+      [...this.options.repository.loadSnapshot().items.values()]
+        .filter(
+          (item) =>
+            item.repositoryId === this.#repositoryId && !terminalQueueItemStates.has(item.state),
+        )
+        .map(({ prNumber }) => prNumber),
+    );
+    await this.options.mirror.sweepPullPins(retained);
   }
 
   async cycle(reconcile: boolean, counts: { http200: number; http304: number; httpErr: number }) {
@@ -514,6 +627,7 @@ export class QueueRunner {
       const open = await api.pages(
         `${this.#root}/pulls?state=open&${filters}&sort=created`,
         pullNumbers,
+        { number: (pull) => pull.number },
       );
       if (!open.complete) coverageGaps.add("open_prs");
       const cutoff =
@@ -730,7 +844,11 @@ export class QueueRunner {
       throw error;
     } finally {
       try {
-        if (outcome === "ok") await syncCheckRuns?.();
+        if (outcome === "ok") {
+          await this.#publishLandings(attemptRead);
+          await syncCheckRuns?.();
+          await attemptRead("mirror", () => this.#sweepPullPins());
+        }
       } finally {
         if (reconcile) {
           detail.closedPrsComplete = closedPrsComplete;
@@ -762,7 +880,7 @@ export class QueueRunner {
   async #prepareCandidates(
     base: string,
     policy: QueuePolicy,
-    observations: ReadonlyMap<ObservedPull, Readiness>,
+    observations: Map<ObservedPull, Readiness>,
     detail: Record<string, unknown>,
     coverageGaps: Set<string>,
     attemptRead: AttemptRead,
@@ -795,11 +913,22 @@ export class QueueRunner {
       return null;
     }
     const paths = [];
+    const pulls = new Map([...observations.keys()].map((pull) => [pull.prNumber, pull]));
     for (const item of queued) {
-      paths.push({
-        ...item,
-        changedPaths: await mirror.changedPaths(base, item.headSha, signal),
-      });
+      const changedPaths = await mirror.changedPaths(base, item.headSha, signal);
+      if (policy.mode !== "shadow" && changedPaths === null) {
+        coverageGaps.add("changed_paths");
+        continue;
+      }
+      if (policy.mode !== "shadow" && changedPaths !== null && touchesWorkflow(changedPaths)) {
+        const pull = pulls.get(item.prNumber);
+        if (pull !== undefined) {
+          observations.set(pull, workflowBlocked);
+          await this.#snapshot(pull, workflowBlocked, detail);
+        }
+        continue;
+      }
+      paths.push({ ...item, changedPaths });
     }
     const lanes = partitionQueueLanes(paths, policy.lanes);
     detail.lanes = lanes.map(({ key, barrier, items, barrierReasons }) => ({

@@ -31,7 +31,7 @@ export interface QueueOptInInput {
   readonly config: Pick<GromConfig, "queue">;
   readonly prHeadSha: string;
   readonly labels: readonly string[];
-  /** Authorized commands in the order GitHub recorded them. */
+  /** Authorized commands in comment creation order, with a durable delivery ID tie-breaker. */
   readonly commands: readonly QueueCommandFact[];
 }
 
