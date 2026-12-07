@@ -103,8 +103,8 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 | Mode | Status on `feat/grom-queue` | What It Does | GitHub Writes |
 | :--- | :--- | :--- | :--- |
 | **`shadow`** | **Wired end-to-end** | Polls/receives webhooks, runs `git merge-tree --write-tree -z` on `B=1` / `B=3` batches, records CI observations, and computes counterfactual savings | None (read-only narrowed token; fails closed on any `write` grant) |
-| **`canary`** | **Library components implemented** (`createQueueCanary`) | Pushes assembled candidate trees to ephemeral `grom-queue/*` branches and verifies required checks `(name, app_id)` against the branch ruleset (not yet wired into the runner loop) | Ephemeral refs + `grom/queue` Check Run (`main` untouched) |
-| **`active`** | **Library components implemented** (`createQueueLander`) | Lands verified batches to `main` via compare-and-swap (`updateRefs` / `--force-with-lease`), with a **fast-path** for PRs already green on current `main`, durable `queue_outbox`, and `O(log B)` prefix bisection (`B <= 3`) (not yet wired into the runner loop) | Full CAS landing + `grom/queue` Check Run |
+| **`canary`** | **Library components implemented** (`createQueueCanary`) | Pushes assembled candidate trees to ephemeral `grom-queue/*` branches and verifies required checks `(name, app_id)` against the branch ruleset (not yet wired into the hosted runner loop) | Ephemeral refs (`main` untouched) |
+| **`active`** | **Fast-path wired in `grom serve`** (`QueueLander`) | Lands PRs already green on current `main` via compare-and-swap (`updateRefs` / `--force-with-lease`) with durable `queue_outbox` and `grom/queue` Check Run; speculative multi-PR batch CI and `O(log B)` prefix bisection (`B <= 3`) are library components (`testSpeculativeQueueBatch`) not yet wired into the hosted runner loop | Full CAS landing + `grom/queue` Check Run |
 
 ### Key Guarantees
 
