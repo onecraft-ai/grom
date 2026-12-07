@@ -18,6 +18,18 @@ const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 export function isQueueGitOid(value: string): boolean {
   return oid.test(value);
 }
+
+export async function requireQueueGitVersion(mirrorDirectory: string): Promise<string> {
+  const output = await git(mirrorDirectory, ["--version"]).catch((cause: unknown) => {
+    throw new Error("Queue mirrors require Git 2.38 or newer", { cause });
+  });
+  const [, version, major, minor] = /^git version ((\d+)\.(\d+)\S*)/u.exec(output) ?? [];
+  if (version === undefined || Number(major) < 2 || (Number(major) === 2 && Number(minor) < 38)) {
+    throw new Error("Queue mirrors require Git 2.38 or newer");
+  }
+  return version;
+}
+
 const mirrorConfig = {
   "gc.auto": "0",
   "core.attributesFile": "/dev/null",
@@ -108,14 +120,7 @@ export class QueueGitMirror {
     await mkdir(root, { mode: 0o700, recursive: true });
     const mirror = new QueueGitMirror(join(await realpath(root), `${repositoryId}.git`));
     await mirror.#serialize(async () => {
-      const version = /^git version (\d+)\.(\d+)/u.exec(await mirror.#git(["--version"]));
-      if (
-        !version ||
-        Number(version[1]) < 2 ||
-        (Number(version[1]) === 2 && Number(version[2]) < 38)
-      ) {
-        throw new Error("Queue mirrors require Git 2.38 or newer");
-      }
+      await requireQueueGitVersion(mirror.path);
       await mkdir(mirror.path, { mode: 0o700, recursive: true });
       if (!(await lstat(mirror.path)).isDirectory()) throw new Error("Invalid mirror directory");
       await chmod(mirror.path, 0o700);
