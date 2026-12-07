@@ -259,6 +259,7 @@ To write the file by hand instead, use this format:
 2. Set `queue.enabled: true` in the repository's `.grom/grom.yaml` on the target branch. Start in `shadow` mode to observe the queue. The [queue configuration](configuration.md#merge-queue-participation) describes the requirements for `canary` and `active`.
 3. Configure the required CI workflows to run on `push` to `grom-queue/**` so they test the speculative batch commits. Check workflow filters as well as branch triggers.
 4. Before enabling `active` mode, add the GitHub App to the target branch ruleset bypass list so it can push the verified batch directly to the target branch.
+5. Monitor queue throughput and latency with `grom queue report --since 12h` and verify SQLite ledger parity anytime with `grom queue replay --verify`.
 
 ## 5. Validate, Start & Verify
 
