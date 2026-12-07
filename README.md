@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/logo.svg" alt="GROM logo" width="84" height="84" />
   <h1>GROM</h1>
-  <p><strong>GitHub Review &amp; Operations Manager</strong> — An independent, self-hosted GitHub App for issue triage, specification, and code review.</p>
+  <p><strong>GitHub Review &amp; Operations Manager</strong> — An independent, self-hosted GitHub App for issue triage, specification, code review, and speculative merge queuing.</p>
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
@@ -18,6 +18,7 @@
     <a href="#reproducible-local-benchmarks-grom-review-local">Benchmarks</a> •
     <a href="#quick-start">Quick Start</a> •
     <a href="#why-grom">Why GROM</a> •
+    <a href="#grom-queue-speculative-merge-queue">GROM Queue</a> •
     <a href="#architecture">Architecture</a> •
     <a href="#configuration">Configuration</a> •
     <a href="#documentation">Documentation</a> •
@@ -27,7 +28,7 @@
 
 ---
 
-**GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, and **agentic pull request review** inside isolated provider containers on your own infrastructure.
+**GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, **agentic pull request review**, and **speculative batching merge queues (`GROM Queue`)** on your own infrastructure.
 
 GitHub is the entire user interface — no external SaaS dashboard and no proprietary web portal. GROM runs on your own infrastructure and has no external SaaS control plane of its own. For inference, the analysis context is sent to the AI provider or gateway you configure (**Claude** and/or **Codex**); GROM itself runs no model inference.
 
@@ -92,6 +93,43 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 <p align="center">
   <img src="docs/assets/screenshots/issue-triage-spec.png" alt="GROM issue triage and specification comment" width="880" />
 </p>
+
+## GROM Queue (Speculative Merge Queue)
+
+**GROM Queue** is the Operations half of GROM: a deterministic, zero-LLM speculative batching merge queue for standard GitHub repositories (no GitHub Enterprise Server `merge_group` required). It shares GROM's GitHub App, webhook receiver, and `.grom/grom.yaml` policy while isolating its state in a separate SQLite WAL ledger (`<state>/queue/grom-queue.sqlite`), rotating flight log (`grom-queue.jsonl`), and bare-mirror cache.
+
+### Progressive Rollout Modes
+
+| Mode | Status on `feat/grom-queue` | What It Does | GitHub Writes |
+| :--- | :--- | :--- | :--- |
+| **`shadow`** | **Wired end-to-end** | Polls/receives webhooks, runs `git merge-tree --write-tree -z` on `B=1` / `B=3` batches, records CI observations, and computes counterfactual savings | None (read-only narrowed token; fails closed on any `write` grant) |
+| **`canary`** | **Library components implemented** (`createQueueCanary`) | Pushes assembled candidate trees to ephemeral `grom-queue/*` branches and verifies required checks `(name, app_id)` against the branch ruleset (not yet wired into the hosted runner loop) | Ephemeral refs (`main` untouched) |
+| **`active`** | **Fast-path wired in `grom serve`** (`QueueLander`) | Lands PRs already green on current `main` via compare-and-swap (`updateRefs` / `--force-with-lease`) with durable `queue_outbox` and `grom/queue` Check Run; speculative multi-PR batch CI and `O(log B)` prefix bisection (`B <= 3`) are library components (`testSpeculativeQueueBatch`) not yet wired into the hosted runner loop | Full CAS landing + `grom/queue` Check Run |
+
+### Key Guarantees
+
+- **Local ORT assembly in milliseconds:** Bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
+- **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
+- **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
+- **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` replays stored ledger events through the pure reducer to prove state parity.
+
+<p align="center">
+  <img src="docs/assets/screenshots/queue-check-run.png" alt="grom/queue Check Run format (active mode)" width="880" />
+</p>
+<p align="center"><em><code>grom/queue</code> Check Run card rendered by <code>src/queue-check-run.ts</code> (published when <code>queue.mode: active</code> and <code>queue.checkRun.enabled: true</code>).</em></p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/queue-shadow-report.png" alt="grom queue report --since 12h terminal output separating Observed and Scenario metrics" width="880" />
+</p>
+
+### Queue CLI Commands
+
+```bash
+grom queue serve                                        # Run standalone shadow daemon (GROM_QUEUE_*)
+grom queue report --since 12h [--json]                  # Single-snapshot Observed vs Scenario report
+grom queue replay --verify                              # Replay SQLite ledger and verify state parity
+grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partitioning and B=1/B=3 plan
+```
 
 ## How GROM Compares
 
@@ -402,12 +440,27 @@ output:
   visualStyle: expressive # expressive | restrained
 
 review:
+  enabled: true # Set to false (with triage.enabled: false) for queue-only repositories
   passes: 2
   publicationMode: shadow # shadow | enforce
   sections:
     status: true
     context: true
     delta: true
+
+queue:
+  enabled: true
+  mode: shadow # shadow | canary | active
+  optIn:
+    commands: true
+    label: grom:queue
+  batch:
+    minSize: 1
+    maxSize: 3
+  lanes:
+    depth: 2
+  checkRun:
+    enabled: true
 ```
 
 Refer to [`docs/configuration.md`](docs/configuration.md) and [`docs/providers.md`](docs/providers.md) for all schema fields, instance-level `engine:` routing examples, and provider requirements.
@@ -420,6 +473,9 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | :--- | :--- | :--- |
 | `/grom review` | Pull Request | Trigger an agentic code review on the current head SHA |
 | `/grom triage` | Issue | Run issue triage analysis and draft an implementation specification if `ready_for_specification` |
+| `/grom queue` | Pull Request | Opt the pull request into the merge queue at its current head SHA |
+| `/grom queue remove` / `cancel` | Pull Request | Opt the pull request out (overrides the opt-in label until re-queued) |
+| `/grom queue status` | Pull Request | Refresh the `grom/queue` Check Run (no visible output outside `active` mode with `queue.checkRun.enabled: true`) |
 
 ## Documentation
 
@@ -436,8 +492,10 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/product/issue-flow.md`](docs/product/issue-flow.md) | Issue triage and specification workflow |
 | [`docs/product/request-lifecycle.md`](docs/product/request-lifecycle.md) | End-to-end webhook, queue, execution, and publication lifecycle |
 | [`docs/local-stand.md`](docs/local-stand.md) | Maintainer evaluation stand and how it differs from `grom review-local` |
+| [`docs/decisions/grom-queue-architecture.md`](docs/decisions/grom-queue-architecture.md) | GROM Queue architectural decisions and trust boundaries |
+| [`docs/specs/grom-queue/README.md`](docs/specs/grom-queue/README.md) | GROM Queue state machine, git ORT, transport, and failure-mode specs |
 | [`ROADMAP.md`](ROADMAP.md) | Directional priorities and constitutional non-goals |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `0.18.0` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ## Contributing & Governance
 

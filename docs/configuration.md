@@ -114,7 +114,7 @@ queue:
 
 `shadow` observes without GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches without landing them. The canary controller requires an injected ref publisher and a repository workflow that runs the required checks on those branches. Each required check must complete successfully on the exact candidate SHA with the name and GitHub App ID pinned by the target branch ruleset. A required check that never reports ends the attempt without bisection. The standalone `grom queue serve` pilot currently runs in `shadow` only.
 
-Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out of these workflows and use `permissions: read-all` for their GitHub Actions token. Publishing canary refs requires the GitHub App's `contents: write` permission. S8 will wire the ref publisher.
+Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out of these workflows and use `permissions: read-all` for their GitHub Actions token. Publishing canary refs requires the GitHub App's `contents: write` permission.
 
 A pull request joins the queue when it carries the `queue.optIn.label` label or when an authorized actor comments `/grom queue`. The comment must consist of exactly one supported command line; surrounding whitespace is ignored, while any other text makes the comment an ordinary comment:
 
