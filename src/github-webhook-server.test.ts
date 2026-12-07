@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import { digestJson } from "./engines/contract.js";
 import { createGitHubWebhookServer, maxGitHubWebhookBodyBytes } from "./github-webhook-server.js";
+import { openQueueRepository, QueueEventConflictError } from "./storage/queue-sqlite-repository.js";
 import { openCoordinatorRepository } from "./storage/sqlite-repository.js";
 
 const secret = "test-webhook-secret";
@@ -70,6 +73,254 @@ async function close(server: ReturnType<typeof createGitHubWebhookServer>): Prom
     server.close((error) => (error === undefined ? resolve() : reject(error)));
   });
 }
+
+async function queueWebhookFixture(t: TestContext, enableQueue = true) {
+  const directory = mkdtempSync(join(tmpdir(), "grom-webhook-queue-"));
+  const databasePath = join(directory, "grom.sqlite");
+  const repository = await openCoordinatorRepository(databasePath);
+  const queuePath = join(directory, "queue.sqlite");
+  const queue = await openQueueRepository(queuePath);
+  const callbacks = { reviews: 0, commands: 0, queue: 0 };
+  const errors: unknown[] = [];
+  const server = createGitHubWebhookServer({
+    repository,
+    ...(enableQueue ? { queueRepository: queue, queueTarget: "acme/work" } : {}),
+    webhookSecret: secret,
+    installationId: "100000001",
+    repositoryId: "200000001",
+    repositories: [
+      { installationId: "100000001", repositoryId: "200000001", owner: "acme", name: "work" },
+      { installationId: "100000001", repositoryId: "200000002", owner: "acme", name: "other" },
+    ],
+    onError: (error) => errors.push(error),
+    onEligiblePullRequestDelivery: () => {
+      callbacks.reviews += 1;
+    },
+    onReviewCommandDelivery: () => {
+      callbacks.commands += 1;
+    },
+    onQueueDelivery: () => {
+      callbacks.queue += 1;
+    },
+  });
+  t.after(async () => {
+    await queue.close();
+    await repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const send = async (
+    event: string,
+    payload: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ): Promise<number> => {
+    const body = JSON.stringify({
+      installation: { id: 100000001 },
+      repository: { id: 200000001, full_name: "Acme/Work" },
+      ...payload,
+    });
+    const request = new IncomingMessage(new Socket());
+    request.method = "POST";
+    request.url = "/webhooks/github";
+    request.headers = {
+      "x-github-delivery": randomUUID(),
+      "x-github-event": event,
+      "x-hub-signature-256": signature(body),
+      ...headers,
+    };
+    request.push(Buffer.from(body));
+    request.push(null);
+    const response = new ServerResponse(request);
+    await new Promise<void>((resolve) => {
+      t.mock.method(response, "end", () => {
+        resolve();
+        return response;
+      });
+      server.emit("request", request, response);
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    return response.statusCode;
+  };
+  return { send, queue, queuePath, databasePath, callbacks, errors };
+}
+
+test("queue-only webhook deliveries require signature, delivery ID and repository authority", async (t) => {
+  const { send, queue, databasePath, callbacks } = await queueWebhookFixture(t);
+  const status = { sha: "b".repeat(40) };
+  assert.equal(await send("status", status, { "x-hub-signature-256": "invalid" }), 401);
+  assert.equal(await send("status", status, { "x-github-delivery": "invalid id" }), 400);
+  assert.equal(await send("status", { ...status, installation: {} }), 400);
+  assert.equal(await send("status", { ...status, installation: { id: 2 } }), 403);
+  assert.equal(
+    await send("status", { ...status, repository: { id: 200000002, full_name: "acme/work" } }),
+    403,
+  );
+  assert.equal(
+    await send("status", { ...status, repository: { id: 200000001, full_name: "acme/other" } }),
+    403,
+  );
+  assert.equal(await send("status", { sha: "invalid" }), 400);
+  assert.deepEqual(queue.listPendingDeliveries(), []);
+  assert.equal(callbacks.queue, 0);
+
+  assert.equal(await send("pull_request_review", { action: "submitted" }), 202);
+  assert.equal(await send("check_run", { action: "completed" }), 202);
+  assert.equal(await send("check_suite", { action: "rerequested" }), 202);
+  assert.equal(await send("status", status), 202);
+  assert.equal(await send("push", { after: "b".repeat(40) }), 202);
+  assert.equal(await send("unhandled", {}), 204);
+  assert.deepEqual(
+    queue.listPendingDeliveries().map(({ eventName }) => eventName),
+    ["pull_request_review", "check_run", "check_suite", "status", "push"],
+  );
+  assert.deepEqual(callbacks, { reviews: 0, commands: 0, queue: 5 });
+  const database = new Database(databasePath, { readonly: true });
+  try {
+    assert.equal(database.prepare("SELECT count(*) FROM deliveries").pluck().get(), 0);
+  } finally {
+    database.close();
+  }
+});
+
+test("queue webhooks wake pending deliveries, retain ignored deliveries and reject digest conflicts", async (t) => {
+  const { send, queue, queuePath, callbacks, errors } = await queueWebhookFixture(t);
+  const headers = { "x-github-delivery": "same-delivery" };
+  const status = { sha: "b".repeat(40) };
+  assert.equal(await send("status", status, headers), 202);
+  assert.equal(await send("status", status, headers), 202);
+  assert.equal(callbacks.queue, 2);
+  const [delivery] = queue.listPendingDeliveries();
+  assert.ok(delivery);
+  assert.equal(queue.markDeliveryProcessed(delivery.id, "processed", delivery.receivedAtMs), true);
+  assert.equal(await send("status", status, headers), 202);
+  assert.equal(await send("status", { sha: "a".repeat(40) }, headers), 503);
+  assert.ok(errors[0] instanceof QueueEventConflictError);
+  assert.equal(await send("check_run", { action: "requested_action" }), 202);
+  assert.equal(await send("push", { after: "0".repeat(40) }), 202);
+  assert.equal(callbacks.queue, 2);
+  assert.deepEqual(queue.listPendingDeliveries(), []);
+  const database = new Database(queuePath, { readonly: true });
+  try {
+    assert.deepEqual(
+      database
+        .prepare(
+          "SELECT event_name, disposition, reason_code, head_sha FROM queue_deliveries ORDER BY rowid",
+        )
+        .all(),
+      [
+        { event_name: "status", disposition: "processed", reason_code: null, head_sha: status.sha },
+        {
+          event_name: "check_run",
+          disposition: "ignored",
+          reason_code: "unsupported_action",
+          head_sha: null,
+        },
+        {
+          event_name: "push",
+          disposition: "ignored",
+          reason_code: "branch_deleted",
+          head_sha: null,
+        },
+      ],
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("shared webhooks retain review and command handling with independent queue eligibility", async (t) => {
+  const { send, queue, queuePath, callbacks, errors } = await queueWebhookFixture(t);
+  const pr = { number: 42, pull_request: { number: 42, head: { sha: "a".repeat(40) } } };
+  const command = {
+    issue: { number: 42, pull_request: {} },
+    comment: { id: 10, body: "/grom review" },
+    sender: { id: 20, login: "maintainer", type: "User" },
+  };
+  const triage = {
+    ...command,
+    issue: { number: 7 },
+    comment: { id: 11, body: "/grom triage" },
+  };
+  assert.equal(await send("pull_request", { ...pr, action: "opened" }), 202);
+  assert.equal(await send("pull_request", { ...pr, action: "labeled" }), 202);
+  assert.equal(await send("issue_comment", { ...command, action: "created" }), 202);
+  assert.equal(await send("issue_comment", { ...command, action: "edited" }), 202);
+  assert.equal(await send("issue_comment", { ...triage, action: "created" }), 202);
+  const queueCommand = { ...command, comment: { id: 12, body: "/grom queue" } };
+  assert.equal(await send("issue_comment", { ...queueCommand, action: "created" }), 202);
+  assert.deepEqual(callbacks, { reviews: 1, commands: 2, queue: 3 });
+  assert.deepEqual(
+    queue.listPendingDeliveries().map(({ action }) => action),
+    ["opened", "labeled", "created"],
+  );
+  const database = new Database(queuePath, { readonly: true });
+  try {
+    assert.deepEqual(
+      database
+        .prepare(
+          "SELECT subject_number, disposition, reason_code FROM queue_deliveries WHERE event_name = 'issue_comment' ORDER BY rowid",
+        )
+        .all(),
+      [
+        { subject_number: 42, disposition: "ignored", reason_code: "not_queue_command" },
+        { subject_number: 42, disposition: "ignored", reason_code: "unsupported_action" },
+        { subject_number: 7, disposition: "ignored", reason_code: "not_pull_request" },
+        { subject_number: 42, disposition: "pending", reason_code: null },
+      ],
+    );
+  } finally {
+    database.close();
+  }
+
+  const failure = new Error("queue write failed");
+  const failingWrite = t.mock.method(queue, "recordDelivery", () => {
+    throw failure;
+  });
+  assert.equal(await send("pull_request", { ...pr, action: "synchronize" }), 202);
+  assert.equal(await send("issue_comment", { ...command, action: "created" }), 202);
+  assert.deepEqual(callbacks, { reviews: 2, commands: 3, queue: 3 });
+  const retryId = { "x-github-delivery": randomUUID() };
+  assert.equal(await send("issue_comment", { ...queueCommand, action: "created" }, retryId), 503);
+  assert.deepEqual(errors, [failure, failure, failure]);
+  failingWrite.mock.restore();
+  assert.equal(await send("issue_comment", { ...queueCommand, action: "created" }, retryId), 202);
+  assert.ok(
+    queue
+      .listPendingDeliveries()
+      .some(({ githubDeliveryId }) => githubDeliveryId === retryId["x-github-delivery"]),
+  );
+});
+
+test("webhooks for other registered repositories never enter the Queue ledger", async (t) => {
+  const { send, queuePath, callbacks } = await queueWebhookFixture(t);
+  const repository = { id: 200000002, full_name: "Acme/Other" };
+  assert.equal(await send("push", { repository, after: "a".repeat(40) }), 204);
+  assert.equal(
+    await send("issue_comment", {
+      repository,
+      action: "created",
+      issue: { number: 42, pull_request: {} },
+      comment: { id: 12, body: "/grom queue remove" },
+      sender: { id: 18, login: "contributor", type: "User" },
+    }),
+    202,
+  );
+  const database = new Database(queuePath, { readonly: true });
+  try {
+    assert.deepEqual(database.prepare("SELECT id FROM queue_deliveries").all(), []);
+  } finally {
+    database.close();
+  }
+  assert.equal(callbacks.queue, 0);
+});
+
+test("queue-only events remain unsupported without a queue repository", async (t) => {
+  const { send, queue, callbacks } = await queueWebhookFixture(t, false);
+  for (const event of ["pull_request_review", "check_run", "check_suite", "status", "push"]) {
+    assert.equal(await send(event, { installation: null }), 204);
+  }
+  assert.deepEqual(queue.listPendingDeliveries(), []);
+  assert.deepEqual(callbacks, { reviews: 0, commands: 0, queue: 0 });
+});
 
 test("eligible PR delivery is committed before 202 and redelivery is durable duplicate", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "grom-webhook-"));

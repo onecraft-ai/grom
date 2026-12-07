@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "topic": "speculative-merge-queues",
+  "entries": [
+    {
+      "id": "rust-lang-bors",
+      "kind": "open-source",
+      "language": "Rust",
+      "url": "https://github.com/rust-lang/bors",
+      "license": "MIT OR Apache-2.0",
+      "focus": [
+        "axum webhook server",
+        "repository state machine",
+        "priority queue and rollup batching",
+        "staging branch verification"
+      ]
+    },
+    {
+      "id": "bors-ng",
+      "kind": "open-source",
+      "language": "Elixir",
+      "url": "https://github.com/bors-ng/bors-ng",
+      "license": "Apache-2.0",
+      "focus": [
+        "lib/worker/batcher.ex state machine",
+        "automated binary bisection on batch failure",
+        "staging and trying branches"
+      ]
+    },
+    {
+      "id": "zuul",
+      "kind": "open-source",
+      "language": "Python",
+      "url": "https://opendev.org/zuul/zuul",
+      "license": "Apache-2.0",
+      "focus": [
+        "dependent speculative pipelines",
+        "zuul/manager/dependent.py",
+        "nearest-failing-change eviction"
+      ]
+    },
+    {
+      "id": "kodiak",
+      "kind": "open-source",
+      "language": "Rust",
+      "url": "https://github.com/chdsbd/kodiak",
+      "license": "MIT",
+      "focus": [
+        "Rust GitHub App auth and webhook handling",
+        "automerge and branch update edge cases",
+        "declarative .kodiak.toml policy"
+      ]
+    },
+    {
+      "id": "bulldozer",
+      "kind": "open-source",
+      "language": "Go",
+      "url": "https://github.com/palantir/bulldozer",
+      "license": "Apache-2.0",
+      "focus": [
+        "self-hosted GitHub App merge executor",
+        "separation from policy evaluation"
+      ]
+    },
+    {
+      "id": "uber-submitqueue-2019",
+      "kind": "paper",
+      "url": "https://dl.acm.org/doi/10.1145/3302424.3303970",
+      "focus": [
+        "Keeping Master Green at Scale (EuroSys 2019)",
+        "speculation trees and failure probability modeling",
+        "automated bisection at scale"
+      ]
+    },
+    {
+      "id": "git-merge-tree",
+      "kind": "reference",
+      "url": "https://git-scm.com/docs/git-merge-tree",
+      "focus": [
+        "Git 2.38+ --write-tree ORT in-memory 3-way merge",
+        "zero-checkout speculative tree assembly"
+      ]
+    }
+  ]
+}

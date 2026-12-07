@@ -19,6 +19,9 @@ Usage:
   grom support-bundle --run <id>
   grom backup --output <file>
   grom restore --input <file> --database <new-path>
+  grom queue report --since <duration> [--json]
+  grom queue replay --verify
+  grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
   grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
       [--credential api_key|subscription|gateway] [--model <id>]
       [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]
@@ -258,6 +261,9 @@ if (isHelp) {
       process.exitCode = 1;
     }
   }
+} else if (firstArg === "queue") {
+  const { runQueueCommand } = await import("./queue-command.js");
+  process.exitCode = await runQueueCommand(args.slice(1));
 } else if (firstArg === "review-local") {
   const reviewLocal = await import("./review-local.js");
   const parsed = reviewLocal.parseReviewLocalArguments(args.slice(1));

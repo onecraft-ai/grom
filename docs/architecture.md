@@ -46,6 +46,12 @@ flowchart TB
     BROKER -->|"Enforces Exact-Head & Scrubs Secrets"| COMPUTE
 ```
 
+## Merge Queue
+
+The coordinator runs the hosted queue for one registered repository. It records queue deliveries, batch state, and landing intents in a separate SQLite WAL ledger at `queue/grom-queue.sqlite` under the state directory. GitHub remains the authority for live state.
+
+The poller uses a read-only installation token, including `statuses: read` and `actions: read`, to observe CI. Queue branch writes use a separate installation token restricted to the configured repository with `contents: write`. Landing requires `active` mode from both the instance and the repository's exact-base policy. The coordinator records the intent, rechecks live GitHub state, and advances the target only if its tip still matches the expected SHA.
+
 ## Key Architectural Guarantees
 
 1. **Exact-Base Policy vs. Exact-Head Code:**
@@ -69,5 +75,5 @@ flowchart TB
 5. **Executable Boundary Enforcement (`src/architecture.test.ts`):**
    - SQLite driver stays inside `src/storage/`.
    - File log sinks stay inside `src/log-sink.ts`.
-   - Narrow `contents: write` tokens stay strictly isolated to `resolveClosedFindingThreads`.
+   - Narrow `contents: write` tokens are isolated to GROM-owned thread resolution and queue branch writes.
    - Model prose is never parsed as JSON/YAML; only provider structured outputs and typed tool arguments are accepted.

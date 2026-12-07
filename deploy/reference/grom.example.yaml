@@ -60,3 +60,19 @@ quota:
     windowMs: 86400000
     maxInvocationsPerRepository: 200
     maxInvocationsPerInstance: 200
+
+# Merge queue defaults. The selected repository's exact-base configuration must also opt in.
+# queue:
+#   enabled: false
+#   mode: shadow
+#   optIn:
+#     commands: true
+#     label: queue
+#   batch:
+#     minSize: 1
+#     maxSize: 3
+#   lanes:
+#     depth: 2
+#     barrierGlobs: []
+#   checkRun:
+#     enabled: false

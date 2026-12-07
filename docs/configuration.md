@@ -38,6 +38,14 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `admission.commandActors` | `[]` | Instance-only (`login[bot]#id`) |
 | `admission.filters` | `[]` | Concatenation of instance + repository filters |
 | `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min` |
+| `queue.enabled` | `false` | Enabled only when **both** instance and repository set `true` |
+| `queue.mode` | `shadow` | The safer mode wins (`shadow` < `canary` < `active`). An omission on either side resolves to `shadow`. |
+| `queue.optIn.commands` | `true` | Either side setting `false` disables `/grom queue` command opt-in |
+| `queue.optIn.label` | `queue` | Repository value replaces the instance value (1–100 characters) |
+| `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–3) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
+| `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
+| `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
+| `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `canary` or `active` mode |
 
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 
@@ -80,6 +88,60 @@ admission:
       authorTypes: ["Bot"]
       headRefs: ["dependabot/**"]
 ```
+
+### Merge Queue Participation
+
+Each `grom serve` instance hosts a queue for one repository and its default branch. Set both `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to select a repository listed in `repositories.json` for the same GitHub App installation. Participation is enabled only when the instance and the repository's exact-base configuration each set `queue.enabled: true`. The less permissive configured mode wins.
+
+```yaml
+version: 1
+
+queue:
+  enabled: true # The instance configuration must also set queue.enabled: true
+  mode: shadow # Use canary for ephemeral CI or active for landing when supported
+  optIn:
+    commands: true # Accept /grom queue from collaborators with write, maintain, or admin
+    label: merge-queue # A pull request carrying this label opts in
+  batch:
+    minSize: 1
+    maxSize: 3
+  lanes:
+    depth: 2
+    barrierGlobs: ["package-lock.json", "migrations/**"]
+  checkRun:
+    enabled: true # Needs the instance to agree and canary or active mode
+```
+
+A disabled queue observes the base, PRs, and CI. `shadow` also assembles local `B=1` and `B=3` scenarios. Both modes perform zero GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches and reports the result. `active` can also land verified candidates. New speculative batches wait until the leading lane has at least `minSize` eligible PRs before the next global barrier and select at most `maxSize`. A global barrier can only form a singleton, so a minimum above one prevents a speculative batch while the barrier leads. The active single-PR fast path and diagnostic CI probes can run below the minimum. The fixed shadow scenarios use their own sizes.
+
+The repository must run its required checks on the ephemeral branches. Each required check must complete successfully on the exact candidate SHA with the name and GitHub App ID pinned by the target branch ruleset. A required check that never reports ends the attempt without bisection.
+
+When a hosted repository downgrades to shadow or disables the queue, GROM reconciles pending landing receipts against the live target and records any resolved outcome. Other open speculative batches are superseded locally. GROM defers ref cleanup until canary or active mode is available again. A missing repository node ID falls back to local shadow assembly and records `queueModeDegraded: runner_unavailable`.
+
+Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out of these workflows and use `permissions: read-all` for their GitHub Actions token. Publishing canary refs requires the GitHub App's `contents: write` permission. Canary and active block PRs that modify `.github/workflows/` with `workflow_permission_required` because the queue's write token has no workflow write grant. Use the repository's normal human merge process for those changes.
+
+| Hosted queue environment variable | Default | Effect |
+| --- | --- | --- |
+| `GROM_QUEUE_POLL_INTERVAL_SECONDS` | `60` | Interval for periodic GitHub reads, subject to GitHub's poll interval and jitter |
+| `GROM_QUEUE_RECONCILE_INTERVAL_SECONDS` | `600` | Full reconciliation interval and recent-closure lookback |
+| `GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS` | `5` | Quiet period before a webhook-triggered read |
+| `GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS` | `30` | Upper debounce bound during bursts, at least the quiet period |
+| `GROM_QUEUE_WEBHOOK_GAP_SECONDS` | `900` | Webhook silence threshold for requesting reconciliation |
+| `GROM_QUEUE_MIRROR_DIR` | `<GROM_HOST_STATE_PATH>/queue/mirrors` | Absolute directory for bare mirrors, outside review snapshots |
+
+Timer settings take positive whole seconds within the runtime timer range.
+
+A pull request joins the queue when it carries the `queue.optIn.label` label or when an authorized actor comments `/grom queue`. The comment must consist of exactly one supported command line; surrounding whitespace is ignored, while any other text makes the comment an ordinary comment:
+
+| Command | Effect |
+| --- | --- |
+| `/grom queue` | Opt the pull request in at the head SHA it had when the command was posted |
+| `/grom queue remove` / `/grom queue cancel` | Opt the pull request out; this overrides the label until a new `/grom queue` |
+| `/grom queue status` | Request a fresh `grom/queue` Check Run sync when publication is enabled in canary or active mode. Normal publication rules still apply. The command leaves membership unchanged and posts no reply. |
+
+A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands.
+
+The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `testing`, `landed`, `evicted`, or `blocked`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 
 ## Publication Mode & GitHub Check Conclusion Matrix
 

@@ -1,0 +1,713 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import Database from "better-sqlite3";
+import { execFileAsync, git, gitEnvironment } from "./git-process.js";
+import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
+import { QueueGitMirror } from "./queue-git-mirror.js";
+import { QueueGitHubPoller } from "./queue-github-poller.js";
+import { makeTestQueueRunner } from "./queue-runner-test-helper.js";
+import { queueItemId, verifyQueueReplay } from "./queue-state-machine.js";
+import { buildQueueReport } from "./storage/queue-report-storage.js";
+import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+
+test("shadow cycles capture exact CI and API squash landings and assemble real B=1 and B=3 trees", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-"));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  t.after(() => rm(root, { force: true, recursive: true }));
+  await mkdir(work);
+  await gitWork("init", "--initial-branch=main");
+  await writeFile(join(work, "shared.txt"), "base\n");
+  await gitWork("add", ".");
+  await gitWork("commit", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const [number, file] of [
+    [1, "shared.txt"],
+    [2, "other.txt"],
+    [3, "shared.txt"],
+  ] as const) {
+    await gitWork("switch", "-c", `pull-${number}`, base);
+    await writeFile(join(work, file), `pull ${number}\n`);
+    await gitWork("add", ".");
+    await gitWork("commit", "-m", `pull ${number}`);
+    heads.set(number, await gitWork("rev-parse", "HEAD"));
+  }
+  await gitWork("switch", "main");
+  await gitWork("merge", "--squash", "pull-1");
+  await gitWork("commit", "-m", "squashed");
+  const landed = await gitWork("rev-parse", "HEAD");
+  assert.notEqual(landed, heads.get(1));
+  assert.equal(await gitWork("rev-parse", "HEAD^"), base);
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let now = Date.parse("2026-03-01T10:00:00Z");
+  const stamp = new Date(now - 6_000).toISOString();
+  const started = new Date(now - 20_000).toISOString();
+  let firstLanded = false;
+  let thirdRetargeted = false;
+  let thirdClosed = false;
+  let paginated = false;
+  let secondBehind = false;
+  let secondCompletedAt = stamp;
+  let closedUpdatedAt: string | null = null;
+  let closedListFailed = false;
+  let closedDetailsFailed = false;
+  const requests: string[] = [];
+  const nonGets: string[] = [];
+  const violations: string[] = [];
+  const tokenBodies: RequestInit["body"][] = [];
+  const counts = { http200: 0, http304: 0, httpErr: 0 };
+  const repositoryId = 51;
+  const repoPath = "/repos/fixture/sample";
+  const tokenPath = "/app/installations/91/access_tokens";
+  const scope = {
+    metadata: "read",
+    contents: "read",
+    pull_requests: "read",
+    checks: "read",
+    statuses: "read",
+    actions: "read",
+  };
+  const conditional =
+    (respond: typeof fetch): typeof fetch =>
+    async (target, init) => {
+      const response = await respond(target, init);
+      if (response.status !== 200) return response;
+      const body = await response.text();
+      const headers = response.headers;
+      const etag = `"${createHash("sha256")
+        .update(body)
+        .update(headers.get("link") ?? "")
+        .digest("hex")}"`;
+      if (new Headers(init?.headers).get("if-none-match") === etag) {
+        return new Response(null, { status: 304, headers: { etag } });
+      }
+      headers.set("etag", etag);
+      return new Response(body, { headers });
+    };
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "91",
+    privateKey,
+    now: () => now,
+    onResponse: (status) => {
+      if (status === 200) counts.http200++;
+      if (status === 304) counts.http304++;
+      if (status >= 400) counts.httpErr++;
+    },
+    fetch: conditional(async (target, init) => {
+      const url = new URL(String(target));
+      const request = `${init?.method} ${url.pathname}`;
+      requests.push(request);
+      if (init?.method !== "GET") nonGets.push(request);
+      if (url.origin !== "https://api.github.com") violations.push(url.href);
+      if (url.pathname === tokenPath) {
+        if (init?.method !== "POST") violations.push(request);
+        tokenBodies.push(init?.body);
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: scope,
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (init?.method !== "GET" || !url.pathname.startsWith(`${repoPath}/`)) {
+        violations.push(request);
+        return Response.json({}, { status: 400 });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path.startsWith("/git/")) {
+        // The Git refs endpoint pins clients to a five-minute interval.
+        violations.push(request);
+        return Response.json({}, { status: 400, headers: { "x-poll-interval": "300" } });
+      }
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          {
+            type: "required_status_checks",
+            parameters: {
+              required_status_checks: [{ context: "build", integration_id: 7 }],
+            },
+          },
+          { type: "pull_request", parameters: { required_approving_review_count: 1 } },
+        ]);
+      }
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: firstLanded ? landed : base },
+          protection: {
+            enabled: false,
+            required_status_checks: { contexts: [], checks: [] },
+          },
+        });
+      }
+      if (path === "/pulls") {
+        if (url.searchParams.get("state") === "closed") {
+          if (closedListFailed) return Response.json({}, { status: 500 });
+          if (closedUpdatedAt !== null) {
+            return Response.json([{ number: 104, updated_at: closedUpdatedAt }]);
+          }
+          if (url.searchParams.get("page") === "2") {
+            return Response.json([
+              { number: 104, updated_at: stamp },
+              { number: 105, updated_at: new Date(Date.parse(stamp) - 600_000).toISOString() },
+            ]);
+          }
+          return Response.json(
+            Array.from({ length: 100 }, (_, index) => ({ number: index + 4, updated_at: stamp })),
+            { headers: { link: `<${url.href}&page=2>; rel="next"` } },
+          );
+        }
+        if (url.searchParams.has("page")) return Response.json({}, { status: 500 });
+        const numbers = [1, 2, 3].filter(
+          (number) => !(number === 1 && firstLanded) && !(number === 3 && thirdRetargeted),
+        );
+        return Response.json(
+          numbers.map((number) => ({ number, updated_at: stamp })),
+          {
+            headers: paginated ? { link: `<${url.href}&page=2>; rel="next"` } : {},
+          },
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        if (number === 104 && closedDetailsFailed) return Response.json({}, { status: 500 });
+        const merged = number === 4 || (number === 1 && firstLanded);
+        const closed = merged || number >= 5 || (number === 3 && thirdClosed);
+        return Response.json({
+          number,
+          state: closed ? "closed" : "open",
+          draft: false,
+          labels: [{ name: "queue" }],
+          mergeable: !closed,
+          mergeable_state: closed
+            ? "unknown"
+            : number === 2 && (secondBehind || firstLanded)
+              ? "behind"
+              : "clean",
+          head: { sha: heads.get(closed && number >= 4 ? 1 : number) },
+          base: {
+            ref: number === 3 && thirdRetargeted ? "release" : "main",
+            sha: base,
+            repo: { id: repositoryId },
+          },
+          merged_at: merged ? stamp : null,
+          merge_commit_sha: merged ? landed : null,
+        });
+      }
+      const reviewNumber = path.match(/^\/pulls\/(\d+)\/reviews$/u)?.[1];
+      if (reviewNumber)
+        return Response.json([
+          {
+            id: 8,
+            user: { id: 11, login: "reviewer" },
+            state: "APPROVED",
+            commit_id: heads.get(Number(reviewNumber)),
+          },
+        ]);
+      if (path === "/collaborators/reviewer/permission") {
+        return Response.json({ user: { id: 11 }, permission: "write" });
+      }
+      const oid = path.match(/^\/commits\/([0-9a-f]{40})\/check-runs$/u)?.[1];
+      if (oid)
+        return Response.json({
+          check_runs: [
+            {
+              id: 8,
+              head_sha: oid,
+              name: "build",
+              app: { id: 7 },
+              status: "completed",
+              conclusion: "success",
+              started_at: started,
+              completed_at: oid === heads.get(2) ? secondCompletedAt : stamp,
+            },
+          ],
+        });
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs")
+        return Response.json({
+          workflow_runs:
+            url.searchParams.get("head_sha") === heads.get(2)
+              ? [
+                  {
+                    id: 21,
+                    run_attempt: 1,
+                    name: "Build",
+                    event: "pull_request",
+                    head_sha: heads.get(2),
+                    run_started_at: started,
+                    status: "completed",
+                    conclusion: "success",
+                  },
+                ]
+              : [],
+        });
+      if (path === "/actions/runs/21/attempts/1/jobs") {
+        return Response.json({ jobs: [{ completed_at: stamp }] });
+      }
+      violations.push(request);
+      return Response.json({}, { status: 400 });
+    }),
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const logs = join(root, "logs");
+  const flight = createQueueFlightRecorder({
+    directory: logs,
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  try {
+    const mirror = await QueueGitMirror.open(root, repositoryId);
+    const newRunner = () =>
+      makeTestQueueRunner({
+        owner: "fixture",
+        name: "sample",
+        repositoryId,
+        targetRef: "main",
+        api,
+        repository,
+        mirror,
+        flight,
+        mirrorTransport: async () => ({ remote }),
+        recentClosedMs: 600_000,
+        reconciledFromMs: repository.lastCompleteReconcile(String(repositoryId), "main"),
+        now: () => now,
+      });
+    const runner = newRunner();
+    await runner.cycle(true, counts);
+    const snapshot = repository.loadSnapshot();
+    const batches = [...snapshot.batches.values()];
+    assert.equal(
+      batches.filter((batch) => batch.scenarioId === "b1" && batch.state === "built").length,
+      3,
+    );
+    const combined = batches.find((batch) => batch.scenarioId === "b3");
+    assert.equal(combined?.state, "conflicted");
+    assert.deepEqual(
+      combined.members.map(({ stepOutcome }) => stepOutcome),
+      ["clean", "clean", "conflict"],
+    );
+    assert.ok(batches.every((batch) => batch.simulated && batch.finishedAtMs !== null));
+    const report = buildQueueReport({ databasePath: database, since: "1h", asOfMs: now + 1 });
+    assert.equal(report.observed.coverage.last_full_reconcile_at, new Date(now).toISOString());
+    assert.deepEqual(report.observed.assembly.by_scenario, [
+      { key: "b1", count: 3 },
+      { key: "b3", count: 1 },
+    ]);
+    assert.equal(report.observed.assembly.clean, 3);
+    assert.equal(report.observed.assembly.conflicts, 1);
+    assert.equal(report.observed.assembly.ort_duration_ms.n, 6);
+    const nextWindow = buildQueueReport({
+      databasePath: database,
+      since: "1h",
+      asOfMs: now + 3_600_001,
+    });
+    assert.equal(nextWindow.scenario.assumption_set.worst_case.ort_conflict_rate, 1);
+    assert.equal(snapshot.items.get(queueItemId(String(repositoryId), 1, 1))?.state, "queued");
+    assert.match(
+      await git(mirror.path, ["rev-parse", "refs/grom-queue/base/main"]),
+      new RegExp(base, "u"),
+    );
+    assert.equal(await git(mirror.path, ["for-each-ref", "refs/grom-queue/batch"]), "");
+    assert.ok(
+      repository
+        .listEvents()
+        .some(
+          ({ event }) =>
+            event.kind === "batch_conflicted" &&
+            event.payload.steps?.[2]?.conflictPaths?.includes("shared.txt"),
+        ),
+    );
+    const db = new Database(database, { readonly: true });
+    try {
+      assert.deepEqual(db.prepare("SELECT scope, outcome, partial FROM poll_cycles").all(), [
+        { scope: "reconcile", outcome: "ok", partial: 0 },
+      ]);
+      assert.deepEqual(
+        db
+          .prepare(
+            `SELECT json_extract(detail_json, '$.barrier_reason') AS reasons,
+                  json_extract(detail_json, '$.lanes') AS lanes FROM poll_cycles`,
+          )
+          .get(),
+        { reasons: "[]", lanes: '[{"key":"/","barrier":false,"members":[1,2,3]}]' },
+      );
+      assert.deepEqual(
+        db.prepare("SELECT pr_number FROM pr_snapshots WHERE pr_number >= 104").all(),
+        [{ pr_number: 104 }],
+      );
+      assert.deepEqual(
+        db
+          .prepare(
+            "SELECT workflow_run_id, run_attempt, completed_at_ms FROM ci_observations WHERE workflow_run_id IS NOT NULL",
+          )
+          .all(),
+        [{ workflow_run_id: 21, run_attempt: 1, completed_at_ms: Date.parse(stamp) }],
+      );
+      assert.deepEqual(
+        db
+          .prepare(
+            "SELECT pr_number, merge_commit_sha FROM pr_snapshots WHERE merged_at_ms IS NOT NULL",
+          )
+          .all(),
+        [{ pr_number: 4, merge_commit_sha: landed }],
+      );
+
+      const totals = () =>
+        db
+          .prepare(
+            `SELECT (SELECT count(*) FROM ci_observations) AS ci,
+                (SELECT count(*) FROM pr_snapshots) AS snapshots,
+                (SELECT count(*) FROM queue_events) AS events`,
+          )
+          .get() as { ci: number; snapshots: number; events: number };
+      const initial = totals();
+      await runner.cycle(false, counts);
+      assert.deepEqual(totals(), initial);
+      const firstSeen = now;
+      now += 60_000;
+      const before = { ...counts };
+      await runner.cycle(false, counts);
+      assert.equal(counts.http200, before.http200);
+      assert.ok(counts.http304 > before.http304);
+      assert.deepEqual(totals(), initial);
+      assert.equal(db.prepare("SELECT count(*) FROM poll_cycles").pluck().get(), 3);
+      for (const [table, filter] of [
+        ["pr_snapshots", "pr_number = 2"],
+        ["ci_observations", "check_run_id = 8 AND sha = ?"],
+      ] as const) {
+        const times = db.prepare(
+          `SELECT observed_at_ms, last_seen_at_ms FROM ${table} WHERE ${filter}`,
+        );
+        assert.deepEqual(times.get(...(table === "ci_observations" ? [heads.get(2)] : [])), {
+          observed_at_ms: firstSeen,
+          last_seen_at_ms: now,
+        });
+      }
+
+      secondBehind = true;
+      secondCompletedAt = new Date(Date.parse(stamp) + 1_000).toISOString();
+      now += 60_000;
+      await runner.cycle(false, counts);
+      assert.deepEqual(totals(), {
+        ci: initial.ci + 1,
+        snapshots: initial.snapshots + 1,
+        events: initial.events + 1,
+      });
+
+      secondBehind = false;
+      secondCompletedAt = stamp;
+      now += 60_000;
+      await runner.cycle(false, counts);
+      assert.deepEqual(totals(), {
+        ci: initial.ci + 1,
+        snapshots: initial.snapshots + 1,
+        events: initial.events + 2,
+      });
+    } finally {
+      db.close();
+    }
+
+    firstLanded = true;
+    thirdRetargeted = true;
+    now += 60_000;
+    const requestCount = requests.length;
+    await runner.cycle(true, counts);
+    assert.ok(!requests.slice(requestCount).includes(`GET ${repoPath}/pulls/4`));
+    assert.equal(
+      repository.loadSnapshot().items.get(queueItemId(String(repositoryId), 1, 1))?.state,
+      "landed",
+    );
+    const afterRetarget = repository.loadSnapshot();
+    assert.equal(
+      afterRetarget.items.get(queueItemId(String(repositoryId), 3, 1))?.state,
+      "superseded",
+    );
+    assert.equal(
+      afterRetarget.items.get(queueItemId(String(repositoryId), 3, 2))?.baseRef,
+      "release",
+    );
+    const behindBatch = [...afterRetarget.batches.values()].find(
+      (batch) => batch.baseSha === landed && batch.scenarioId === "b1" && batch.state === "built",
+    );
+    assert.deepEqual(
+      behindBatch?.members.map(({ itemId }) => itemId),
+      [queueItemId(String(repositoryId), 2, 1)],
+    );
+
+    thirdClosed = true;
+    now += 60_000;
+    await runner.cycle(false, counts);
+    assert.equal(
+      repository.loadSnapshot().items.get(queueItemId(String(repositoryId), 3, 2))?.state,
+      "withdrawn",
+    );
+
+    paginated = true;
+    now += 60_000;
+    await runner.cycle(false, counts);
+    const dbAfterGap = new Database(database, { readonly: true });
+    try {
+      assert.deepEqual(
+        dbAfterGap
+          .prepare("SELECT outcome, partial FROM poll_cycles ORDER BY started_at_ms DESC LIMIT 4")
+          .all()
+          .reverse(),
+        [
+          { outcome: "ok", partial: 0 },
+          { outcome: "ok", partial: 0 },
+          { outcome: "ok", partial: 0 },
+          { outcome: "partial", partial: 1 },
+        ],
+      );
+      assert.deepEqual(
+        dbAfterGap
+          .prepare(
+            "SELECT DISTINCT readiness, readiness_reason FROM pr_snapshots WHERE observed_at_ms = ?",
+          )
+          .all(now),
+        [{ readiness: "unknown", readiness_reason: "coverage_partial" }],
+      );
+    } finally {
+      dbAfterGap.close();
+    }
+
+    now += 60_000;
+    closedUpdatedAt = new Date(now - 1_000).toISOString();
+    await runner.cycle(true, counts);
+    const watermark = now;
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), watermark);
+
+    // The overlap survives restarting the runner even when the open list is still incomplete.
+    now += 60_000;
+    const restarted = newRunner();
+    let before = requests.length;
+    await restarted.cycle(true, counts);
+    assert.ok(requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
+    const nextWatermark = now;
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), nextWatermark);
+
+    now += 60_000;
+    before = requests.length;
+    await restarted.cycle(true, counts);
+    assert.ok(!requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
+
+    const lastWatermark = now;
+    now += 60_000;
+    closedListFailed = true;
+    await restarted.cycle(true, counts);
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), lastWatermark);
+    const cycles = new Database(database, { readonly: true });
+    try {
+      assert.deepEqual(
+        cycles
+          .prepare(
+            `SELECT partial, json_extract(detail_json, '$.closedPrsComplete') AS closed_complete,
+                  json_extract(detail_json, '$.coverageGaps') AS gaps
+           FROM poll_cycles WHERE started_at_ms IN (?, ?) ORDER BY started_at_ms`,
+          )
+          .all(watermark, now),
+        [
+          { partial: 1, closed_complete: 1, gaps: '["open_prs"]' },
+          { partial: 1, closed_complete: 0, gaps: '["open_prs","closed_prs"]' },
+        ],
+      );
+    } finally {
+      cycles.close();
+    }
+    closedListFailed = false;
+    closedDetailsFailed = true;
+    closedUpdatedAt = new Date(now).toISOString();
+    now += 60_000;
+    await restarted.cycle(true, counts);
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), lastWatermark);
+    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+    assert.ok(repository.listEvents().every(({ event }) => event.simulated));
+    assert.deepEqual(violations, []);
+    assert.deepEqual(nonGets, [`POST ${tokenPath}`]);
+    assert.deepEqual(
+      tokenBodies.map((body) => JSON.parse(String(body))),
+      [{ permissions: scope }],
+    );
+    assert.ok(requests.filter((entry) => entry.startsWith("GET /repos")).length > 1);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+  const lines = (await readFile(join(logs, "grom-queue.jsonl"), "utf8")).trim().split("\n");
+  assert.ok(lines.length > 10);
+  assert.ok(lines.every((line) => /"simulated":true/u.test(line)));
+  assert.match(lines.join("\n"), /"kind":"pr_closed"/u);
+});
+
+test("shadow cycles read the base tip from the branch endpoint and record barrier reasons", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-shadow-barrier-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  await mkdir(work, { recursive: true });
+  await gitWork("init", "--initial-branch=main");
+  await gitWork("commit", "--allow-empty", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const [number, files] of [
+    [1, ["src/feature.ts"]],
+    [2, ["src/other.ts", "config.json"]],
+  ] as const) {
+    await gitWork("switch", "-c", `pull-${number}`, base);
+    // Switching branches removes the now-empty src directory left by the previous pull.
+    await mkdir(join(work, "src"), { recursive: true });
+    for (const file of files) await writeFile(join(work, file), `pull ${number}\n`);
+    await gitWork("add", ".");
+    await gitWork("commit", "-m", `pull ${number}`);
+    heads.set(number, await gitWork("rev-parse", "HEAD"));
+  }
+  await gitWork("switch", "main");
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 52;
+  const repoPath = "/repos/fixture/sample";
+  const requests: string[] = [];
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "92",
+    privateKey,
+    now: () => now,
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      requests.push(`${init?.method} ${url.pathname}`);
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path.startsWith("/git/")) {
+        return Response.json({}, { status: 400, headers: { "x-poll-interval": "300" } });
+      }
+      // GitHub takes the branch name as one encoded path segment.
+      if (path === "/rules/branches/release%2Fstable") return Response.json([]);
+      if (path === "/branches/release%2Fstable") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          url.searchParams.get("state") === "open"
+            ? [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() }))
+            : [],
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        return Response.json({
+          number,
+          state: "open",
+          draft: false,
+          labels: [{ name: "queue" }],
+          mergeable: true,
+          mergeable_state: "clean",
+          head: { sha: heads.get(number) },
+          base: { ref: "release/stable", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "release/stable",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+    });
+    await runner.cycle(true, { http200: 0, http304: 0, httpErr: 0 });
+    assert.ok(requests.includes(`GET ${repoPath}/branches/release%2Fstable`));
+    assert.ok(!requests.some((request) => request.includes("/branches/release/stable")));
+    assert.ok(!requests.some((request) => request.includes("/git/")));
+    assert.equal(api.pollIntervalMs, 0);
+    const db = new Database(database, { readonly: true });
+    try {
+      const row = db.prepare("SELECT outcome, detail_json FROM poll_cycles").get() as {
+        outcome: string;
+        detail_json: string;
+      };
+      assert.equal(row.outcome, "ok", row.detail_json);
+      const detail = JSON.parse(row.detail_json);
+      const reasons = [{ prNumber: 2, reason: "barrier_glob", matchedPath: "config.json" }];
+      assert.deepEqual(detail.barrier_reason, reasons);
+      assert.deepEqual(detail.lanes, [
+        { key: "src", barrier: false, members: [1] },
+        { key: "global", barrier: true, members: [2], barrier_reason: reasons },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});

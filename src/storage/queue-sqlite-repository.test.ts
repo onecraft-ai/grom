@@ -1,0 +1,1009 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import Database from "better-sqlite3";
+import {
+  type PrObservedPayload,
+  planQueueStep,
+  planRecordedQueueStep,
+  type QueueEvent,
+  type QueueEventBody,
+  queueBatchStates,
+  queueEventKinds,
+  queueItemId,
+  queueItemStates,
+  queueReasons,
+  replayQueueEvents,
+  verifyQueueReplay,
+} from "../queue-state-machine.js";
+import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
+import {
+  type QueueAppendResult,
+  queueDeliveryDispositions,
+  queueOutboxKinds,
+  queueOutboxStatuses,
+  type RecordQueueDeliveryInput,
+  type RecordQueueOutboxIntentInput,
+} from "./queue-repository.js";
+import {
+  openQueueRepository,
+  QueueEventConflictError,
+  QueueStateConflictError,
+  type SqliteQueueRepository,
+} from "./queue-sqlite-repository.js";
+
+const repositoryId = "20002";
+const sha = (character: string): string => character.repeat(40);
+const item = (prNumber: number, generation = 1): string =>
+  queueItemId(repositoryId, prNumber, generation);
+
+function queueEvent(observedAtMs: number, body: QueueEventBody): QueueEvent {
+  return {
+    eventId: `event-${String(observedAtMs)}`,
+    repositoryId,
+    observedAtMs,
+    simulated: true,
+    ...body,
+  };
+}
+
+function prObserved(
+  observedAtMs: number,
+  prNumber: number,
+  head: string,
+  overrides: Partial<PrObservedPayload> = {},
+): QueueEvent {
+  return queueEvent(observedAtMs, {
+    kind: "pr_observed",
+    payload: {
+      prNumber,
+      headSha: sha(head),
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "global",
+      priority: 0,
+      ...overrides,
+    },
+  });
+}
+
+function commit(repository: SqliteQueueRepository, event: QueueEvent): QueueAppendResult {
+  return repository.appendEvent(event, planRecordedQueueStep(repository.loadSnapshot(), event));
+}
+
+function temporaryDatabase(): { readonly directory: string; readonly path: string } {
+  const directory = mkdtempSync(join(tmpdir(), "grom-queue-ledger-"));
+  return { directory, path: join(directory, "grom-queue.sqlite") };
+}
+
+async function withRepository(
+  run: (repository: SqliteQueueRepository, path: string) => Promise<void> | void,
+): Promise<void> {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const repository = await openQueueRepository(path);
+    try {
+      await run(repository, path);
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function withRawDatabase(path: string, run: (database: Database.Database) => void): void {
+  const database = new Database(path);
+  try {
+    run(database);
+  } finally {
+    database.close();
+  }
+}
+
+test("the queue ledger opens its own WAL database behind an exclusive writer lock", async () => {
+  await withRepository(async (_repository, path) => {
+    await assert.rejects(openQueueRepository(path), /already has a coordinator writer process/u);
+    await assert.rejects(openQueueRepository(":memory:"), /durable database path/u);
+  });
+  const { directory, path } = temporaryDatabase();
+  try {
+    const repository = await openQueueRepository(path);
+    await repository.close();
+    withRawDatabase(path, (database) => {
+      assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
+      assert.equal(database.pragma("user_version", { simple: true }), 6);
+      const tables = (
+        database
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+      ).map(({ name }) => name);
+      assert.deepEqual(tables, [
+        "ci_observations",
+        "poll_cycles",
+        "pr_snapshots",
+        "queue_batch_members",
+        "queue_batches",
+        "queue_deliveries",
+        "queue_events",
+        "queue_github_pause",
+        "queue_items",
+        "queue_outbox",
+        "queue_ownership",
+        "queue_pending_refs",
+        "queue_transitions",
+        "schema_migrations",
+      ]);
+      // A clean shutdown releases ownership so the next process claims it from scratch.
+      assert.equal(database.prepare("SELECT COUNT(*) FROM queue_ownership").pluck().get(), 0);
+    });
+    const reopened = await openQueueRepository(path);
+    await reopened.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function delivery(id: string, receivedAtMs = 100): RecordQueueDeliveryInput {
+  return {
+    id,
+    githubDeliveryId: `github-${id}`,
+    installationId: "10001",
+    repositoryId,
+    eventName: "pull_request",
+    action: "opened",
+    subjectNumber: 42,
+    headSha: sha("a"),
+    payloadDigest: `sha256:${"b".repeat(64)}`,
+    payloadJson: "{}",
+    disposition: queueDeliveryDispositions.pending,
+    receivedAtMs,
+  };
+}
+
+test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
+    withRawDatabase(path, (database) => applyMigrations(database, migrations.slice(0, 3)));
+    const repository = await openQueueRepository(path);
+    try {
+      withRawDatabase(path, (database) => {
+        assert.equal(database.pragma("user_version", { simple: true }), 6);
+        assert.equal(
+          database
+            .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
+            .pluck()
+            .get(),
+          1,
+        );
+        const indexColumns = database
+          .prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno")
+          .pluck();
+        assert.deepEqual(indexColumns.all("queue_deliveries_repository_disposition_received"), [
+          "repository_id",
+          "disposition",
+          "received_at_ms",
+        ]);
+        assert.deepEqual(indexColumns.all("queue_deliveries_disposition_received"), [
+          "disposition",
+          "received_at_ms",
+        ]);
+        database.exec(`INSERT INTO queue_deliveries (
+          id, github_delivery_id, installation_id, repository_id, event_name, payload_digest,
+          payload_json, disposition, reason_code, received_at_ms
+        ) VALUES (
+          'new', 'github-new', '1', '2', 'future_event', 'sha256:${"b".repeat(64)}',
+          '{}', 'future_disposition', 'future_reason', 0
+        )`);
+      });
+      for (const invalid of [
+        { id: "" },
+        { githubDeliveryId: "" },
+        { installationId: "" },
+        { repositoryId: "" },
+        { eventName: "invalid-name" },
+        { action: "" },
+        { subjectNumber: 0 },
+        { headSha: sha("G") },
+        { payloadDigest: `sha256:${"b".repeat(63)}G` },
+        { payloadJson: "broken" },
+        { reasonCode: "Invalid" },
+        { receivedAtMs: -1 },
+        { processedAtMs: 99 },
+      ]) {
+        assert.throws(() => repository.recordDelivery({ ...delivery("invalid"), ...invalid }), {
+          code: "SQLITE_CONSTRAINT_CHECK",
+        });
+      }
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("queue deliveries deduplicate by GitHub delivery ID and detect digest conflicts", async () => {
+  await withRepository((repository) => {
+    const original = delivery("first");
+    const duplicate = { ...original, id: "redelivery", receivedAtMs: 200 };
+    assert.deepEqual(repository.recordDelivery(original), {
+      status: "recorded",
+      id: original.id,
+      disposition: "pending",
+    });
+    assert.deepEqual(repository.recordDelivery(duplicate), {
+      status: "duplicate",
+      id: original.id,
+      disposition: "pending",
+    });
+    assert.throws(
+      () =>
+        repository.recordDelivery({
+          ...duplicate,
+          payloadDigest: `sha256:${"c".repeat(64)}`,
+        }),
+      QueueEventConflictError,
+    );
+    assert.deepEqual(repository.listPendingDeliveries(), [
+      { ...original, reasonCode: null, processedAtMs: null },
+    ]);
+  });
+});
+
+test("pending queue deliveries are ordered and only decided once", async () => {
+  await withRepository((repository, path) => {
+    repository.recordDelivery(delivery("later", 200));
+    repository.recordDelivery(delivery("first"));
+    repository.recordDelivery(delivery("second"));
+    repository.recordDelivery({ ...delivery("ignored", 0), disposition: "ignored" });
+    const pendingIds = (limit?: number) =>
+      repository.listPendingDeliveries(limit).map(({ id }) => id);
+    assert.deepEqual(pendingIds(), ["first", "second", "later"]);
+    assert.deepEqual(pendingIds(2), ["first", "second"]);
+    assert.deepEqual(pendingIds(0), []);
+    assert.throws(() => pendingIds(-1), RangeError);
+    assert.throws(() => repository.markDeliveryProcessed("first", "processed", 99), {
+      code: "SQLITE_CONSTRAINT_CHECK",
+    });
+    assert.equal(repository.markDeliveryProcessed("first", "processed", 110), true);
+    assert.equal(repository.markDeliveryProcessed("first", "ignored", 120), false);
+    assert.equal(repository.markDeliveryProcessed("second", "ignored", 120, "out_of_scope"), true);
+    assert.equal(repository.markDeliveryProcessed("missing", "processed", 120), false);
+    assert.deepEqual(pendingIds(), ["later"]);
+    assert.deepEqual(repository.recordDelivery(delivery("first")), {
+      status: "duplicate",
+      id: "first",
+      disposition: "processed",
+    });
+    withRawDatabase(path, (database) => {
+      assert.deepEqual(
+        database
+          .prepare(
+            "SELECT id, disposition, reason_code, processed_at_ms FROM queue_deliveries WHERE processed_at_ms IS NOT NULL ORDER BY rowid",
+          )
+          .all(),
+        [
+          { id: "first", disposition: "processed", reason_code: null, processed_at_ms: 110 },
+          {
+            id: "second",
+            disposition: "ignored",
+            reason_code: "out_of_scope",
+            processed_at_ms: 120,
+          },
+        ],
+      );
+    });
+  });
+});
+
+test("GitHub rate-limit deadlines survive closing and are isolated by installation", async () => {
+  await withRepository(async (repository, path) => {
+    repository.recordGitHubPause("21", 42_000);
+    repository.recordGitHubPause("21", 40_000);
+    assert.equal(repository.loadGitHubPause("22"), 0);
+    await repository.close();
+    const restarted = await openQueueRepository(path);
+    try {
+      assert.equal(restarted.loadGitHubPause("21"), 42_000);
+    } finally {
+      await restarted.close();
+    }
+  });
+});
+
+test("head observations merge poll sightings with pull request webhooks in time order", async () => {
+  await withRepository((repository) => {
+    const snapshot = {
+      id: "snapshot-a",
+      repositoryId,
+      prNumber: 42,
+      headSha: sha("a"),
+      baseRef: "main",
+      draft: false,
+      mergeableState: "clean",
+      readiness: "eligible" as const,
+      readinessReason: null,
+      mergedAtMs: null,
+      mergeCommitSha: null,
+      observedAtMs: 100,
+    };
+    repository.recordPrSnapshot(snapshot);
+    repository.recordPrSnapshot({ ...snapshot, observedAtMs: 400 });
+    repository.recordDelivery({
+      ...delivery("push", 300),
+      action: "synchronize",
+      headSha: sha("b"),
+    });
+    repository.recordDelivery({ ...delivery("other-pull", 200), subjectNumber: 43 });
+    repository.recordDelivery({
+      ...delivery("comment", 250),
+      eventName: "issue_comment",
+      action: "created",
+      headSha: null,
+    });
+    assert.deepEqual(repository.listPrHeadObservations(repositoryId, 42), [
+      { headSha: sha("a"), atMs: 100, synchronize: false },
+      { headSha: sha("b"), atMs: 300, synchronize: true },
+      { headSha: sha("a"), atMs: 400, synchronize: false },
+    ]);
+    assert.deepEqual(repository.listPrHeadObservations("99999", 42), []);
+  });
+});
+
+test("deliveries are listed by settlement reason in receipt order", async () => {
+  await withRepository((repository) => {
+    repository.recordDelivery(delivery("late", 300));
+    repository.recordDelivery(delivery("early", 100));
+    repository.recordDelivery(delivery("unrelated", 200));
+    repository.markDeliveryProcessed("late", "processed", 400, "command_authorized");
+    repository.markDeliveryProcessed("early", "processed", 400, "command_authorized");
+    repository.markDeliveryProcessed("unrelated", "ignored", 400, "command_unauthorized");
+    const authorized = repository.listDeliveriesWithReason(repositoryId, "command_authorized");
+    assert.deepEqual(
+      authorized.map(({ id }) => id),
+      ["early", "late"],
+    );
+    assert.deepEqual(repository.listDeliveriesWithReason("99999", "command_authorized"), []);
+  });
+});
+
+test("events with different provenance preserve the original item and batch flags", async () => {
+  await withRepository((repository) => {
+    commit(repository, { ...prObserved(1_000, 1, "b"), simulated: false });
+    commit(
+      repository,
+      queueEvent(2_000, {
+        kind: "batch_assembly_started",
+        payload: {
+          batchId: "mixed-provenance",
+          targetRef: "main",
+          scenarioId: "b1",
+          attemptKind: "speculative",
+          laneKey: "global",
+          parentBatchId: null,
+          baseSha: sha("a"),
+          memberItemIds: [item(1)],
+          depth: 0,
+          authorDateMs: 2_000,
+        },
+      }),
+    );
+    commit(repository, {
+      ...queueEvent(3_000, {
+        kind: "pr_closed",
+        payload: { prNumber: 1, mergedAtMs: 2_900, mergeCommitSha: sha("c") },
+      }),
+      simulated: false,
+    });
+    const snapshot = repository.loadSnapshot();
+    assert.equal(snapshot.items.get(item(1))?.state, "landed");
+    assert.equal(snapshot.items.get(item(1))?.simulated, false);
+    assert.equal(snapshot.batches.get("mixed-provenance")?.state, "superseded");
+    assert.equal(snapshot.batches.get("mixed-provenance")?.simulated, true);
+    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+  });
+});
+
+test("a batch composition resolves members to pull requests in batch order", async () => {
+  await withRepository((repository) => {
+    commit(repository, prObserved(1_000, 2, "b"));
+    commit(repository, prObserved(1_001, 1, "c"));
+    commit(
+      repository,
+      queueEvent(2_000, {
+        kind: "batch_assembly_started",
+        payload: {
+          batchId: "composed",
+          targetRef: "main",
+          scenarioId: "b3",
+          attemptKind: "speculative",
+          laneKey: "global",
+          parentBatchId: null,
+          baseSha: sha("a"),
+          memberItemIds: [item(1), item(2)],
+          depth: 0,
+          authorDateMs: 2_000,
+        },
+      }),
+    );
+    const composition = repository.getBatch("composed");
+    assert.deepEqual(composition?.batch, repository.loadSnapshot().batches.get("composed"));
+    assert.deepEqual(composition?.members, [
+      { itemId: item(1), prNumber: 1, headSha: sha("c") },
+      { itemId: item(2), prNumber: 2, headSha: sha("b") },
+    ]);
+    assert.equal(repository.getBatch("absent"), undefined);
+  });
+});
+
+test("the queue ledger refuses a Review coordinator database", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    withRawDatabase(path, (database) => {
+      applyMigrations(database);
+    });
+    await assert.rejects(openQueueRepository(path), /does not match this build/u);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("event append is idempotent by event id and rejects a reused id", async () => {
+  await withRepository((repository) => {
+    const event = prObserved(1_000, 7, "b");
+    const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
+    assert.deepEqual(repository.appendEvent(event), { status: "appended", seq: 1, plan });
+    assert.deepEqual(commit(repository, event), { status: "duplicate", seq: 1 });
+    assert.equal(repository.listEvents().length, 1);
+    assert.equal(repository.listTransitions().length, 2);
+    assert.throws(() => commit(repository, prObserved(1_000, 7, "c")), QueueEventConflictError);
+    assert.equal(repository.listEvents().length, 1);
+    assert.equal(repository.listTransitions().length, 2);
+    const stored = repository.loadSnapshot().items.get(item(7));
+    assert.equal(stored?.state, "queued");
+    assert.equal(stored?.stateVersion, 2);
+  });
+});
+
+test("a plan computed against a stale version rolls back the whole event", async () => {
+  await withRepository((repository) => {
+    commit(repository, prObserved(1_000, 7, "b"));
+    const stale = repository.loadSnapshot();
+    commit(
+      repository,
+      prObserved(2_000, 7, "b", { readiness: "blocked", readinessReason: "missing_approval" }),
+    );
+    const event = prObserved(3_000, 7, "c");
+    assert.throws(
+      () => repository.appendEvent(event, planRecordedQueueStep(stale, event)),
+      QueueStateConflictError,
+    );
+    assert.equal(repository.listEvents().length, 2);
+    assert.equal(repository.listTransitions().length, 3);
+    assert.equal(repository.loadSnapshot().items.size, 1);
+    // The same event planned against the current state is accepted afterwards.
+    assert.equal(commit(repository, event).status, "appended");
+    assert.equal(repository.loadSnapshot().items.get(item(7, 2))?.state, "queued");
+  });
+});
+
+test("a plan must use the event observation time as its clock", async () => {
+  await withRepository((repository) => {
+    const event = prObserved(1_000, 7, "b");
+    const plan = planQueueStep(repository.loadSnapshot(), event, 1_001);
+    assert.throws(() => repository.appendEvent(event, plan), /does not belong to event/u);
+    assert.equal(repository.listEvents().length, 0);
+  });
+});
+
+test("base advancement rejects a plan missing newly created batches and replays in stable order", async () => {
+  await withRepository((repository) => {
+    commit(repository, prObserved(1_000, 7, "b"));
+    const advance = queueEvent(4_000, {
+      kind: "base_advanced",
+      payload: { targetRef: "main", sha: sha("c") },
+    });
+    const stale = planRecordedQueueStep(repository.loadSnapshot(), advance);
+    for (const [index, batchId] of ["batch-z", "batch-a"].entries()) {
+      const observedAtMs = 2_000 + index;
+      commit(
+        repository,
+        queueEvent(observedAtMs, {
+          kind: "batch_assembly_started",
+          payload: {
+            batchId,
+            targetRef: "main",
+            scenarioId: "b1",
+            attemptKind: "speculative",
+            laneKey: "global",
+            parentBatchId: null,
+            baseSha: sha("a"),
+            memberItemIds: [item(7)],
+            depth: 0,
+            authorDateMs: observedAtMs,
+          },
+        }),
+      );
+    }
+    assert.throws(() => repository.appendEvent(advance, stale), QueueStateConflictError);
+    assert.equal(repository.listEvents().length, 3);
+    assert.equal(commit(repository, advance).status, "appended");
+    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+  });
+});
+
+test("stored events replay to the materialized state, and drift is reported", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const repository = await openQueueRepository(path);
+    try {
+      for (const event of [
+        prObserved(1_000, 1, "b"),
+        prObserved(1_001, 2, "c"),
+        prObserved(1_002, 3, "e", { readiness: "unknown", readinessReason: "coverage_partial" }),
+        queueEvent(2_000, {
+          kind: "batch_assembly_started",
+          payload: {
+            batchId: "batch-b3",
+            targetRef: "main",
+            scenarioId: "b3",
+            attemptKind: "speculative",
+            laneKey: "global",
+            parentBatchId: null,
+            baseSha: sha("a"),
+            memberItemIds: [item(1), item(2)],
+            depth: 0,
+            authorDateMs: 2_000,
+          },
+        }),
+        queueEvent(2_001, {
+          kind: "batch_assembly_started",
+          payload: {
+            batchId: "batch-b1",
+            targetRef: "main",
+            scenarioId: "b1",
+            attemptKind: "speculative",
+            laneKey: "global",
+            parentBatchId: "batch-b3",
+            baseSha: sha("a"),
+            memberItemIds: [item(1)],
+            depth: 1,
+            authorDateMs: 2_001,
+          },
+        }),
+        queueEvent(3_000, {
+          kind: "batch_built",
+          payload: { batchId: "batch-b1", treeSha: sha("e"), batchSha: sha("f"), ortDurationMs: 9 },
+        }),
+        prObserved(4_000, 2, "d"),
+        queueEvent(5_000, { kind: "batch_testing_started", payload: { batchId: "batch-b1" } }),
+        queueEvent(6_000, { kind: "base_advanced", payload: { targetRef: "main", sha: sha("d") } }),
+        queueEvent(7_000, {
+          kind: "pr_closed",
+          payload: { prNumber: 1, mergedAtMs: 6_900, mergeCommitSha: sha("9") },
+        }),
+      ]) {
+        assert.equal(commit(repository, event).status, "appended");
+      }
+      assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+      assert.deepEqual(
+        replayQueueEvents(repository.listEvents().map(({ event }) => event)),
+        repository.loadSnapshot(),
+      );
+      const snapshot = repository.loadSnapshot();
+      assert.equal(snapshot.items.get(item(1))?.state, "landed");
+      assert.equal(snapshot.batches.get("batch-b1")?.state, "superseded");
+      assert.equal(snapshot.batches.get("batch-b1")?.parentBatchId, "batch-b3");
+      assert.deepEqual(
+        snapshot.batches
+          .get("batch-b3")
+          ?.members.map(({ itemId, stepOutcome }) => [itemId, stepOutcome]),
+        [
+          [item(1), "superseded"],
+          [item(2), "superseded"],
+        ],
+      );
+    } finally {
+      await repository.close();
+    }
+
+    withRawDatabase(path, (database) => {
+      database.prepare("UPDATE queue_items SET priority = 9 WHERE id = ?").run(item(3));
+    });
+    const reopened = await openQueueRepository(path);
+    try {
+      assert.deepEqual(verifyQueueReplay(reopened).mismatches, [
+        { scope: "item", id: item(3), detail: "differs" },
+      ]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("queue events and transitions are append-only in the database itself", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const repository = await openQueueRepository(path);
+    commit(repository, prObserved(1_000, 7, "b"));
+    await repository.close();
+    withRawDatabase(path, (database) => {
+      database.pragma("recursive_triggers = OFF");
+      for (const statement of [
+        "UPDATE queue_events SET kind = 'pr_closed'",
+        "DELETE FROM queue_events",
+        `INSERT OR REPLACE INTO queue_events
+         SELECT seq, event_id, repository_id, kind, payload_json, payload_digest, 5000, simulated
+         FROM queue_events`,
+        "UPDATE queue_transitions SET reason = 'shutdown'",
+        "DELETE FROM queue_transitions",
+        `INSERT OR REPLACE INTO queue_transitions
+         SELECT seq, event_seq, entity_type, entity_id, from_state, to_state, 'shutdown', at_ms
+         FROM queue_transitions LIMIT 1`,
+      ]) {
+        assert.throws(() => database.prepare(statement).run(), /is append-only/u, statement);
+      }
+      const replaceEventId = database.prepare(
+        `INSERT OR REPLACE INTO queue_events
+         (event_id, repository_id, kind, payload_json, payload_digest, observed_at_ms, simulated)
+         SELECT event_id, repository_id, kind, payload_json, payload_digest, 5000, simulated
+         FROM queue_events`,
+      );
+      assert.equal(replaceEventId.run().changes, 0);
+      assert.equal(
+        database.prepare("SELECT observed_at_ms FROM queue_events").pluck().get(),
+        1_000,
+      );
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("raw observations are recorded once by id", async () => {
+  await withRepository((repository) => {
+    const cycle = {
+      id: "poll-1",
+      repositoryId,
+      targetRef: "main",
+      scope: "pulls",
+      startedAtMs: 1_000,
+      finishedAtMs: 1_500,
+      outcome: "ok",
+      http200: 1,
+      http304: 2,
+      httpErr: 0,
+      partial: false,
+      detail: { pages: 1 },
+    };
+    assert.equal(repository.recordPollCycle(cycle), true);
+    assert.equal(repository.recordPollCycle(cycle), false);
+    const snapshot = {
+      id: "snapshot-1",
+      repositoryId,
+      prNumber: 7,
+      headSha: sha("b"),
+      baseRef: "main",
+      draft: false,
+      mergeableState: "clean",
+      readiness: "eligible" as const,
+      readinessReason: null,
+      mergedAtMs: null,
+      mergeCommitSha: null,
+      observedAtMs: 1_000,
+    };
+    assert.equal(repository.recordPrSnapshot(snapshot), true);
+    assert.equal(repository.recordPrSnapshot(snapshot), false);
+    const observation = {
+      id: "check-1",
+      repositoryId,
+      sha: sha("b"),
+      checkRunId: 11,
+      workflowRunId: 12,
+      runAttempt: 1,
+      name: "test",
+      appId: 15368,
+      eventName: "pull_request",
+      status: "completed",
+      conclusion: "success",
+      headSha: sha("b"),
+      mergeSha: null,
+      startedAtMs: 900,
+      completedAtMs: 990,
+      observedAtMs: 1_000,
+    };
+    assert.equal(repository.recordCiObservation(observation), true);
+    assert.equal(repository.recordCiObservation(observation), false);
+  });
+});
+
+function intent(
+  id: string,
+  overrides: Partial<RecordQueueOutboxIntentInput> = {},
+): RecordQueueOutboxIntentInput {
+  return {
+    id,
+    repositoryId,
+    batchId: `batch-${id}`,
+    kind: queueOutboxKinds.landRef,
+    targetRef: "refs/heads/main",
+    expectedOldSha: sha("a"),
+    newSha: sha("b"),
+    payloadJson: '{"members":[7]}',
+    createdAtMs: 1_000,
+    ...overrides,
+  };
+}
+
+test("migration 0005 adds a strict outbox with structural checks on a v4 ledger", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
+    withRawDatabase(path, (database) => applyMigrations(database, migrations.slice(0, 4)));
+    const repository = await openQueueRepository(path);
+    try {
+      withRawDatabase(path, (database) => {
+        assert.equal(database.pragma("user_version", { simple: true }), 6);
+        assert.equal(
+          database
+            .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_outbox'")
+            .pluck()
+            .get(),
+          1,
+        );
+        // Future vocabulary entries need no migration.
+        database.exec(`INSERT INTO queue_outbox (
+          id, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha,
+          payload_json, payload_digest, status, created_at_ms, updated_at_ms
+        ) VALUES (
+          'future', '2', 'b', 'future_kind', 'refs/heads/main', '${sha("a")}', '${sha("b")}',
+          '{}', 'sha256:${"c".repeat(64)}', 'future_status', 0, 0
+        )`);
+      });
+      for (const invalid of [
+        { id: "" },
+        { repositoryId: "" },
+        { batchId: "" },
+        { targetRef: "main" },
+        { expectedOldSha: sha("G") },
+        { newSha: "b".repeat(39) },
+        { newSha: sha("a") },
+        { payloadJson: "broken" },
+        { createdAtMs: -1 },
+      ]) {
+        const input = intent(`invalid-${Object.keys(invalid).join()}`, invalid);
+        assert.throws(() => repository.recordOutboxIntent(input), {
+          code: "SQLITE_CONSTRAINT_CHECK",
+        });
+      }
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("migration 0006 seeds cleanup for older batches that reached testing", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const repository = await openQueueRepository(path);
+    try {
+      commit(repository, prObserved(1_000, 1, "b"));
+      commit(repository, prObserved(1_001, 2, "c"));
+      for (const [index, batchId] of ["tested", "built-only"].entries()) {
+        const at = 2_000 + index * 10;
+        const batch = (atMs: number, body: QueueEventBody) =>
+          commit(repository, { ...queueEvent(atMs, body), simulated: false });
+        batch(at, {
+          kind: "batch_assembly_started",
+          payload: {
+            batchId,
+            targetRef: "main",
+            scenarioId: "canary",
+            attemptKind: "speculative",
+            laneKey: "global",
+            parentBatchId: null,
+            baseSha: sha("a"),
+            memberItemIds: [item(index + 1)],
+            depth: 0,
+            authorDateMs: at,
+          },
+        });
+        batch(at + 1, {
+          kind: "batch_built",
+          payload: { batchId, treeSha: sha("e"), batchSha: sha("f"), ortDurationMs: 1 },
+        });
+        if (batchId === "tested")
+          batch(at + 2, { kind: "batch_testing_started", payload: { batchId } });
+        batch(at + 3, {
+          kind: "batch_superseded",
+          payload: { batchId, reason: "queue_mode_changed" },
+        });
+      }
+    } finally {
+      await repository.close();
+    }
+
+    // Re-create the v5 layout while keeping its event and batch history.
+    withRawDatabase(path, (database) => {
+      database.exec("DROP TABLE queue_pending_refs");
+      database.prepare("DELETE FROM schema_migrations WHERE version = 6").run();
+      database.pragma("user_version = 5");
+    });
+    const upgraded = await openQueueRepository(path);
+    try {
+      assert.deepEqual(upgraded.listFinishedPendingRefs(repositoryId, "main"), [
+        { id: "tested", laneKey: "global", batchSha: sha("f") },
+      ]);
+      upgraded.clearPendingRef("tested");
+    } finally {
+      await upgraded.close();
+    }
+    const reopened = await openQueueRepository(path);
+    try {
+      assert.deepEqual(reopened.listFinishedPendingRefs(repositoryId, "main"), []);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("outbox intents are durable, idempotent, and serialize landings per target", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    let repository = await openQueueRepository(path);
+    try {
+      const first = repository.recordOutboxIntent(intent("land-1"));
+      assert.equal(first.status, "recorded");
+      assert.equal(first.record.status, queueOutboxStatuses.pending);
+      assert.deepEqual(repository.recordOutboxIntent(intent("land-1")), {
+        status: "duplicate",
+        record: first.record,
+      });
+      for (const changed of [
+        { newSha: sha("c") },
+        { payloadJson: '{"members":[8]}' },
+        { targetRef: "refs/heads/release" },
+      ]) {
+        assert.throws(
+          () => repository.recordOutboxIntent(intent("land-1", changed)),
+          QueueEventConflictError,
+        );
+      }
+      // The same batch cannot carry a second landing intent under another id.
+      assert.throws(
+        () => repository.recordOutboxIntent(intent("land-x", { batchId: "batch-land-1" })),
+        QueueEventConflictError,
+      );
+      assert.throws(() => repository.recordOutboxIntent(intent("land-2")), QueueStateConflictError);
+      // Other target branches stay independent.
+      repository.recordOutboxIntent(intent("release", { targetRef: "refs/heads/release" }));
+    } finally {
+      await repository.close();
+    }
+
+    // A restart still sees the unresolved intent and its exact plan.
+    repository = await openQueueRepository(path);
+    try {
+      assert.deepEqual(
+        repository.listUnresolvedOutbox(repositoryId).map(({ id }) => id),
+        ["land-1", "release"],
+      );
+      assert.deepEqual(repository.listUnresolvedOutbox("other"), []);
+      assert.equal(repository.markOutboxReceiptPending("land-1", 900), true);
+      const pending = repository.getOutboxIntent("land-1");
+      assert.equal(pending?.status, queueOutboxStatuses.receiptPending);
+      assert.equal(pending?.updatedAtMs, 1_000);
+      assert.equal(pending?.resolvedAtMs, null);
+      assert.throws(() =>
+        repository.resolveOutbox(
+          "land-1",
+          queueOutboxStatuses.receiptPending as never,
+          2_000,
+          null,
+        ),
+      );
+      assert.equal(
+        repository.resolveOutbox("land-1", queueOutboxStatuses.landed, 2_000, sha("b")),
+        true,
+      );
+      assert.equal(
+        repository.resolveOutbox("land-1", queueOutboxStatuses.rejected, 3_000, null),
+        false,
+      );
+      assert.equal(repository.markOutboxReceiptPending("land-1", 3_000), false);
+      assert.equal(repository.resolveOutbox("missing", queueOutboxStatuses.landed, 1, null), false);
+      assert.deepEqual(repository.getOutboxIntent("land-1"), {
+        ...intent("land-1"),
+        payloadDigest: pending?.payloadDigest,
+        status: queueOutboxStatuses.landed,
+        observedSha: sha("b"),
+        updatedAtMs: 2_000,
+        resolvedAtMs: 2_000,
+      });
+      // A resolved target accepts the next landing.
+      assert.equal(repository.recordOutboxIntent(intent("land-2")).status, "recorded");
+      assert.deepEqual(
+        repository.listUnresolvedOutbox(repositoryId).map(({ id }) => id),
+        ["release", "land-2"],
+      );
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("outbox intents and resolutions are immutable in the database itself", async () => {
+  await withRepository((repository, path) => {
+    repository.recordOutboxIntent(intent("land-1"));
+    repository.resolveOutbox("land-1", queueOutboxStatuses.notApplied, 1_500, sha("a"));
+    repository.recordOutboxIntent(intent("land-2"));
+    withRawDatabase(path, (database) => {
+      for (const statement of [
+        `UPDATE queue_outbox SET new_sha = '${sha("c")}' WHERE id = 'land-2'`,
+        "UPDATE queue_outbox SET payload_json = '{}' WHERE id = 'land-2'",
+        "UPDATE queue_outbox SET status = 'landed' WHERE id = 'land-1'",
+        "DELETE FROM queue_outbox WHERE id = 'land-2'",
+        `INSERT OR REPLACE INTO queue_outbox (
+          id, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha,
+          payload_json, payload_digest, status, created_at_ms, updated_at_ms
+        ) SELECT id, repository_id, batch_id, kind, target_ref, expected_old_sha,
+          '${sha("c")}', payload_json, payload_digest, status, created_at_ms, updated_at_ms
+        FROM queue_outbox WHERE id = 'land-2'`,
+      ]) {
+        assert.throws(() => database.exec(statement), /queue_outbox/u, statement);
+      }
+      assert.throws(
+        () =>
+          database.exec(
+            "UPDATE queue_outbox SET resolved_at_ms = updated_at_ms + 1 WHERE id = 'land-2'",
+          ),
+        { code: "SQLITE_CONSTRAINT_CHECK" },
+      );
+    });
+    assert.equal(repository.getOutboxIntent("land-2")?.newSha, sha("b"));
+  });
+});
+
+test("the queue schema checks structure, never a closed copy of a runtime vocabulary", () => {
+  for (const file of ["0001_initial.sql", "0005_queue_outbox.sql"]) {
+    const sql = readFileSync(`migrations/queue/${file}`, "utf8");
+    for (const value of Object.values<string>(queueOutboxStatuses)) {
+      assert.equal(sql.includes(`'${value}'`), false, value);
+    }
+    assert.equal(sql.includes(`'${queueOutboxKinds.landRef}'`), false);
+    const tables = [...sql.matchAll(/^CREATE TABLE /gmu)].length;
+    assert.equal([...sql.matchAll(/^\) STRICT;$/gmu)].length, tables);
+  }
+  const outboxSql = readFileSync("migrations/queue/0005_queue_outbox.sql", "utf8");
+  assert.doesNotMatch(outboxSql, /\bIN\s*\(/iu);
+  const sql = readFileSync("migrations/queue/0001_initial.sql", "utf8");
+  const lists = [...sql.matchAll(/\bIN\s*\(([^)]*)\)/giu)].map((match) => match[1]);
+  assert.ok(lists.length > 0);
+  for (const list of lists) assert.equal(list, "0, 1");
+  for (const value of [
+    ...queueItemStates,
+    ...queueBatchStates,
+    ...queueReasons,
+    ...queueEventKinds,
+  ]) {
+    assert.equal(sql.includes(`'${value}'`), false, value);
+  }
+  const tables = [...sql.matchAll(/^CREATE TABLE /gmu)].length;
+  assert.equal([...sql.matchAll(/^\) STRICT;$/gmu)].length, tables);
+});

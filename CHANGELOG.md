@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **GROM Queue** joins issue triage, specification drafting, and PR review in the same self-hosted GitHub App. Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue for one repository and its default branch under `grom serve`. The instance and the repository's exact-base policy both opt in. PRs join by label or an authorized exact-head `/grom queue` command.
+  - **Shadow** simulates local Git ORT assembly and estimates batching savings. **Canary** runs required CI on exact speculative commits for batches of up to three PRs. **Active** can also land verified commits by compare-and-swap or use an already-green PR head on the live base. Canary and active support optional `grom/queue` Check Runs.
+  - The queue keeps a separate SQLite WAL ledger, bare mirror, and JSONL flight recorder. `grom queue report --since <duration> [--json]` reports observed landings and speculative CI verdicts alongside separate scenario estimates. `grom queue replay --verify` verifies ledger parity. Both commands read a snapshot while the hosted queue is running. `grom queue plan` inspects candidate lanes in a local bare mirror.
+
+### Changed
+- **GitHub App upgrade for existing installations.** Add repository permissions `statuses: read` and `actions: read`, then approve the permission update for the installation. Subscribe to `pull_request_review`, `check_run`, `check_suite`, `status`, and `push` in the App settings. New App manifests include these permissions and events. See [GitHub App setup](docs/self-hosting.md#1-create-the-github-app).
+- `src/log-sink.ts` accepts an optional `fileStem` (default `"grom"`) and orders same-millisecond log archives numerically so pruning never deletes the newest archive.
+- `src/storage/migrations.ts` supports separate named migration streams (`migrationStreamDirectory("queue")`), and `src/git-process.ts` extracts shared git process and temporary credential helpers from `src/git-review-source.ts`.
+
 ## [0.18.0] - 2026-12-04
 
 ### Added

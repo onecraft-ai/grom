@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/logo.svg" alt="GROM logo" width="84" height="84" />
   <h1>GROM</h1>
-  <p><strong>GitHub Review &amp; Operations Manager</strong> — An independent, self-hosted GitHub App for issue triage, specification, and code review.</p>
+  <p><strong>GitHub Review &amp; Operations Manager</strong> — An independent, self-hosted GitHub App for issue triage, specification, code review, and speculative merge queuing.</p>
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
@@ -18,6 +18,7 @@
     <a href="#reproducible-local-benchmarks-grom-review-local">Benchmarks</a> •
     <a href="#quick-start">Quick Start</a> •
     <a href="#why-grom">Why GROM</a> •
+    <a href="#grom-queue-speculative-merge-queue">GROM Queue</a> •
     <a href="#architecture">Architecture</a> •
     <a href="#configuration">Configuration</a> •
     <a href="#documentation">Documentation</a> •
@@ -27,7 +28,7 @@
 
 ---
 
-**GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, and **agentic pull request review** inside isolated provider containers on your own infrastructure.
+**GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, **agentic pull request review**, and **a speculative merge queue (GROM Queue)** on your own infrastructure.
 
 GitHub is the entire user interface — no external SaaS dashboard and no proprietary web portal. GROM runs on your own infrastructure and has no external SaaS control plane of its own. For inference, the analysis context is sent to the AI provider or gateway you configure (**Claude** and/or **Codex**); GROM itself runs no model inference.
 
@@ -93,6 +94,38 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
   <img src="docs/assets/screenshots/issue-triage-spec.png" alt="GROM issue triage and specification comment" width="880" />
 </p>
 
+## GROM Queue (Speculative Merge Queue)
+
+**GROM Queue** tests and lands exact candidate commits on standard GitHub repositories. It runs without a model or GitHub’s native `merge_group` event. It shares GROM's GitHub App, webhook receiver, and `.grom/grom.yaml` policy while isolating its state in a separate SQLite WAL ledger (`<state>/queue/grom-queue.sqlite`), rotating flight log (`grom-queue.jsonl`), and bare-mirror cache.
+
+### Progressive Rollout Modes
+
+Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue for one repository and its default branch in `grom serve`. The instance configuration and the selected repository's exact-base `.grom/grom.yaml` jointly determine the mode.
+
+| Mode | What It Does | GitHub Writes |
+| :--- | :--- | :--- |
+| Disabled | Observes the base branch, pull requests, and CI. | None |
+| **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly and estimates batching savings. | None |
+| **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs and optional `grom/queue` Check Runs |
+| **`active`** | Tries the single-PR fast path first. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
+
+The hosted queue polls CI across cycles and resumes in-flight batches from SQLite. Required checks must run on `grom-queue/**` and report on the exact candidate SHA. Speculative refs are built from opted-in PRs with branches in the target repository. Monotonic failures take up to `ceil(log2 B)` prefix probes. Canary can test the remaining suffix separately to confirm an interaction. An infrastructure failure gets at most one retry per batch lineage, and a required check that never reports expires after ten minutes.
+
+### Key Guarantees
+
+- **Local ORT assembly** uses bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
+- **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
+- **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
+- **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` verifies event and materialized state parity from a read-only snapshot of the live ledger.
+
+### Queue CLI Commands
+
+```bash
+grom queue report --since 12h [--json]                  # Single-snapshot Observed vs Scenario report
+grom queue replay --verify                              # Verify state parity from a read-only SQLite snapshot
+grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partitioning and B=1/B=3 plan
+```
+
 ## How GROM Compares
 
 | Capability | GROM (Self-Hosted) | SaaS AI Review Bots | Raw CI Prompt Scripts |
@@ -104,6 +137,7 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 | **Provider neutral (Claude & Codex optional/configurable)** | Yes | Vendor-locked | Custom |
 | **Hardened compute isolation (`--network none`) + proxy support** | Yes | Black-box | Host CI runner |
 | **Durable SQLite outbox + exact-head SHA anchoring** | Yes | Managed | None |
+| **Merge queue with exact-candidate CI and verified landing** | Yes | Varies | Custom |
 | **Zero telemetry / Apache-2.0 open source** | Yes | Commercial | DIY |
 
 ## Architecture
@@ -111,13 +145,19 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 ```mermaid
 flowchart LR
   GH["GitHub Webhooks\n(Issues, PRs, /grom comments)"] -->|HMAC-SHA256 verified| Core["GROM Coordinator\n(Node.js 24 + SQLite)"]
-  Core -->|Exact-head detached snapshot| Snap["Ephemeral Workspace\n(Secrets scrubbed)"]
-  Core -->|Stage & lease run| Engine["Neutral Engine Adapter"]
+  Core -->|Triage, specification, and PR review| Work["Analysis workflows"]
+  Work -->|Exact-head detached snapshot| Snap["Ephemeral Workspace\n(Secrets scrubbed)"]
+  Work -->|Stage & lease run| Engine["Neutral Engine Adapter"]
   Engine -->|Optional| Claude["Claude Container\n(Bridge net / optional HTTPS_PROXY)"]
   Engine -->|Optional| Codex["Codex Container\n(Bridge net / optional HTTPS_PROXY)"]
   Claude -->|Typed structured output| Core
   Codex -->|Typed structured output| Core
   Core -->|Outbox publication| GHOut["GitHub Checks,\nPR Reviews & Issue Comments"]
+  Core -->|Queue webhook wakeups| Queue["Merge Queue\n(Exact-base policy, SQLite ledger, bare mirror)"]
+  Queue -->|Observe live PRs and required checks| GHState["GitHub repository"]
+  Queue -->|Canary and active candidate refs| GHState
+  Queue -->|Active compare-and-swap landing| GHState
+  Queue -->|Optional grom/queue check| GHOut
 ```
 
 For full trust boundaries, threat assumptions, and container hardening guarantees, see [`docs/architecture.md`](docs/architecture.md) and [`SECURITY.md`](SECURITY.md).
@@ -402,12 +442,27 @@ output:
   visualStyle: expressive # expressive | restrained
 
 review:
+  enabled: true # Set to false (with triage.enabled: false) for queue-only repositories
   passes: 2
   publicationMode: shadow # shadow | enforce
   sections:
     status: true
     context: true
     delta: true
+
+queue:
+  enabled: true
+  mode: shadow # shadow | canary | active
+  optIn:
+    commands: true
+    label: grom:queue
+  batch:
+    minSize: 1
+    maxSize: 3
+  lanes:
+    depth: 2
+  checkRun:
+    enabled: true
 ```
 
 Refer to [`docs/configuration.md`](docs/configuration.md) and [`docs/providers.md`](docs/providers.md) for all schema fields, instance-level `engine:` routing examples, and provider requirements.
@@ -420,6 +475,9 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | :--- | :--- | :--- |
 | `/grom review` | Pull Request | Trigger an agentic code review on the current head SHA |
 | `/grom triage` | Issue | Run issue triage analysis and draft an implementation specification if `ready_for_specification` |
+| `/grom queue` | Pull Request | Opt the pull request into the merge queue at its current head SHA |
+| `/grom queue remove` / `cancel` | Pull Request | Opt the pull request out (overrides the opt-in label until re-queued) |
+| `/grom queue status` | Pull Request | Refresh the `grom/queue` Check Run when enabled in `canary` or `active`. The command leaves membership unchanged and posts no reply. |
 
 ## Documentation
 
@@ -436,8 +494,10 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/product/issue-flow.md`](docs/product/issue-flow.md) | Issue triage and specification workflow |
 | [`docs/product/request-lifecycle.md`](docs/product/request-lifecycle.md) | End-to-end webhook, queue, execution, and publication lifecycle |
 | [`docs/local-stand.md`](docs/local-stand.md) | Maintainer evaluation stand and how it differs from `grom review-local` |
+| [`docs/decisions/grom-queue-architecture.md`](docs/decisions/grom-queue-architecture.md) | GROM Queue architectural decisions and trust boundaries |
+| [`docs/specs/grom-queue/README.md`](docs/specs/grom-queue/README.md) | GROM Queue state machine, git ORT, transport, and failure-mode specs |
 | [`ROADMAP.md`](ROADMAP.md) | Directional priorities and constitutional non-goals |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `0.18.0` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ## Contributing & Governance
 

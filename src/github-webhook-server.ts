@@ -2,7 +2,15 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { digestJson } from "./engines/contract.js";
 import { parseConfiguredActor, parseGromCommand } from "./github-command-routing.js";
+import {
+  InvalidQueueWebhookPayloadError,
+  isQueueCommandWebhook,
+  type QueueWebhookEventName,
+  queueWebhookEvents,
+  recordQueueWebhookDelivery,
+} from "./queue-webhook.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
+import { queueDeliveryDispositions, type QueueRepository } from "./storage/queue-repository.js";
 import { issueSemanticActions } from "./storage/repository.js";
 import type { CoordinatorRepository, JsonObject, RecordDelivery } from "./storage/repository.js";
 
@@ -10,6 +18,8 @@ export const maxGitHubWebhookBodyBytes = 5 * 1024 * 1024;
 
 interface GitHubWebhookServerOptions {
   readonly repository: CoordinatorRepository;
+  readonly queueRepository?: QueueRepository;
+  readonly queueTarget?: string;
   readonly webhookSecret: string;
   readonly installationId: string;
   readonly repositoryId: string;
@@ -23,6 +33,7 @@ interface GitHubWebhookServerOptions {
   readonly onEligiblePullRequestDelivery?: () => void | Promise<void>;
   readonly onEligibleIssueDelivery?: () => void | Promise<void>;
   readonly onReviewCommandDelivery?: () => void | Promise<void>;
+  readonly onQueueDelivery?: () => void | Promise<void>;
   readonly onLifecycleEvent?: (event: GitHubWebhookLifecycleEvent) => void;
 }
 
@@ -130,6 +141,35 @@ function requireDeliveryId(request: IncomingMessage): string {
   return deliveryId;
 }
 
+function requireRepositoryAuthority(
+  installation: JsonObject,
+  repository: JsonObject,
+  registrations: readonly RepositoryRegistration[],
+): { installationId: string; repositoryId: string } {
+  const installationId = decimalId(installation.id, "installation ID");
+  const repositoryId = decimalId(repository.id, "repository ID");
+  const registration = registrations.find(
+    (candidate) =>
+      candidate.installationId === installationId && candidate.repositoryId === repositoryId,
+  );
+  if (registration === undefined) {
+    throw new RequestFailure(403, "delivery is outside the configured authority");
+  }
+  if (
+    registration.owner !== "*" &&
+    (typeof repository.full_name !== "string" ||
+      repository.full_name.toLocaleLowerCase("en-US") !==
+        `${registration.owner}/${registration.name}`.toLocaleLowerCase("en-US"))
+  ) {
+    throw new RequestFailure(403, "delivery repository name conflicts with configured authority");
+  }
+  return { installationId, repositoryId };
+}
+
+function isQueueWebhookEvent(eventName: string | undefined): eventName is QueueWebhookEventName {
+  return queueWebhookEvents.some((event) => event === eventName);
+}
+
 async function handleWebhook(
   request: IncomingMessage,
   response: ServerResponse,
@@ -147,8 +187,10 @@ async function handleWebhook(
       | "appSlug"
       | "commandActors"
     >
-  >,
+  > &
+    Pick<GitHubWebhookServerOptions, "queueRepository" | "queueTarget" | "onQueueDelivery">,
   onLifecycleEvent: (event: GitHubWebhookLifecycleEvent) => void,
+  onError: (error: unknown) => void,
 ): Promise<"pull_request" | "issue" | "review_command" | null> {
   const body = await readRawBody(request, options.maxBodyBytes);
   if (!hasValidSignature(body, header(request, "x-hub-signature-256"), options.webhookSecret)) {
@@ -169,15 +211,64 @@ async function handleWebhook(
     "sub_issues",
     "issue_dependencies",
   ]);
+  const installation = payload.installation;
+  const repository = payload.repository;
+  const { queueRepository, queueTarget, onQueueDelivery } = options;
+  const isQueueTarget = (repositoryId: string): boolean =>
+    queueTarget === undefined
+      ? repositoryId === options.repositoryId
+      : isObject(repository) &&
+        typeof repository.full_name === "string" &&
+        repository.full_name.toLowerCase() === queueTarget.toLowerCase();
+  const recordForQueue = (
+    queueLedger: QueueRepository,
+    eventName: QueueWebhookEventName,
+    receivedAtMs: number,
+  ) => {
+    const result = recordQueueWebhookDelivery({
+      repository: queueLedger,
+      deliveryId,
+      eventName,
+      payload,
+      receivedAtMs,
+      nextId: options.nextId,
+    });
+    if (result.disposition === queueDeliveryDispositions.pending && onQueueDelivery !== undefined) {
+      void Promise.resolve().then(onQueueDelivery).catch(onError);
+    }
+    return result;
+  };
   if (!supportedEvents.has(eventName as RecordDelivery["eventName"])) {
+    if (queueRepository !== undefined && isQueueWebhookEvent(eventName)) {
+      if (!isObject(installation) || !isObject(repository)) {
+        throw new RequestFailure(400, "invalid GitHub queue delivery");
+      }
+      const { repositoryId } = requireRepositoryAuthority(
+        installation,
+        repository,
+        options.repositories,
+      );
+      if (!isQueueTarget(repositoryId)) {
+        sendEmpty(response, 204);
+        return null;
+      }
+      const result = recordForQueue(queueRepository, eventName, options.nowMs());
+      const pending = result.disposition === queueDeliveryDispositions.pending;
+      onLifecycleEvent({
+        event: pending ? "webhook.accepted" : "webhook.ignored",
+        repositoryId,
+        deliveryId: result.id,
+        ...(pending ? {} : { reasonCode: "queue_delivery_not_pending" }),
+      });
+      sendEmpty(response, 202);
+      return null;
+    }
     onLifecycleEvent({ event: "webhook.ignored", deliveryId, reasonCode: "unsupported_event" });
     sendEmpty(response, 204);
     return null;
   }
   const typedEventName = eventName as RecordDelivery["eventName"];
   const action = payload.action;
-  const installation = payload.installation;
-  const repository = payload.repository;
   const subIssueActions = [
     "parent_issue_added",
     "parent_issue_removed",
@@ -210,23 +301,11 @@ async function handleWebhook(
   ) {
     throw new RequestFailure(400, "invalid GitHub subject delivery");
   }
-  const installationId = decimalId(installation.id, "installation ID");
-  const repositoryId = decimalId(repository.id, "repository ID");
-  const registration = options.repositories.find(
-    (candidate) =>
-      candidate.installationId === installationId && candidate.repositoryId === repositoryId,
+  const { installationId, repositoryId } = requireRepositoryAuthority(
+    installation,
+    repository,
+    options.repositories,
   );
-  if (registration === undefined) {
-    throw new RequestFailure(403, "delivery is outside the configured authority");
-  }
-  if (
-    registration.owner !== "*" &&
-    (typeof repository.full_name !== "string" ||
-      repository.full_name.toLocaleLowerCase("en-US") !==
-        `${registration.owner}/${registration.name}`.toLocaleLowerCase("en-US"))
-  ) {
-    throw new RequestFailure(403, "delivery repository name conflicts with configured authority");
-  }
   const subjectType =
     typedEventName === "issues" ||
     typedEventName === "sub_issues" ||
@@ -346,6 +425,19 @@ async function handleWebhook(
           createdAtMs: options.nowMs(),
         };
   const result = options.repository.recordDelivery(deliveryRecord, commandRoute);
+  if (
+    queueRepository !== undefined &&
+    isQueueTarget(repositoryId) &&
+    (eventName === "pull_request" || eventName === "issue_comment")
+  ) {
+    try {
+      recordForQueue(queueRepository, eventName, deliveryRecord.receivedAtMs);
+    } catch (error) {
+      if (isQueueCommandWebhook(eventName, payload)) throw error;
+      // Periodic reconciliation recovers observation events from GitHub.
+      onError(error);
+    }
+  }
   if (eventName === "issue_comment") {
     const configuredActor =
       authorIsBot &&
@@ -514,6 +606,9 @@ export function createGitHubWebhookServer(options: GitHubWebhookServerOptions): 
   if (options.webhookSecret.length === 0) throw new Error("webhook secret must not be empty");
   const configured = {
     repository: options.repository,
+    ...(options.queueRepository === undefined ? {} : { queueRepository: options.queueRepository }),
+    ...(options.queueTarget === undefined ? {} : { queueTarget: options.queueTarget }),
+    ...(options.onQueueDelivery === undefined ? {} : { onQueueDelivery: options.onQueueDelivery }),
     webhookSecret: options.webhookSecret,
     installationId: options.installationId,
     repositoryId: options.repositoryId,
@@ -547,7 +642,7 @@ export function createGitHubWebhookServer(options: GitHubWebhookServerOptions): 
       sendEmpty(response, 405);
       return;
     }
-    void handleWebhook(request, response, configured, onLifecycleEvent)
+    void handleWebhook(request, response, configured, onLifecycleEvent, onError)
       .then((eligible) => {
         const callback =
           eligible === "pull_request"
@@ -563,14 +658,18 @@ export function createGitHubWebhookServer(options: GitHubWebhookServerOptions): 
         });
       })
       .catch((error: unknown) => {
+        const requestFailure =
+          error instanceof InvalidQueueWebhookPayloadError
+            ? new RequestFailure(400, error.message)
+            : error;
         onLifecycleEvent({
           event: "webhook.rejected",
-          ...(error instanceof RequestFailure
-            ? { reasonCode: error.message }
+          ...(requestFailure instanceof RequestFailure
+            ? { reasonCode: requestFailure.message }
             : { reasonCode: "commit_failed" }),
         });
-        if (error instanceof RequestFailure) {
-          sendJson(response, error.statusCode, { error: error.message });
+        if (requestFailure instanceof RequestFailure) {
+          sendJson(response, requestFailure.statusCode, { error: requestFailure.message });
           return;
         }
         onError(error);

@@ -101,14 +101,14 @@ function parseInstallationToken(value: unknown, nowMs: number): GitHubInstallati
   ) {
     throw new Error("GitHub returned an invalid installation token response");
   }
-  const permissions: Record<string, string> = {};
+  const permissions: [string, string][] = [];
   for (const [name, level] of Object.entries(rawPermissions ?? {})) {
     if (typeof level !== "string" || !["read", "write"].includes(level)) {
       throw new Error("GitHub returned an invalid installation token response");
     }
-    permissions[name] = level;
+    permissions.push([name, level]);
   }
-  return { token, expiresAtMs, permissions: Object.freeze(permissions) };
+  return { token, expiresAtMs, permissions: Object.freeze(Object.fromEntries(permissions)) };
 }
 
 export class GitHubInstallationTokenProvider {

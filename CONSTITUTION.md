@@ -4,9 +4,9 @@ These are product boundaries, not a snapshot of the current implementation. Only
 
 ## What GROM Is
 
-GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification, and code review. Its goal is to work like a senior engineer who knows the repository as a system: understanding the intent of a change, exploring related unmodified code independently, and verifying claims against observed evidence rather than paraphrasing diffs.
+GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification drafting, pull request review, and merge queue management. Its goal is to work like a senior engineer who knows the repository as a system: understanding the intent of a change, exploring related unmodified code independently, and verifying claims against observed evidence rather than paraphrasing diffs.
 
-GitHub is GROM's product interface. The only other entry is an operator-invoked local review of a local checkout, used to evaluate GROM before or outside a GitHub installation. Team policies and domain decisions come from the reviewed repository; GROM does not embed a hidden workflow model for a specific team or replace a project's own processes.
+GitHub is GROM's product interface. Operators can evaluate review on a local checkout and inspect queue state through local diagnostics. The merge queue integrates approved changes by testing exact candidate commits and verifying live repository authority before landing. Team policies and domain decisions come from the reviewed repository; GROM does not embed a hidden workflow model for a specific team or replace a project's own processes.
 
 ## Principles
 
@@ -24,7 +24,7 @@ GitHub is GROM's product interface. The only other entry is an operator-invoked 
 
 7. **Claim strength never exceeds evidence strength.** Model reasoning, local tests, fixtures, CI checks, and live GitHub state are distinguished explicitly. Unverified behavior is never presented as checked, a technical failure as absence of defects, or uncertainty as success.
 
-8. **Human decisions and boundaries remain intact.** GROM does not evaluate people, assign their attention, or overwrite human artifacts. Expanding publication or enforcement modes requires explicit owner policy; a review, approved specification, or code analysis never grants authority to merge, deploy, or perform production actions.
+8. **Human decisions and boundaries remain intact.** GROM does not evaluate people, assign their attention, or overwrite human artifacts. Expanding publication or enforcement modes requires explicit owner policy; a review, approved specification, or code analysis never grants authority to merge, deploy, or perform production actions. The one narrow exception is the merge queue's `active` mode, enabled only when both the instance and the repository's exact-base configuration opt in: it may advance the target branch, and only through a coordinator-verified compare-and-swap landing. The landing re-verifies live GitHub state (target tip, every member's exact head, approvals, required checks, and branch history policy) immediately before mutation, records a durable intent before touching GitHub, and fails closed whenever any of these facts is unreadable or contradicts the plan. That authority comes from the owner's queue policy and the repository's own approval and required-check rules, never from a GROM review, specification, or code analysis by itself, and it never extends to deploy or production actions.
 
 9. **Universality is achieved declaratively.** New projects onboard via repository instructions and configuration. If supporting a team requires hardcoding its workflow into GROM, Principle 2 is violated.
 

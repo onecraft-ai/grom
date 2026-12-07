@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
-import { applyMigrations, initialMigrations, type Migration } from "./storage/migrations.js";
+import {
+  applyMigrations,
+  defaultMigrationDirectory,
+  initialMigrations,
+  loadMigration,
+  loadMigrationStream,
+  type Migration,
+  migrationStreamDirectory,
+} from "./storage/migrations.js";
 
 const installationId = "10001";
 const repositoryId = "20002";
@@ -784,4 +793,69 @@ test("migration runner rejects a version gap before writing DDL", () => {
     assert.deepEqual(tableNames(database), []);
     assert.equal(database.pragma("user_version", { simple: true }), 0);
   });
+});
+
+test("the default migration stream loads exactly the published initial history", () => {
+  assert.deepEqual(loadMigrationStream(), initialMigrations);
+  assert.deepEqual(loadMigrationStream(defaultMigrationDirectory), initialMigrations);
+});
+
+test("migration stream names resolve below the migrations directory and reject traversal", () => {
+  assert.equal(
+    migrationStreamDirectory("queue").href,
+    new URL("queue/", defaultMigrationDirectory).href,
+  );
+  for (const stream of ["", "..", "../queue", "queue/extra", "Queue", "-queue"]) {
+    assert.throws(() => migrationStreamDirectory(stream), /migration stream/, stream);
+  }
+});
+
+test("a separate migration stream directory loads in version order and applies on its own", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-migration-stream-"));
+  try {
+    const schemaMigrations = `CREATE TABLE schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  checksum TEXT NOT NULL,
+  applied_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE ledger (id INTEGER PRIMARY KEY) STRICT;
+`;
+    writeFileSync(join(directory, "0002_second_step.sql"), "ALTER TABLE ledger ADD COLUMN v TEXT;");
+    writeFileSync(join(directory, "0001_initial.sql"), schemaMigrations);
+    writeFileSync(join(directory, "README.md"), "foreign files are ignored");
+    mkdirSync(join(directory, "nested"));
+    writeFileSync(join(directory, "nested", "0003_nested.sql"), "SELECT 1;");
+    const stream = loadMigrationStream(pathToFileURL(`${directory}/`));
+    assert.deepEqual(
+      stream.map(({ version, name }) => ({ version, name })),
+      [
+        { version: 1, name: "initial" },
+        { version: 2, name: "second_step" },
+      ],
+    );
+    assert.equal(stream[0]?.sql, schemaMigrations);
+    const streamDirectory = pathToFileURL(`${directory}/`);
+    assert.deepEqual(loadMigration(2, "second_step", streamDirectory), stream[1]);
+    withDatabase((database) => {
+      assert.deepEqual(applyMigrations(database, stream), [1, 2]);
+      assert.deepEqual(tableNames(database), ["ledger", "schema_migrations"]);
+      assert.equal(database.pragma("user_version", { simple: true }), 2);
+      assert.deepEqual(applyMigrations(database, stream), []);
+      // A database owned by one stream refuses another stream's history.
+      assert.throws(() => applyMigrations(database), /does not match this build/);
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a migration directory URL without a trailing slash still loads from that directory", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-migration-slash-"));
+  try {
+    writeFileSync(join(directory, "0001_initial.sql"), "SELECT 'stream';");
+    assert.equal(loadMigration(1, "initial", pathToFileURL(directory)).sql, "SELECT 'stream';");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

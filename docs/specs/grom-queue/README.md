@@ -1,0 +1,21 @@
+# GROM Merge Queue Specifications
+
+GROM Queue runs in `grom serve` for one configured repository and its default branch. It shares the GitHub App, webhook receiver, and exact-base repository configuration used by the rest of GROM. Its SQLite ledger, writer lock, flight recorder, and bare mirror are independent of the analysis workflows.
+
+| Mode | Work | GitHub writes |
+| --- | --- | --- |
+| Disabled policy | Observe the base, pull requests, and CI | None |
+| Shadow | Assemble local singleton and size-three scenarios | None |
+| Canary | Publish exact speculative commits and evaluate required CI | Ephemeral refs and optional Check Runs |
+| Active | Try an already-green head on the live base, then fall back to speculative CI | Canary writes and verified target-branch landing |
+
+The instance and repository both enable the queue. The safer of their modes wins. An unresolved landing receipt blocks new speculative work until the live target resolves it. On a downgrade the queue reconciles receipts, supersedes other open speculative batches, and defers ref cleanup until canary or active mode allows writes.
+
+`src/serve.ts` hosts `queue-runtime.ts` and forwards verified webhook wakeups. `queue-runner.ts` reads live state and selects the mode runner. `queue-policy.ts`, `queue-lanes.ts`, and `queue-state-machine.ts` own deterministic decisions. The I/O modules own the GitHub transport, Git mirror, SQLite ledger, and logging. The CLI dispatches `grom queue report`, `replay --verify`, and `plan` through `src/queue-command.ts`.
+
+1. [State machine and storage](01-state-machine-and-storage.md)
+2. [Git ORT and lanes](02-git-ort-and-lanes.md)
+3. [GitHub transport, shadow, and speculative CI](03-github-transport-and-shadow.md)
+4. [Failure modes and test matrix](04-failure-modes-and-test-matrix.md)
+
+See the [accepted ADR](../../decisions/grom-queue-architecture.md), [configuration reference](../../configuration.md#merge-queue-participation), and [research corpus](../../research/merge-queue-corpus.md).

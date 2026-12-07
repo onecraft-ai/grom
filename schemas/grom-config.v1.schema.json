@@ -358,6 +358,76 @@
           }
         }
       }
+    },
+    "queue": {
+      "description": "Merge queue participation. Both the instance and the repository must enable it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "description": "shadow observes, canary tests ephemeral branches, and active allows landing. The safer of the instance and repository modes wins.",
+          "enum": ["shadow", "canary", "active"]
+        },
+        "optIn": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "commands": {
+              "type": "boolean"
+            },
+            "label": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            }
+          }
+        },
+        "batch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "minSize": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "maxSize": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            }
+          }
+        },
+        "lanes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8
+            },
+            "barrierGlobs": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 64,
+              "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+            }
+          }
+        },
+        "checkRun": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {

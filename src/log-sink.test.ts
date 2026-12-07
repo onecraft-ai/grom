@@ -246,6 +246,56 @@ test("restart appends to the current file instead of rotating", () => {
   });
 });
 
+test("a custom file stem rotates its own stream without touching the default stream", () => {
+  withDirectory((directory) => {
+    const logs = join(directory, "logs");
+    const options = { directory: logs, maxFileBytes: 20, maxFiles: 2, maxTotalBytes: 4096 };
+    let tick = 0;
+    const now = (): Date => new Date(Date.UTC(2026, 7, 8, 12, 0, tick++));
+    const review = createRotatingFileSink({ ...options, now });
+    for (let index = 0; index < 4; index += 1) review.write(`{"r":${index}}`);
+    review.close();
+    const reviewFiles = readdirSync(logs).sort();
+
+    const queue = createRotatingFileSink({ ...options, now, fileStem: "grom-queue" });
+    for (let index = 0; index < 6; index += 1) queue.write(`{"q":${index}}`);
+    queue.close();
+
+    const files = readdirSync(logs).sort();
+    const queueFiles = files.filter((name) => name.startsWith("grom-queue"));
+    assert.deepEqual(
+      files.filter((name) => !name.startsWith("grom-queue")),
+      reviewFiles,
+      "queue pruning never removes default stream files",
+    );
+    assert.equal(queueFiles.length, 2);
+    assert.ok(queueFiles.includes("grom-queue.jsonl"));
+    assert.ok(queueFiles.every((name) => /^grom-queue(?:-[0-9TZ.-]+)?\.jsonl$/u.test(name)));
+    assert.equal(readFileSync(join(logs, "grom-queue.jsonl"), "utf8"), '{"q":4}\n{"q":5}\n');
+  });
+});
+
+test("an invalid file stem is rejected before any file is created", () => {
+  withDirectory((directory) => {
+    const logs = join(directory, "logs");
+    for (const fileStem of ["", "grom-1", "../grom", "Grom", "grom-", "grom--queue"]) {
+      assert.throws(
+        () =>
+          createRotatingFileSink({
+            directory: logs,
+            maxFileBytes: 1024,
+            maxFiles: 4,
+            maxTotalBytes: 4096,
+            fileStem,
+          }),
+        /log file stem/,
+        fileStem,
+      );
+    }
+    assert.throws(() => statSync(logs), /ENOENT/);
+  });
+});
+
 test("an unwritable directory degrades the sink once instead of throwing", () => {
   withDirectory((directory) => {
     const logs = join(directory, "logs");
@@ -293,4 +343,27 @@ test("composed sinks are independent so one failure cannot silence the other", (
   ]);
   assert.doesNotThrow(() => sink("line"));
   assert.deepEqual(delivered, ["line"]);
+});
+
+test("same-millisecond rotations keep the newest archives when pruning", () => {
+  withDirectory((directory) => {
+    const logs = join(directory, "logs");
+    const fixed = (): Date => new Date(Date.UTC(2026, 7, 8, 12, 0, 0));
+    const sink = createRotatingFileSink({
+      directory: logs,
+      maxFileBytes: 8,
+      maxFiles: 3,
+      maxTotalBytes: 4096,
+      now: fixed,
+    });
+    for (let index = 0; index < 6; index += 1) sink.write(`{"q":${index}}`);
+    sink.close();
+    const archives = readdirSync(logs)
+      .filter((name) => name !== "grom.jsonl")
+      .sort();
+    const contents = archives.map((name) => readFileSync(join(logs, name), "utf8")).join("");
+    assert.equal(archives.length, 2);
+    assert.ok(contents.includes('{"q":3}') && contents.includes('{"q":4}'));
+    assert.ok(!contents.includes('{"q":0}'));
+  });
 });

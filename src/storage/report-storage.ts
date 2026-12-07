@@ -185,7 +185,7 @@ function counts(database: Database.Database, sql: string, ...parameters: unknown
   }));
 }
 
-function percentile(values: readonly number[], percentage: number): number | null {
+export function percentile(values: readonly number[], percentage: number): number | null {
   if (values.length === 0) return null;
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.ceil(percentage * sorted.length) - 1] ?? null;

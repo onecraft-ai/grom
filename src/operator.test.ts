@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -232,6 +232,54 @@ function apiKeyInstanceEnvironment(directory: string): NodeJS.ProcessEnv {
   return instanceEnvironment(directory, { codex: "api_key", claude: "api_key" });
 }
 
+const queueRegistration = {
+  owner: "octocat",
+  name: "hello-world",
+  repositoryId: "200000001",
+  installationId: "100000001",
+};
+
+function queueEnvironment(directory: string): NodeJS.ProcessEnv {
+  const registryPath = join(directory, "repositories.json");
+  writeFileSync(registryPath, JSON.stringify({ version: 1, repositories: [queueRegistration] }), {
+    mode: 0o600,
+  });
+  return {
+    ...apiKeyInstanceEnvironment(directory),
+    GROM_GITHUB_INSTALLATION_ID: undefined,
+    GROM_GITHUB_REPOSITORY_ID: undefined,
+    GROM_GITHUB_REPOSITORIES_PATH: registryPath,
+    GROM_QUEUE_REPO_OWNER: queueRegistration.owner,
+    GROM_QUEUE_REPO_NAME: queueRegistration.name,
+    OPENAI_API_KEY: "sk-fake",
+    ANTHROPIC_API_KEY: "sk-ant-fake",
+  };
+}
+
+test("validateConfiguration checks queue settings and registry membership", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-queue-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const environment = queueEnvironment(directory);
+  const result = validateConfiguration(environment) as { valid: boolean };
+  assert.equal(result.valid, true);
+  assert.throws(
+    () => validateConfiguration({ ...environment, GROM_QUEUE_REPO_OWNER: undefined }),
+    /missing GROM_QUEUE_REPO_OWNER/u,
+  );
+  assert.throws(
+    () => validateConfiguration({ ...environment, GROM_QUEUE_REPO_NAME: "" }),
+    /missing GROM_QUEUE_REPO_NAME/u,
+  );
+  assert.throws(
+    () => validateConfiguration({ ...environment, GROM_QUEUE_POLL_INTERVAL_SECONDS: "0" }),
+    /GROM_QUEUE_POLL_INTERVAL_SECONDS/u,
+  );
+  assert.throws(
+    () => validateConfiguration({ ...environment, GROM_QUEUE_REPO_NAME: "unregistered" }),
+    /Queue repository octocat\/unregistered must be listed in repositories\.json/u,
+  );
+});
+
 test("validateConfiguration accepts API-key providers without credential homes", () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-operator-api-key-"));
   try {
@@ -342,7 +390,11 @@ test("validateConfiguration requires the inputs of each resolved credential mode
 
 // Doctor needs a readable App key, an existing database, and GitHub answers; nothing else here
 // leaves the test process.
-function prepareDoctor(t: TestContext, directory: string): void {
+function prepareDoctor(
+  t: TestContext,
+  directory: string,
+  permissionOverrides: Readonly<Record<string, string | undefined>> = {},
+): void {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   writeFileSync(
     join(directory, "github-key.pem"),
@@ -354,11 +406,22 @@ function prepareDoctor(t: TestContext, directory: string): void {
   t.after(() => {
     globalThis.fetch = originalFetch;
   });
-  globalThis.fetch = async (input) =>
-    String(input) === "https://api.github.com/app"
-      ? new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), { status: 200 })
-      : new Response(
-          JSON.stringify({
+  globalThis.fetch = async (input) => {
+    switch (new URL(String(input)).pathname) {
+      case "/app":
+        return Response.json({ id: 4000001, slug: "grom-app" });
+      case "/repositories/200000001":
+        return Response.json({
+          id: 200000001,
+          owner: { login: queueRegistration.owner },
+          name: queueRegistration.name,
+          default_branch: "main",
+        });
+      case "/repos/octocat/hello-world/branches/main":
+        return Response.json({ commit: { sha: "a".repeat(40) } });
+      case "/app/installations/100000001/access_tokens":
+        return Response.json(
+          {
             token: "installation-token",
             expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
             permissions: {
@@ -367,18 +430,101 @@ function prepareDoctor(t: TestContext, directory: string): void {
               checks: "write",
               contents: "write",
               metadata: "read",
+              statuses: "read",
+              actions: "read",
+              ...permissionOverrides,
             },
-          }),
+          },
           { status: 201 },
         );
+      default:
+        throw new Error(`Unexpected GitHub request: ${String(input)}`);
+    }
+  };
 }
 
 type DoctorReport = {
   readonly ready: boolean;
+  readonly queue?: {
+    readonly configurationValid: boolean;
+    readonly repository: string;
+    readonly repositoryRegistered: boolean;
+    readonly mirrorDirectory: string;
+    readonly mirrorStatus: string;
+    readonly gitVersion: string;
+  };
   readonly providers: Record<string, unknown>;
   readonly quotaVisibility: string;
   readonly quota: unknown;
 };
+
+test("doctor checks the configured queue and reports mirror directory readiness", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-queue-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const environment = {
+    ...queueEnvironment(directory),
+    OPENAI_API_KEY: undefined,
+    ANTHROPIC_API_KEY: undefined,
+  };
+  const mirrorDirectory = join(directory, "queue", "mirrors");
+  const report = (await runDoctor(environment)) as DoctorReport;
+  assert.match(report.queue?.gitVersion ?? "", /^\d+\.\d+/u);
+  assert.deepEqual(report.queue, {
+    configurationValid: true,
+    repository: "octocat/hello-world",
+    repositoryRegistered: true,
+    mirrorDirectory,
+    mirrorStatus: "creatable",
+    gitVersion: report.queue?.gitVersion,
+  });
+  assert.equal(existsSync(mirrorDirectory), false);
+  mkdirSync(mirrorDirectory, { recursive: true });
+  assert.equal(((await runDoctor(environment)) as DoctorReport).queue?.mirrorStatus, "writable");
+
+  await assert.rejects(
+    runDoctor({ ...environment, GROM_QUEUE_REPO_NAME: undefined }),
+    /missing GROM_QUEUE_REPO_NAME/u,
+  );
+  await assert.rejects(
+    runDoctor({ ...environment, GROM_QUEUE_REPO_NAME: "unregistered" }),
+    /must be listed in repositories\.json/u,
+  );
+  await assert.rejects(
+    runDoctor({ ...environment, GROM_QUEUE_MIRROR_DIR: join(directory, "repositories.json") }),
+    /Queue mirror directory must be writable or creatable/u,
+  );
+  await assert.rejects(
+    runDoctor({ ...environment, GROM_QUEUE_MIRROR_DIR: `${directory}-outside-state` }),
+    /Queue mirror directory must be inside GROM_HOST_STATE_PATH/u,
+  );
+});
+
+test("doctor rejects Git versions older than 2.38 for the configured queue", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-queue-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "git"), "#!/bin/sh\necho 'git version 2.37.9'\n", { mode: 0o700 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = directory;
+  try {
+    await assert.rejects(runDoctor(queueEnvironment(directory)), /Git 2\.38 or newer/u);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  }
+});
+
+for (const permission of ["statuses", "actions"]) {
+  test(`doctor requires the installation's ${permission} read permission`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    prepareDoctor(t, directory, { [permission]: undefined });
+    await assert.rejects(
+      runDoctor(apiKeyInstanceEnvironment(directory)),
+      new Error(`GitHub App permission ${permission}:read is required`),
+    );
+  });
+}
 
 // An app-server whose bootstrap loaded the key: it answers account/read with an API-key account
 // without any call to the provider API.
@@ -431,6 +577,7 @@ test("doctor reports a Codex API key without OPENAI_API_KEY as unauthenticated",
   prepareDoctor(t, directory);
 
   const report = (await runDoctor(environment)) as DoctorReport;
+  assert.equal(report.queue, undefined);
   const failure = { visibility: "unreadable", reasonCode: "codex_auth_unavailable" };
   assert.deepEqual(report.providers.codex, {
     enabled: true,

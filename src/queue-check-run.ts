@@ -1,0 +1,275 @@
+import type { GitHubRestApi } from "./github-publication.js";
+import type { GromConfig } from "./grom-config.js";
+
+export const queueCheckRunName = "grom/queue";
+
+/**
+ * The publisher only creates and updates its own check runs. The installation token it receives
+ * must be scoped to exactly this permission; landing code is a separate authority.
+ */
+export const queueCheckRunPermissions = Object.freeze({ checks: "write" } as const);
+
+export const queueCheckRunStates = ["queued", "testing", "landed", "evicted", "blocked"] as const;
+
+export type QueueCheckRunState = (typeof queueCheckRunStates)[number];
+
+type CheckRunStatus = "queued" | "in_progress" | "completed";
+type CheckRunConclusion = "success" | "failure" | "neutral" | "action_required";
+
+export interface QueueCheckRunPayload {
+  readonly name: typeof queueCheckRunName;
+  readonly external_id: string;
+  readonly status: CheckRunStatus;
+  readonly conclusion?: CheckRunConclusion;
+  readonly output: { readonly title: string; readonly summary: string };
+}
+
+export interface QueueCheckRunTarget {
+  readonly repositoryId: string;
+  readonly prNumber: number;
+  readonly headSha: string;
+}
+
+export interface QueueCheckRunContent extends QueueCheckRunTarget {
+  readonly state: QueueCheckRunState;
+  /** A machine reason code such as a barrier or eviction reason. */
+  readonly reasonCode?: string;
+}
+
+const presentation: Readonly<
+  Record<
+    QueueCheckRunState,
+    {
+      readonly status: CheckRunStatus;
+      readonly conclusion?: CheckRunConclusion;
+      readonly title: string;
+      readonly summary: string;
+    }
+  >
+> = {
+  queued: {
+    status: "queued",
+    title: "Waiting in the merge queue",
+    summary: "is waiting in the merge queue.",
+  },
+  testing: {
+    status: "in_progress",
+    title: "Testing the merge batch",
+    summary: "is being tested as part of a merge batch.",
+  },
+  landed: {
+    status: "completed",
+    conclusion: "success",
+    title: "Landed by the merge queue",
+    summary: "was landed by the merge queue.",
+  },
+  evicted: {
+    status: "completed",
+    conclusion: "failure",
+    title: "Removed from the merge queue",
+    summary: "was removed from the merge queue.",
+  },
+  blocked: {
+    status: "completed",
+    conclusion: "action_required",
+    title: "Blocked in the merge queue",
+    summary: "cannot proceed in the merge queue until the blocking condition is resolved.",
+  },
+};
+
+function assertTarget(target: QueueCheckRunTarget): void {
+  if (!/^[1-9][0-9]*$/u.test(target.repositoryId)) {
+    throw new Error("queue check run repository ID is invalid");
+  }
+  if (!Number.isSafeInteger(target.prNumber) || target.prNumber <= 0) {
+    throw new Error("queue check run pull request number is invalid");
+  }
+  if (!/^[0-9a-f]{40}$/u.test(target.headSha)) {
+    throw new Error("queue check run head SHA is invalid");
+  }
+}
+
+export function queueCheckRunExternalId(target: QueueCheckRunTarget): string {
+  assertTarget(target);
+  return `grom-queue:${target.repositoryId}:${String(target.prNumber)}:${target.headSha}`;
+}
+
+export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPayload {
+  const view = presentation[input.state];
+  if (view === undefined) throw new Error("queue check run state is invalid");
+  if (input.reasonCode !== undefined && !/^[a-z0-9_]{1,64}$/u.test(input.reasonCode)) {
+    throw new Error("queue check run reason code is invalid");
+  }
+  const summary = [
+    `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
+    ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
+  ].join("\n\n");
+  const conclusion =
+    input.state === "evicted" &&
+    (input.reasonCode === "not_opted_in" || input.reasonCode === "opted_out")
+      ? "neutral"
+      : view.conclusion;
+  return {
+    name: queueCheckRunName,
+    external_id: queueCheckRunExternalId(input),
+    status: view.status,
+    ...(conclusion === undefined ? {} : { conclusion }),
+    output: { title: view.title, summary },
+  };
+}
+
+export interface PublishQueueCheckRunInput extends QueueCheckRunContent {
+  readonly config: Pick<GromConfig, "queue">;
+  /** The repository is verified against `repositoryId` before any write. */
+  readonly repository: { readonly owner: string; readonly name: string };
+  /** Only check runs created by this GitHub App count as owned. */
+  readonly appId: number;
+  /** When set, the owning App must also carry this slug. */
+  readonly appSlug?: string;
+  /**
+   * With false, only an existing owned check run is updated. Withdrawing a pull request from the
+   * queue must not create a check run that never showed it queued.
+   */
+  readonly createIfMissing?: boolean;
+}
+
+type QueueCheckRunSkipReason =
+  | "queue_disabled"
+  | "not_active"
+  | "check_run_disabled"
+  | "check_run_absent";
+
+export type PublishQueueCheckRunResult =
+  | { readonly status: "skipped"; readonly reason: QueueCheckRunSkipReason }
+  | { readonly status: "created" | "updated" | "unchanged"; readonly checkRunId: string };
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function checkRunId(value: unknown): string {
+  const id = record(value)?.id;
+  if (typeof id === "number" && Number.isSafeInteger(id) && id > 0) return String(id);
+  if (typeof id === "string" && /^[1-9][0-9]*$/u.test(id)) return id;
+  throw new Error("GitHub check run ID is invalid");
+}
+
+function repositoryRoot(input: PublishQueueCheckRunInput): string {
+  const { owner, name } = input.repository;
+  if (owner.length === 0 || name.length === 0) throw new Error("queue repository is invalid");
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+}
+
+// A renamed or transferred repository can make the same owner/name path point elsewhere.
+async function assertRepositoryIdentity(
+  api: GitHubRestApi,
+  root: string,
+  repositoryId: string,
+): Promise<void> {
+  const id = record(await api.request("GET", root))?.id;
+  if ((typeof id !== "number" && typeof id !== "string") || String(id) !== repositoryId) {
+    throw new Error("GitHub repository identity changed");
+  }
+}
+
+function matches(existing: Record<string, unknown>, desired: QueueCheckRunPayload): boolean {
+  const output = record(existing.output);
+  return (
+    existing.status === desired.status &&
+    (existing.conclusion ?? undefined) === desired.conclusion &&
+    output?.title === desired.output.title &&
+    output?.summary === desired.output.summary
+  );
+}
+
+async function findOwnedCheckRun(
+  api: GitHubRestApi,
+  root: string,
+  payload: QueueCheckRunPayload,
+  input: PublishQueueCheckRunInput,
+): Promise<Record<string, unknown> | undefined> {
+  const { headSha, appId, appSlug } = input;
+  const firstPage = `${root}/commits/${encodeURIComponent(headSha)}/check-runs?check_name=grom%2Fqueue&filter=all&per_page=100`;
+  for (let page = 1; ; page += 1) {
+    const path = page === 1 ? firstPage : `${firstPage}&page=${String(page)}`;
+    const checkRuns = record(await api.request("GET", path))?.check_runs;
+    // An unreadable listing must not turn into a duplicate check run.
+    if (!Array.isArray(checkRuns)) throw new Error("GitHub check run list is invalid");
+    // Another App can create a check run with the same name and external ID; it is never ours.
+    const owned = checkRuns.map(record).find((check) => {
+      const app = record(check?.app);
+      return (
+        check !== undefined &&
+        check.external_id === payload.external_id &&
+        check.name === queueCheckRunName &&
+        app?.id === appId &&
+        (appSlug === undefined || app.slug === appSlug)
+      );
+    });
+    if (owned !== undefined) return owned;
+    if (checkRuns.length < 100) return undefined;
+  }
+}
+
+// Without serialization two publications for one head could both list no check run and both
+// create one. The chain only ever holds settled promises, so one failure does not poison the key.
+const publicationsInFlight = new Map<string, Promise<void>>();
+
+const settle = () => undefined;
+
+async function serialized<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const previous = publicationsInFlight.get(key) ?? Promise.resolve();
+  const current = previous.then(operation);
+  const settled = current.then(settle, settle);
+  publicationsInFlight.set(key, settled);
+  try {
+    return await current;
+  } finally {
+    if (publicationsInFlight.get(key) === settled) publicationsInFlight.delete(key);
+  }
+}
+
+async function publishSerialized(
+  api: GitHubRestApi,
+  input: PublishQueueCheckRunInput,
+  payload: QueueCheckRunPayload,
+): Promise<PublishQueueCheckRunResult> {
+  const root = repositoryRoot(input);
+  const owned = await findOwnedCheckRun(api, root, payload, input);
+  if (owned === undefined) {
+    if (input.createIfMissing === false) return { status: "skipped", reason: "check_run_absent" };
+    await assertRepositoryIdentity(api, root, input.repositoryId);
+    const created = await api.request("POST", `${root}/check-runs`, {
+      ...payload,
+      head_sha: input.headSha,
+    });
+    return { status: "created", checkRunId: checkRunId(created) };
+  }
+  const id = checkRunId(owned);
+  if (matches(owned, payload)) return { status: "unchanged", checkRunId: id };
+  await assertRepositoryIdentity(api, root, input.repositoryId);
+  await api.request("PATCH", `${root}/check-runs/${encodeURIComponent(id)}`, payload);
+  return { status: "updated", checkRunId: id };
+}
+
+/**
+ * Publishes one `grom/queue` check run per pull request head. Republishing the same state is a
+ * no-op, and a new state updates the existing check run in place. Canary and active modes
+ * can publish the `grom/queue` check run.
+ */
+export async function publishQueueCheckRun(
+  api: GitHubRestApi,
+  input: PublishQueueCheckRunInput,
+): Promise<PublishQueueCheckRunResult> {
+  const { queue } = input.config;
+  if (!queue.enabled) return { status: "skipped", reason: "queue_disabled" };
+  if (queue.mode === "shadow") return { status: "skipped", reason: "not_active" };
+  if (!queue.checkRun.enabled) return { status: "skipped", reason: "check_run_disabled" };
+  if (!Number.isSafeInteger(input.appId) || input.appId <= 0) {
+    throw new Error("queue check run App ID is invalid");
+  }
+  const payload = buildQueueCheckRun(input);
+  return serialized(payload.external_id, () => publishSerialized(api, input, payload));
+}

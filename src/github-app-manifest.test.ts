@@ -30,6 +30,7 @@ import {
   parseGitHubAppInitArguments,
   runGitHubAppInit,
 } from "./github-app-manifest.js";
+import { queueWebhookEvents } from "./queue-webhook.js";
 import { GROM_VERSION } from "./version.js";
 
 const rsaPem = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -398,8 +399,21 @@ test("manifest declares the runtime permissions, events, and redirect", () => {
       checks: "write",
       contents: "write",
       metadata: "read",
+      statuses: "read",
+      actions: "read",
     },
-    default_events: ["pull_request", "issue_comment", "issues", "sub_issues", "issue_dependencies"],
+    default_events: [
+      "pull_request",
+      "issue_comment",
+      "issues",
+      "sub_issues",
+      "issue_dependencies",
+      "pull_request_review",
+      "check_run",
+      "check_suite",
+      "status",
+      "push",
+    ],
   });
   const active = createGitHubAppManifest(
     {
@@ -437,7 +451,10 @@ test("manifest permissions and events equal what the runtime sources declare", (
     /const supportedEvents = new Set<[^>]*>\(\[([^\]]*)\]\)/u.exec(webhookServer)?.[1] ?? "";
   const declaredEvents = [...eventsBlock.matchAll(/"([a-z_]+)"/gu)].map((match) => match[1]);
   assert.ok(declaredEvents.length > 0);
-  assert.deepEqual([...githubAppManifestEvents].sort(), [...declaredEvents].sort());
+  assert.deepEqual(
+    [...githubAppManifestEvents].sort(),
+    [...new Set([...declaredEvents, ...queueWebhookEvents])].sort(),
+  );
 });
 
 test("the full flow creates the App and saves 0600 credentials and .env", async () => {
