@@ -62,7 +62,7 @@ function hourReport(path: string): QueueReport {
 }
 
 function commit(repository: SqliteQueueRepository, event: QueueEvent): void {
-  const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
+  const plan = planRecordedQueueStep(repository.loadSnapshot(event.repositoryId), event);
   assert.equal(plan.ignoredReason, null, event.eventId);
   assert.equal(repository.appendEvent(event, plan).status, "appended", event.eventId);
 }

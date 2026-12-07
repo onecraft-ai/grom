@@ -115,7 +115,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
   const resolvedBases: string[] = [];
   const readiness = () => {
     const latest = new Map<number, string>();
-    for (const { event } of repository.listEvents()) {
+    for (const { event } of repository.listEvents(String(repositoryId))) {
       if (event.kind !== "pr_observed") continue;
       const { prNumber, readiness: status, readinessReason } = event.payload;
       latest.set(prNumber, readinessReason === null ? status : `${status}:${readinessReason}`);

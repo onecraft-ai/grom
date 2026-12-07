@@ -810,7 +810,7 @@ export class QueueLander {
     };
     // A retry of an already recorded landing reports that landing instead of re-verifying it:
     // after success the target has moved, which would otherwise read as an external merge.
-    const existing = this.#ledger.getOutboxIntent(plan.id);
+    const existing = this.#ledger.getOutboxIntent(this.#repositoryId, plan.id);
     if (existing !== undefined) {
       if (
         existing.repositoryId !== plan.repositoryId ||
@@ -874,12 +874,12 @@ export class QueueLander {
       // A landing still in flight owns its intent: settling it now could read the target before
       // the compare-and-swap reaches GitHub and wrongly record it as not applied.
       const settled = await this.#exclusive(intent.targetRef, async () => {
-        const current = this.#ledger.getOutboxIntent(intent.id);
+        const current = this.#ledger.getOutboxIntent(this.#repositoryId, intent.id);
         if (current === undefined || current.resolvedAtMs !== null) return null;
         return this.#settle(current);
       });
       if (settled === null) {
-        const current = this.#ledger.getOutboxIntent(intent.id);
+        const current = this.#ledger.getOutboxIntent(this.#repositoryId, intent.id);
         outcomes.push(
           current !== undefined && current.resolvedAtMs !== null
             ? outcomeOf(current)
@@ -900,7 +900,7 @@ export class QueueLander {
       const binding = batchBinding(
         this.#repositoryId,
         request,
-        this.#ledger.getBatch(request.batchId),
+        this.#ledger.getBatch(this.#repositoryId, request.batchId),
       );
       if (binding !== null) return binding;
     }
@@ -1002,7 +1002,7 @@ export class QueueLander {
 
   #receiptPending(intent: QueueOutboxRecord): QueueLandingOutcome {
     if (intent.status === queueOutboxStatuses.pending) {
-      this.#ledger.markOutboxReceiptPending(intent.id, this.#now());
+      this.#ledger.markOutboxReceiptPending(this.#repositoryId, intent.id, this.#now());
     }
     return { status: "receipt_pending", intentId: intent.id };
   }
@@ -1013,7 +1013,7 @@ export class QueueLander {
     observedSha: string,
   ): QueueLandingOutcome {
     const atMs = this.#now();
-    if (!this.#ledger.resolveOutbox(intent.id, status, atMs, observedSha)) {
+    if (!this.#ledger.resolveOutbox(this.#repositoryId, intent.id, status, atMs, observedSha)) {
       throw new Error(`queue outbox intent ${intent.id} is no longer unresolved`);
     }
     return outcomeOf({ ...intent, status, observedSha, updatedAtMs: atMs, resolvedAtMs: atMs });

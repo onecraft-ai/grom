@@ -69,7 +69,7 @@ export class QueueSpeculation {
   }
 
   async cleanBeforeFinish(batchId: string, detail: Record<string, unknown>): Promise<void> {
-    const ref = this.options.repository.getPendingRef(batchId);
+    const ref = this.options.repository.getPendingRef(this.#repositoryId, batchId);
     if (ref !== undefined) await this.#delete(ref, detail);
   }
 
@@ -90,7 +90,7 @@ export class QueueSpeculation {
       detail.speculativeCleanup = "ref_delete_failed";
       return;
     }
-    repository.clearPendingRef(ref.id);
+    repository.clearPendingRef(this.#repositoryId, ref.id);
   }
 
   async publish(
@@ -142,7 +142,7 @@ export class QueueSpeculation {
         });
         return;
       }
-      const composition = repository.getBatch(batchId);
+      const composition = repository.getBatch(this.#repositoryId, batchId);
       if (composition?.batch.state !== "built") throw new Error("Missing built queue batch");
       // Persist the ref identity before the push, including when its response is lost.
       this.record({ kind: "batch_testing_started", payload: { batchId } });
@@ -165,9 +165,8 @@ export class QueueSpeculation {
 
   async settle(cycle: QueueModeCycle, verdict: QueueSpeculativeVerdict): Promise<boolean> {
     const mode = verdict.mode;
-    for (const batch of this.options.repository.loadSnapshot().batches.values()) {
+    for (const batch of this.options.repository.loadSnapshot(this.#repositoryId).batches.values()) {
       if (
-        batch.repositoryId !== this.#repositoryId ||
         batch.targetRef !== this.options.targetRef ||
         batch.scenarioId !== mode ||
         !isSpeculativeQueueBatch(batch) ||
@@ -191,7 +190,7 @@ export class QueueSpeculation {
     const { repository, api, targetRef } = this.options;
     const { baseSha, observedMembers, detail, verifySpeculation } = cycle;
     const { mode } = verdict;
-    const composition = repository.getBatch(batchId);
+    const composition = repository.getBatch(this.#repositoryId, batchId);
     if (composition === undefined) throw new Error("Missing queue batch composition");
     const { batch, members } = composition;
     const { batchSha } = batch;
@@ -236,7 +235,9 @@ export class QueueSpeculation {
     if (gate.status === "pending") return "stop";
 
     const parent =
-      batch.parentBatchId === null ? undefined : repository.getBatch(batch.parentBatchId);
+      batch.parentBatchId === null
+        ? undefined
+        : repository.getBatch(this.#repositoryId, batch.parentBatchId);
     if (gate.status === "passed") {
       if (!(await verifySpeculation(baseSha, members, mode))) return "stop";
       return verdict.passed(composition, cycle);
@@ -249,7 +250,7 @@ export class QueueSpeculation {
       ancestor =
         ancestor.parentBatchId === null
           ? undefined
-          : repository.getBatch(ancestor.parentBatchId)?.batch;
+          : repository.getBatch(this.#repositoryId, ancestor.parentBatchId)?.batch;
     }
     const retry = gate.status === "infra_failure" && !retryUsed;
     const bisect = gate.status === "failed" && batch.state === "testing" && members.length > 1;
@@ -287,7 +288,7 @@ export class QueueSpeculation {
     if (prepared === null) return;
     const { paths } = prepared;
     const { repository, targetRef } = this.options;
-    const snapshot = repository.loadSnapshot();
+    const snapshot = repository.loadSnapshot(this.#repositoryId);
     const failedHeads = new Set(
       [...snapshot.batches.values()]
         .filter(
@@ -295,7 +296,6 @@ export class QueueSpeculation {
             isSpeculativeQueueBatch(batch) &&
             batch.baseSha === baseSha &&
             batch.scenarioId === mode &&
-            batch.repositoryId === this.#repositoryId &&
             batch.targetRef === targetRef &&
             batch.failureReason === "required_check_failed" &&
             batch.members.length === 1,

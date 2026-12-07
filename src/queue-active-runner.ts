@@ -145,7 +145,10 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       .digest("hex");
     for (let attempt = 1; attempt <= fastPathAttempts; attempt++) {
       const batchId = `fast-path-${digest}-${attempt}`;
-      const prior = repository.getOutboxIntent(queueLandingIntentId(String(repositoryId), batchId));
+      const prior = repository.getOutboxIntent(
+        String(repositoryId),
+        queueLandingIntentId(String(repositoryId), batchId),
+      );
       if (
         prior === undefined ||
         (prior.status !== queueOutboxStatuses.notApplied &&

@@ -170,7 +170,7 @@ export class QueueRunner {
       return;
     }
     // Base and pull observations can finish a batch as a side effect of the recorded event.
-    const snapshot = this.options.repository.loadSnapshot();
+    const snapshot = this.options.repository.loadSnapshot(this.#repositoryId);
     const plan = planRecordedQueueStep(snapshot, event);
     for (const transition of plan.transitions) {
       if (transition.entityType !== "batch" || transition.next.finishedAtMs === null) continue;
@@ -234,13 +234,8 @@ export class QueueRunner {
   }
   async finishInterruptedAttempts(): Promise<void> {
     const { repository, mirror, targetRef } = this.options;
-    for (const batch of repository.loadSnapshot().batches.values()) {
-      if (
-        batch.repositoryId !== this.#repositoryId ||
-        batch.targetRef !== targetRef ||
-        batch.state !== "assembling"
-      )
-        continue;
+    for (const batch of repository.loadSnapshot(this.#repositoryId).batches.values()) {
+      if (batch.targetRef !== targetRef || batch.state !== "assembling") continue;
       const events =
         batch.attemptKind === shadowQueueAttemptKind
           ? this.#observations
@@ -263,11 +258,8 @@ export class QueueRunner {
   ): Promise<boolean> {
     const { repository, targetRef, landingReconciler, speculation, modes } = this.options;
     const selected = policy.enabled ? policy.mode : "disabled";
-    const batches = [...repository.loadSnapshot().batches.values()].filter(
-      (batch) =>
-        batch.repositoryId === this.#repositoryId &&
-        batch.targetRef === targetRef &&
-        batch.finishedAtMs === null,
+    const batches = [...repository.loadSnapshot(this.#repositoryId).batches.values()].filter(
+      (batch) => batch.targetRef === targetRef && batch.finishedAtMs === null,
     );
     const landing = batches.filter((batch) => landingBatchStates.has(batch.state));
     const hasUnresolvedLanding = repository
@@ -288,7 +280,10 @@ export class QueueRunner {
     if (writable) await speculation?.sweep(detail);
 
     for (const batch of landing) {
-      const intent = repository.getOutboxIntent(queueLandingIntentId(this.#repositoryId, batch.id));
+      const intent = repository.getOutboxIntent(
+        this.#repositoryId,
+        queueLandingIntentId(this.#repositoryId, batch.id),
+      );
       if (
         intent?.resolvedAtMs === null ||
         (intent === undefined &&
@@ -549,11 +544,8 @@ export class QueueRunner {
 
   async #sweepPullPins(): Promise<void> {
     const retained = new Set(
-      [...this.options.repository.loadSnapshot().items.values()]
-        .filter(
-          (item) =>
-            item.repositoryId === this.#repositoryId && !terminalQueueItemStates.has(item.state),
-        )
+      [...this.options.repository.loadSnapshot(this.#repositoryId).items.values()]
+        .filter((item) => !terminalQueueItemStates.has(item.state))
         .map(({ prNumber }) => prNumber),
     );
     await this.options.mirror.sweepPullPins(retained);
@@ -645,9 +637,8 @@ export class QueueRunner {
         closed.items.filter((pull) => pull.updatedAtMs >= cutoff).map((pull) => pull.number),
       );
       const numbers = new Set([...open.items.map((pull) => pull.number), ...closedPending]);
-      for (const item of repository.loadSnapshot().items.values()) {
-        if (item.repositoryId === this.#repositoryId && !terminalQueueItemStates.has(item.state))
-          numbers.add(item.prNumber);
+      for (const item of repository.loadSnapshot(this.#repositoryId).items.values()) {
+        if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
       }
 
       const ci = new Map<string, Ci | null>();
@@ -766,20 +757,20 @@ export class QueueRunner {
       const { checkRuns } = this.options;
       if (checkRuns !== undefined && queueCheckRunsAllowed(policy)) {
         syncCheckRuns = async () => {
+          const snapshot = repository.loadSnapshot(this.#repositoryId);
           const testing = new Set(
-            [...repository.loadSnapshot().batches.values()]
+            [...snapshot.batches.values()]
               .filter(
                 (batch) =>
                   batch.state === "testing" &&
                   isSpeculativeQueueBatch(batch) &&
-                  batch.repositoryId === this.#repositoryId &&
                   batch.targetRef === targetRef &&
                   batch.baseSha === base &&
                   batch.scenarioId === mode,
               )
               .flatMap(({ members }) => members.map(({ itemId }) => itemId)),
           );
-          const items = [...repository.loadSnapshot().items.values()];
+          const items = [...snapshot.items.values()];
           const published: Record<string, number> = {};
           for (const [pull, readiness] of observations) {
             if (!pull.open || pull.baseRef !== targetRef) continue;
@@ -794,7 +785,6 @@ export class QueueRunner {
                 readiness,
                 testing: items.some(
                   (item) =>
-                    item.repositoryId === this.#repositoryId &&
                     item.prNumber === pull.prNumber &&
                     item.headSha === pull.headSha &&
                     testing.has(item.id),
@@ -890,10 +880,9 @@ export class QueueRunner {
         .filter(([, readiness]) => readiness.status === "eligible")
         .map(([pull]) => pull.prNumber),
     );
-    const queued = [...repository.loadSnapshot().items.values()].filter(
+    const queued = [...repository.loadSnapshot(this.#repositoryId).items.values()].filter(
       (item) =>
         item.simulated &&
-        item.repositoryId === this.#repositoryId &&
         item.state === "queued" &&
         item.baseRef === targetRef &&
         eligible.has(item.prNumber),

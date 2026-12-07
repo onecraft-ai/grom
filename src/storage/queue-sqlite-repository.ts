@@ -463,7 +463,7 @@ export class SqliteQueueRepository implements QueueRepository {
         );
       if (inserted.changes === 0) return this.#duplicate(checked, digest);
       if (expectedPlan) assertPlanBelongsToEvent(checked, expectedPlan);
-      const plan = planRecordedQueueStep(this.loadSnapshot(), checked);
+      const plan = planRecordedQueueStep(this.loadSnapshot(checked.repositoryId), checked);
       // Row-level CAS cannot detect rows a stale plan omitted altogether.
       if (expectedPlan && !isDeepStrictEqual(expectedPlan, plan)) {
         throw new QueueStateConflictError(
@@ -572,7 +572,7 @@ export class SqliteQueueRepository implements QueueRepository {
           bypass_count = ?,
           terminal_reason = ?,
           terminal_at_ms = ?
-        WHERE id = ? AND state = ? AND state_version = ?`,
+        WHERE repository_id = ? AND id = ? AND state = ? AND state_version = ?`,
       )
       .run(
         item.state,
@@ -580,6 +580,7 @@ export class SqliteQueueRepository implements QueueRepository {
         item.bypassCount,
         item.terminalReason,
         item.terminalAtMs,
+        item.repositoryId,
         item.id,
         transition.fromState,
         transition.expectedVersion,
@@ -647,7 +648,7 @@ export class SqliteQueueRepository implements QueueRepository {
           ort_duration_ms = ?,
           finished_at_ms = ?,
           failure_reason = ?
-        WHERE id = ? AND state = ? AND state_version = ?`,
+        WHERE repository_id = ? AND id = ? AND state = ? AND state_version = ?`,
       )
       .run(
         batch.state,
@@ -656,6 +657,7 @@ export class SqliteQueueRepository implements QueueRepository {
         batch.ortDurationMs,
         batch.finishedAtMs,
         batch.failureReason,
+        batch.repositoryId,
         batch.id,
         transition.fromState,
         transition.expectedVersion,
@@ -676,7 +678,13 @@ export class SqliteQueueRepository implements QueueRepository {
     }
   }
 
-  loadSnapshot(): QueueSnapshot {
+  loadSnapshot(repositoryId: string): QueueSnapshot {
+    return this.#loadSnapshot(repositoryId);
+  }
+
+  #loadSnapshot(repositoryId: string | null): QueueSnapshot {
+    const scope = repositoryId === null ? "" : "WHERE repository_id = ?";
+    const args = repositoryId === null ? [] : [repositoryId];
     const read = this.#database.transaction((): QueueSnapshot => {
       const itemRows = this.#database
         .prepare(
@@ -685,17 +693,22 @@ export class SqliteQueueRepository implements QueueRepository {
             eligible_at_ms AS eligibleAtMs, enqueued_at_ms AS enqueuedAtMs,
             bypass_count AS bypassCount, state_version AS stateVersion,
             terminal_reason AS terminalReason, terminal_at_ms AS terminalAtMs, simulated
-          FROM queue_items ORDER BY id`,
+          FROM queue_items ${scope} ORDER BY id`,
         )
-        .all() as ItemRow[];
+        .all(...args) as ItemRow[];
       const batchRows = this.#database
-        .prepare(`SELECT ${batchColumns} FROM queue_batches ORDER BY id`)
-        .all() as BatchRow[];
+        .prepare(`SELECT ${batchColumns} FROM queue_batches ${scope} ORDER BY id`)
+        .all(...args) as BatchRow[];
       const memberRows = this.#database
         .prepare(
-          `SELECT ${memberColumns} FROM queue_batch_members m ORDER BY m.batch_id, m.position`,
+          `SELECT ${memberColumns} FROM queue_batches b
+          JOIN queue_batch_members m ON m.batch_id = b.id
+          WHERE EXISTS (
+            SELECT 1 FROM queue_items i WHERE i.id = m.item_id AND i.repository_id = b.repository_id
+          )
+          ${repositoryId === null ? "" : "AND b.repository_id = ?"} ORDER BY m.batch_id, m.position`,
         )
-        .all() as MemberRow[];
+        .all(...args) as MemberRow[];
       const members = new Map<string, QueueBatchMemberRecord[]>();
       for (const row of memberRows) {
         const group = members.get(row.batchId) ?? [];
@@ -712,15 +725,20 @@ export class SqliteQueueRepository implements QueueRepository {
     return read.deferred();
   }
 
-  listEvents(): readonly StoredQueueEvent[] {
+  listEvents(repositoryId: string): readonly StoredQueueEvent[] {
+    return this.#listEvents(repositoryId);
+  }
+
+  #listEvents(repositoryId: string | null): readonly StoredQueueEvent[] {
+    const scope = repositoryId === null ? "" : "WHERE repository_id = ?";
     const rows = this.#database
       .prepare(
         `SELECT seq, event_id AS eventId, repository_id AS repositoryId, kind,
           payload_json AS payloadJson, payload_digest AS payloadDigest,
           observed_at_ms AS observedAtMs, simulated
-        FROM queue_events ORDER BY seq`,
+        FROM queue_events ${scope} ORDER BY seq`,
       )
-      .all() as EventRow[];
+      .all(...(repositoryId === null ? [] : [repositoryId])) as EventRow[];
     return rows.map((row) => {
       if (payloadDigest(row.payloadJson) !== row.payloadDigest) {
         throw new Error(`queue event ${row.eventId} payload does not match its digest`);
@@ -739,14 +757,22 @@ export class SqliteQueueRepository implements QueueRepository {
     });
   }
 
-  listTransitions(): readonly StoredQueueTransition[] {
+  listTransitions(repositoryId: string): readonly StoredQueueTransition[] {
+    return this.#listTransitions(repositoryId);
+  }
+
+  #listTransitions(repositoryId: string | null): readonly StoredQueueTransition[] {
+    const scope =
+      repositoryId === null
+        ? ""
+        : "WHERE event_seq IN (SELECT seq FROM queue_events WHERE repository_id = ?)";
     const rows = this.#database
       .prepare(
         `SELECT event_seq AS eventSeq, entity_type AS entityType, entity_id AS entityId,
           from_state AS fromState, to_state AS toState, reason, at_ms AS atMs
-        FROM queue_transitions ORDER BY seq`,
+        FROM queue_transitions ${scope} ORDER BY seq`,
       )
-      .all() as TransitionRow[];
+      .all(...(repositoryId === null ? [] : [repositoryId])) as TransitionRow[];
     return rows.map((row) => ({
       eventSeq: row.eventSeq,
       entityType: row.entityType,
@@ -756,6 +782,26 @@ export class SqliteQueueRepository implements QueueRepository {
       reason: row.reason,
       atMs: row.atMs,
     }));
+  }
+
+  // The local operator diagnostic can explicitly replay the entire ledger.
+  verifyReplay(
+    repositoryId: string | null,
+    onStep?: Parameters<typeof verifyQueueReplay>[1],
+  ): ReturnType<typeof verifyQueueReplay> {
+    // Keep events, transitions, and materialized rows on the same ledger revision.
+    return this.#database
+      .transaction(() =>
+        verifyQueueReplay(
+          {
+            listEvents: () => this.#listEvents(repositoryId),
+            listTransitions: () => this.#listTransitions(repositoryId),
+            loadSnapshot: () => this.#loadSnapshot(repositoryId),
+          },
+          onStep,
+        ),
+      )
+      .deferred();
   }
 
   recordPollCycle(cycle: QueuePollCycleRecord): boolean {
@@ -826,7 +872,13 @@ export class SqliteQueueRepository implements QueueRepository {
           snapshot.observedAtMs,
           snapshot.observedAtMs,
         ).changes === 1;
-    if (!inserted) this.#recordLastSeen("pr_snapshots", snapshot.id, snapshot.observedAtMs);
+    if (!inserted)
+      this.#recordLastSeen(
+        "pr_snapshots",
+        snapshot.repositoryId,
+        snapshot.id,
+        snapshot.observedAtMs,
+      );
     return inserted;
   }
 
@@ -862,17 +914,27 @@ export class SqliteQueueRepository implements QueueRepository {
           observation.observedAtMs,
         ).changes === 1;
     if (!inserted)
-      this.#recordLastSeen("ci_observations", observation.id, observation.observedAtMs);
+      this.#recordLastSeen(
+        "ci_observations",
+        observation.repositoryId,
+        observation.id,
+        observation.observedAtMs,
+      );
     return inserted;
   }
 
-  #recordLastSeen(table: "pr_snapshots" | "ci_observations", id: string, atMs: number): void {
+  #recordLastSeen(
+    table: "pr_snapshots" | "ci_observations",
+    repositoryId: string,
+    id: string,
+    atMs: number,
+  ): void {
     this.#database
       .prepare(
         `UPDATE ${table} SET last_seen_at_ms = ?
-         WHERE id = ? AND COALESCE(last_seen_at_ms, observed_at_ms) < ?`,
+         WHERE repository_id = ? AND id = ? AND COALESCE(last_seen_at_ms, observed_at_ms) < ?`,
       )
-      .run(atMs, id, atMs);
+      .run(atMs, repositoryId, id, atMs);
   }
 
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {
@@ -916,23 +978,31 @@ export class SqliteQueueRepository implements QueueRepository {
           .all(input.id, input.repositoryId, input.batchId, input.kind) as OutboxRow[];
         const [first] = existing;
         if (first !== undefined) {
-          const record = outboxFromRow(first);
           if (
             existing.length !== 1 ||
-            record.id !== input.id ||
-            record.repositoryId !== input.repositoryId ||
-            record.batchId !== input.batchId ||
-            record.kind !== input.kind ||
-            record.targetRef !== input.targetRef ||
-            record.expectedOldSha !== input.expectedOldSha ||
-            record.newSha !== input.newSha ||
-            record.payloadDigest !== digest
+            first.repositoryId !== input.repositoryId ||
+            first.id !== input.id ||
+            first.batchId !== input.batchId ||
+            first.kind !== input.kind ||
+            first.targetRef !== input.targetRef ||
+            first.expectedOldSha !== input.expectedOldSha ||
+            first.newSha !== input.newSha ||
+            first.payloadDigest !== digest
           ) {
             throw new QueueEventConflictError(
               `queue outbox intent ${input.id} was already recorded with a different intent`,
             );
           }
-          return { status: "duplicate", record };
+          return { status: "duplicate", record: outboxFromRow(first) };
+        }
+        // Fast-path landings have no batch row. A batch that exists must belong to this repository.
+        const foreignBatch = this.#database
+          .prepare("SELECT 1 FROM queue_batches WHERE id = ? AND repository_id <> ?")
+          .get(input.batchId, input.repositoryId);
+        if (foreignBatch !== undefined) {
+          throw new QueueStateConflictError(
+            `queue batch ${input.batchId} belongs to another repository`,
+          );
         }
         const blocking = this.#database
           .prepare(
@@ -983,19 +1053,19 @@ export class SqliteQueueRepository implements QueueRepository {
       .immediate();
   }
 
-  getOutboxIntent(id: string): QueueOutboxRecord | undefined {
+  getOutboxIntent(repositoryId: string, id: string): QueueOutboxRecord | undefined {
     const row = this.#database
-      .prepare(`SELECT ${outboxColumns} FROM queue_outbox WHERE id = ?`)
-      .get(id) as OutboxRow | undefined;
+      .prepare(`SELECT ${outboxColumns} FROM queue_outbox WHERE repository_id = ? AND id = ?`)
+      .get(repositoryId, id) as OutboxRow | undefined;
     return row === undefined ? undefined : outboxFromRow(row);
   }
 
-  getPendingRef(batchId: string): QueuePendingRef | undefined {
+  getPendingRef(repositoryId: string, batchId: string): QueuePendingRef | undefined {
     return this.#database
       .prepare(`SELECT b.id, b.lane_key AS laneKey, b.batch_sha AS batchSha
         FROM queue_pending_refs AS r JOIN queue_batches AS b ON b.id = r.batch_id
-        WHERE b.id = ? AND b.batch_sha IS NOT NULL`)
-      .get(batchId) as QueuePendingRef | undefined;
+        WHERE b.repository_id = ? AND b.id = ? AND b.batch_sha IS NOT NULL`)
+      .get(repositoryId, batchId) as QueuePendingRef | undefined;
   }
 
   listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[] {
@@ -1008,24 +1078,28 @@ export class SqliteQueueRepository implements QueueRepository {
       .all(repositoryId, targetRef) as QueuePendingRef[];
   }
 
-  clearPendingRef(batchId: string): void {
+  clearPendingRef(repositoryId: string, batchId: string): void {
     this.#assertWritable();
-    this.#database.prepare("DELETE FROM queue_pending_refs WHERE batch_id = ?").run(batchId);
+    this.#database
+      .prepare(`DELETE FROM queue_pending_refs WHERE batch_id IN (
+        SELECT id FROM queue_batches WHERE repository_id = ? AND id = ?
+      )`)
+      .run(repositoryId, batchId);
   }
 
-  getBatch(id: string): QueueBatchComposition | undefined {
+  getBatch(repositoryId: string, id: string): QueueBatchComposition | undefined {
     const read = this.#database.transaction((): QueueBatchComposition | undefined => {
       const row = this.#database
-        .prepare(`SELECT ${batchColumns} FROM queue_batches WHERE id = ?`)
-        .get(id) as BatchRow | undefined;
+        .prepare(`SELECT ${batchColumns} FROM queue_batches WHERE repository_id = ? AND id = ?`)
+        .get(repositoryId, id) as BatchRow | undefined;
       if (row === undefined) return undefined;
       const memberRows = this.#database
         .prepare(
           `SELECT ${memberColumns}, i.pr_number AS prNumber
           FROM queue_batch_members m JOIN queue_items i ON i.id = m.item_id
-          WHERE m.batch_id = ? ORDER BY m.position`,
+          WHERE m.batch_id = ? AND i.repository_id = ? ORDER BY m.position`,
         )
-        .all(id) as (MemberRow & { readonly prNumber: number })[];
+        .all(id, repositoryId) as (MemberRow & { readonly prNumber: number })[];
       const batch = batchFromRow(row, memberRows.map(memberFromRow));
       return {
         batch,
@@ -1066,19 +1140,20 @@ export class SqliteQueueRepository implements QueueRepository {
     return rows.map(outboxFromRow);
   }
 
-  markOutboxReceiptPending(id: string, atMs: number): boolean {
+  markOutboxReceiptPending(repositoryId: string, id: string, atMs: number): boolean {
     this.#assertWritable();
     // The timestamp never moves backwards, so a skewed clock cannot violate the row checks.
     const result = this.#database
       .prepare(
         `UPDATE queue_outbox SET status = ?, updated_at_ms = max(updated_at_ms, ?)
-        WHERE id = ? AND resolved_at_ms IS NULL`,
+        WHERE repository_id = ? AND id = ? AND resolved_at_ms IS NULL`,
       )
-      .run(queueOutboxStatuses.receiptPending, atMs, id);
+      .run(queueOutboxStatuses.receiptPending, atMs, repositoryId, id);
     return result.changes === 1;
   }
 
   resolveOutbox(
+    repositoryId: string,
     id: string,
     status: QueueOutboxResolution,
     atMs: number,
@@ -1096,9 +1171,9 @@ export class SqliteQueueRepository implements QueueRepository {
           observed_sha = ?,
           updated_at_ms = max(updated_at_ms, ?),
           resolved_at_ms = max(updated_at_ms, ?)
-        WHERE id = ? AND resolved_at_ms IS NULL`,
+        WHERE repository_id = ? AND id = ? AND resolved_at_ms IS NULL`,
       )
-      .run(status, observedSha, atMs, atMs, id);
+      .run(status, observedSha, atMs, atMs, repositoryId, id);
     return result.changes === 1;
   }
 
@@ -1133,10 +1208,7 @@ export function verifyStoredQueueReplay(
   const database = new Database(databasePath, { readonly: true, fileMustExist: true });
   try {
     database.pragma("temp_store = MEMORY");
-    // All replay inputs must describe the same ledger revision while the writer is running.
-    return database
-      .transaction(() => verifyQueueReplay(new SqliteQueueRepository(database), onStep))
-      .deferred();
+    return new SqliteQueueRepository(database).verifyReplay(null, onStep);
   } finally {
     database.close();
   }
