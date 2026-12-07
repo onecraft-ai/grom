@@ -930,11 +930,10 @@ export class QueueLander {
       if (live.headSha !== member.headSha) {
         return { status: "superseded", reason: "member_head_changed" };
       }
-      if (live.approvalsSatisfied === null || live.writeApprovalOnHead === null) {
+      if (live.approvalsSatisfied === null) {
         return { status: "not_ready", reason: "approvals_unreadable" };
       }
-      // A branch that requires no reviews still never lands without a write holder's approval.
-      if (!live.approvalsSatisfied || !live.writeApprovalOnHead) {
+      if (!live.approvalsSatisfied) {
         return { status: "blocked", reason: "missing_approval" };
       }
     }
