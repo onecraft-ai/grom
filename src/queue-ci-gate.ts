@@ -15,6 +15,7 @@ export interface QueueCiObservation {
     readonly name: string;
     readonly appId: number;
     readonly conclusion: QueueCiConclusion;
+    readonly completedAtMs?: number | null;
   }[];
 }
 
@@ -46,10 +47,20 @@ export function evaluateQueueCiGate(input: {
   readonly observation: QueueCiObservation;
   readonly nowMs: number;
   readonly missingDeadlineMs: number;
+  readonly siblingGraceMs?: number;
   readonly startedAtMs?: number;
   readonly maxWaitMs?: number;
 }): QueueCiGateResult {
   const { candidateSha, requiredChecks, observation, nowMs, missingDeadlineMs } = input;
+  const maxWaitMs = input.maxWaitMs ?? defaultMaxWaitMs;
+  if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0) {
+    throw new RangeError("Queue CI wait must be a non-negative finite duration");
+  }
+  const siblingGraceMs = input.siblingGraceMs ?? 0;
+  if (!Number.isSafeInteger(siblingGraceMs) || siblingGraceMs < 0) {
+    throw new RangeError("Queue CI sibling grace must be a non-negative finite duration");
+  }
+  const startedAtMs = input.startedAtMs ?? missingDeadlineMs;
   if (observation.sha !== candidateSha) {
     return { status: "inconclusive", reason: "candidate_sha_mismatch" };
   }
@@ -65,11 +76,21 @@ export function evaluateQueueCiGate(input: {
   }
 
   const conclusions = new Map<string, Set<QueueCiConclusion>>();
-  for (const { name, appId, conclusion } of observation.checks) {
+  const pendingApps = new Set<number>();
+  const latestCompletedAtByApp = new Map<number, number>();
+  for (const { name, appId, conclusion, completedAtMs } of observation.checks) {
     const key = JSON.stringify([name, appId]);
     const seen = conclusions.get(key) ?? new Set();
     seen.add(conclusion);
     conclusions.set(key, seen);
+    if (conclusion === "pending") {
+      pendingApps.add(appId);
+    } else if (typeof completedAtMs === "number" && Number.isFinite(completedAtMs)) {
+      const previous = latestCompletedAtByApp.get(appId);
+      if (previous === undefined || completedAtMs > previous) {
+        latestCompletedAtByApp.set(appId, completedAtMs);
+      }
+    }
   }
 
   let pending = false;
@@ -81,8 +102,21 @@ export function evaluateQueueCiGate(input: {
     // An absent gate takes precedence over failures. CI equivalence must be established
     // before a reported failure can be attributed to the candidate.
     if (!seen) {
+      if (pendingApps.has(appId)) {
+        return nowMs - startedAtMs >= maxWaitMs
+          ? { status: "infra_failure", reason: "timed_out" }
+          : { status: "pending", reason: "required_check_pending" };
+      }
+      const lastSiblingCompletedAt = latestCompletedAtByApp.get(appId);
+      const effectiveMissingDeadlineMs =
+        lastSiblingCompletedAt !== undefined && siblingGraceMs > 0
+          ? Math.max(
+              missingDeadlineMs,
+              Math.min(lastSiblingCompletedAt + siblingGraceMs, startedAtMs + maxWaitMs),
+            )
+          : missingDeadlineMs;
       return {
-        status: deadlineReached ? "checks_missing" : "pending",
+        status: nowMs >= effectiveMissingDeadlineMs ? "checks_missing" : "pending",
         reason: "check_never_reported",
       };
     }
@@ -101,11 +135,6 @@ export function evaluateQueueCiGate(input: {
     }
   }
   if (pending) {
-    const maxWaitMs = input.maxWaitMs ?? defaultMaxWaitMs;
-    if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0) {
-      throw new RangeError("Queue CI wait must be a non-negative finite duration");
-    }
-    const startedAtMs = input.startedAtMs ?? missingDeadlineMs;
     return nowMs - startedAtMs >= maxWaitMs
       ? { status: "infra_failure", reason: "timed_out" }
       : { status: "pending", reason: "required_check_pending" };

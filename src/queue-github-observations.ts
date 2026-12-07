@@ -409,10 +409,12 @@ export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: str
   );
   const readinessChecks = pairs.map(({ check }) => check);
   const gateChecks: QueueCiObservation["checks"] = pairs.map(({ check, fact }) => {
-    const { conclusion } = fact;
-    return check.conclusion === "failure" && isQueueInfraFailureReason(conclusion)
-      ? { ...check, conclusion }
-      : check;
+    const { conclusion, completedAtMs } = fact;
+    const base =
+      check.conclusion === "failure" && isQueueInfraFailureReason(conclusion)
+        ? { ...check, conclusion }
+        : check;
+    return completedAtMs === null ? base : { ...base, completedAtMs };
   });
   // GitHub lists statuses newest first, so the first entry per context is its current state.
   const statusChecks = new Map<string, "success" | "pending" | "failure">();

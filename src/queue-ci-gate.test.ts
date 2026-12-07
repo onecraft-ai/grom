@@ -149,3 +149,99 @@ test("running checks time out after the batch's finite CI budget", () => {
     reason: "timed_out",
   });
 });
+
+test("missing aggregator gate stays pending while sibling check from the same app is pending", () => {
+  const gate = { name: "CI passed", appId: 15368 };
+  const siblingPending = { name: "Application", appId: 15368, conclusion: "pending" } as const;
+  const startedAtMs = 0;
+  const missingDeadlineMs = 10 * 60_000;
+  const maxWaitMs = 60 * 60_000;
+
+  assert.deepEqual(
+    evaluate([siblingPending], {
+      requiredChecks: [gate],
+      startedAtMs,
+      missingDeadlineMs,
+      maxWaitMs,
+      nowMs: 11 * 60_000,
+    }),
+    { status: "pending", reason: "required_check_pending" },
+  );
+  assert.deepEqual(
+    evaluate([siblingPending], {
+      requiredChecks: [gate],
+      startedAtMs,
+      missingDeadlineMs,
+      maxWaitMs,
+      nowMs: maxWaitMs,
+    }),
+    { status: "infra_failure", reason: "timed_out" },
+  );
+  assert.deepEqual(
+    evaluate([{ name: "Other App", appId: 999, conclusion: "pending" }], {
+      requiredChecks: [gate],
+      startedAtMs,
+      missingDeadlineMs,
+      maxWaitMs,
+      nowMs: 11 * 60_000,
+    }),
+    { status: "checks_missing", reason: "check_never_reported" },
+  );
+});
+
+test("missing aggregator gate gets siblingGraceMs after the last sibling completes", () => {
+  const gate = { name: "CI passed", appId: 15368 };
+  const startedAtMs = 0;
+  const missingDeadlineMs = 10 * 60_000;
+  const siblingGraceMs = 2 * 60_000;
+  const maxWaitMs = 60 * 60_000;
+  const completedAtMs = 10 * 60_000 + 20_000;
+  const siblingDone = {
+    name: "Core suites",
+    appId: 15368,
+    conclusion: "success",
+    completedAtMs,
+  } as const;
+
+  assert.deepEqual(
+    evaluate([siblingDone], {
+      requiredChecks: [gate],
+      startedAtMs,
+      missingDeadlineMs,
+      siblingGraceMs,
+      maxWaitMs,
+      nowMs: completedAtMs + 6_000,
+    }),
+    { status: "pending", reason: "check_never_reported" },
+  );
+  assert.deepEqual(
+    evaluate([siblingDone], {
+      requiredChecks: [gate],
+      startedAtMs,
+      missingDeadlineMs,
+      siblingGraceMs,
+      maxWaitMs,
+      nowMs: completedAtMs + siblingGraceMs,
+    }),
+    { status: "checks_missing", reason: "check_never_reported" },
+  );
+  assert.deepEqual(
+    evaluate([{ ...siblingDone, completedAtMs: maxWaitMs - 10_000 }], {
+      requiredChecks: [gate],
+      startedAtMs,
+      missingDeadlineMs,
+      siblingGraceMs,
+      maxWaitMs,
+      nowMs: maxWaitMs,
+    }),
+    { status: "checks_missing", reason: "check_never_reported" },
+  );
+  assert.throws(
+    () =>
+      evaluate([siblingDone], {
+        requiredChecks: [gate],
+        siblingGraceMs: -1,
+      }),
+    RangeError,
+  );
+});
