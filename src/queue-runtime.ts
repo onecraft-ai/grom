@@ -4,12 +4,13 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
-import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
+import { type GromConfig, resolveGromConfig } from "./grom-config.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
 import { publishQueueCheckRun, queueCheckRunPermissions } from "./queue-check-run.js";
 import {
+  hasLegacyQueueFilter,
   type HostedQueueConfig,
   loadHostedQueueConfigs,
   type QueueConfig,
@@ -81,16 +82,23 @@ export interface QueueHostApp {
   readonly installationId: string;
   readonly privateKeyPath: string;
   readonly repositories: readonly RepositoryRegistration[];
+  readonly instanceConfig: Partial<GromConfig>;
+  readonly logger?: ReturnType<typeof createLogger>;
 }
 
 /**
- * Opens the queue ledger for `grom serve` when queue repositories are configured.
+ * Opens the queue ledger for `grom serve` when the instance enables queues and has registered targets.
  * A hosted queue shares serve's GitHub App, which is also the recipient of its webhooks.
  */
 export async function openHostedQueueRuntime(
   app: QueueHostApp,
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<HostedQueueRuntime | undefined> {
+  if (app.instanceConfig.queue?.enabled !== true) return undefined;
+  const logger = app.logger ?? createLogger();
+  if (hasLegacyQueueFilter(environment)) {
+    logger.warn("queue.config_deprecated", { reasonCode: "legacy_repository_filter" });
+  }
   const configs = loadHostedQueueConfigs(
     {
       ...environment,
@@ -115,7 +123,15 @@ export async function openHostedQueueRuntime(
     },
     start(onStopped) {
       if (controller.signal.aborted) return;
-      running ??= runQueueHost(config, configs, controller, repository, delivery).catch(onStopped);
+      running ??= runQueueHost(
+        config,
+        configs,
+        controller,
+        repository,
+        delivery,
+        app.instanceConfig,
+        logger,
+      ).catch(onStopped);
     },
     async close() {
       controller.abort();
@@ -131,6 +147,7 @@ export async function openHostedQueueRuntime(
 interface RepositoryWakes {
   readonly signal: QueueWakeSignal;
   readonly pending: QueueWake[];
+  dormantTargetRef?: string;
   readyAt: number;
 }
 
@@ -150,10 +167,10 @@ async function runQueueHost(
   controller: AbortController,
   repository: QueueRepository,
   delivery: DeliverySignal,
+  instanceConfig: Partial<GromConfig>,
+  logger: ReturnType<typeof createLogger>,
 ): Promise<void> {
   const { signal } = controller;
-  const logger = createLogger();
-  const instanceConfig = loadInstanceConfig();
   let privateKey: ReturnType<typeof createPrivateKey>;
   {
     await using keyFile = await open(config.privateKeyPath, "r");
@@ -190,6 +207,18 @@ async function runQueueHost(
     debounceMs: config.webhookDebounceMs,
     maxDebounceMs: config.webhookMaxDebounceMs,
     webhookGapMs: config.webhookGapMs,
+    isUrgent: ({ repositoryId, eventName, payloadJson }) => {
+      if (eventName !== "push") return false;
+      const targetRef = targets.get(repositoryId)?.wakes.dormantTargetRef;
+      if (targetRef === undefined) return false;
+      const payload: unknown = JSON.parse(payloadJson);
+      return (
+        payload !== null &&
+        typeof payload === "object" &&
+        "ref" in payload &&
+        payload.ref === `refs/heads/${targetRef}`
+      );
+    },
   });
   const gates = new Map<string, QueueGitHubInstallationGate>();
   const gateFor = (installationId: string): QueueGitHubInstallationGate => {
@@ -261,6 +290,7 @@ async function runQueueHost(
           installationGate: gateFor(target.installationId),
           privateKey,
           instanceConfig,
+          logger,
           wakes,
           delivery,
         });
@@ -318,6 +348,7 @@ async function startRepositoryQueue(
     installationGate,
     privateKey,
     instanceConfig,
+    logger,
     wakes,
     delivery,
   }: {
@@ -327,12 +358,12 @@ async function startRepositoryQueue(
     readonly consumer: QueueDeliveryConsumer;
     readonly installationGate: QueueGitHubInstallationGate;
     readonly privateKey: ReturnType<typeof createPrivateKey>;
-    readonly instanceConfig: ReturnType<typeof loadInstanceConfig>;
+    readonly instanceConfig: Partial<GromConfig>;
+    readonly logger: ReturnType<typeof createLogger>;
     readonly wakes: RepositoryWakes;
     readonly delivery: DeliverySignal;
   },
 ): Promise<void> {
-  const logger = createLogger();
   const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
   let counts = { http200: 0, http304: 0, httpErr: 0 };
   const api = new QueueGitHubPoller({
@@ -536,29 +567,32 @@ async function startRepositoryQueue(
         }
       }
       try {
+        const commands = due.flatMap((item) => item.commands);
         const settlements = new Map<string, QueueDeliverySettlement>();
-        const deferred = new Set<string>();
+        const deferred = new Set(commands.map(({ deliveryId }) => deliveryId));
         let paused = false;
-        for (const item of due) {
-          const applied = await runner.applyCommands(item.commands);
+        counts = { http200: 0, http304: 0, httpErr: 0 };
+        api.resetPollInterval();
+        await runner.cycle(reconcile, counts, async (policy) => {
+          if (policy.enabled) delete wakes.dormantTargetRef;
+          else wakes.dormantTargetRef = identity.targetRef;
+          if (commands.length === 0) return true;
+          const applied = await runner.applyCommands(commands, policy.enabled);
           for (const [deliveryId, settlement] of applied.settlements) {
             settlements.set(deliveryId, settlement);
+            deferred.delete(deliveryId);
           }
-          for (const deliveryId of applied.deferred) deferred.add(deliveryId);
+          // Commit command decisions before they can authorize a landing.
+          consumer.settleSome(settlements);
           paused = applied.paused;
-          if (paused) break;
-        }
-        // Commit command decisions before they can authorize a landing.
-        consumer.settleSome(settlements);
+          return !paused;
+        });
         if (paused) {
           for (const item of due) consumer.release(item);
           wakes.readyAt = lastStartMs + api.pollIntervalMs;
           requestDeliveryPoll(delivery);
           continue;
         }
-        counts = { http200: 0, http304: 0, httpErr: 0 };
-        api.resetPollInterval();
-        await runner.cycle(reconcile, counts);
         for (const item of due) consumer.settle(item, settlements, deferred);
       } catch (error) {
         for (const item of due) consumer.release(item);

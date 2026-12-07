@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GromConfig } from "./grom-config.js";
 import { evaluateQueueOptIn } from "./queue-authority.js";
-import type { QueueCommandDelivery, QueueDeliverySettlement } from "./queue-delivery-consumer.js";
+import {
+  type QueueCommandDelivery,
+  type QueueDeliverySettlement,
+  queueDeliveryReasonCodes,
+} from "./queue-delivery-consumer.js";
 import { QueueEventRecorder, type QueueEventResources } from "./queue-flight-recorder.js";
 import type { QueueGitMirror } from "./queue-git-mirror.js";
 import {
@@ -46,6 +50,7 @@ import {
 } from "./queue-state-machine.js";
 import {
   type QueueBatchComposition,
+  queueDeliveryDispositions,
   queueLandingIntentId,
   queueOutboxStatuses,
   queuePollScopes,
@@ -129,6 +134,7 @@ export class QueueRunner {
   readonly #landingCheckRunSinceMs: number;
   #policy: BranchPolicy = null;
   #reconcileFromMs: number | null;
+  #needsReconcile = false;
 
   constructor(
     private readonly options: QueueEventResources & {
@@ -446,7 +452,10 @@ export class QueueRunner {
    * GitHub failure decides nothing: that command is deferred and its delivery stays pending. A
    * rate-limit pause stops early, leaving every undecided command pending until it ends.
    */
-  async applyCommands(commands: readonly QueueCommandDelivery[]): Promise<{
+  async applyCommands(
+    commands: readonly QueueCommandDelivery[],
+    enabled = true,
+  ): Promise<{
     readonly settlements: Map<string, QueueDeliverySettlement>;
     readonly deferred: Set<string>;
     readonly paused: boolean;
@@ -457,6 +466,13 @@ export class QueueRunner {
     for (const command of [...commands].sort(compareQueueCommands)) {
       signal?.throwIfAborted();
       if (command.repositoryId !== this.#repositoryId) continue;
+      if (!enabled && command.command !== "remove" && command.command !== "cancel") {
+        settlements.set(command.deliveryId, {
+          disposition: queueDeliveryDispositions.ignored,
+          reasonCode: queueDeliveryReasonCodes.queueDisabled,
+        });
+        continue;
+      }
       try {
         const settlement = await this.#applyCommand(command);
         if (settlement !== null) settlements.set(command.deliveryId, settlement);
@@ -551,7 +567,11 @@ export class QueueRunner {
     await this.options.mirror.sweepPullPins(retained);
   }
 
-  async cycle(reconcile: boolean, counts: { http200: number; http304: number; httpErr: number }) {
+  async cycle(
+    reconcile: boolean,
+    counts: { http200: number; http304: number; httpErr: number },
+    applyCommands?: (policy: QueuePolicy) => Promise<boolean>,
+  ) {
     const { api, repository, targetRef, signal } = this.options;
     const cycleId = randomUUID();
     const startedAtMs = this.#now();
@@ -560,6 +580,7 @@ export class QueueRunner {
     api.pruneCache();
     const coverageGaps = new Set<string>();
     let closedPrsComplete = false;
+    let enabled = false;
     let syncCheckRuns: (() => Promise<void>) | undefined;
     let outcome = "ok";
     const attemptRead = async <T>(gap: string, operation: () => Promise<T>): Promise<T | null> => {
@@ -586,20 +607,34 @@ export class QueueRunner {
           ? null
           : await attemptRead("queue_config", () => this.options.queuePolicy.resolve(base));
       detail.queuePolicy =
-        policy === null ? "unavailable" : policy.enabled ? policy.mode : "disabled";
+        policy === null ? "unavailable" : policy.enabled ? policy.mode : "dormant";
       if (base === null || policy === null) {
         coverageGaps.add("queue_config");
         return;
       }
 
+      if (!policy.enabled) {
+        this.#needsReconcile = true;
+        this.#policy = null;
+        reconcile = false;
+      }
+      if (applyCommands !== undefined && !(await applyCommands(policy))) {
+        coverageGaps.add("queue_commands");
+        return;
+      }
+      enabled = policy.enabled;
+      reconcile ||= enabled && this.#needsReconcile;
       const { modes, speculation } = this.options;
-      const selected = policy.enabled ? modes[policy.mode] : undefined;
-      const runner = selected ?? (policy.enabled ? modes.shadow : undefined);
-      const mode = runner?.mode;
-      if (policy.enabled && selected === undefined) detail.queueModeDegraded = "runner_unavailable";
+      const selected = modes[policy.mode];
+      const runner = selected ?? modes.shadow;
+      const mode = runner.mode;
+      if (enabled && selected === undefined) detail.queueModeDegraded = "runner_unavailable";
       const cleanupDetail =
-        speculation !== undefined && (mode === "canary" || mode === "active") ? detail : undefined;
+        enabled && speculation !== undefined && (mode === "canary" || mode === "active")
+          ? detail
+          : undefined;
 
+      // An already-issued landing may still need a receipt after the queue is disabled.
       if (!(await this.#reconcileBatches(policy, detail, attemptRead))) return;
       if (base !== this.#lastBase) {
         await this.#appendWithCleanup(
@@ -608,6 +643,7 @@ export class QueueRunner {
         );
         this.#lastBase = base;
       }
+      if (!enabled) return;
       if (reconcile || this.#policy === null) {
         const result = await attemptRead("branch_policy", () =>
           observeBranchPolicy(api, this.#root, targetRef),
@@ -798,7 +834,6 @@ export class QueueRunner {
         };
       }
       closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
-      if (runner === undefined) return;
       // A pull response can carry an older base SHA. Assembly uses the observed branch tip.
       const baseShaMismatches = [...observations.keys()]
         .filter((pull) => pull.open && pull.baseSha !== base)
@@ -833,7 +868,7 @@ export class QueueRunner {
       throw error;
     } finally {
       try {
-        if (outcome === "ok") {
+        if (enabled && outcome === "ok") {
           await this.#publishLandings(attemptRead);
           await syncCheckRuns?.();
           await attemptRead("mirror", () => this.#sweepPullPins());
@@ -860,8 +895,10 @@ export class QueueRunner {
           partial,
           detail,
         });
-        if (closedPrsComplete)
+        if (closedPrsComplete) {
           this.#reconcileFromMs = Math.max(this.#reconcileFromMs ?? 0, startedAtMs);
+          this.#needsReconcile = false;
+        }
       }
     }
   }
