@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-07
+
 ### Added
 - **GROM Queue** joins issue triage, specification drafting, and PR review in the same self-hosted GitHub App. Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue for one repository and its default branch under `grom serve`. The instance and the repository's exact-base policy both opt in. PRs join by label or an authorized exact-head `/grom queue` command.
   - **Shadow** simulates local Git ORT assembly and estimates batching savings. **Canary** runs required CI on exact speculative commits for batches of up to three PRs. **Active** can also land verified commits by compare-and-swap or use an already-green PR head on the live base. Canary and active support optional `grom/queue` Check Runs.
