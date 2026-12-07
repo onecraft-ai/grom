@@ -1462,6 +1462,7 @@ const forbiddenKeyExtensions = new Set([".pem", ".key", ".crt", ".p12", ".pfx"])
 const forbiddenKeyPrefixes = ["id_rsa", "id_ecdsa", "id_ed25519"];
 const allowedPemPatternFiles = new Set([
   "src/discover-repos.test.ts",
+  "src/github-app.test.ts",
   "src/logger.ts",
   "src/repository-tool-broker.ts",
   "src/review-validation.ts",
