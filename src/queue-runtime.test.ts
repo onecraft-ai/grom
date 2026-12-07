@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import Database from "better-sqlite3";
+import { QueueWakeSignal } from "./queue-delivery-consumer.js";
 import { type QueueFetchInput, QueueGitMirror } from "./queue-git-mirror.js";
+import { QueueGitHubFatal } from "./queue-github-poller.js";
 import { openHostedQueueRuntime } from "./queue-runtime.js";
 import { recordQueueWebhookDelivery } from "./queue-webhook.js";
+import type { RepositoryRegistration } from "./repository-registry.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const sample = { installationId: "8", repositoryId: "100", owner: "fixture", name: "sample" };
@@ -180,7 +185,7 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
     assert.deepEqual(configReads, [base]);
     const tokenPath = "/app/installations/8/access_tokens";
     assert.deepEqual(tokenExchanges, [
-      { path: tokenPath, body: { permissions: { metadata: "read" } } },
+      { path: tokenPath, body: { repository_ids: [100], permissions: { metadata: "read" } } },
       {
         path: tokenPath,
         body: {
@@ -220,6 +225,7 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
 test("one hosted consumer wakes only the runner for each delivered repository", {
   timeout: 15_000,
 }, async (t) => {
+  t.mock.method(Math, "random", () => 0);
   const root = await mkdtemp(join(tmpdir(), "queue-runtime-routing-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const keyPath = join(root, "queue.pem");
@@ -317,6 +323,272 @@ test("one hosted consumer wakes only the runner for each delivered repository", 
       cycles.length = 0;
     }
     assert.deepEqual(host.repository.listPendingDeliveries(), []);
+  } finally {
+    await host.close();
+  }
+});
+
+async function openRegisteredQueue(
+  t: TestContext,
+  repositories: readonly RepositoryRegistration[],
+  pollIntervalSeconds = "60",
+) {
+  const root = await mkdtemp(join(tmpdir(), "queue-runtime-registered-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const keyPath = join(root, "queue.pem");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  await writeFile(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const host = await openHostedQueueRuntime(
+    { appId: "7", installationId: sample.installationId, privateKeyPath: keyPath, repositories },
+    {
+      GROM_HOST_STATE_PATH: root,
+      GROM_QUEUE_REPOSITORIES: "registered",
+      GROM_QUEUE_POLL_INTERVAL_SECONDS: pollIntervalSeconds,
+      GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS: "1",
+    },
+  );
+  assert.ok(host);
+  return { host, root };
+}
+
+const sibling = { ...sample, repositoryId: "101", name: "sibling" };
+const independent = { ...sample, installationId: "9", repositoryId: "102", name: "independent" };
+
+function mockQueueReads(
+  t: TestContext,
+  registrations: readonly RepositoryRegistration[],
+  observe: (registration: RepositoryRegistration, resource: string) => void,
+) {
+  const base = "a".repeat(40);
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const { pathname } = new URL(input);
+    if (pathname.endsWith("/access_tokens")) {
+      const body = JSON.parse(String(init?.body)) as {
+        repository_ids: number[];
+        permissions: Record<string, string>;
+      };
+      const registration = registrations.find(({ repositoryId }) =>
+        body.repository_ids.includes(Number(repositoryId)),
+      );
+      assert.ok(registration);
+      assert.deepEqual(body.repository_ids, [Number(registration.repositoryId)]);
+      assert.equal(pathname, `/app/installations/${registration.installationId}/access_tokens`);
+      return Response.json(
+        {
+          token: `token-${registration.repositoryId}`,
+          permissions: body.permissions,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    const registration = registrations.find(({ owner, name }) => {
+      const root = `/repos/${owner}/${name}`;
+      return pathname === root || pathname.startsWith(`${root}/`);
+    });
+    assert.ok(registration, pathname);
+    const { owner, name, repositoryId } = registration;
+    const fullName = `${owner}/${name}`;
+    const resource = pathname.slice(`/repos/${fullName}`.length);
+    assert.equal(new Headers(init?.headers).get("authorization"), `Bearer token-${repositoryId}`);
+    observe(registration, resource);
+    switch (resource) {
+      case "":
+        return Response.json({
+          id: Number(repositoryId),
+          full_name: fullName,
+          default_branch: "main",
+        });
+      case "/branches/main":
+        return Response.json({ commit: { sha: base }, protection: { enabled: false } });
+      case "/contents/.grom/grom.yaml":
+        return Response.json({}, { status: 404 });
+      case "/pulls":
+      case "/rules/branches/main":
+        return Response.json([]);
+      default:
+        throw new Error(`Unexpected fixture endpoint: ${pathname}`);
+    }
+  });
+}
+
+test("the queue host sweeps credentials once before jittered runners share one flight recorder", {
+  timeout: 10_000,
+}, async (t) => {
+  const { host, root } = await openRegisteredQueue(t, [sample, sibling], "1");
+  const credentialPaths = [sample, sibling].map(({ repositoryId }) =>
+    join(root, "queue", "git-credentials", repositoryId),
+  );
+  for (const directory of credentialPaths) {
+    await mkdir(join(directory, "fetch-stale"), { recursive: true });
+    await mkdir(join(directory, "push-stale"), { recursive: true });
+  }
+  const sweep = t.mock.method(QueueGitMirror, "sweepCredentials");
+  const flightPath = join(root, "queue", "logs", "grom-queue.jsonl");
+  const openSync = t.mock.method(fs, "openSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    openSync.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const startedAt = Date.now();
+  const jitter = [0.2, 0.8];
+  t.mock.method(Math, "random", () => jitter.shift() ?? 0);
+  const initialWaits = Promise.withResolvers<void>();
+  const wait = QueueWakeSignal.prototype.wait;
+  const startupDelays: number[] = [];
+  t.mock.method(
+    QueueWakeSignal.prototype,
+    "wait",
+    function (this: QueueWakeSignal, ms: number, signal: AbortSignal) {
+      const waiting = wait.call(this, ms, signal);
+      if (ms > 0 && ms < 100) {
+        startupDelays.push(ms);
+        if (startupDelays.length === 2) initialWaits.resolve();
+      }
+      return waiting;
+    },
+  );
+  const firstBranchReads = new Map<string, number>();
+  mockQueueReads(t, [sample, sibling], (registration, resource) => {
+    assert.equal(sweep.mock.callCount(), 2);
+    if (resource === "/branches/main" && !firstBranchReads.has(registration.repositoryId)) {
+      firstBranchReads.set(registration.repositoryId, Date.now() - startedAt);
+    }
+  });
+  const cycles = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+  const recordCycle = host.repository.recordPollCycle.bind(host.repository);
+  t.mock.method(host.repository, "recordPollCycle", (cycle: Parameters<typeof recordCycle>[0]) => {
+    const recorded = recordCycle(cycle);
+    cycles[cycle.repositoryId === sample.repositoryId ? 0 : 1].resolve();
+    return recorded;
+  });
+  const loadPause = t.mock.method(host.repository, "loadGitHubPause");
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    host.start(stopped.reject);
+    await Promise.race([initialWaits.promise, stopped.promise]);
+    assert.deepEqual(startupDelays, [20, 80]);
+    assert.deepEqual([...firstBranchReads], []);
+    t.mock.timers.tick(20);
+    await Promise.race([cycles[0].promise, stopped.promise]);
+    assert.deepEqual([...firstBranchReads], [["100", 20]]);
+    t.mock.timers.tick(60);
+    await Promise.race([cycles[1].promise, stopped.promise]);
+    assert.deepEqual(
+      [...firstBranchReads],
+      [
+        ["100", 20],
+        ["101", 80],
+      ],
+    );
+  } finally {
+    await host.close();
+  }
+  assert.deepEqual(sweep.mock.calls.map(({ arguments: [path] }) => path).sort(), credentialPaths);
+  for (const directory of credentialPaths) assert.deepEqual(await readdir(directory), []);
+  assert.equal(
+    openSync.mock.calls.filter(({ arguments: [path] }) => path === flightPath).length,
+    1,
+  );
+  assert.deepEqual(
+    loadPause.mock.calls.map(({ arguments: args }) => args),
+    [["8"]],
+  );
+  const events = (await readFile(flightPath, "utf8"))
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { effects: { repository_id: string }[] });
+  assert.deepEqual(
+    events.flatMap(({ effects }) => effects.map((effect) => effect.repository_id)),
+    ["100", "101"],
+  );
+});
+
+test("a fatal poll leaves its deliveries pending and a sibling queue continues processing", {
+  timeout: 10_000,
+}, async (t) => {
+  const { host } = await openRegisteredQueue(t, [sample, independent]);
+  t.mock.method(Math, "random", () => 0);
+  const failures = Promise.withResolvers<{ repository: string; reasonCode: string }>();
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.repository_stopped"')) failures.resolve(JSON.parse(line));
+    return write(...args);
+  });
+  const polls = new Map<string, number>();
+  let failSamplePoll = false;
+  mockQueueReads(t, [sample, independent], ({ repositoryId }, resource) => {
+    if (resource !== "/branches/main") return;
+    const count = (polls.get(repositoryId) ?? 0) + 1;
+    polls.set(repositoryId, count);
+    if (repositoryId === sample.repositoryId && failSamplePoll) {
+      throw new QueueGitHubFatal("Fixture repository poll failed");
+    }
+  });
+  const initialCycles = Promise.withResolvers<void>();
+  const recordCycle = host.repository.recordPollCycle.bind(host.repository);
+  const initial = new Set<string>();
+  t.mock.method(host.repository, "recordPollCycle", (cycle: Parameters<typeof recordCycle>[0]) => {
+    const recorded = recordCycle(cycle);
+    initial.add(cycle.repositoryId);
+    if (initial.size === 2) initialCycles.resolve();
+    return recorded;
+  });
+
+  const deliver = (registration: RepositoryRegistration) => {
+    recordQueueWebhookDelivery({
+      repository: host.repository,
+      deliveryId: `delivery-${registration.repositoryId}`,
+      eventName: "status",
+      payload: {
+        installation: { id: Number(registration.installationId) },
+        repository: {
+          id: Number(registration.repositoryId),
+          full_name: `${registration.owner}/${registration.name}`,
+        },
+        sha: "a".repeat(40),
+      },
+      receivedAtMs: Date.now(),
+      nextId: () => registration.repositoryId,
+    });
+    host.notify(registration.repositoryId);
+  };
+  const settled = Promise.withResolvers<string | null | undefined>();
+  const markProcessed = host.repository.markDeliveryProcessed.bind(host.repository);
+  t.mock.method(
+    host.repository,
+    "markDeliveryProcessed",
+    (...args: Parameters<typeof markProcessed>) => {
+      const result = markProcessed(...args);
+      if (args[0] === independent.repositoryId) settled.resolve(args[3]);
+      return result;
+    },
+  );
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([initialCycles.promise, stopped.promise]);
+    const samplePolls = polls.get(sample.repositoryId);
+    const independentPolls = polls.get(independent.repositoryId);
+    assert.ok(samplePolls && independentPolls);
+    failSamplePoll = true;
+    deliver(sample);
+    const failure = await Promise.race([failures.promise, stopped.promise]);
+    assert.equal(failure.repository, "fixture/sample");
+    assert.equal(failure.reasonCode, "queue_repository_failed");
+    deliver(independent);
+    assert.equal(await Promise.race([settled.promise, stopped.promise]), "wake_triggered");
+    assert.deepEqual(
+      host.repository.listPendingDeliveries().map(({ id }) => id),
+      ["100"],
+    );
+    assert.equal(polls.get(sample.repositoryId), samplePolls + 1);
+    assert.ok((polls.get(independent.repositoryId) ?? 0) > independentPolls);
   } finally {
     await host.close();
   }

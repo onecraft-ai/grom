@@ -158,6 +158,7 @@ export class QueueDeliveryConsumer {
   readonly #options: QueueDeliveryConsumerOptions;
   readonly #now: () => number;
   readonly #served: ReadonlySet<string>;
+  readonly #suspended = new Set<string>();
   readonly #windows = new Map<string, WakeWindow>();
   /** Claimed delivery IDs with their receipt times. */
   readonly #claimed = new Map<string, number>();
@@ -190,6 +191,7 @@ export class QueueDeliveryConsumer {
     let claimed = 0;
     let ignored = 0;
     for (const delivery of repository.listPendingDeliveries(batchLimit)) {
+      if (this.#suspended.has(delivery.repositoryId)) continue;
       if (this.#claimed.has(delivery.id)) continue;
       const badCommand =
         delivery.eventName === "issue_comment" && parseQueueCommandDelivery(delivery) === null;
@@ -356,6 +358,16 @@ export class QueueDeliveryConsumer {
    */
   release(wake: QueueWake): void {
     for (const id of wake.deliveryIds) this.#claimed.delete(id);
+  }
+
+  /** Stops taking work for this repository until the next process opens the ledger. */
+  suspendRepository(repositoryId: string): void {
+    this.#suspended.add(repositoryId);
+    for (const delivery of this.#windows.get(repositoryId)?.deliveries ?? []) {
+      this.#claimed.delete(delivery.id);
+    }
+    this.#windows.delete(repositoryId);
+    this.#lastSignalAtMs.delete(repositoryId);
   }
 }
 

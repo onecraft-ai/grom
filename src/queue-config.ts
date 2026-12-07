@@ -89,12 +89,10 @@ export function loadHostedQueueConfigs(
     return repositories.map((entry) => {
       const config = loadQueueConfig({
         ...env,
+        GROM_GITHUB_INSTALLATION_ID: entry.installationId,
         GROM_QUEUE_REPO_OWNER: entry.owner,
         GROM_QUEUE_REPO_NAME: entry.name,
       });
-      if (entry.installationId !== config.installationId) {
-        throw new Error("Queue repository is outside the configured installation");
-      }
       return { ...config, repositoryId: entry.repositoryId };
     });
   }

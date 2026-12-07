@@ -106,7 +106,7 @@ export class QueueGitHubPoller {
   constructor(
     private readonly options: {
       readonly appId: string;
-      readonly initialRepositoryLookup?: boolean;
+      readonly initialRepositoryLookup?: string;
       readonly installationId: string;
       readonly privateKey: KeyLike;
       readonly fetch?: typeof globalThis.fetch;
@@ -137,14 +137,13 @@ export class QueueGitHubPoller {
   }
 
   #createProvider(): GitHubInstallationTokenProvider {
-    const repositoryId = this.#repositoryId;
+    const lookup =
+      this.#repositoryId === undefined && this.options.initialRepositoryLookup !== undefined;
+    const repositoryId = this.#repositoryId ?? this.options.initialRepositoryLookup;
     return new GitHubInstallationTokenProvider({
       ...this.options,
       nowMs: this.#now,
-      permissions:
-        repositoryId === undefined && this.options.initialRepositoryLookup
-          ? { metadata: "read" }
-          : permissions,
+      permissions: lookup ? { metadata: "read" } : permissions,
       ...(repositoryId === undefined ? {} : { repositoryIds: [repositoryId] }),
       fetch: async (url, init) => {
         const response = await this.#request(url, init);

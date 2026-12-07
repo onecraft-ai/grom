@@ -15,6 +15,11 @@ import type { QueueAssemblyStep, QueueEventBody } from "./queue-state-machine.js
 
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
+export function queueGitCredentialDirectory(statePath: string, repositoryId: number): string {
+  requirePositiveId(repositoryId);
+  return resolve(statePath, "queue", "git-credentials", String(repositoryId));
+}
+
 export function isQueueGitOid(value: string): boolean {
   return oid.test(value);
 }
@@ -118,15 +123,9 @@ export class QueueGitMirror {
     repositoryId: number,
     mirrorDirectory = resolve(statePath, "queue", "mirrors"),
   ): Promise<QueueGitMirror> {
-    requirePositiveId(repositoryId);
+    const credentialDirectory = queueGitCredentialDirectory(statePath, repositoryId);
     const root = mirrorDirectory;
     await mkdir(root, { mode: 0o700, recursive: true });
-    const credentialDirectory = resolve(
-      statePath,
-      "queue",
-      "git-credentials",
-      String(repositoryId),
-    );
     const mirror = new QueueGitMirror(
       join(await realpath(root), `${repositoryId}.git`),
       credentialDirectory,
@@ -450,8 +449,7 @@ export class QueueGitMirror {
     });
   }
 
-  async sweepCredentials(): Promise<void> {
-    const directory = this.credentialDirectory;
+  static async sweepCredentials(directory: string): Promise<void> {
     await mkdir(directory, { mode: 0o700, recursive: true });
     if (!(await lstat(directory)).isDirectory())
       throw new Error("Invalid Queue credential directory");
