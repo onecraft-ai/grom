@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-07
+
+### Changed
+- **Node 26 LTS & container runtime upgrade:** Upgraded the coordinator and provider images to `node:26-trixie-slim` (OpenSSL 3.5.9 with native hybrid PQC `X25519MLKEM768` support) and `docker:29.10.1-cli`, updated `engines.node` to `>=26 <27`, and refreshed direct and dev dependencies (`better-sqlite3` `13.2.0`, `yaml` `2.9.1`, `zod` `4.6.7`, `@biomejs/biome` `2.6.10`, `@types/node` `26.6.11`).
+- **Provider SDK & CLI upgrades:** Updated `@anthropic-ai/claude-agent-sdk` to `0.3.337` and `@openai/codex` to `0.174.0`.
+
+### Security & Documentation
+- **GitHub App RSA key validation & report scope:** Added `doctor` validation for GitHub App RSA private key modulus length (`>= 2048` bits) and fixed report window scoping.
+- **Anthropic HTTPS & credential header scrubbing:** Restricted `ANTHROPIC_BASE_URL` handling and expanded `credential_headers` log scrubbing coverage.
+- **Committed key material guardrails:** Extended `.gitignore` and `src/architecture.test.ts` to block accidental commits of PEM/key/auth material.
+- **PQC / TLS baseline & secret rotation runbook:** Documented Caddy `v2.11.4` / Go `X25519MLKEM768` proxy posture, measured Node 26 container TLS baselines, and zero-downtime key/secret rotation procedures in `docs/self-hosting.md`.
+
 ## [0.19.0] - 2026-12-07
 
 ### Added
