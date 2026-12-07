@@ -48,6 +48,7 @@ Every link below opens a real, public GROM run on its own repository, [`onecraft
 - **[PR #7: documentation checked against the code (`ROADMAP.md`, provider guide)](https://github.com/onecraft-ai/grom/pull/7).** Over four rounds GROM compared the documented symbols and journal fields with the source (the usage fields behind `isZeroMeasuredUsage`, the `web_unsupported` journal payload, the scope of `durableRetryAllowed`) and resolved all five of its threads as the corrections landed.
 - **[PR #4: multi-arch GHCR release workflow and a Round #2 auto-resolve](https://github.com/onecraft-ai/grom/pull/4).** Round #1 noted that `README.md` and `docs/self-hosting.md` hardcoded the `grom-claude` version tag with no version-sync test. Round #2 resolved the thread after the follow-up push.
 - **[Issue #8: issue → triage → specification (`@anthropic-ai/sdk` adapter)](https://github.com/onecraft-ai/grom/issues/8#issuecomment-7383425505).** `/grom triage` explored the exact-base repository and the upstream Anthropic documentation and returned `needs_human` with its open design questions. Once the maintainer answered them, the next run moved to `ready_for_specification` and published a complete implementation specification that cites six Anthropic API documentation pages and the SDK repository as evidence. [Issue #13](https://github.com/onecraft-ai/grom/issues/13) shows a `needs_human` triage that audits every hardcoded `github.com` origin for GitHub Enterprise Server support.
+- **[PR #55 (`chore(release): prepare 0.19.0`)](https://github.com/onecraft-ai/grom/pull/55) & [PR #56 (`docs: add queue report and replay commands`)](https://github.com/onecraft-ai/grom/pull/56) — landed by GROM Queue.** Both PRs opted in with `grom:queue`; GROM Queue assembled exact-base speculative commits on ephemeral `grom-queue/*` branches (`global` and `docs` lanes), verified all required CI checks on each candidate SHA, updated the [`grom/queue` Check Run](https://github.com/onecraft-ai/grom/pull/55/checks?check_run_id=146649743872) to `Landed by the merge queue`, and fast-forwarded `main` via compare-and-swap.
 
 For single-pass local runs over the same history, including the ones that missed or failed, see [Reproducible Local Benchmarks](#reproducible-local-benchmarks-grom-review-local).
 
@@ -117,6 +118,16 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 - **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
 - **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
 - **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` verifies event and materialized state parity from a read-only snapshot of the live ledger.
+
+<p align="center">
+  <img src="docs/assets/screenshots/queue-check-run.png" alt="Live grom/queue Check Run on PR #55 showing Landed by the merge queue" width="880" />
+</p>
+<p align="center"><em>Live <code>grom/queue</code> Check Run on <a href="https://github.com/onecraft-ai/grom/pull/55/checks?check_run_id=146649743872">PR #55</a> after GROM Queue verified the speculative commit and landed it into <code>main</code>.</em></p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/queue-report.png" alt="Real grom queue report --since 12h output from active mode on onecraft-ai/grom" width="880" />
+</p>
+<p align="center"><em>Live <code>grom queue report --since 12h</code> output from <code>onecraft-ai/grom</code> after landing PR #55 and PR #56 in active mode.</em></p>
 
 ### Queue CLI Commands
 
