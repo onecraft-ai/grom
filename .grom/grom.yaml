@@ -7,3 +7,17 @@ instructions:
   roots:
     - CONSTITUTION.md
     - docs/product/review-invariants.md
+
+queue:
+  enabled: true
+  mode: active
+  optIn:
+    commands: true
+    label: grom:queue
+  batch:
+    minSize: 1
+    maxSize: 3
+  lanes:
+    depth: 2
+  checkRun:
+    enabled: true

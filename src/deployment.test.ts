@@ -35,7 +35,10 @@ test("coordinator OCI label matches the package release version", () => {
 
 test("CI runs an enforced sharded gate after a dependency-free preflight", () => {
   const workflow = readFileSync(".github/workflows/ci.yml", "utf8");
-  assert.match(workflow, /^on:\n {2}pull_request:\n {2}push:\n {4}branches: \[main\]$/m);
+  assert.match(
+    workflow,
+    /^on:\n {2}pull_request:\n {2}push:\n {4}branches: \[main, "grom-queue\/\*\*"\]$/m,
+  );
   assert.match(
     workflow,
     /^concurrency:\n {2}group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
