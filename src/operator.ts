@@ -17,7 +17,7 @@ import {
 } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
-import { loadQueueConfig, type QueueConfig } from "./queue-config.js";
+import { loadHostedQueueConfigs } from "./queue-config.js";
 import { requireQueueGitVersion } from "./queue-git-mirror.js";
 import {
   claudeProvisioningFailure,
@@ -55,28 +55,16 @@ class ClaudeRuntimeMismatchError extends Error {}
 function validateQueueConfiguration(
   environment: NodeJS.ProcessEnv,
   configuration: ServeConfiguration,
-): QueueConfig | undefined {
-  if (
-    environment.GROM_QUEUE_REPO_OWNER === undefined &&
-    environment.GROM_QUEUE_REPO_NAME === undefined
-  ) {
-    return undefined;
-  }
-  const queue = loadQueueConfig({
-    ...environment,
-    // The deployment registry supplies the installation ID when the environment omits it.
-    GROM_GITHUB_INSTALLATION_ID:
-      environment.GROM_GITHUB_INSTALLATION_ID ?? configuration.githubInstallationId,
-  });
-  const repository = `${queue.owner}/${queue.name}`;
-  if (
-    !configuration.githubRepositories?.some(
-      ({ owner, name }) => `${owner}/${name}`.toLowerCase() === repository.toLowerCase(),
-    )
-  ) {
-    throw new Error(`Queue repository ${repository} must be listed in repositories.json`);
-  }
-  return queue;
+) {
+  return loadHostedQueueConfigs(
+    {
+      ...environment,
+      // The deployment registry supplies the installation ID when the environment omits it.
+      GROM_GITHUB_INSTALLATION_ID:
+        environment.GROM_GITHUB_INSTALLATION_ID ?? configuration.githubInstallationId,
+    },
+    configuration.githubRepositories ?? [],
+  );
 }
 
 function checkQueueMirrorDirectory(path: string, hostStatePath: string | null): string {
@@ -177,13 +165,16 @@ export async function runDoctor(
   const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
   const hostStatePath = resolveHostStatePath(environment);
   assertHostVisiblePath(configuration.databasePath, hostStatePath, "GROM database");
-  const queueConfig = validateQueueConfiguration(environment, configuration);
+  const queueConfigs = validateQueueConfiguration(environment, configuration);
+  const [queueConfig] = queueConfigs;
   const queue =
     queueConfig === undefined
       ? undefined
       : {
           configurationValid: true,
-          repository: `${queueConfig.owner}/${queueConfig.name}`,
+          ...(queueConfigs.length === 1
+            ? { repository: `${queueConfig.owner}/${queueConfig.name}` }
+            : { repositories: queueConfigs.map(({ owner, name }) => `${owner}/${name}`) }),
           repositoryRegistered: true,
           mirrorDirectory: queueConfig.mirrorDirectory,
           mirrorStatus: checkQueueMirrorDirectory(queueConfig.mirrorDirectory, hostStatePath),

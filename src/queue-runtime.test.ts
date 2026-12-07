@@ -7,7 +7,10 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { type QueueFetchInput, QueueGitMirror } from "./queue-git-mirror.js";
 import { openHostedQueueRuntime } from "./queue-runtime.js";
+import { recordQueueWebhookDelivery } from "./queue-webhook.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+
+const sample = { installationId: "8", repositoryId: "100", owner: "fixture", name: "sample" };
 
 test("closing the hosted queue aborts an in-flight request and releases the writer lock", {
   timeout: 10_000,
@@ -33,7 +36,7 @@ test("closing the hosted queue aborts an in-flight request and releases the writ
     signal.throwIfAborted();
   });
   const host = await openHostedQueueRuntime(
-    { appId: "7", installationId: "8", privateKeyPath: keyPath },
+    { appId: "7", installationId: "8", privateKeyPath: keyPath, repositories: [sample] },
     {
       GROM_HOST_STATE_PATH: root,
       GROM_QUEUE_REPO_OWNER: "fixture",
@@ -54,7 +57,12 @@ test("closing the hosted queue aborts an in-flight request and releases the writ
 });
 
 test("hosted queue starts only when a repository is configured and requires both coordinates", async () => {
-  const app = { appId: "7", installationId: "8", privateKeyPath: join(tmpdir(), "queue.pem") };
+  const app = {
+    appId: "7",
+    installationId: "8",
+    privateKeyPath: join(tmpdir(), "queue.pem"),
+    repositories: [sample],
+  };
   assert.equal(await openHostedQueueRuntime(app, {}), undefined);
   const state = { GROM_HOST_STATE_PATH: tmpdir() };
   await assert.rejects(
@@ -158,7 +166,7 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
     });
 
     const host = await openHostedQueueRuntime(
-      { appId: "7", installationId: "8", privateKeyPath: keyPath },
+      { appId: "7", installationId: "8", privateKeyPath: keyPath, repositories: [sample] },
       env,
     );
     assert.ok(host);
@@ -208,3 +216,108 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
     }
   });
 }
+
+test("one hosted consumer wakes only the runner for each delivered repository", {
+  timeout: 15_000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-runtime-routing-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const keyPath = join(root, "queue.pem");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  await writeFile(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+
+  const other = { ...sample, repositoryId: "101", name: "other" };
+  const host = await openHostedQueueRuntime(
+    { appId: "7", installationId: "8", privateKeyPath: keyPath, repositories: [sample, other] },
+    {
+      GROM_HOST_STATE_PATH: root,
+      GROM_QUEUE_REPOSITORIES: "registered",
+      GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS: "1",
+    },
+  );
+  assert.ok(host);
+  assert.deepEqual(host.servedRepositoryIds, new Set(["100", "101"]));
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const { pathname } = new URL(input);
+    if (pathname.endsWith("/access_tokens")) {
+      return Response.json(
+        {
+          token: "fixture-token",
+          permissions: JSON.parse(String(init?.body)).permissions,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    for (const { owner, name, repositoryId } of [sample, other]) {
+      const fullName = `${owner}/${name}`;
+      const path = `/repos/${fullName}`;
+      if (pathname === path) {
+        return Response.json({
+          id: Number(repositoryId),
+          full_name: fullName,
+          default_branch: "main",
+        });
+      }
+      if (pathname === `${path}/branches/main`) return Response.json({}, { status: 404 });
+    }
+    throw new Error(`Unexpected fixture endpoint: ${pathname}`);
+  });
+
+  const cycles: string[] = [];
+  const initialCycles = Promise.withResolvers<void>();
+  const recordCycle = host.repository.recordPollCycle.bind(host.repository);
+  t.mock.method(host.repository, "recordPollCycle", (cycle: Parameters<typeof recordCycle>[0]) => {
+    const recorded = recordCycle(cycle);
+    cycles.push(cycle.repositoryId);
+    if (cycles.length === 2) initialCycles.resolve();
+    return recorded;
+  });
+
+  const settled = new Map([
+    [sample.repositoryId, Promise.withResolvers<string | null | undefined>()],
+    [other.repositoryId, Promise.withResolvers<string | null | undefined>()],
+  ]);
+  const markProcessed = host.repository.markDeliveryProcessed.bind(host.repository);
+  t.mock.method(
+    host.repository,
+    "markDeliveryProcessed",
+    (...args: Parameters<typeof markProcessed>) => {
+      const result = markProcessed(...args);
+      settled.get(args[0])?.resolve(args[3]);
+      return result;
+    },
+  );
+
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([initialCycles.promise, stopped.promise]);
+    assert.deepEqual([...cycles].sort(), ["100", "101"]);
+    cycles.length = 0;
+    for (const { owner, name, repositoryId } of [sample, other]) {
+      recordQueueWebhookDelivery({
+        repository: host.repository,
+        deliveryId: `delivery-${repositoryId}`,
+        eventName: "status",
+        payload: {
+          installation: { id: 8 },
+          repository: { id: Number(repositoryId), full_name: `${owner}/${name}` },
+          sha: "a".repeat(40),
+        },
+        receivedAtMs: Date.now(),
+        nextId: () => repositoryId,
+      });
+      host.notify(repositoryId);
+      const settlement = settled.get(repositoryId);
+      assert.ok(settlement);
+      assert.equal(await Promise.race([settlement.promise, stopped.promise]), "wake_triggered");
+      assert.deepEqual(cycles, [repositoryId]);
+      cycles.length = 0;
+    }
+    assert.deepEqual(host.repository.listPendingDeliveries(), []);
+  } finally {
+    await host.close();
+  }
+});

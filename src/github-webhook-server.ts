@@ -19,7 +19,7 @@ export const maxGitHubWebhookBodyBytes = 5 * 1024 * 1024;
 interface GitHubWebhookServerOptions {
   readonly repository: CoordinatorRepository;
   readonly queueRepository?: QueueRepository;
-  readonly queueTarget?: string;
+  readonly servedRepositoryIds?: ReadonlySet<string>;
   readonly webhookSecret: string;
   readonly installationId: string;
   readonly repositoryId: string;
@@ -33,7 +33,7 @@ interface GitHubWebhookServerOptions {
   readonly onEligiblePullRequestDelivery?: () => void | Promise<void>;
   readonly onEligibleIssueDelivery?: () => void | Promise<void>;
   readonly onReviewCommandDelivery?: () => void | Promise<void>;
-  readonly onQueueDelivery?: () => void | Promise<void>;
+  readonly onQueueDelivery?: (repositoryId: string) => void | Promise<void>;
   readonly onLifecycleEvent?: (event: GitHubWebhookLifecycleEvent) => void;
 }
 
@@ -188,7 +188,7 @@ async function handleWebhook(
       | "commandActors"
     >
   > &
-    Pick<GitHubWebhookServerOptions, "queueRepository" | "queueTarget" | "onQueueDelivery">,
+    Pick<GitHubWebhookServerOptions, "queueRepository" | "servedRepositoryIds" | "onQueueDelivery">,
   onLifecycleEvent: (event: GitHubWebhookLifecycleEvent) => void,
   onError: (error: unknown) => void,
 ): Promise<"pull_request" | "issue" | "review_command" | null> {
@@ -213,15 +213,12 @@ async function handleWebhook(
   ]);
   const installation = payload.installation;
   const repository = payload.repository;
-  const { queueRepository, queueTarget, onQueueDelivery } = options;
-  const isQueueTarget = (repositoryId: string): boolean =>
-    queueTarget === undefined
-      ? repositoryId === options.repositoryId
-      : isObject(repository) &&
-        typeof repository.full_name === "string" &&
-        repository.full_name.toLowerCase() === queueTarget.toLowerCase();
+  const { queueRepository, servedRepositoryIds, onQueueDelivery } = options;
+  const isQueueServed = (repositoryId: string): boolean =>
+    servedRepositoryIds?.has(repositoryId) ?? repositoryId === options.repositoryId;
   const recordForQueue = (
     queueLedger: QueueRepository,
+    repositoryId: string,
     eventName: QueueWebhookEventName,
     receivedAtMs: number,
   ) => {
@@ -234,7 +231,9 @@ async function handleWebhook(
       nextId: options.nextId,
     });
     if (result.disposition === queueDeliveryDispositions.pending && onQueueDelivery !== undefined) {
-      void Promise.resolve().then(onQueueDelivery).catch(onError);
+      void Promise.resolve()
+        .then(() => onQueueDelivery(repositoryId))
+        .catch(onError);
     }
     return result;
   };
@@ -248,11 +247,11 @@ async function handleWebhook(
         repository,
         options.repositories,
       );
-      if (!isQueueTarget(repositoryId)) {
+      if (!isQueueServed(repositoryId)) {
         sendEmpty(response, 204);
         return null;
       }
-      const result = recordForQueue(queueRepository, eventName, options.nowMs());
+      const result = recordForQueue(queueRepository, repositoryId, eventName, options.nowMs());
       const pending = result.disposition === queueDeliveryDispositions.pending;
       onLifecycleEvent({
         event: pending ? "webhook.accepted" : "webhook.ignored",
@@ -427,11 +426,11 @@ async function handleWebhook(
   const result = options.repository.recordDelivery(deliveryRecord, commandRoute);
   if (
     queueRepository !== undefined &&
-    isQueueTarget(repositoryId) &&
+    isQueueServed(repositoryId) &&
     (eventName === "pull_request" || eventName === "issue_comment")
   ) {
     try {
-      recordForQueue(queueRepository, eventName, deliveryRecord.receivedAtMs);
+      recordForQueue(queueRepository, repositoryId, eventName, deliveryRecord.receivedAtMs);
     } catch (error) {
       if (isQueueCommandWebhook(eventName, payload)) throw error;
       // Periodic reconciliation recovers observation events from GitHub.
@@ -607,7 +606,9 @@ export function createGitHubWebhookServer(options: GitHubWebhookServerOptions): 
   const configured = {
     repository: options.repository,
     ...(options.queueRepository === undefined ? {} : { queueRepository: options.queueRepository }),
-    ...(options.queueTarget === undefined ? {} : { queueTarget: options.queueTarget }),
+    ...(options.servedRepositoryIds === undefined
+      ? {}
+      : { servedRepositoryIds: options.servedRepositoryIds }),
     ...(options.onQueueDelivery === undefined ? {} : { onQueueDelivery: options.onQueueDelivery }),
     webhookSecret: options.webhookSecret,
     installationId: options.installationId,
