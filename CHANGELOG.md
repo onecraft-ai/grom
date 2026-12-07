@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **GROM Queue (`shadow`, `canary`, and `active` speculative merge queue):** deterministic, zero-LLM merge queue sharing GROM's GitHub App, webhook receiver, and `.grom/grom.yaml` policy while isolating state in a dedicated SQLite WAL ledger (`migrations/queue/`), rotating JSONL flight recorder (`grom-queue.jsonl`), and bare-mirror cache.
+  - **Pure state machine & replay (`src/queue-state-machine.ts`, `src/storage/queue-sqlite-repository.ts`):** `planQueueStep` reducer with `as const` vocabularies, `BEGIN IMMEDIATE` CAS transitions, and `grom queue replay --verify` ledger parity checks.
+  - **Bare-mirror ORT assembly & path lanes (`src/queue-git-mirror.ts`, `src/queue-lanes.ts`, `src/queue-policy.ts`):** `git merge-tree --write-tree -z` with NUL-delimited conflict parsing, deterministic `commit-tree`, union-find path-prefix lanes with barrier globs and `barrier_reason` diagnostics, and `max_bypass` starvation bounds.
+  - **Conditional-GET poller & webhook delivery ledger (`src/queue-github-poller.ts`, `src/queue-webhook.ts`, `src/queue-delivery-consumer.ts`):** ETag/`304` polling with per-URL `X-Poll-Interval` handling, `queue_deliveries` deduplication by `X-GitHub-Delivery`, debounce, and `webhook_gap` reconcile alerts; `shadow` mode fails closed if GitHub grants any `write` permission.
+  - **Policy opt-in, authority & `grom/queue` Check Run (`schemas/grom-config.v1.schema.json`, `src/queue-authority.ts`, `src/queue-check-run.ts`):** `queue:` configuration block in `.grom/grom.yaml`, label (`queue.optIn.label`) and `/grom queue` (`remove`/`cancel`/`status`) commands bound to `head.sha` with collaborator/bot actor checks, and in-place `grom/queue` Check Run status updates.
+  - **Canary CI equivalence & active CAS landing (`src/queue-canary.ts`, `src/queue-ci-gate.ts`, `src/queue-landing.ts`, `src/queue-bisection.ts`):** ephemeral `grom-queue/*` ref publishing, strict `(name, app_id)` ruleset check matching (rejecting `skipped`, `neutral`, and missing checks), compare-and-swap landing (`updateRefs` `beforeOid` / `git push --force-with-lease`), **fast-path** landing for PRs already green on current `main`, durable `queue_outbox`, `preempted_by_external_merge`, and `O(log B)` prefix bisection (`B <= 3`) with `interaction` classification and `0..1` transient infra retry.
+  - **Shadow & operational reporting (`src/storage/queue-report-storage.ts`, `grom queue report --since <duration> [--json]`):** single `BEGIN DEFERRED` snapshot report keeping **Observed** metrics (coverage, ORT step latency, CI occupancy, failure rate, eligible-to-landed latency) strictly separate from bounded **Scenario** (`B=1` vs `B=3`, `shadow_bounded_v2`) estimates.
+  - **CLI subcommands (`grom queue`):** `serve`, `report`, `replay --verify`, and `plan`.
+
+### Changed
+- `src/log-sink.ts` accepts an optional `fileStem` (default `"grom"`) and orders same-millisecond log archives numerically so pruning never deletes the newest archive.
+- `src/storage/migrations.ts` supports separate named migration streams (`migrationStreamDirectory("queue")`), and `src/git-process.ts` extracts shared git process and temporary credential helpers from `src/git-review-source.ts`.
+
 ## [0.18.0] - 2026-12-04
 
 ### Added
