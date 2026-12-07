@@ -10,7 +10,7 @@ import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
 import { makeTestQueueRunner } from "./queue-runner-test-helper.js";
-import { queueItemId, verifyQueueReplay } from "./queue-state-machine.js";
+import { queueItemId } from "./queue-state-machine.js";
 import { buildQueueReport } from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
@@ -296,7 +296,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       });
     const runner = newRunner();
     await runner.cycle(true, counts);
-    const snapshot = repository.loadSnapshot();
+    const snapshot = repository.loadSnapshot(String(repositoryId));
     const batches = [...snapshot.batches.values()];
     assert.equal(
       batches.filter((batch) => batch.scenarioId === "b1" && batch.state === "built").length,
@@ -332,7 +332,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     assert.equal(await git(mirror.path, ["for-each-ref", "refs/grom-queue/batch"]), "");
     assert.ok(
       repository
-        .listEvents()
+        .listEvents(String(repositoryId))
         .some(
           ({ event }) =>
             event.kind === "batch_conflicted" &&
@@ -436,10 +436,12 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     await runner.cycle(true, counts);
     assert.ok(!requests.slice(requestCount).includes(`GET ${repoPath}/pulls/4`));
     assert.equal(
-      repository.loadSnapshot().items.get(queueItemId(String(repositoryId), 1, 1))?.state,
+      repository
+        .loadSnapshot(String(repositoryId))
+        .items.get(queueItemId(String(repositoryId), 1, 1))?.state,
       "landed",
     );
-    const afterRetarget = repository.loadSnapshot();
+    const afterRetarget = repository.loadSnapshot(String(repositoryId));
     assert.equal(
       afterRetarget.items.get(queueItemId(String(repositoryId), 3, 1))?.state,
       "superseded",
@@ -460,7 +462,9 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     now += 60_000;
     await runner.cycle(false, counts);
     assert.equal(
-      repository.loadSnapshot().items.get(queueItemId(String(repositoryId), 3, 2))?.state,
+      repository
+        .loadSnapshot(String(repositoryId))
+        .items.get(queueItemId(String(repositoryId), 3, 2))?.state,
       "withdrawn",
     );
 
@@ -543,8 +547,8 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     now += 60_000;
     await restarted.cycle(true, counts);
     assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), lastWatermark);
-    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
-    assert.ok(repository.listEvents().every(({ event }) => event.simulated));
+    assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
+    assert.ok(repository.listEvents(String(repositoryId)).every(({ event }) => event.simulated));
     assert.deepEqual(violations, []);
     assert.deepEqual(nonGets, [`POST ${tokenPath}`]);
     assert.deepEqual(

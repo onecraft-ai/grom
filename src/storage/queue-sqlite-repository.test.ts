@@ -16,7 +16,6 @@ import {
   queueItemStates,
   queueReasons,
   replayQueueEvents,
-  verifyQueueReplay,
 } from "../queue-state-machine.js";
 import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
 import {
@@ -32,6 +31,7 @@ import {
   QueueEventConflictError,
   QueueStateConflictError,
   type SqliteQueueRepository,
+  verifyStoredQueueReplay,
 } from "./queue-sqlite-repository.js";
 
 const repositoryId = "20002";
@@ -72,7 +72,10 @@ function prObserved(
 }
 
 function commit(repository: SqliteQueueRepository, event: QueueEvent): QueueAppendResult {
-  return repository.appendEvent(event, planRecordedQueueStep(repository.loadSnapshot(), event));
+  return repository.appendEvent(
+    event,
+    planRecordedQueueStep(repository.loadSnapshot(event.repositoryId), event),
+  );
 }
 
 function temporaryDatabase(): { readonly directory: string; readonly path: string } {
@@ -403,12 +406,12 @@ test("events with different provenance preserve the original item and batch flag
       }),
       simulated: false,
     });
-    const snapshot = repository.loadSnapshot();
+    const snapshot = repository.loadSnapshot(repositoryId);
     assert.equal(snapshot.items.get(item(1))?.state, "landed");
     assert.equal(snapshot.items.get(item(1))?.simulated, false);
     assert.equal(snapshot.batches.get("mixed-provenance")?.state, "superseded");
     assert.equal(snapshot.batches.get("mixed-provenance")?.simulated, true);
-    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+    assert.deepEqual(repository.verifyReplay(repositoryId).mismatches, []);
   });
 });
 
@@ -434,13 +437,16 @@ test("a batch composition resolves members to pull requests in batch order", asy
         },
       }),
     );
-    const composition = repository.getBatch("composed");
-    assert.deepEqual(composition?.batch, repository.loadSnapshot().batches.get("composed"));
+    const composition = repository.getBatch(repositoryId, "composed");
+    assert.deepEqual(
+      composition?.batch,
+      repository.loadSnapshot(repositoryId).batches.get("composed"),
+    );
     assert.deepEqual(composition?.members, [
       { itemId: item(1), prNumber: 1, headSha: sha("c") },
       { itemId: item(2), prNumber: 2, headSha: sha("b") },
     ]);
-    assert.equal(repository.getBatch("absent"), undefined);
+    assert.equal(repository.getBatch(repositoryId, "absent"), undefined);
   });
 });
 
@@ -459,15 +465,15 @@ test("the queue ledger refuses a Review coordinator database", async () => {
 test("event append is idempotent by event id and rejects a reused id", async () => {
   await withRepository((repository) => {
     const event = prObserved(1_000, 7, "b");
-    const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
+    const plan = planRecordedQueueStep(repository.loadSnapshot(repositoryId), event);
     assert.deepEqual(repository.appendEvent(event), { status: "appended", seq: 1, plan });
     assert.deepEqual(commit(repository, event), { status: "duplicate", seq: 1 });
-    assert.equal(repository.listEvents().length, 1);
-    assert.equal(repository.listTransitions().length, 2);
+    assert.equal(repository.listEvents(repositoryId).length, 1);
+    assert.equal(repository.listTransitions(repositoryId).length, 2);
     assert.throws(() => commit(repository, prObserved(1_000, 7, "c")), QueueEventConflictError);
-    assert.equal(repository.listEvents().length, 1);
-    assert.equal(repository.listTransitions().length, 2);
-    const stored = repository.loadSnapshot().items.get(item(7));
+    assert.equal(repository.listEvents(repositoryId).length, 1);
+    assert.equal(repository.listTransitions(repositoryId).length, 2);
+    const stored = repository.loadSnapshot(repositoryId).items.get(item(7));
     assert.equal(stored?.state, "queued");
     assert.equal(stored?.stateVersion, 2);
   });
@@ -476,7 +482,7 @@ test("event append is idempotent by event id and rejects a reused id", async () 
 test("a plan computed against a stale version rolls back the whole event", async () => {
   await withRepository((repository) => {
     commit(repository, prObserved(1_000, 7, "b"));
-    const stale = repository.loadSnapshot();
+    const stale = repository.loadSnapshot(repositoryId);
     commit(
       repository,
       prObserved(2_000, 7, "b", { readiness: "blocked", readinessReason: "missing_approval" }),
@@ -486,21 +492,21 @@ test("a plan computed against a stale version rolls back the whole event", async
       () => repository.appendEvent(event, planRecordedQueueStep(stale, event)),
       QueueStateConflictError,
     );
-    assert.equal(repository.listEvents().length, 2);
-    assert.equal(repository.listTransitions().length, 3);
-    assert.equal(repository.loadSnapshot().items.size, 1);
+    assert.equal(repository.listEvents(repositoryId).length, 2);
+    assert.equal(repository.listTransitions(repositoryId).length, 3);
+    assert.equal(repository.loadSnapshot(repositoryId).items.size, 1);
     // The same event planned against the current state is accepted afterwards.
     assert.equal(commit(repository, event).status, "appended");
-    assert.equal(repository.loadSnapshot().items.get(item(7, 2))?.state, "queued");
+    assert.equal(repository.loadSnapshot(repositoryId).items.get(item(7, 2))?.state, "queued");
   });
 });
 
 test("a plan must use the event observation time as its clock", async () => {
   await withRepository((repository) => {
     const event = prObserved(1_000, 7, "b");
-    const plan = planQueueStep(repository.loadSnapshot(), event, 1_001);
+    const plan = planQueueStep(repository.loadSnapshot(repositoryId), event, 1_001);
     assert.throws(() => repository.appendEvent(event, plan), /does not belong to event/u);
-    assert.equal(repository.listEvents().length, 0);
+    assert.equal(repository.listEvents(repositoryId).length, 0);
   });
 });
 
@@ -511,7 +517,7 @@ test("base advancement rejects a plan missing newly created batches and replays 
       kind: "base_advanced",
       payload: { targetRef: "main", sha: sha("c") },
     });
-    const stale = planRecordedQueueStep(repository.loadSnapshot(), advance);
+    const stale = planRecordedQueueStep(repository.loadSnapshot(repositoryId), advance);
     for (const [index, batchId] of ["batch-z", "batch-a"].entries()) {
       const observedAtMs = 2_000 + index;
       commit(
@@ -534,9 +540,9 @@ test("base advancement rejects a plan missing newly created batches and replays 
       );
     }
     assert.throws(() => repository.appendEvent(advance, stale), QueueStateConflictError);
-    assert.equal(repository.listEvents().length, 3);
+    assert.equal(repository.listEvents(repositoryId).length, 3);
     assert.equal(commit(repository, advance).status, "appended");
-    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+    assert.deepEqual(repository.verifyReplay(repositoryId).mismatches, []);
   });
 });
 
@@ -593,12 +599,12 @@ test("stored events replay to the materialized state, and drift is reported", as
       ]) {
         assert.equal(commit(repository, event).status, "appended");
       }
-      assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+      assert.deepEqual(repository.verifyReplay(repositoryId).mismatches, []);
       assert.deepEqual(
-        replayQueueEvents(repository.listEvents().map(({ event }) => event)),
-        repository.loadSnapshot(),
+        replayQueueEvents(repository.listEvents(repositoryId).map(({ event }) => event)),
+        repository.loadSnapshot(repositoryId),
       );
-      const snapshot = repository.loadSnapshot();
+      const snapshot = repository.loadSnapshot(repositoryId);
       assert.equal(snapshot.items.get(item(1))?.state, "landed");
       assert.equal(snapshot.batches.get("batch-b1")?.state, "superseded");
       assert.equal(snapshot.batches.get("batch-b1")?.parentBatchId, "batch-b3");
@@ -620,7 +626,7 @@ test("stored events replay to the materialized state, and drift is reported", as
     });
     const reopened = await openQueueRepository(path);
     try {
-      assert.deepEqual(verifyQueueReplay(reopened).mismatches, [
+      assert.deepEqual(reopened.verifyReplay(repositoryId).mismatches, [
         { scope: "item", id: item(3), detail: "differs" },
       ]);
     } finally {
@@ -670,8 +676,8 @@ test("queue events and transitions are append-only in the database itself", asyn
   }
 });
 
-test("raw observations are recorded once by id", async () => {
-  await withRepository((repository) => {
+test("raw observations are recorded once by id and only their owner can refresh them", async () => {
+  await withRepository((repository, path) => {
     const cycle = {
       id: "poll-1",
       repositoryId,
@@ -724,6 +730,19 @@ test("raw observations are recorded once by id", async () => {
     };
     assert.equal(repository.recordCiObservation(observation), true);
     assert.equal(repository.recordCiObservation(observation), false);
+    const foreign = { repositoryId: "30003", observedAtMs: 2_000 };
+    assert.equal(repository.recordPrSnapshot({ ...snapshot, ...foreign }), false);
+    assert.equal(repository.recordCiObservation({ ...observation, ...foreign }), false);
+    withRawDatabase(path, (database) => {
+      assert.equal(
+        database.prepare("SELECT last_seen_at_ms FROM pr_snapshots").pluck().get(),
+        1_000,
+      );
+      assert.equal(
+        database.prepare("SELECT last_seen_at_ms FROM ci_observations").pluck().get(),
+        1_000,
+      );
+    });
   });
 });
 
@@ -744,6 +763,239 @@ function intent(
     ...overrides,
   };
 }
+
+test("repositories sharing a ledger isolate identical pull requests, candidates, and landings", async () => {
+  await withRepository((repository, path) => {
+    const other = "30003";
+    const batch = "batch-a";
+    const otherBatch = "batch-b";
+    const append = (repo: string, at: number, body: QueueEventBody) => {
+      const result = commit(repository, {
+        ...queueEvent(at, body),
+        repositoryId: repo,
+        eventId: `${repo}:${at}`,
+        simulated: false,
+      });
+      assert.equal(result.status, "appended");
+      return result.plan.ignoredReason;
+    };
+    const observe = prObserved(1_000, 7, "b");
+    const assembly = (batchId: string, member: string, parentBatchId: string | null = null) =>
+      ({
+        kind: "batch_assembly_started",
+        payload: {
+          batchId,
+          targetRef: "main",
+          scenarioId: "active",
+          attemptKind: "speculative",
+          laneKey: "global",
+          parentBatchId,
+          baseSha: sha("a"),
+          memberItemIds: [member],
+          depth: 0,
+          authorDateMs: 2_000,
+        },
+      }) satisfies QueueEventBody;
+    for (const [repo, batchId] of [
+      [repositoryId, batch],
+      [other, otherBatch],
+    ] as const) {
+      commit(repository, { ...observe, repositoryId: repo, eventId: `pr:${repo}` });
+      assert.equal(append(repo, 2_000, assembly(batchId, queueItemId(repo, 7, 1))), null);
+      assert.equal(
+        append(repo, 2_100, {
+          kind: "batch_built",
+          payload: { batchId, treeSha: sha("d"), batchSha: sha("c"), ortDurationMs: 42 },
+        }),
+        null,
+      );
+      assert.equal(
+        append(repo, 2_200, { kind: "batch_testing_started", payload: { batchId } }),
+        null,
+      );
+    }
+
+    const otherItem = queueItemId(other, 7, 1);
+    const before = repository.loadSnapshot(other);
+    assert.deepEqual([...before.items.keys()], [otherItem]);
+    assert.deepEqual([...before.batches.keys()], [otherBatch]);
+    const own = repository.loadSnapshot(repositoryId);
+    assert.deepEqual([...own.items.keys()], [item(7)]);
+    assert.deepEqual([...own.batches.keys()], [batch]);
+    assert.deepEqual(repository.getBatch(other, otherBatch)?.members, [
+      { itemId: otherItem, prNumber: 7, headSha: sha("b") },
+    ]);
+
+    assert.equal(repository.getBatch(repositoryId, otherBatch), undefined);
+    assert.equal(repository.getPendingRef(repositoryId, otherBatch), undefined);
+    assert.equal(
+      append(repositoryId, 2_300, {
+        kind: "item_evicted",
+        payload: { itemId: otherItem, reason: "member_withdrawn" },
+      }),
+      "unknown_item",
+    );
+    assert.equal(
+      append(repositoryId, 2_400, {
+        kind: "batch_checks_passed",
+        payload: { batchId: otherBatch },
+      }),
+      "unknown_batch",
+    );
+    assert.equal(
+      append(repositoryId, 2_500, assembly("foreign-member", otherItem)),
+      "unknown_item",
+    );
+    assert.equal(
+      append(repositoryId, 2_600, assembly("foreign-parent", item(7), otherBatch)),
+      "unknown_batch",
+    );
+    assert.throws(
+      () => append(repositoryId, 2_700, assembly(otherBatch, item(7))),
+      QueueStateConflictError,
+    );
+    assert.deepEqual(repository.loadSnapshot(repositoryId), own);
+    assert.deepEqual(repository.loadSnapshot(other), before);
+
+    const intentA = intent("land-a", { batchId: batch, newSha: sha("c") });
+    const intentB = intent("land-b", {
+      repositoryId: other,
+      batchId: otherBatch,
+      newSha: sha("c"),
+    });
+    assert.equal(repository.recordOutboxIntent(intentA).status, "recorded");
+    const recordedB = repository.recordOutboxIntent(intentB).record;
+    assert.deepEqual(
+      repository.listUnresolvedOutbox(repositoryId).map(({ id }) => id),
+      [intentA.id],
+    );
+    assert.deepEqual(repository.listUnresolvedOutbox(other), [recordedB]);
+    assert.equal(repository.getOutboxIntent(repositoryId, intentB.id), undefined);
+    assert.equal(repository.markOutboxReceiptPending(repositoryId, intentB.id, 3_000), false);
+    assert.equal(
+      repository.resolveOutbox(repositoryId, intentB.id, "landed", 3_000, sha("c")),
+      false,
+    );
+    assert.throws(
+      () => repository.recordOutboxIntent({ ...intentB, repositoryId }),
+      QueueEventConflictError,
+    );
+    assert.throws(
+      () => repository.recordOutboxIntent(intent("foreign-batch", { batchId: otherBatch })),
+      /belongs to another repository/u,
+    );
+    assert.equal(
+      repository.resolveOutbox(repositoryId, intentA.id, "landed", 3_000, sha("c")),
+      true,
+    );
+    assert.deepEqual(
+      repository.listLandedOutbox(repositoryId, "refs/heads/main").map(({ id }) => id),
+      [intentA.id],
+    );
+    assert.deepEqual(repository.listLandedOutbox(other, "refs/heads/main"), []);
+    assert.deepEqual(repository.listUnresolvedOutbox(other), [recordedB]);
+
+    repository.clearPendingRef(repositoryId, otherBatch);
+    repository.clearPendingRef(repositoryId, batch);
+    assert.equal(repository.getPendingRef(repositoryId, batch), undefined);
+    assert.deepEqual(repository.getPendingRef(other, otherBatch), {
+      id: otherBatch,
+      laneKey: "global",
+      batchSha: sha("c"),
+    });
+    assert.equal(
+      append(repositoryId, 3_100, {
+        kind: "batch_superseded",
+        payload: { batchId: batch, reason: "queue_mode_changed" },
+      }),
+      null,
+    );
+    assert.equal(repository.loadSnapshot(repositoryId).batches.get(batch)?.state, "superseded");
+    assert.deepEqual(repository.loadSnapshot(other), before);
+
+    assert.deepEqual(repository.verifyReplay(repositoryId), {
+      eventCount: 9,
+      transitionCount: 8,
+      mismatches: [],
+    });
+    assert.deepEqual(repository.verifyReplay(other), {
+      eventCount: 4,
+      transitionCount: 6,
+      mismatches: [],
+    });
+    assert.deepEqual(verifyStoredQueueReplay(path), {
+      eventCount: 13,
+      transitionCount: 14,
+      mismatches: [],
+    });
+  });
+});
+
+test("a v0.19.0 ledger opens without migrating history, unresolved intents, or pending refs", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    const migrationHistory = (database: Database.Database): unknown[] =>
+      database.prepare("SELECT * FROM schema_migrations ORDER BY version").all();
+    const before = new Database(path);
+    let history: unknown[];
+    try {
+      before.pragma("foreign_keys = ON");
+      const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
+      for (const { sql } of migrations.filter(({ version }) => version <= 6)) before.exec(sql);
+      before.exec(
+        readFileSync(new URL("../../fixtures/queue-ledger/v0.19.0.sql", import.meta.url), "utf8"),
+      );
+      history = migrationHistory(before);
+      assert.equal(history.length, 6);
+    } finally {
+      before.close();
+    }
+
+    const repository = await openQueueRepository(path);
+    try {
+      assert.deepEqual(repository.verifyReplay(repositoryId), {
+        eventCount: 6,
+        transitionCount: 8,
+        mismatches: [],
+      });
+      assert.equal(repository.loadSnapshot(repositoryId).items.get(item(7))?.state, "batched");
+      assert.equal(repository.getBatch(repositoryId, "release-batch")?.batch.state, "landing");
+      const unresolved = repository.listUnresolvedOutbox(repositoryId);
+      assert.deepEqual(
+        unresolved.map(({ id, status, expectedOldSha, newSha, updatedAtMs }) => ({
+          id,
+          status,
+          expectedOldSha,
+          newSha,
+          updatedAtMs,
+        })),
+        [
+          {
+            id: "land:20002:release-batch",
+            status: "receipt_pending",
+            expectedOldSha: sha("a"),
+            newSha: sha("c"),
+            updatedAtMs: 2_600,
+          },
+        ],
+      );
+      assert.deepEqual(repository.getPendingRef(repositoryId, "release-batch"), {
+        id: "release-batch",
+        laneKey: "global",
+        batchSha: sha("c"),
+      });
+    } finally {
+      await repository.close();
+    }
+    withRawDatabase(path, (database) => {
+      assert.equal(database.pragma("user_version", { simple: true }), 6);
+      assert.deepEqual(migrationHistory(database), history);
+      assert.deepEqual(database.pragma("foreign_key_check"), []);
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("migration 0005 adds a strict outbox with structural checks on a v4 ledger", async () => {
   const { directory, path } = temporaryDatabase();
@@ -846,7 +1098,7 @@ test("migration 0006 seeds cleanup for older batches that reached testing", asyn
       assert.deepEqual(upgraded.listFinishedPendingRefs(repositoryId, "main"), [
         { id: "tested", laneKey: "global", batchSha: sha("f") },
       ]);
-      upgraded.clearPendingRef("tested");
+      upgraded.clearPendingRef(repositoryId, "tested");
     } finally {
       await upgraded.close();
     }
@@ -903,13 +1155,14 @@ test("outbox intents are durable, idempotent, and serialize landings per target"
         ["land-1", "release"],
       );
       assert.deepEqual(repository.listUnresolvedOutbox("other"), []);
-      assert.equal(repository.markOutboxReceiptPending("land-1", 900), true);
-      const pending = repository.getOutboxIntent("land-1");
+      assert.equal(repository.markOutboxReceiptPending(repositoryId, "land-1", 900), true);
+      const pending = repository.getOutboxIntent(repositoryId, "land-1");
       assert.equal(pending?.status, queueOutboxStatuses.receiptPending);
       assert.equal(pending?.updatedAtMs, 1_000);
       assert.equal(pending?.resolvedAtMs, null);
       assert.throws(() =>
         repository.resolveOutbox(
+          repositoryId,
           "land-1",
           queueOutboxStatuses.receiptPending as never,
           2_000,
@@ -917,16 +1170,25 @@ test("outbox intents are durable, idempotent, and serialize landings per target"
         ),
       );
       assert.equal(
-        repository.resolveOutbox("land-1", queueOutboxStatuses.landed, 2_000, sha("b")),
+        repository.resolveOutbox(
+          repositoryId,
+          "land-1",
+          queueOutboxStatuses.landed,
+          2_000,
+          sha("b"),
+        ),
         true,
       );
       assert.equal(
-        repository.resolveOutbox("land-1", queueOutboxStatuses.rejected, 3_000, null),
+        repository.resolveOutbox(repositoryId, "land-1", queueOutboxStatuses.rejected, 3_000, null),
         false,
       );
-      assert.equal(repository.markOutboxReceiptPending("land-1", 3_000), false);
-      assert.equal(repository.resolveOutbox("missing", queueOutboxStatuses.landed, 1, null), false);
-      assert.deepEqual(repository.getOutboxIntent("land-1"), {
+      assert.equal(repository.markOutboxReceiptPending(repositoryId, "land-1", 3_000), false);
+      assert.equal(
+        repository.resolveOutbox(repositoryId, "missing", queueOutboxStatuses.landed, 1, null),
+        false,
+      );
+      assert.deepEqual(repository.getOutboxIntent(repositoryId, "land-1"), {
         ...intent("land-1"),
         payloadDigest: pending?.payloadDigest,
         status: queueOutboxStatuses.landed,
@@ -951,7 +1213,13 @@ test("outbox intents are durable, idempotent, and serialize landings per target"
 test("outbox intents and resolutions are immutable in the database itself", async () => {
   await withRepository((repository, path) => {
     repository.recordOutboxIntent(intent("land-1"));
-    repository.resolveOutbox("land-1", queueOutboxStatuses.notApplied, 1_500, sha("a"));
+    repository.resolveOutbox(
+      repositoryId,
+      "land-1",
+      queueOutboxStatuses.notApplied,
+      1_500,
+      sha("a"),
+    );
     repository.recordOutboxIntent(intent("land-2"));
     withRawDatabase(path, (database) => {
       for (const statement of [
@@ -976,7 +1244,7 @@ test("outbox intents and resolutions are immutable in the database itself", asyn
         { code: "SQLITE_CONSTRAINT_CHECK" },
       );
     });
-    assert.equal(repository.getOutboxIntent("land-2")?.newSha, sha("b"));
+    assert.equal(repository.getOutboxIntent(repositoryId, "land-2")?.newSha, sha("b"));
   });
 });
 

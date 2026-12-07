@@ -56,7 +56,10 @@ test("queue replay leaves missing state untouched, reads a live ledger, and repo
     },
   };
   try {
-    repository.appendEvent(event, planRecordedQueueStep(repository.loadSnapshot(), event));
+    repository.appendEvent(
+      event,
+      planRecordedQueueStep(repository.loadSnapshot(event.repositoryId), event),
+    );
     const valid = runCli(state, "queue", "replay", "--verify");
     assert.equal(valid.status, 0, valid.stderr);
     assert.match(valid.stdout, /1 events, 2 transitions, 0 mismatches/u);

@@ -3,7 +3,7 @@ import type {
   QueueEvent,
   QueueReadinessClass,
   QueueReason,
-  QueueReplaySource,
+  QueueSnapshot,
   QueueStepPlan,
 } from "../queue-state-machine.js";
 
@@ -202,7 +202,8 @@ export interface QueuePendingRef {
 
 // The GROM Queue ledger. Events are the source of truth; item and batch rows are their
 // materialization and must always equal a replay of the events (`verifyQueueReplay`).
-export interface QueueRepository extends QueueReplaySource {
+export interface QueueRepository {
+  loadSnapshot(repositoryId: string): QueueSnapshot;
   // Atomically plans, records and applies the event. An expected plan must match the plan
   // computed under the writer lock.
   appendEvent(event: QueueEvent, expectedPlan?: QueueStepPlan): QueueAppendResult;
@@ -235,17 +236,18 @@ export interface QueueRepository extends QueueReplaySource {
   // intent is a duplicate; a different intent for the same identity is a conflict, and so is a
   // second unresolved intent for the same target branch.
   recordOutboxIntent(input: RecordQueueOutboxIntentInput): QueueOutboxIntentResult;
-  getOutboxIntent(id: string): QueueOutboxRecord | undefined;
-  getBatch(id: string): QueueBatchComposition | undefined;
-  getPendingRef(batchId: string): QueuePendingRef | undefined;
+  getOutboxIntent(repositoryId: string, id: string): QueueOutboxRecord | undefined;
+  getBatch(repositoryId: string, id: string): QueueBatchComposition | undefined;
+  getPendingRef(repositoryId: string, batchId: string): QueuePendingRef | undefined;
   listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[];
-  clearPendingRef(batchId: string): void;
+  clearPendingRef(repositoryId: string, batchId: string): void;
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[];
   listLandedOutbox(repositoryId: string, targetRef: string): QueueOutboxRecord[];
   // The mutation was attempted but its outcome is unknown. The intent stays unresolved.
-  markOutboxReceiptPending(id: string, atMs: number): boolean;
+  markOutboxReceiptPending(repositoryId: string, id: string, atMs: number): boolean;
   // Records the final, evidence-backed outcome once. Returns false if already resolved or absent.
   resolveOutbox(
+    repositoryId: string,
     id: string,
     status: QueueOutboxResolution,
     atMs: number,
