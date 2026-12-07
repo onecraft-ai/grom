@@ -1,7 +1,55 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, verify } from "node:crypto";
+import { generateKeyPairSync, type KeyObject, verify } from "node:crypto";
 import test from "node:test";
-import { createGitHubAppJwt, GitHubInstallationTokenProvider } from "./github-app.js";
+import {
+  createGitHubAppJwt,
+  GitHubInstallationTokenProvider,
+  loadGitHubAppPrivateKey,
+} from "./github-app.js";
+
+function pkcs8Pem(privateKey: KeyObject): string {
+  return String(privateKey.export({ type: "pkcs8", format: "pem" }));
+}
+
+test("GitHub App private key loading rejects non-RSA keys", () => {
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey;
+  const ed25519 = generateKeyPairSync("ed25519").privateKey;
+  assert.throws(
+    () => loadGitHubAppPrivateKey(pkcs8Pem(ec)),
+    /^Error: GitHub App private key must be an RSA key, found ec$/u,
+  );
+  assert.throws(
+    () => loadGitHubAppPrivateKey(pkcs8Pem(ed25519)),
+    /^Error: GitHub App private key must be an RSA key, found ed25519$/u,
+  );
+});
+
+test("GitHub App private key loading rejects RSA keys shorter than 2048 bits", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 1024 });
+  assert.throws(
+    () => loadGitHubAppPrivateKey(pkcs8Pem(privateKey)),
+    /^Error: GitHub App private key must be at least 2048 bits, found 1024 bits$/u,
+  );
+});
+
+test("GitHub App private key loading rejects malformed PEM without echoing it", () => {
+  assert.throws(
+    () => loadGitHubAppPrivateKey("-----BEGIN PRIVATE KEY-----\nnot-a-key\n"),
+    /^Error: GitHub App private key is not a valid PEM private key$/u,
+  );
+});
+
+test("GitHub App private key loading accepts RSA keys of at least 2048 bits", () => {
+  for (const modulusLength of [2048, 3072]) {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength });
+    const loaded = loadGitHubAppPrivateKey(pkcs8Pem(privateKey));
+    assert.equal(loaded.asymmetricKeyType, "rsa");
+    assert.equal(loaded.asymmetricKeyDetails?.modulusLength, modulusLength);
+    // PKCS#1 is the format GitHub downloads App keys in.
+    const pkcs1 = String(privateKey.export({ type: "pkcs1", format: "pem" }));
+    assert.equal(loadGitHubAppPrivateKey(pkcs1).asymmetricKeyType, "rsa");
+  }
+});
 
 function decodeSegment(value: string): Record<string, unknown> {
   return JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as Record<string, unknown>;
