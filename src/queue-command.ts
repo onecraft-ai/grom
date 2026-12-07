@@ -1,50 +1,33 @@
 import { statSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
 import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
 import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
-import { verifyQueueReplay } from "./queue-state-machine.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
 import {
   buildQueueReport,
   formatQueueReportJson,
   formatQueueReportText,
 } from "./storage/queue-report-storage.js";
-import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+import { verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
 const usage = `Usage:
-  grom queue serve
-  grom queue replay --verify
   grom queue report --since <duration> [--json]
+  grom queue replay --verify
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
 `;
 
-async function replay(): Promise<number> {
-  const configured = process.env.GROM_HOST_STATE_PATH;
-  if (!configured || !isAbsolute(configured)) {
-    throw new Error("GROM_HOST_STATE_PATH must be set to an absolute path");
-  }
-  await mkdir(configured, { recursive: true, mode: 0o700 });
-  const statePath = resolveHostStatePath();
-  const database = join(configured, "queue", "grom-queue.sqlite");
-  assertHostVisiblePath(database, statePath, "Queue database");
-  await mkdir(dirname(database), { mode: 0o700, recursive: true });
-  const repository = await openQueueRepository(database);
-  try {
-    const report = verifyQueueReplay(repository, (seq, event, plan) => {
-      process.stderr.write(
-        `Expected transition record: ${serializeQueueFlightRecord({ seq, event, plan })}\n`,
-      );
-    });
-    process.stdout.write(
-      `Queue replay: ${report.eventCount} events, ${report.transitionCount} transitions, ${report.mismatches.length} mismatches\n`,
+function replay(): number {
+  const report = verifyStoredQueueReplay(queueDatabasePath(), (seq, event, plan) => {
+    process.stderr.write(
+      `Expected transition record: ${serializeQueueFlightRecord({ seq, event, plan })}\n`,
     );
-    return report.mismatches.length === 0 ? 0 : 1;
-  } finally {
-    await repository.close();
-  }
+  });
+  process.stdout.write(
+    `Queue replay: ${report.eventCount} events, ${report.transitionCount} transitions, ${report.mismatches.length} mismatches\n`,
+  );
+  return report.mismatches.length === 0 ? 0 : 1;
 }
 
 function parsePlanArguments(args: readonly string[]) {
@@ -127,8 +110,7 @@ function parseReportArguments(args: readonly string[]) {
   return since === undefined ? null : { since, json };
 }
 
-// The report only reads the ledger: a state directory that does not exist yet is an empty ledger.
-function printReport({ since, json }: NonNullable<ReturnType<typeof parseReportArguments>>): void {
+function queueDatabasePath(): string {
   const configured = process.env.GROM_HOST_STATE_PATH;
   if (!configured || !isAbsolute(configured)) {
     throw new Error("GROM_HOST_STATE_PATH must be set to an absolute path");
@@ -136,7 +118,11 @@ function printReport({ since, json }: NonNullable<ReturnType<typeof parseReportA
   const database = join(configured, "queue", "grom-queue.sqlite");
   const statePath = statSync(configured, { throwIfNoEntry: false }) ? resolveHostStatePath() : null;
   assertHostVisiblePath(database, statePath, "Queue database");
-  const result = buildQueueReport({ databasePath: database, since });
+  return database;
+}
+
+function printReport({ since, json }: NonNullable<ReturnType<typeof parseReportArguments>>): void {
+  const result = buildQueueReport({ databasePath: queueDatabasePath(), since });
   process.stdout.write(json ? formatQueueReportJson(result) : formatQueueReportText(result));
 }
 
@@ -147,24 +133,8 @@ export async function runQueueCommand(args: readonly string[]): Promise<number> 
     return 0;
   }
   try {
-    if (command === "serve" && options.length === 0) {
-      const { loadQueueConfig } = await import("./queue-config.js");
-      const { serveQueue } = await import("./queue-runtime.js");
-      const config = loadQueueConfig();
-      const controller = new AbortController();
-      const shutdown = () => controller.abort();
-      process.on("SIGTERM", shutdown);
-      process.on("SIGINT", shutdown);
-      try {
-        await serveQueue(config, controller.signal);
-      } finally {
-        process.off("SIGTERM", shutdown);
-        process.off("SIGINT", shutdown);
-      }
-      return 0;
-    }
     if (command === "replay" && options.length === 1 && options[0] === "--verify") {
-      return await replay();
+      return replay();
     }
     if (command === "report") {
       const input = parseReportArguments(options);

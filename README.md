@@ -28,7 +28,7 @@
 
 ---
 
-**GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, **agentic pull request review**, and **speculative batching merge queues (`GROM Queue`)** on your own infrastructure.
+**GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, **agentic pull request review**, and **a speculative merge queue (GROM Queue)** on your own infrastructure.
 
 GitHub is the entire user interface — no external SaaS dashboard and no proprietary web portal. GROM runs on your own infrastructure and has no external SaaS control plane of its own. For inference, the analysis context is sent to the AI provider or gateway you configure (**Claude** and/or **Codex**); GROM itself runs no model inference.
 
@@ -96,11 +96,11 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 
 ## GROM Queue (Speculative Merge Queue)
 
-**GROM Queue** is the Operations half of GROM: a deterministic, zero-LLM speculative batching merge queue for standard GitHub repositories (no GitHub Enterprise Server `merge_group` required). It shares GROM's GitHub App, webhook receiver, and `.grom/grom.yaml` policy while isolating its state in a separate SQLite WAL ledger (`<state>/queue/grom-queue.sqlite`), rotating flight log (`grom-queue.jsonl`), and bare-mirror cache.
+**GROM Queue** tests and lands exact candidate commits on standard GitHub repositories. It runs without a model or GitHub’s native `merge_group` event. It shares GROM's GitHub App, webhook receiver, and `.grom/grom.yaml` policy while isolating its state in a separate SQLite WAL ledger (`<state>/queue/grom-queue.sqlite`), rotating flight log (`grom-queue.jsonl`), and bare-mirror cache.
 
 ### Progressive Rollout Modes
 
-Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue in `grom serve`. The instance configuration and the selected repository's exact-base `.grom/grom.yaml` jointly determine the mode.
+Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue for one repository and its default branch in `grom serve`. The instance configuration and the selected repository's exact-base `.grom/grom.yaml` jointly determine the mode.
 
 | Mode | What It Does | GitHub Writes |
 | :--- | :--- | :--- |
@@ -109,32 +109,20 @@ Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue in `gro
 | **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs and optional `grom/queue` Check Runs |
 | **`active`** | Tries the single-PR fast path first. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
 
-Standalone `grom queue serve` uses the read-only shadow policy with the default `queue` opt-in label.
-
 The hosted queue polls CI across cycles and resumes in-flight batches from SQLite. Required checks must run on `grom-queue/**` and report on the exact candidate SHA. Speculative refs are built from opted-in PRs with branches in the target repository. Monotonic failures take up to `ceil(log2 B)` prefix probes. Canary can test the remaining suffix separately to confirm an interaction. An infrastructure failure gets at most one retry per batch lineage, and a required check that never reports expires after ten minutes.
 
 ### Key Guarantees
 
-- **Local ORT assembly in milliseconds:** Bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
+- **Local ORT assembly** uses bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
 - **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
 - **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
-- **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` replays stored ledger events through the pure reducer to prove state parity.
-
-<p align="center">
-  <img src="docs/assets/screenshots/queue-check-run.png" alt="grom/queue Check Run format (active mode)" width="880" />
-</p>
-<p align="center"><em><code>grom/queue</code> Check Run card rendered by <code>src/queue-check-run.ts</code> (published in <code>canary</code> or <code>active</code> mode with <code>queue.checkRun.enabled: true</code>).</em></p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/queue-shadow-report.png" alt="grom queue report --since 12h terminal output separating Observed and Scenario metrics" width="880" />
-</p>
+- **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` verifies event and materialized state parity from a read-only snapshot of the live ledger.
 
 ### Queue CLI Commands
 
 ```bash
-grom queue serve                                        # Run standalone shadow daemon (GROM_QUEUE_*)
 grom queue report --since 12h [--json]                  # Single-snapshot Observed vs Scenario report
-grom queue replay --verify                              # Replay SQLite ledger and verify state parity
+grom queue replay --verify                              # Verify state parity from a read-only SQLite snapshot
 grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partitioning and B=1/B=3 plan
 ```
 
@@ -149,6 +137,7 @@ grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partition
 | **Provider neutral (Claude & Codex optional/configurable)** | Yes | Vendor-locked | Custom |
 | **Hardened compute isolation (`--network none`) + proxy support** | Yes | Black-box | Host CI runner |
 | **Durable SQLite outbox + exact-head SHA anchoring** | Yes | Managed | None |
+| **Merge queue with exact-candidate CI and verified landing** | Yes | Varies | Custom |
 | **Zero telemetry / Apache-2.0 open source** | Yes | Commercial | DIY |
 
 ## Architecture
@@ -156,13 +145,19 @@ grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partition
 ```mermaid
 flowchart LR
   GH["GitHub Webhooks\n(Issues, PRs, /grom comments)"] -->|HMAC-SHA256 verified| Core["GROM Coordinator\n(Node.js 24 + SQLite)"]
-  Core -->|Exact-head detached snapshot| Snap["Ephemeral Workspace\n(Secrets scrubbed)"]
-  Core -->|Stage & lease run| Engine["Neutral Engine Adapter"]
+  Core -->|Triage, specification, and PR review| Work["Analysis workflows"]
+  Work -->|Exact-head detached snapshot| Snap["Ephemeral Workspace\n(Secrets scrubbed)"]
+  Work -->|Stage & lease run| Engine["Neutral Engine Adapter"]
   Engine -->|Optional| Claude["Claude Container\n(Bridge net / optional HTTPS_PROXY)"]
   Engine -->|Optional| Codex["Codex Container\n(Bridge net / optional HTTPS_PROXY)"]
   Claude -->|Typed structured output| Core
   Codex -->|Typed structured output| Core
   Core -->|Outbox publication| GHOut["GitHub Checks,\nPR Reviews & Issue Comments"]
+  Core -->|Queue webhook wakeups| Queue["Merge Queue\n(Exact-base policy, SQLite ledger, bare mirror)"]
+  Queue -->|Observe live PRs and required checks| GHState["GitHub repository"]
+  Queue -->|Canary and active candidate refs| GHState
+  Queue -->|Active compare-and-swap landing| GHState
+  Queue -->|Optional grom/queue check| GHOut
 ```
 
 For full trust boundaries, threat assumptions, and container hardening guarantees, see [`docs/architecture.md`](docs/architecture.md) and [`SECURITY.md`](SECURITY.md).
@@ -482,7 +477,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | `/grom triage` | Issue | Run issue triage analysis and draft an implementation specification if `ready_for_specification` |
 | `/grom queue` | Pull Request | Opt the pull request into the merge queue at its current head SHA |
 | `/grom queue remove` / `cancel` | Pull Request | Opt the pull request out (overrides the opt-in label until re-queued) |
-| `/grom queue status` | Pull Request | Refresh the `grom/queue` Check Run (no visible output outside `active` mode with `queue.checkRun.enabled: true`) |
+| `/grom queue status` | Pull Request | Refresh the `grom/queue` Check Run when enabled in `canary` or `active`. The command leaves membership unchanged and posts no reply. |
 
 ## Documentation
 

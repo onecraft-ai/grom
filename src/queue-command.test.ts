@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -28,12 +28,14 @@ function temporaryDirectory(t: TestContext): string {
   return path;
 }
 
-test("queue replay verifies a new ledger, then reports drift in a populated ledger", async (t) => {
+test("queue replay leaves missing state untouched, reads a live ledger, and reports drift", async (t) => {
   const state = join(temporaryDirectory(t), "state");
   const empty = runCli(state, "queue", "replay", "--verify");
   assert.equal(empty.status, 0, empty.stderr);
   assert.match(empty.stdout, /0 events, 0 transitions, 0 mismatches/u);
 
+  assert.equal(existsSync(state), false);
+  mkdirSync(join(state, "queue"), { recursive: true });
   const path = join(state, "queue", "grom-queue.sqlite");
   const repository = await openQueueRepository(path);
   const event: QueueEvent = {
@@ -55,13 +57,12 @@ test("queue replay verifies a new ledger, then reports drift in a populated ledg
   };
   try {
     repository.appendEvent(event, planRecordedQueueStep(repository.loadSnapshot(), event));
+    const valid = runCli(state, "queue", "replay", "--verify");
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.match(valid.stdout, /1 events, 2 transitions, 0 mismatches/u);
   } finally {
     await repository.close();
   }
-  const valid = runCli(state, "queue", "replay", "--verify");
-  assert.equal(valid.status, 0, valid.stderr);
-  assert.match(valid.stdout, /1 events, 2 transitions, 0 mismatches/u);
-
   const db = new Database(path);
   try {
     db.exec(`INSERT INTO queue_transitions (event_seq, entity_type, entity_id, to_state, at_ms)
@@ -144,6 +145,15 @@ test("queue plan reads real mirror paths and applies lane and barrier policy wit
 
 test("queue validates its arguments and top-level mutation verbs still exit 3", (t) => {
   const state = join(temporaryDirectory(t), "unused-state");
+  for (const args of [["--help"], ["queue", "--help"]]) {
+    const help = runCli(state, ...args);
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /grom queue report/u);
+    assert.match(help.stdout, /grom queue replay --verify/u);
+    assert.match(help.stdout, /grom queue plan/u);
+    assert.doesNotMatch(help.stdout, /grom queue serve/u);
+  }
+  assert.equal(runCli(state, "queue", "serve").status, 2);
   assert.equal(runCli(state, "queue", "replay").status, 2);
   assert.equal(runCli(state, "queue", "plan", "missing", "a".repeat(40), "wrong").status, 2);
   for (const verb of ["merge", "push"]) {

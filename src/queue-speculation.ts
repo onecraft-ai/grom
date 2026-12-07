@@ -256,7 +256,7 @@ export class QueueSpeculation {
     if (bisect) {
       this.record({ kind: "batch_checks_failed", payload });
       this.record({ kind: "batch_bisection_started", payload });
-      this.record({ kind: "batch_split", payload });
+      this.record({ kind: "batch_split", payload: { batchId, reason: gate.reason } });
     } else if (gate.status === "checks_missing" && batch.state === "testing") {
       this.record({
         kind: "batch_checks_missing",
@@ -307,7 +307,7 @@ export class QueueSpeculation {
     );
     while (remaining.length > 0) {
       const { laneKey, members } = planSpeculativeQueueBatch(remaining, {
-        batch: { maxSize: Math.min(3, policy.batch.maxSize) },
+        batch: policy.batch,
         lanes: policy.lanes,
         nowMs: startedAtMs,
         agingStepMs: 60_000,

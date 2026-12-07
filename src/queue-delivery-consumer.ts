@@ -1,9 +1,9 @@
 import { type GromQueueCommand, parseGromQueueCommand } from "./queue-authority.js";
 import {
   type QueueDeliveryDisposition,
-  queueDeliveryDispositions,
   type QueueDeliveryRecord,
   type QueueRepository,
+  queueDeliveryDispositions,
 } from "./storage/queue-repository.js";
 
 /** Structured reason codes written to `queue_deliveries.reason_code` when a delivery settles. */
@@ -56,7 +56,6 @@ export interface QueueWake {
   /** A silent webhook stream may have lost facts, so only a full reconciliation is trustworthy. */
   readonly reconcile: boolean;
   readonly deliveryIds: readonly string[];
-  readonly prNumbers: readonly number[];
   readonly commands: readonly QueueCommandDelivery[];
 }
 
@@ -266,7 +265,6 @@ export class QueueDeliveryConsumer {
         trigger: "webhook_gap",
         reconcile: true,
         deliveryIds: [],
-        prNumbers: [],
         commands: [],
       });
     }
@@ -293,17 +291,11 @@ export class QueueDeliveryConsumer {
       const headBeforeCommand = before?.headSha ?? null;
       commands.push({ ...parsed, headBeforeCommand, headChangedAfterCommand });
     }
-    const subjects = new Set<number>();
-    for (const { subjectNumber } of deliveries) {
-      if (subjectNumber !== null) subjects.add(subjectNumber);
-    }
-    const prNumbers = [...subjects].sort((left, right) => left - right);
     return {
       repositoryId,
       trigger: "webhook",
       reconcile: false,
       deliveryIds: deliveries.map(({ id }) => id),
-      prNumbers,
       commands,
     };
   }

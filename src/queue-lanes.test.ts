@@ -23,7 +23,7 @@ test("components join transitively and do not depend on input order", () => {
   assert.deepEqual(partitionQueueLanes([...items].reverse()), lanes);
 });
 
-test("longest segment-aligned prefix wins and directory/file overlaps stay together", () => {
+test("directory keys respect path segments and directory/file overlaps stay together", () => {
   const items = [
     { prNumber: 1, changedPaths: ["app/feature/a.ts"] },
     { prNumber: 2, changedPaths: ["app/feature-extra/b.ts"] },
@@ -31,19 +31,14 @@ test("longest segment-aligned prefix wins and directory/file overlaps stay toget
     { prNumber: 4, changedPaths: ["folder"] },
     { prNumber: 5, changedPaths: ["folder/child/a.ts"] },
   ];
-  const lanes = partitionQueueLanes(items, {
-    prefixes: [
-      { prefix: "app/feature", key: "feature" },
-      { prefix: "app", key: "product" },
-    ],
-  });
+  const lanes = partitionQueueLanes(items);
   assert.deepEqual(
     lanes.map(({ key, items }) => [key, items.map(({ prNumber }) => prNumber)]),
     [
       ["/", [4, 5]],
+      ["app/feature", [1]],
+      ["app/feature-extra", [2]],
       ["apps/worker", [3]],
-      ["feature", [1]],
-      ["product", [2]],
     ],
   );
 });

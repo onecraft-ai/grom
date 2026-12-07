@@ -1,6 +1,6 @@
 # Merge Queue Systems & Speculative Batching Corpus
 
-Reading and reference guide for designing **GROM Queue** — covering foundational theory, production systems papers, open-source implementations to inspect, and real-world failure modes.
+Reference material behind GROM Queue. It covers group testing, speculative integration systems, and failure modes. The [accepted ADR](../decisions/grom-queue-architecture.md) and [queue specifications](../specs/grom-queue/README.md) describe GROM’s implementation.
 
 ---
 
@@ -14,7 +14,7 @@ Reading and reference guide for designing **GROM Queue** — covering foundation
 
 ## 2. Essential Papers & Systems Architecture Docs
 
-| Topic | Source | Key Takeaways for GROM Queue |
+| Topic | Source | Mechanism |
 |---|---|---|
 | **Speculation Trees & ML Sizing** | Sundaram Ananthanarayanan et al., *"Keeping Master Green at Scale"*, **EuroSys 2019** (Uber SubmitQueue) | Models parallel speculation as a tree of candidate states (`A`, `A+B`, `A+B+C`), uses rolling failure probability to size batches, and isolates faults via automated bisection. |
 | **Out-of-Order Bypassing** | Uber Engineering follow-up on **Bypassing Large Diffs (BLRD)** | Small non-conflicting PRs with disjoint file sets can safely bypass stalled heavy diffs using commutativity checks rather than strict FIFO head-of-line blocking. |
@@ -24,25 +24,25 @@ Reading and reference guide for designing **GROM Queue** — covering foundation
 
 ---
 
-## 3. Open-Source Codebases to Inspect First
+## 3. Open-Source Implementations
 
-See [`merge-queue-systems.v1.json`](merge-queue-systems.v1.json) for pinned upstream URLs. Start with these specific files/modules:
+The [system inventory](merge-queue-systems.v1.json) records upstream references. The modules below illustrate different approaches to staging, verification, and integration.
 
 1. **`rust-lang/bors`** *(Rust)* — Modern rewrite of Rust's merge queue (`axum` + SQLite/Postgres):
-   - **What to study:** Repository state machine, priority (`p=N`), `try` builds, and **rollup** batching (bundling trivial PRs into a single staging test).
-   - **Why it matters:** Closest idiomatic Rust architecture to a self-hosted GitHub App queue.
+   - **Relevant code** · Repository state machine, priority (`p=N`), `try` builds, and **rollup** batching (bundling trivial PRs into a single staging test).
+   - **Relevance** · A self-hosted queue with a durable repository state machine.
 2. **`bors-ng/bors-ng`** *(Elixir)* — Classic open-source Bors implementation:
-   - **What to study:** `lib/worker/batcher.ex` — clean separation of `waiting`, `running`, `staging`, and binary bisection on batch failure.
-   - **Why it matters:** One of the clearest state-machine implementations of batch + bisect ever written.
+   - **Relevant code** · `lib/worker/batcher.ex` — clean separation of `waiting`, `running`, `staging`, and binary bisection on batch failure.
+   - **Relevance** · A state machine for batch staging and bisection.
 3. **`zuul/zuul`** *(Python)* — OpenDev's gating engine:
-   - **What to study:** `zuul/manager/dependent.py` — dependent queue management, speculative tree construction, and resetting downstream items on upstream failure.
+   - **Relevant code** · `zuul/manager/dependent.py` — dependent queue management, speculative tree construction, and resetting downstream items on upstream failure.
 4. **`chdsbd/kodiak`** *(Rust)* — High-adoption open-source GitHub auto-update/automerge bot:
-   - **What to study:** Rust GitHub App authentication, webhook handling, branch-protection edge cases, and `.kodiak.toml` declarative configuration.
+   - **Relevant code** · Rust GitHub App authentication, webhook handling, branch-protection edge cases, and `.kodiak.toml` declarative configuration.
 5. **`palantir/bulldozer` & `palantir/policy-bot`** *(Go)* — Production self-hosted GitHub App pair demonstrating clean separation between policy evaluation and merge execution.
 
 ---
 
-## 4. Commercial Queue Landscape (Feature Benchmarks)
+## 4. Other Merge Queue Designs
 
 - **GitHub Native Merge Queue (`merge_group`):** Built-in UI, requires GitHub Enterprise Cloud, single-lane FIFO (no path-based parallel lanes).
 - **GitLab Merge Trains:** Speculative parallel pipeline per target branch (`N` concurrent train items), rebuilds downstream items on failure.
@@ -52,11 +52,11 @@ See [`merge-queue-systems.v1.json`](merge-queue-systems.v1.json) for pinned upst
 
 ---
 
-## 5. Seven Classic Production Failure Modes to Guard Against
+## 5. Production Failure Modes
 
-Design tests for all seven before enabling `active` mode:
+The [failure and test matrix](../specs/grom-queue/04-failure-modes-and-test-matrix.md) maps these risks to GROM’s guards.
 
-1. **Flaky test poisoning:** A single flaky test inside a batch of 6 triggers bisection down to 1 PR and falsely evicts an innocent PR (`retry_once` + flake quarantine needed).
+1. **Flaky test poisoning:** Intermittent checks make attribution unreliable. Flaky or infrastructure outcomes need different treatment from a confirmed required-check failure.
 2. **Force-push mid-batch:** Author pushes a new commit while `batch-N` is running CI; landing must verify exact `head.sha` match and drop stale batches immediately.
 3. **Branch-protection deadlock:** Repository rules require PR reviews or status checks on `main` that refuse direct bot `fast-forward` pushes unless the queue App is explicitly in the ruleset bypass list or merges via exact-head PR updates.
 4. **Status-check name mismatch:** Ephemeral `grom-queue/*` branches must trigger the *exact* required check contexts configured on `main` (e.g., workflows gated on `if: github.event_name == 'pull_request'` will not run on `push`-only batch branches).

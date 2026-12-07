@@ -35,7 +35,7 @@ import {
 const repositoryId = "20002";
 const sha = (character: string): string => character.repeat(40);
 
-type SignalKind = BatchSignalKind;
+type SignalKind = Exclude<BatchSignalKind, "batch_split">;
 
 function queueEvent(observedAtMs: number, body: QueueEventBody, eventId?: string): QueueEvent {
   return {
@@ -310,15 +310,10 @@ test("the ledger replays an interaction and releases both members without evicti
     ["item", item(2), "batched", "queued", "batch_released"],
   ]);
   assert.equal(snapshot.batches.get("batch-1")?.failureReason, "interaction");
-
-  const legacy = signal(7_000, "batch_split", "batch-1");
-  assert.deepEqual(validateQueueEvent(legacy), legacy);
-  const previous = replayQueueEvents([...events.slice(0, -1), legacy]);
-  assert.equal(previous.batches.get("batch-1")?.failureReason, null);
 });
 
-test("recorded batch splits reject null and unregistered reasons", () => {
-  for (const reason of [null, "bogus"]) {
+test("recorded batch splits require a registered reason", () => {
+  for (const reason of [undefined, null, "bogus"]) {
     assert.throws(
       () =>
         parseQueueEvent({
@@ -491,7 +486,6 @@ const signalKinds: readonly SignalKind[] = [
   "batch_checks_failed",
   "batch_checks_missing",
   "batch_bisection_started",
-  "batch_split",
   "batch_landing_started",
   "batch_landed",
   "batch_receipt_pending",

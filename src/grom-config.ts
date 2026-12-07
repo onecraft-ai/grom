@@ -338,7 +338,8 @@ function resolveQueue(
   );
   const maxSize = Math.min(
     Number(instanceBatch.maxSize ?? defaults.batch.maxSize),
-    Number(repositoryBatch.maxSize ?? Number.MAX_SAFE_INTEGER),
+    Number(repositoryBatch.maxSize ?? Number.POSITIVE_INFINITY),
+    defaults.batch.maxSize,
   );
   if (minSize > maxSize) {
     throw new GromConfigError([

@@ -18,11 +18,6 @@ export interface QueueConfig {
 }
 
 export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConfig {
-  // The product shares GROM's GitHub App; GROM_QUEUE_* overrides serve the standalone pilot.
-  function shared(key: string, sharedKey: string): string {
-    return env[key] === undefined ? sharedKey : key;
-  }
-
   function requireValue(key: string, pattern: RegExp): string {
     const value = env[key];
     if (value === undefined || !pattern.test(value)) throw new Error(`Invalid or missing ${key}`);
@@ -43,10 +38,6 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     return value * 1000;
   }
 
-  const appId = requireValue(
-    shared("GROM_QUEUE_GITHUB_APP_ID", "GROM_GITHUB_APP_ID"),
-    /^[1-9][0-9]*$/u,
-  );
   const name = requireValue("GROM_QUEUE_REPO_NAME", /^[\w.-]+$/u);
   if (name === "." || name === "..") throw new Error("Invalid GROM_QUEUE_REPO_NAME");
   const statePath = absolutePath("GROM_HOST_STATE_PATH");
@@ -58,14 +49,9 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
   return {
     owner: requireValue("GROM_QUEUE_REPO_OWNER", /^[a-z\d][a-z\d-]*$/iu),
     name,
-    appId,
-    installationId: requireValue(
-      shared("GROM_QUEUE_GITHUB_INSTALLATION_ID", "GROM_GITHUB_INSTALLATION_ID"),
-      /^[1-9][0-9]*$/u,
-    ),
-    privateKeyPath: absolutePath(
-      shared("GROM_QUEUE_GITHUB_APP_PRIVATE_KEY_PATH", "GROM_GITHUB_APP_PRIVATE_KEY_PATH"),
-    ),
+    appId: requireValue("GROM_GITHUB_APP_ID", /^[1-9][0-9]*$/u),
+    installationId: requireValue("GROM_GITHUB_INSTALLATION_ID", /^[1-9][0-9]*$/u),
+    privateKeyPath: absolutePath("GROM_GITHUB_APP_PRIVATE_KEY_PATH"),
     pollIntervalMs: interval("GROM_QUEUE_POLL_INTERVAL_SECONDS", 60),
     reconcileIntervalMs: interval("GROM_QUEUE_RECONCILE_INTERVAL_SECONDS", 600),
     webhookDebounceMs,

@@ -129,6 +129,7 @@ export interface QueueReport {
       readonly occupancy_ms: number;
       readonly attempt_duration_ms: QueueReportDistribution;
       readonly individual_failure_rate: QueueReportRatio;
+      readonly speculative_ci_failure_rate: QueueReportRatio;
     };
     readonly latency: {
       readonly cohort_size: number;
@@ -164,8 +165,6 @@ export interface QueueReport {
     };
     readonly ci_runs_avoided: { readonly min: number | null; readonly max: number };
     readonly ci_minutes_saved: { readonly min: number | null; readonly max: number | null };
-    readonly speculative_ci_failure_rate: null;
-    readonly speculative_ci_failure_rate_status: "not_measured_in_shadow";
   };
 }
 
@@ -197,6 +196,7 @@ interface PrClosureRow {
 interface ItemTransitionRow {
   readonly entityId: string;
   readonly repositoryId: string;
+  readonly prNumber: number;
   readonly baseRef: string;
   readonly fromState: string | null;
   readonly toState: string;
@@ -213,6 +213,8 @@ interface BatchRow {
   readonly ortStepsJson: string | null;
   readonly ortOutcome: string | null;
   readonly ortOutcomeAtMs: number | null;
+  readonly ciVerdict: "passed" | "failed" | null;
+  readonly ciVerdictAtMs: number | null;
 }
 
 interface CiObservationRow {
@@ -307,7 +309,7 @@ function readFacts(
       .all(untilMs, prClosedKind, untilMs) as PrClosureRow[],
     itemTransitions: database
       .prepare(`SELECT transition.entity_id AS entityId, item.repository_id AS repositoryId,
-          item.base_ref AS baseRef, transition.from_state AS fromState,
+          item.pr_number AS prNumber, item.base_ref AS baseRef, transition.from_state AS fromState,
           transition.to_state AS toState, transition.at_ms AS atMs,
           json_extract(event.payload_json, '$.mergedAtMs') AS mergedAtMs
         FROM queue_transitions AS transition
@@ -323,7 +325,12 @@ function readFacts(
           batch.member_count AS memberCount, batch.created_at_ms AS createdAtMs,
           json_extract(event.payload_json, '$.ortDurationMs') AS ortDurationMs,
           json_extract(event.payload_json, '$.steps') AS ortStepsJson,
-          result.to_state AS ortOutcome, result.at_ms AS ortOutcomeAtMs
+          result.to_state AS ortOutcome, result.at_ms AS ortOutcomeAtMs,
+          CASE
+            WHEN verdict.seq IS NULL THEN NULL
+            WHEN verdict.to_state IN ('failed', 'cancelled') THEN 'failed'
+            ELSE 'passed'
+          END AS ciVerdict, verdict.at_ms AS ciVerdictAtMs
         FROM queue_batches AS batch
         LEFT JOIN queue_transitions AS result ON result.seq = (
           SELECT transition.seq FROM queue_transitions AS transition
@@ -332,6 +339,17 @@ function readFacts(
           ORDER BY transition.seq LIMIT 1
         )
         LEFT JOIN queue_events AS event ON event.seq = result.event_seq
+        LEFT JOIN queue_transitions AS verdict ON verdict.seq = (
+          SELECT transition.seq FROM queue_transitions AS transition
+          JOIN queue_events AS outcome ON outcome.seq = transition.event_seq
+          WHERE batch.simulated = 0 AND batch.scenario_id IN ('canary', 'active')
+            AND transition.entity_type = ? AND transition.entity_id = batch.id
+            AND transition.at_ms < ? AND transition.from_state = 'testing'
+            AND (outcome.kind IN ('batch_checks_passed', 'batch_canary_passed',
+                'batch_interaction', 'batch_checks_failed')
+              OR (outcome.kind = 'batch_cancelled' AND transition.reason = 'required_check_failed'))
+          ORDER BY transition.seq LIMIT 1
+        )
         WHERE batch.created_at_ms < ?
         ORDER BY batch.id`)
       .all(
@@ -340,6 +358,8 @@ function readFacts(
         cleanOrtState,
         conflictOrtState,
         technicalErrorOrtState,
+        batchEntityType,
+        untilMs,
         untilMs,
       ) as BatchRow[],
     ciObservations: database
@@ -454,6 +474,11 @@ interface EligibleEpisode {
   readonly mergedAtMs: number | null;
 }
 
+function landingTime(transition: ItemTransitionRow): number | null {
+  // A verified queue landing can precede GitHub's PR closure and merge timestamp.
+  return transition.toState === landedItemState ? (transition.mergedAtMs ?? transition.atMs) : null;
+}
+
 // An episode runs from the moment an item becomes eligible (queued, possibly batched) until it
 // leaves both states. Moving between queued and batched stays inside one episode.
 function eligibleEpisodes(transitions: readonly ItemTransitionRow[]): EligibleEpisode[] {
@@ -472,7 +497,7 @@ function eligibleEpisodes(transitions: readonly ItemTransitionRow[]): EligibleEp
           stream: joinKey(start.repositoryId, start.baseRef),
           startMs: start.atMs,
           endMs: transition.atMs,
-          mergedAtMs: transition.toState === landedItemState ? transition.mergedAtMs : null,
+          mergedAtMs: landingTime(transition),
         });
       }
     }
@@ -761,8 +786,6 @@ function summarizeScenario(
       min: minutesSaved(avoidedMin, minutesPerRun),
       max: minutesSaved(avoidedMax, minutesPerRun),
     },
-    speculative_ci_failure_rate: null,
-    speculative_ci_failure_rate_status: "not_measured_in_shadow",
   };
 }
 
@@ -793,12 +816,18 @@ function summarizeQueueReport(
   for (const row of [...facts.prObservations, ...facts.prClosures]) {
     if (inWindow(row.observedAtMs)) observedPrs.add(joinKey(row.repositoryId, row.prNumber));
   }
-  const mergedPrs = new Set<string>();
+  const mergeTimes = new Map<string, number>();
+  for (const transition of facts.itemTransitions) {
+    const atMs = landingTime(transition);
+    if (atMs !== null) mergeTimes.set(joinKey(transition.repositoryId, transition.prNumber), atMs);
+  }
+  // Prefer GitHub's merge timestamp when both the queue and GitHub observed the same landing.
   for (const row of facts.prClosures) {
-    if (row.mergedAtMs !== null && inWindow(row.mergedAtMs)) {
-      mergedPrs.add(joinKey(row.repositoryId, row.prNumber));
+    if (row.mergedAtMs !== null) {
+      mergeTimes.set(joinKey(row.repositoryId, row.prNumber), row.mergedAtMs);
     }
   }
+  const mergeCount = [...mergeTimes.values()].filter(inWindow).length;
 
   const episodes = eligibleEpisodes(facts.itemTransitions);
   const overlapsWindow = (episode: EligibleEpisode): boolean =>
@@ -889,6 +918,12 @@ function summarizeQueueReport(
     attributableCompleted.length,
   );
 
+  // Count completed gate verdicts in the window, including batches carried in. ORT errors,
+  // incomplete checks, and infrastructure failures provide no pass/fail verdict.
+  const speculativeVerdicts = facts.batches.filter(
+    ({ ciVerdictAtMs }) => ciVerdictAtMs !== null && inWindow(ciVerdictAtMs),
+  );
+
   return {
     schema_version: queueReportSchemaVersion,
     as_of: new Date(untilMs).toISOString(),
@@ -918,7 +953,7 @@ function summarizeQueueReport(
         eligible_episodes: windowEpisodes.length,
         carry_in: windowEpisodes.filter((episode) => episode.startMs < sinceMs).length,
         right_censored: windowEpisodes.filter((episode) => episode.endMs === null).length,
-        merges: { total: mergedPrs.size, squash: null, merge_commit: null },
+        merges: { total: mergeCount, squash: null, merge_commit: null },
       },
       assembly: {
         batches: batches.length,
@@ -952,6 +987,10 @@ function summarizeQueueReport(
         occupancy_ms: unionLengthMs(occupancyIntervals),
         attempt_duration_ms: attemptDuration,
         individual_failure_rate: failureRate,
+        speculative_ci_failure_rate: ratio(
+          speculativeVerdicts.filter(({ ciVerdict }) => ciVerdict === "failed").length,
+          speculativeVerdicts.length,
+        ),
       },
       latency: {
         cohort_size: cohort.length,
@@ -1050,6 +1089,7 @@ export function formatQueueReportText(report: QueueReport): string {
     `    Wall-clock occupancy (union of intervals): ${shownMs(ci.occupancy_ms)}`,
     `    Attempt duration: ${shownDistribution(ci.attempt_duration_ms)}`,
     `    Individual failure rate: ${shownRatio(ci.individual_failure_rate)}`,
+    `    Speculative CI failure rate: ${shownRatio(ci.speculative_ci_failure_rate)}`,
     "  Eligible-to-landed latency",
     `    Cohort: ${String(latency.cohort_size)} (${String(latency.landed)} landed, ${String(latency.exited_without_landing)} exited, ${String(latency.right_censored)} right-censored)`,
     `    Latency: ${shownDistribution(latency.eligible_to_landed_ms)}`,
@@ -1062,7 +1102,6 @@ export function formatQueueReportText(report: QueueReport): string {
     `  CI runs: B=1 ${String(scenario.ci_runs.b1)}; B=3 best ${String(scenario.ci_runs.b3_best_case)}, worst ${shown(scenario.ci_runs.b3_worst_case)}`,
     `  CI runs avoided: ${shownBand(scenario.ci_runs_avoided)}`,
     `  CI minutes saved: ${shownBand(scenario.ci_minutes_saved)}`,
-    `  Speculative CI failure rate: ${notAvailable} (shadow)`,
   ];
   return `${lines.join("\n")}\n`;
 }
