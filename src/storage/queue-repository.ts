@@ -209,7 +209,11 @@ export interface QueueRepository {
   // Atomically plans, records and applies the event. An expected plan must match the plan
   // computed under the writer lock.
   appendEvent(event: QueueEvent, expectedPlan?: QueueStepPlan): QueueAppendResult;
-  recordDelivery(input: RecordQueueDeliveryInput): QueueDeliveryRecordResult;
+  /** The legacy digest is evaluated only for a receipt written before raw-body hashing. */
+  recordDelivery(
+    input: RecordQueueDeliveryInput,
+    legacyDigest?: () => string,
+  ): QueueDeliveryRecordResult;
   listPendingDeliveries(limit?: number): QueueDeliveryRecord[];
   markDeliveryProcessed(
     id: string,

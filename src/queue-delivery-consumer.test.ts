@@ -498,20 +498,23 @@ test("the SQLite ledger records settled deliveries with structured reason codes"
     return `queue-delivery-${String(id)}`;
   };
   try {
-    const record = (deliveryId: string, repositoryId: number) =>
-      recordQueueWebhookDelivery({
+    const record = (deliveryId: string, repositoryId: number) => {
+      const payload = {
+        action: "synchronize",
+        installation: { id: 10 },
+        repository: { id: repositoryId },
+        pull_request: { number: 7, head: { sha: headA } },
+      };
+      return recordQueueWebhookDelivery({
         repository,
         deliveryId,
         eventName: "pull_request",
-        payload: {
-          action: "synchronize",
-          installation: { id: 10 },
-          repository: { id: repositoryId },
-          pull_request: { number: 7, head: { sha: headA } },
-        },
+        payload,
+        rawBody: Buffer.from(JSON.stringify(payload)),
         receivedAtMs: 1,
         nextId,
       });
+    };
     record("github-1", 20);
     record("github-2", 20);
     record("github-3", 99);

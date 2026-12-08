@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,12 +13,16 @@ import { QueueWakeSignal } from "./queue-delivery-consumer.js";
 import { type QueueFetchInput, QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubFatal } from "./queue-github-poller.js";
 import { openHostedQueueRuntime } from "./queue-runtime.js";
-import { recordQueueWebhookDelivery } from "./queue-webhook.js";
+import { recordQueueWebhookDelivery as recordWebhook } from "./queue-webhook.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const sample = { installationId: "8", repositoryId: "100", owner: "fixture", name: "sample" };
 const enabledInstance = parseGromConfig("version: 1\nqueue:\n  enabled: true\n");
+
+function recordQueueWebhookDelivery(input: Omit<Parameters<typeof recordWebhook>[0], "rawBody">) {
+  return recordWebhook({ ...input, rawBody: Buffer.from(JSON.stringify(input.payload)) });
+}
 
 test("closing the hosted queue aborts an in-flight request and releases the writer lock", {
   timeout: 10_000,

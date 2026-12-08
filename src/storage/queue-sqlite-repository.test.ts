@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
+import { digestJson } from "../engines/contract.js";
+import { QueueDeliveryConsumer, queueDeliveryReasonCodes } from "../queue-delivery-consumer.js";
+import { QueueCommandLedger } from "../queue-runtime-policy.js";
 import {
   type PrObservedPayload,
   planQueueStep,
@@ -17,6 +20,7 @@ import {
   queueReasons,
   replayQueueEvents,
 } from "../queue-state-machine.js";
+import { type QueueWebhookEventName, recordQueueWebhookDelivery } from "../queue-webhook.js";
 import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
 import {
   type QueueAppendResult,
@@ -33,6 +37,7 @@ import {
   type SqliteQueueRepository,
   verifyStoredQueueReplay,
 } from "./queue-sqlite-repository.js";
+import type { JsonObject } from "./repository.js";
 
 const repositoryId = "20002";
 const sha = (character: string): string => character.repeat(40);
@@ -119,7 +124,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 6);
+      assert.equal(database.pragma("user_version", { simple: true }), 7);
       const tables = (
         database
           .prepare(
@@ -178,7 +183,7 @@ test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", 
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 6);
+        assert.equal(database.pragma("user_version", { simple: true }), 7);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
@@ -937,13 +942,53 @@ test("repositories sharing a ledger isolate identical pull requests, candidates,
   });
 });
 
-test("a v0.19.0 ledger opens without migrating history, unresolved intents, or pending refs", async () => {
+test("migration 0007 compacts a populated v0.19.0 ledger and preserves delivery and replay behavior", async (t) => {
   const { directory, path } = temporaryDatabase();
+  const originalPath = join(directory, "before.sqlite");
+  const ledgerBytes = (file: string): number =>
+    statSync(file).size + (statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0);
+  const extra = "webhook data".repeat(5_000);
+  const scope = { installation: { id: 10001 }, repository: { id: 20002 } };
+  const push = { ...scope, ref: "refs/heads/main", after: sha("b"), extra };
+  const comment = (body: string, id: number) => ({
+    ...scope,
+    action: "created",
+    issue: { number: 42, pull_request: {} },
+    comment: {
+      id,
+      body,
+      created_at: new Date(id * 1_000).toISOString(),
+      user: { id: "30003", login: "maintainer", type: "User", extra },
+      extra,
+    },
+  });
+  const receive = (
+    repository: SqliteQueueRepository,
+    id: string,
+    eventName: QueueWebhookEventName,
+    payload: JsonObject,
+  ) =>
+    recordQueueWebhookDelivery({
+      repository,
+      deliveryId: `github-${id}`,
+      eventName,
+      payload,
+      rawBody: Buffer.from(JSON.stringify(payload, null, 2)),
+      receivedAtMs: 200,
+      nextId: () => `new-${id}`,
+    });
   try {
     const migrationHistory = (database: Database.Database): unknown[] =>
       database.prepare("SELECT * FROM schema_migrations ORDER BY version").all();
-    const before = new Database(path);
+    const deliveryMetadata = (database: Database.Database): unknown[] =>
+      database
+        .prepare(`SELECT id, github_delivery_id, installation_id, repository_id, event_name,
+        action, subject_number, head_sha, payload_digest, disposition, reason_code,
+        received_at_ms, processed_at_ms FROM queue_deliveries ORDER BY rowid`)
+        .all();
+    const before = new Database(originalPath);
     let history: unknown[];
+    let metadata: unknown[];
     try {
       before.pragma("foreign_keys = ON");
       const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
@@ -953,9 +998,82 @@ test("a v0.19.0 ledger opens without migrating history, unresolved intents, or p
       );
       history = migrationHistory(before);
       assert.equal(history.length, 6);
+      before.pragma("journal_mode = WAL");
+      const insert = before.prepare(`INSERT INTO queue_deliveries (
+        id, github_delivery_id, installation_id, repository_id, event_name, action,
+        subject_number, head_sha, payload_digest, payload_json, disposition, reason_code,
+        received_at_ms, processed_at_ms
+      ) VALUES (?, ?, '10001', '20002', ?, ?, ?, ?, ?, ?, ?, ?, 100, ?)`);
+      const settle = (
+        id: string,
+        event: QueueWebhookEventName,
+        payload: JsonObject,
+        disposition: "pending" | "processed" | "ignored",
+        reason: string | null,
+        head: string | null = null,
+      ) =>
+        insert.run(
+          id,
+          `github-${id}`,
+          event,
+          payload.action ?? null,
+          event === "push" ? null : 42,
+          head,
+          digestJson(payload),
+          JSON.stringify(payload),
+          disposition,
+          reason,
+          disposition === "pending" ? null : 101,
+        );
+      before.transaction(() => {
+        settle(
+          "enqueue",
+          "issue_comment",
+          comment("/grom queue", 1),
+          "processed",
+          "command_authorized",
+        );
+        settle(
+          "dequeue",
+          "issue_comment",
+          comment("/grom dequeue\n", 2),
+          "processed",
+          "command_authorized",
+        );
+        settle(
+          "pending-command",
+          "issue_comment",
+          comment("/grom queue status", 3),
+          "pending",
+          null,
+        );
+        settle("pending-push", "push", push, "pending", null, push.after);
+        for (let index = 0; index < 32; index += 1) {
+          settle(
+            `ignored-${index}`,
+            "issue_comment",
+            comment(extra, index + 10),
+            "ignored",
+            "not_queue_command",
+          );
+          settle(
+            `processed-${index}`,
+            "pull_request",
+            { ...scope, action: "opened", extra },
+            "processed",
+            "wake_triggered",
+            sha("b"),
+          );
+        }
+      })();
+      metadata = deliveryMetadata(before);
+      before.pragma("wal_checkpoint(TRUNCATE)");
     } finally {
       before.close();
     }
+    copyFileSync(originalPath, path);
+    const beforeBytes = ledgerBytes(path);
+    assert.ok(beforeBytes > 4_000_000);
 
     assert.deepEqual(verifyStoredQueueReplay(path, repositoryId), {
       eventCount: 6,
@@ -995,14 +1113,99 @@ test("a v0.19.0 ledger opens without migrating history, unresolved intents, or p
         laneKey: "global",
         batchSha: sha("c"),
       });
+      assert.deepEqual(
+        repository.listPrHeadObservations(repositoryId, 42),
+        Array.from({ length: 32 }, () => ({
+          headSha: sha("b"),
+          atMs: 100,
+          synchronize: false,
+          opened: true,
+        })),
+      );
+      for (const [id, event, payload] of [
+        ["ignored-0", "issue_comment", comment(extra, 10)],
+        ["pending-push", "push", push],
+      ] as const) {
+        assert.deepEqual(receive(repository, id, event, payload), {
+          status: "duplicate",
+          id,
+          disposition: id === "ignored-0" ? "ignored" : "pending",
+        });
+        assert.throws(
+          () => receive(repository, id, event, { ...payload, extra: "different" }),
+          QueueEventConflictError,
+        );
+      }
+      assert.deepEqual(receive(repository, "fresh-push", "push", push), {
+        status: "recorded",
+        id: "new-fresh-push",
+        disposition: "pending",
+      });
     } finally {
       await repository.close();
     }
     withRawDatabase(path, (database) => {
-      assert.equal(database.pragma("user_version", { simple: true }), 6);
-      assert.deepEqual(migrationHistory(database), history);
+      assert.equal(database.pragma("user_version", { simple: true }), 7);
+      assert.deepEqual(migrationHistory(database).slice(0, 6), history);
+      assert.deepEqual(deliveryMetadata(database).slice(0, metadata.length), metadata);
+      assert.equal(
+        database
+          .prepare(`SELECT count(*) FROM queue_deliveries
+        WHERE (id LIKE 'ignored-%' OR id LIKE 'processed-%') AND payload_json = '{}'`)
+          .pluck()
+          .get(),
+        64,
+      );
       assert.deepEqual(database.pragma("foreign_key_check"), []);
+      database.exec("VACUUM");
+      database.pragma("wal_checkpoint(TRUNCATE)");
     });
+    const afterBytes = ledgerBytes(path);
+    t.diagnostic(`Compacted fixture DB + WAL: ${beforeBytes} -> ${afterBytes} bytes`);
+    assert.ok(beforeBytes > 10 * afterBytes);
+    assert.deepEqual(verifyStoredQueueReplay(path, repositoryId).mismatches, []);
+
+    const reopened = await openQueueRepository(path);
+    try {
+      const commands = new QueueCommandLedger();
+      commands.restore(
+        reopened.listDeliveriesWithReason(repositoryId, queueDeliveryReasonCodes.commandAuthorized),
+      );
+      assert.deepEqual(commands.facts(42), [
+        { command: "enqueue", boundHeadSha: "" },
+        { command: "remove", boundHeadSha: "" },
+      ]);
+      assert.deepEqual(
+        reopened.listPendingDeliveries().map(({ id }) => id),
+        ["pending-command", "pending-push", "new-fresh-push"],
+      );
+      for (const push of reopened
+        .listPendingDeliveries()
+        .filter(({ eventName }) => eventName === "push")) {
+        assert.deepEqual(JSON.parse(push.payloadJson), { ref: "refs/heads/main" });
+      }
+      const consumer = new QueueDeliveryConsumer({
+        repository: reopened,
+        repositoryIds: [repositoryId],
+        debounceMs: 0,
+        maxDebounceMs: 0,
+        webhookGapMs: 1_000,
+        now: () => 200,
+      });
+      assert.deepEqual(consumer.poll(), { claimed: 3, ignored: 0 });
+      const [wake] = consumer.takeDue();
+      assert.ok(wake);
+      assert.deepEqual(
+        wake.commands.map(({ command, commentId, actorId }) => ({
+          command,
+          commentId,
+          actorId,
+        })),
+        [{ command: "status", commentId: "3", actorId: "30003" }],
+      );
+    } finally {
+      await reopened.close();
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -1016,7 +1219,7 @@ test("migration 0005 adds a strict outbox with structural checks on a v4 ledger"
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 6);
+        assert.equal(database.pragma("user_version", { simple: true }), 7);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_outbox'")
@@ -1101,7 +1304,8 @@ test("migration 0006 seeds cleanup for older batches that reached testing", asyn
     // Re-create the v5 layout while keeping its event and batch history.
     withRawDatabase(path, (database) => {
       database.exec("DROP TABLE queue_pending_refs");
-      database.prepare("DELETE FROM schema_migrations WHERE version = 6").run();
+      database.exec("ALTER TABLE queue_deliveries DROP COLUMN digest_is_raw");
+      database.prepare("DELETE FROM schema_migrations WHERE version > 5").run();
       database.pragma("user_version = 5");
     });
     const upgraded = await openQueueRepository(path);

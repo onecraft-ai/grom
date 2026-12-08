@@ -312,20 +312,28 @@ export class SqliteQueueRepository implements QueueRepository {
     }
   }
 
-  recordDelivery(input: RecordQueueDeliveryInput): QueueDeliveryRecordResult {
+  recordDelivery(
+    input: RecordQueueDeliveryInput,
+    legacyDigest?: () => string,
+  ): QueueDeliveryRecordResult {
     this.#assertWritable();
     return this.#database
       .transaction((): QueueDeliveryRecordResult => {
         const existing = this.#database
           .prepare(
-            `SELECT id, disposition, payload_digest AS payloadDigest
+            `SELECT id, disposition, payload_digest AS payloadDigest, digest_is_raw AS digestIsRaw
           FROM queue_deliveries WHERE github_delivery_id = ?`,
           )
           .get(input.githubDeliveryId) as
-          | Pick<QueueDeliveryRecord, "id" | "disposition" | "payloadDigest">
+          | (Pick<QueueDeliveryRecord, "id" | "disposition" | "payloadDigest"> & {
+              digestIsRaw: number;
+            })
           | undefined;
         if (existing !== undefined) {
-          if (existing.payloadDigest !== input.payloadDigest) {
+          if (
+            existing.payloadDigest !== input.payloadDigest &&
+            (existing.digestIsRaw === 1 || existing.payloadDigest !== legacyDigest?.())
+          ) {
             throw new QueueEventConflictError(
               `GitHub delivery ${input.githubDeliveryId} was already recorded with a different payload`,
             );
@@ -337,8 +345,8 @@ export class SqliteQueueRepository implements QueueRepository {
             `INSERT INTO queue_deliveries (
             id, github_delivery_id, installation_id, repository_id, event_name, action,
             subject_number, head_sha, payload_digest, payload_json, disposition, reason_code,
-            received_at_ms, processed_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            received_at_ms, processed_at_ms, digest_is_raw
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
           )
           .run(
             input.id,
