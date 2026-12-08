@@ -11,9 +11,11 @@ import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
+import { QueueRunner } from "./queue-runner.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
 import { planRecordedQueueStep } from "./queue-state-machine.js";
+import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 test("exact-base queue policy gates opt-in and controls check run publication", async (t) => {
@@ -1575,5 +1577,330 @@ test("legacyProtection, advancedReviews, and strictRequiredChecks still withhold
       flight.close();
       await repository.close();
     }
+  }
+});
+
+test("targeted webhook wake re-reads only touched PR and active batch members while preserving all queued PRs", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-cached-poll-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let now = Date.parse("2026-03-01T10:00:00Z");
+  const repositoryId = 55;
+  const repoPath = "/repos/fixture/sample";
+  let base = "a".repeat(40);
+  const heads = new Map([
+    [1, "1".repeat(40)],
+    [2, "2".repeat(40)],
+    [3, "3".repeat(40)],
+  ]);
+  const closedPrs = new Set<number>();
+  const requests: string[] = [];
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (target, init) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      requests.push(`${init?.method ?? "GET"} ${path}${url.search}`);
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          [1, 2, 3]
+            .filter((number) => !closedPrs.has(number))
+            .map((number) => ({ number, updated_at: new Date(now).toISOString() })),
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        return Response.json({
+          number,
+          state: closedPrs.has(number) ? "closed" : "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          labels: [{ name: "queue" }],
+          head: { sha: heads.get(number), repo: { id: repositoryId } },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const syncedPrs: number[] = [];
+  const checkRuns = new QueueCheckRunSync(async ({ prNumber }) => {
+    return { status: "created", checkRunId: String(prNumber) };
+  });
+  const origSync = checkRuns.sync.bind(checkRuns);
+  checkRuns.sync = (input) => {
+    syncedPrs.push(input.prNumber);
+    return origSync(input);
+  };
+  let policy: QueuePolicy = {
+    ...defaultGromConfig.queue,
+    enabled: true,
+    mode: "canary",
+    checkRun: { ...defaultGromConfig.queue.checkRun, enabled: true },
+  };
+  let lastObservedMembers: ReadonlySet<number> = new Set();
+  let lastLocalHeads: ReadonlySet<string> = new Set();
+  let lastCandidatePrs: number[] = [];
+  const mirror = await QueueGitMirror.open(root, repositoryId);
+  // Seed bare git mirror so prepareCandidates / changedPaths succeed without network.
+  const seed = join(root, "seed");
+  await mkdir(seed, { recursive: true });
+  const gitEnv = gitEnvironment(root);
+  await execFileAsync("git", ["init", "-b", "main"], { cwd: seed, env: gitEnv });
+  await execFileAsync("git", ["config", "user.email", "test@example.com"], {
+    cwd: seed,
+    env: gitEnv,
+  });
+  await execFileAsync("git", ["config", "user.name", "Test"], { cwd: seed, env: gitEnv });
+  await writeFile(join(seed, "file.txt"), "base\n");
+  await execFileAsync("git", ["add", "file.txt"], { cwd: seed, env: gitEnv });
+  await execFileAsync("git", ["commit", "-m", "base"], { cwd: seed, env: gitEnv });
+  base = (
+    await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: seed, env: gitEnv })
+  ).stdout.trim();
+  for (const [number] of heads) {
+    await execFileAsync("git", ["checkout", "-B", `pr-${String(number)}`, base], {
+      cwd: seed,
+      env: gitEnv,
+    });
+    await writeFile(join(seed, `pr-${String(number)}.txt`), `pr ${String(number)}\n`);
+    await execFileAsync("git", ["add", `pr-${String(number)}.txt`], {
+      cwd: seed,
+      env: gitEnv,
+    });
+    await execFileAsync("git", ["commit", "-m", `pr ${String(number)}`], {
+      cwd: seed,
+      env: gitEnv,
+    });
+    const sha = (
+      await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: seed, env: gitEnv })
+    ).stdout.trim();
+    heads.set(number, sha);
+    await execFileAsync("git", ["update-ref", `refs/pull/${String(number)}/head`, sha], {
+      cwd: seed,
+      env: gitEnv,
+    });
+  }
+  await execFileAsync("git", ["checkout", "main"], { cwd: seed, env: gitEnv });
+  try {
+    const shadow = new ShadowQueueRunner({
+      repositoryId,
+      targetRef: "main",
+      repository,
+      mirror,
+      flight,
+    });
+    const runner = new QueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror,
+      flight,
+      mirrorTransport: async () => ({ remote: seed }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: { resolve: async () => policy },
+      commands: new QueueCommandLedger(),
+      checkRuns,
+      modes: {
+        shadow,
+        canary: {
+          mode: "canary",
+          settle: async (cycle) => {
+            lastObservedMembers = cycle.observedMembers;
+            lastLocalHeads = cycle.localHeads;
+            const prepared = await cycle.prepareCandidates();
+            lastCandidatePrs = (prepared?.candidates ?? []).map(({ prNumber }) => prNumber);
+            return shadow.settle(cycle);
+          },
+          advance: async (cycle) => {
+            await shadow.advance(cycle);
+          },
+        },
+      },
+    });
+    const counts = () => ({ http200: 0, http304: 0, httpErr: 0 });
+
+    // Cycle 1: full crawl populates cache and enqueues PRs 1, 2, 3.
+    await runner.cycle(false, counts());
+    assert.deepEqual([...lastObservedMembers].sort(), [1, 2, 3]);
+    assert.equal(lastLocalHeads.size, 3);
+    assert.ok(requests.some((req) => req.includes("/pulls?state=open")));
+
+    // Start an active (non-terminal) batch containing PR 1.
+    const snapshot = repository.loadSnapshot(String(repositoryId));
+    const item1 = [...snapshot.items.values()].find((item) => item.prNumber === 1);
+    assert.ok(item1);
+    repository.appendEvent({
+      eventId: "batch-1-start",
+      repositoryId: String(repositoryId),
+      observedAtMs: now,
+      simulated: true,
+      kind: "batch_assembly_started",
+      payload: {
+        batchId: "batch-1",
+        targetRef: "main",
+        scenarioId: "shadow",
+        attemptKind: "shadow_ort",
+        laneKey: "fifo",
+        parentBatchId: null,
+        baseSha: base,
+        memberItemIds: [item1.id],
+        depth: 0,
+        authorDateMs: now,
+      },
+    });
+
+    // Cycle 2: targeted wake for PR 3 only -> re-reads PR 3 (subject) and PR 1 (active batch member),
+    // skips /pulls?state=open and PR 2, while preserving all 3 in prepareCandidates & syncCheckRuns.
+    now += 1_000;
+    requests.length = 0;
+    syncedPrs.length = 0;
+    await runner.cycle(false, counts(), undefined, {
+      subjectNumbers: [3],
+      hasAmbiguousEvent: false,
+      fullPoll: false,
+    });
+    assert.equal(
+      requests.some((req) => req.includes("/pulls?state=open")),
+      false,
+      "targeted wake must not list open PRs",
+    );
+    assert.equal(
+      requests.some((req) => req.includes("/pulls/2")),
+      false,
+      "targeted wake must not re-read untouched PR 2",
+    );
+    assert.ok(
+      requests.some((req) => req.includes("/pulls/1")),
+      "targeted wake must re-read active batch member PR 1",
+    );
+    assert.ok(
+      requests.some((req) => req.includes("/pulls/3")),
+      "targeted wake must re-read touched PR 3",
+    );
+    assert.deepEqual([...lastObservedMembers].sort(), [1, 2, 3]);
+    assert.equal(lastLocalHeads.size, 3);
+    assert.deepEqual([...lastCandidatePrs].sort(), [1, 2, 3]);
+    assert.deepEqual([...syncedPrs].sort(), [1, 2, 3]);
+
+    // Cycle 3: targeted wake when PR 3 closes -> removes PR 3 from cache.
+    closedPrs.add(3);
+    now += 1_000;
+    requests.length = 0;
+    syncedPrs.length = 0;
+    await runner.cycle(false, counts(), undefined, {
+      subjectNumbers: [3],
+      hasAmbiguousEvent: false,
+      fullPoll: false,
+    });
+    assert.deepEqual([...lastCandidatePrs].sort(), [1, 2]);
+    assert.deepEqual([...syncedPrs].sort(), [1, 2]);
+
+    // Cycle 4: subsequent targeted wake for PR 2 no longer includes closed PR 3.
+    now += 1_000;
+    requests.length = 0;
+    await runner.cycle(false, counts(), undefined, {
+      subjectNumbers: [2],
+      hasAmbiguousEvent: false,
+      fullPoll: false,
+    });
+    assert.deepEqual([...lastObservedMembers].sort(), [1, 2]);
+    assert.deepEqual([...lastCandidatePrs].sort(), [1, 2]);
+
+    // Cycle 5: ambiguous webhook (e.g. push/status) forces a full crawl.
+    now += 1_000;
+    requests.length = 0;
+    await runner.cycle(false, counts(), undefined, {
+      subjectNumbers: [2],
+      hasAmbiguousEvent: true,
+      fullPoll: false,
+    });
+    assert.ok(
+      requests.some((req) => req.includes("/pulls?state=open")),
+      "ambiguous webhook must force a full open-PR crawl",
+    );
+
+    // Cycle 6: base_advanced forces a full crawl even on a targeted wake.
+    now += 1_000;
+    requests.length = 0;
+    await execFileAsync("git", ["checkout", "-B", "main", base], {
+      cwd: seed,
+      env: gitEnv,
+    });
+    await writeFile(join(seed, "base2.txt"), "base2\n");
+    await execFileAsync("git", ["add", "base2.txt"], { cwd: seed, env: gitEnv });
+    await execFileAsync("git", ["commit", "-m", "base2"], { cwd: seed, env: gitEnv });
+    base = (
+      await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: seed, env: gitEnv })
+    ).stdout.trim();
+    await runner.cycle(false, counts(), undefined, {
+      subjectNumbers: [2],
+      hasAmbiguousEvent: false,
+      fullPoll: false,
+    });
+    assert.ok(
+      requests.some((req) => req.includes("/pulls?state=open")),
+      "base_advanced must force a full open-PR crawl",
+    );
+
+    // Cycle 7: policy change forces a full crawl even on a targeted wake.
+    now += 1_000;
+    requests.length = 0;
+    policy = { ...policy, batch: { ...policy.batch, maxSize: 4 } };
+    await runner.cycle(false, counts(), undefined, {
+      subjectNumbers: [2],
+      hasAmbiguousEvent: false,
+      fullPoll: false,
+    });
+    assert.ok(
+      requests.some((req) => req.includes("/pulls?state=open")),
+      "policy change must force a full open-PR crawl",
+    );
+  } finally {
+    flight.close();
+    await repository.close();
   }
 });
