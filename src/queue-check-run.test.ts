@@ -1164,3 +1164,34 @@ test("publishQueueCheckRunRejectionNote stays within 65535 chars when conflict c
   assert.ok(patchedSummary.length <= 65_535);
   assert.match(patchedSummary, /Command `\/grom queue` ignored/u);
 });
+
+test("buildQueueCheckRun renders advisorDiagnosis safely within summary budget", () => {
+  const payload = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 16,
+    headSha: "f".repeat(40),
+    state: "evicted",
+    reasonCode: "singleton_failure_confirmed",
+    advisorDiagnosis: {
+      category: "test_failure",
+      summary: "Test `foo` failed.\nSee line 12.",
+      evidence: [
+        {
+          file: "src/foo.test.ts",
+          line: 12,
+          snippet: "AssertionError: `a` !== `b`",
+        },
+      ],
+      suggestedAction: "Fix `foo` expectation at src/foo.test.ts:12.",
+      confidence: "high",
+    },
+  });
+  assert.match(
+    payload.output.summary,
+    /### Failure diagnosis \(`test_failure`, confidence: `high`\)/u,
+  );
+  assert.match(payload.output.summary, /Test `foo` failed\. See line 12\./u);
+  assert.match(payload.output.summary, /`src\/foo\.test\.ts:12`/u);
+  assert.match(payload.output.summary, /`` AssertionError: `a` !== `b` ``/u);
+  assert.ok(payload.output.summary.length <= 65_535);
+});

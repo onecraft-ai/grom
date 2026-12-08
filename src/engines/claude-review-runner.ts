@@ -125,6 +125,7 @@ function terminalFailureCode(result: Record<string, unknown>): string {
 function unsafeInitReason(
   message: Record<string, unknown>,
   allowed: ReadonlySet<string>,
+  requireHostedWeb: boolean,
 ): string | null {
   const servers = Array.isArray(message.mcp_servers) ? message.mcp_servers : [];
   const serverNames = servers.map((server) =>
@@ -146,7 +147,7 @@ function unsafeInitReason(
     reasons.push(`unexpected_tools=${unexpectedTools.join(",")}`);
   }
   // Claude CLI with CLAUDE_CODE_OAUTH_TOKEN omits WebFetch from system/init.tools while keeping WebSearch.
-  if (!hostedWebTools.some((name) => tools.includes(name))) {
+  if (requireHostedWeb && !hostedWebTools.some((name) => tools.includes(name))) {
     reasons.push("missing_hosted_web");
   }
   return reasons.length === 0 ? null : redact(reasons.join("; "));
@@ -177,7 +178,8 @@ export async function runClaudeReviewTurn(input: {
     };
   });
   const repositoryToolNames = input.request.tools.map(({ name }) => qualifiedToolName(name));
-  const allowedTools = [...repositoryToolNames, ...hostedWebTools];
+  const hostedWeb = input.request.disableHostedWeb === true ? [] : [...hostedWebTools];
+  const allowedTools = [...repositoryToolNames, ...hostedWeb];
   const stablePrefix = JSON.stringify({
     role: "GROM isolated subscription review engine",
     invariants: [
@@ -207,7 +209,7 @@ export async function runClaudeReviewTurn(input: {
           tools: repositoryTools,
         }),
       },
-      tools: [...hostedWebTools],
+      tools: hostedWeb,
       allowedTools,
       agents: {},
       skills: [],
@@ -305,7 +307,7 @@ export async function runClaudeReviewTurn(input: {
     for await (const raw of stream) {
       const message = schemaRecord(raw, "claude sdk message");
       if (message.type === "system" && message.subtype === "init") {
-        const unsafeReason = unsafeInitReason(message, allowed);
+        const unsafeReason = unsafeInitReason(message, allowed, hostedWeb.length > 0);
         if (unsafeReason !== null) {
           return Object.freeze({
             type: "terminal",

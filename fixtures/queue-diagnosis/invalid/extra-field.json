@@ -1,0 +1,8 @@
+{
+  "category": "test_failure",
+  "summary": "Unit test failed.",
+  "evidence": [],
+  "suggestedAction": "Re-run locally.",
+  "confidence": "high",
+  "unexpected": true
+}

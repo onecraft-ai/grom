@@ -11,6 +11,7 @@ import {
   observeClaudeSubscriptionAuth,
 } from "./engines/claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "./engines/codex-subscription-engine.js";
+import { QueueDiagnosisEngine } from "./engines/queue-diagnosis-engine.js";
 import { cacheHitRatio, EngineExecutionError } from "./engines/contract.js";
 import { anthropicGatewayHeaderSecrets } from "./engines/local-review-engine.js";
 import { ProviderRoutingEngine } from "./engines/provider-routing-engine.js";
@@ -1240,6 +1241,28 @@ export async function startGromServe(
     },
     onError: reportError,
   });
+  const claudeDiagnose =
+    configuration.claudeImage !== undefined
+      ? (() => {
+          const engine = new QueueDiagnosisEngine({
+            providerImage: configuration.claudeImage,
+            ...(configuration.claudeHomePath === undefined
+              ? {}
+              : { claudeHomePath: configuration.claudeHomePath }),
+            credential: instanceDefaults.engine.providers.claude.credential,
+            runtime: instanceDefaults.engine.providers.claude.runtime,
+            ...(configuration.claudeGatewayCaPath === undefined
+              ? {}
+              : { gatewayCaPath: configuration.claudeGatewayCaPath }),
+            model: instanceDefaults.queue.advisor.model,
+            forbiddenCredentialValues,
+            outputKnownSecrets,
+            sandboxResources: instanceDefaults.sandbox,
+          });
+          return (request: Parameters<QueueDiagnosisEngine["diagnose"]>[0]) =>
+            engine.diagnose(request);
+        })()
+      : undefined;
   // An unusable queue ledger or configuration stops only the queue. Review and Triage keep serving.
   const queueRuntime = await openHostedQueueRuntime({
     appId: configuration.githubAppId,
@@ -1248,6 +1271,7 @@ export async function startGromServe(
     repositories: registeredRepositories,
     instanceConfig,
     logger,
+    ...(claudeDiagnose === undefined ? {} : { diagnose: claudeDiagnose }),
   }).catch((error: unknown) => {
     logger.error("queue.runtime_stopped", { error, reasonCode: "queue_runtime_unavailable" });
     return undefined;

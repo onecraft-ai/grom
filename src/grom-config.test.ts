@@ -944,6 +944,14 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     },
     landing: { fastPathAttempts: 3 },
     poller: { maxPages: 100 },
+    advisor: {
+      enabled: false,
+      publish: false,
+      model: "claude-haiku-4-5",
+      timeoutMs: 90_000,
+      maxConcurrent: 1,
+      maxPerDay: 30,
+    },
   };
   assert.deepEqual(defaultGromConfig.queue, expected);
   const defaults = resolveGromConfig(undefined, undefined);
@@ -983,6 +991,24 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     ).config.queue.speculation.detectRunnerShutdown,
     true,
   );
+  assert.equal(
+    resolveGromConfig(
+      parseGromConfig("version: 1\nqueue:\n  advisor:\n    enabled: true\n    publish: true\n"),
+      parseGromConfig("version: 1\n"),
+    ).config.queue.advisor.enabled,
+    false,
+  );
+  const advisorBoth = resolveGromConfig(
+    parseGromConfig(
+      "version: 1\nqueue:\n  advisor:\n    enabled: true\n    publish: true\n    maxPerDay: 50\n",
+    ),
+    parseGromConfig(
+      "version: 1\nqueue:\n  advisor:\n    enabled: true\n    publish: true\n    maxPerDay: 10\n",
+    ),
+  ).config.queue.advisor;
+  assert.equal(advisorBoth.enabled, true);
+  assert.equal(advisorBoth.publish, true);
+  assert.equal(advisorBoth.maxPerDay, 10);
 });
 
 test("queue merge fails closed across instance and repository", () => {

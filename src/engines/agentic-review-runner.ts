@@ -80,6 +80,7 @@ export interface AgenticTurnDriver {
     readonly tools: readonly CodexDynamicToolSpec[];
     readonly budgets: ReviewEngineRequest["budgets"];
     readonly signal: AbortSignal;
+    readonly disableHostedWeb?: boolean;
     readonly canCompleteReview: () => boolean;
     readonly executeTool: (input: {
       readonly callId: string;

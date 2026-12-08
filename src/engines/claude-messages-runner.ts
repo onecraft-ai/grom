@@ -1075,8 +1075,12 @@ export async function runClaudeMessagesTurn(input: {
           input_schema: spec.inputSchema as unknown as Anthropic.Tool.InputSchema,
         }),
       ),
-      { type: "web_search_20250305", name: "web_search" },
-      { type: "web_fetch_20250910", name: "web_fetch" },
+      ...(request.disableHostedWeb === true
+        ? []
+        : [
+            { type: "web_search_20250305" as const, name: "web_search" as const },
+            { type: "web_fetch_20250910" as const, name: "web_fetch" as const },
+          ]),
       {
         name: structuredOutputTool,
         description:

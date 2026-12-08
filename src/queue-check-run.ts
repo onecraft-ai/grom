@@ -1,5 +1,6 @@
 import type { GitHubRestApi } from "./github-publication.js";
 import type { GromConfig } from "./grom-config.js";
+import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 
 export const queueCheckRunName = "grom/queue";
 
@@ -55,6 +56,7 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly enableRequeueAction?: boolean;
   readonly rejectionNote?: string;
   readonly conflictContext?: QueueCheckRunConflictContext;
+  readonly advisorDiagnosis?: QueueDiagnosisStructuredOutput;
 }
 
 const presentation: Readonly<
@@ -191,6 +193,56 @@ function renderConflictContext(
   return `${header}${lines.join("").trimEnd()}`;
 }
 
+function sanitizeProseLine(value: string): string {
+  return value
+    .replaceAll("\r", " ")
+    .replaceAll("\n", " ")
+    .replaceAll("@", "@\u200b")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("![", "!\u200b[")
+    .trim();
+}
+
+function renderAdvisorDiagnosis(
+  diagnosis: QueueDiagnosisStructuredOutput,
+  budgetChars: number,
+): string | undefined {
+  const header = `### Failure diagnosis (\`${diagnosis.category}\`, confidence: \`${diagnosis.confidence}\`)`;
+  const summary = sanitizeProseLine(diagnosis.summary);
+  const action = `Suggested next step: ${sanitizeProseLine(diagnosis.suggestedAction)}`;
+  const core = `${header}\n\n${summary}\n\n${action}`;
+  if (core.length > budgetChars) return undefined;
+  if (diagnosis.evidence.length === 0) return core;
+
+  const evidenceHeader = "\n\nEvidence:\n";
+  const omittedNote = "\n_(additional evidence omitted due to GitHub summary size limit)_";
+  const evidenceLines: string[] = [];
+  let used = core.length + evidenceHeader.length;
+  let omitted = false;
+  for (let i = 0; i < diagnosis.evidence.length; i++) {
+    const item = diagnosis.evidence[i];
+    if (item === undefined) continue;
+    const location =
+      item.file === undefined
+        ? ""
+        : item.line === undefined
+          ? `${escapeInlineCode(item.file)}: `
+          : `${escapeInlineCode(`${item.file}:${String(item.line)}`)}: `;
+    const line = `- ${location}${escapeInlineCode(item.snippet)}\n`;
+    const reserve = i < diagnosis.evidence.length - 1 ? omittedNote.length : 0;
+    if (used + line.length + reserve > budgetChars) {
+      omitted = true;
+      break;
+    }
+    evidenceLines.push(line);
+    used += line.length;
+  }
+  if (evidenceLines.length === 0) return core;
+  const footer = omitted ? omittedNote : "";
+  return `${header}\n\n${summary}${evidenceHeader}${evidenceLines.join("").trimEnd()}${footer}\n\n${action}`;
+}
+
 export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPayload {
   const view = presentation[input.state];
   if (view === undefined) throw new Error("queue check run state is invalid");
@@ -224,7 +276,15 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     input.conflictContext !== undefined && conflictBudget > 80
       ? renderConflictContext(input.conflictContext, conflictBudget)
       : undefined;
-  const summary = conflictSection === undefined ? baseText : `${baseText}\n\n${conflictSection}`;
+  const afterConflict =
+    conflictSection === undefined ? baseText : `${baseText}\n\n${conflictSection}`;
+  const advisorBudget = maxCheckRunSummaryChars - afterConflict.length - 2;
+  const advisorSection =
+    input.advisorDiagnosis !== undefined && advisorBudget > 80
+      ? renderAdvisorDiagnosis(input.advisorDiagnosis, advisorBudget)
+      : undefined;
+  const summary =
+    advisorSection === undefined ? afterConflict : `${afterConflict}\n\n${advisorSection}`;
   const conclusion =
     input.state === "evicted" &&
     (input.reasonCode === "not_opted_in" || input.reasonCode === "opted_out")
@@ -486,7 +546,7 @@ export async function publishQueueCheckRunRejectionNote(
     let updatedSummary = combined;
     if (updatedSummary.length > maxCheckRunSummaryChars) {
       const conflictMarker = existingSummary.search(
-        /\n\n(?:Conflicts with target base |Merge conflict(?: in batch | at base ))/u,
+        /\n\n(?:Conflicts with target base |Merge conflict(?: in batch | at base )|### Failure diagnosis \()/u,
       );
       const trimmedBase =
         conflictMarker >= 0 ? existingSummary.slice(0, conflictMarker) : existingSummary;

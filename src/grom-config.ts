@@ -157,6 +157,14 @@ export interface GromConfig {
     readonly poller: {
       readonly maxPages: number;
     };
+    readonly advisor: {
+      readonly enabled: boolean;
+      readonly publish: boolean;
+      readonly model: string;
+      readonly timeoutMs: number;
+      readonly maxConcurrent: number;
+      readonly maxPerDay: number;
+    };
   };
   readonly sandbox: AnalysisContainerResources;
 }
@@ -307,6 +315,14 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     }),
     landing: Object.freeze({ fastPathAttempts: 3 }),
     poller: Object.freeze({ maxPages: 100 }),
+    advisor: Object.freeze({
+      enabled: false,
+      publish: false,
+      model: "claude-haiku-4-5",
+      timeoutMs: 90_000,
+      maxConcurrent: 1,
+      maxPerDay: 30,
+    }),
   }),
   sandbox: defaultAnalysisContainerResources,
 });
@@ -451,6 +467,8 @@ function resolveQueue(
   const repositoryLanding = record(repositoryQueue.landing);
   const instancePoller = record(instanceQueue.poller);
   const repositoryPoller = record(repositoryQueue.poller);
+  const instanceAdvisor = record(instanceQueue.advisor);
+  const repositoryAdvisor = record(repositoryQueue.advisor);
   const minSize = Math.max(
     Number(instanceBatch.minSize ?? defaults.batch.minSize),
     Number(repositoryBatch.minSize ?? 1),
@@ -555,6 +573,23 @@ function resolveQueue(
     poller: {
       maxPages: Number(
         repositoryPoller.maxPages ?? instancePoller.maxPages ?? defaults.poller.maxPages,
+      ),
+    },
+    advisor: {
+      enabled: instanceAdvisor.enabled === true && repositoryAdvisor.enabled === true,
+      publish: instanceAdvisor.publish === true && repositoryAdvisor.publish === true,
+      model: String(instanceAdvisor.model ?? defaults.advisor.model),
+      timeoutMs: Math.min(
+        Number(instanceAdvisor.timeoutMs ?? defaults.advisor.timeoutMs),
+        Number(repositoryAdvisor.timeoutMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      maxConcurrent: Math.min(
+        Number(instanceAdvisor.maxConcurrent ?? defaults.advisor.maxConcurrent),
+        Number(repositoryAdvisor.maxConcurrent ?? Number.MAX_SAFE_INTEGER),
+      ),
+      maxPerDay: Math.min(
+        Number(instanceAdvisor.maxPerDay ?? defaults.advisor.maxPerDay),
+        Number(repositoryAdvisor.maxPerDay ?? Number.MAX_SAFE_INTEGER),
       ),
     },
   };
