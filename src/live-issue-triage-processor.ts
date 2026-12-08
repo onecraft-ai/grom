@@ -85,7 +85,7 @@ import {
   type ProjectSizeResult,
 } from "./project-size.js";
 import { TrustedPublicationWorker } from "./publication.js";
-import { registerEngineQuotaPolicy } from "./quota-aware-engine.js";
+import { narrowQuotaLimit, registerEngineQuotaPolicy } from "./quota-aware-engine.js";
 import { createAnalysisSnapshotDirectory } from "./runtime-paths.js";
 import { type RunState, terminalRunStates } from "./state-machines.js";
 import type {
@@ -287,7 +287,7 @@ export class LiveIssueTriageProcessor {
     readonly phase?: string;
     readonly workflow?: "issue_triage" | "issue_specification";
     readonly timeoutMs?: number;
-    readonly maxWeightedTokens?: number;
+    readonly maxWeightedTokens?: number | "unlimited";
     readonly maxOutputBytes?: number;
     readonly projectKey?: string;
     readonly ownershipReason?: string;
@@ -403,7 +403,7 @@ export class LiveIssueTriageProcessor {
       readonly phase?: string;
       readonly workflow?: "issue_triage" | "issue_specification";
       readonly timeoutMs?: number;
-      readonly maxWeightedTokens?: number;
+      readonly maxWeightedTokens?: number | "unlimited";
       readonly maxOutputBytes?: number;
       readonly projectKey?: string;
       readonly ownershipReason?: string;
@@ -1708,7 +1708,7 @@ export class LiveIssueTriageProcessor {
     }
     registerEngineQuotaPolicy(this.#engine, effectiveConfigurationHash, {
       windowMs: effectiveConfig.quota.unreadable.windowMs,
-      repositoryLimit: Math.min(
+      repositoryLimit: narrowQuotaLimit(
         effectiveConfig.quota.unreadable.maxInvocationsPerRepository,
         effectiveConfig.quota.unreadable.maxInvocationsPerInstance,
       ),

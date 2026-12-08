@@ -157,25 +157,29 @@
             "timeoutMs": {
               "type": "integer",
               "minimum": 60000,
-              "maximum": 1800000
+              "maximum": 2147483647
             },
             "maxWeightedTokens": {
-              "type": "integer",
-              "minimum": 1000,
-              "maximum": 1000000
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1000
+                },
+                {
+                  "const": "unlimited"
+                }
+              ]
             },
             "maxOutputBytes": {
               "type": "integer",
-              "minimum": 4096,
-              "maximum": 1048576
+              "minimum": 4096
             }
           }
         },
         "passes": {
           "description": "Independent model passes per accepted review run; their findings are merged mechanically.",
           "type": "integer",
-          "minimum": 1,
-          "maximum": 4
+          "minimum": 1
         },
         "failureCheckConclusion": {
           "enum": ["neutral", "failure", "action_required"]
@@ -194,7 +198,6 @@
         "roots": {
           "type": "array",
           "uniqueItems": true,
-          "maxItems": 32,
           "items": { "type": "string", "minLength": 1, "maxLength": 4096 }
         }
       }
@@ -206,54 +209,50 @@
         "debounceMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 300000
+          "maximum": 2147483647
         },
         "reviewDebounceMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 300000
+          "maximum": 2147483647
         },
         "triageDebounceMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 300000
+          "maximum": 2147483647
         },
         "maxDebounceMs": {
           "type": "integer",
           "minimum": 1000,
-          "maximum": 600000
+          "maximum": 2147483647
         },
         "manualSettleMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 30000
+          "maximum": 2147483647
         },
         "reviewTitleEdits": {
           "type": "boolean"
         },
         "maxConcurrentRuns": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 10
+          "minimum": 1
         },
         "maxConcurrentRunsPerRepository": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 10
+          "minimum": 1
         },
         "maxModelAttempts": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 3
+          "minimum": 1
         },
         "maxRetryBackoffMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 300000
+          "maximum": 2147483647
         },
         "filters": {
           "type": "array",
-          "maxItems": 100,
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -288,7 +287,6 @@
         },
         "commandActors": {
           "type": "array",
-          "maxItems": 8,
           "items": {
             "type": "string",
             "pattern": "^[A-Za-z0-9-]{1,39}\\[bot\\]#[1-9][0-9]{0,18}$"
@@ -306,18 +304,29 @@
           "properties": {
             "windowMs": {
               "type": "integer",
-              "minimum": 60000,
-              "maximum": 7776000000
+              "minimum": 60000
             },
             "maxInvocationsPerRepository": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 1000
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "const": "unlimited"
+                }
+              ]
             },
             "maxInvocationsPerInstance": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 1000
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "const": "unlimited"
+                }
+              ]
             }
           }
         }
@@ -341,17 +350,22 @@
                 "timeoutMs": {
                   "type": "integer",
                   "minimum": 60000,
-                  "maximum": 1800000
+                  "maximum": 2147483647
                 },
                 "maxWeightedTokens": {
-                  "type": "integer",
-                  "minimum": 1000,
-                  "maximum": 1000000
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1000
+                    },
+                    {
+                      "const": "unlimited"
+                    }
+                  ]
                 },
                 "maxOutputBytes": {
                   "type": "integer",
-                  "minimum": 4096,
-                  "maximum": 131072
+                  "minimum": 4096
                 }
               }
             }
@@ -391,19 +405,16 @@
           "properties": {
             "minSize": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 16
+              "minimum": 1
             },
             "maxSize": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 16
+              "minimum": 1
             },
             "minWaitSeconds": {
               "description": "Ceiling in seconds on how long a speculative batch below minSize waits for more pull requests, counted from when its leading pull request became eligible. 0 or an omission waits without a ceiling. The longer of the instance and repository values wins.",
               "type": "integer",
-              "minimum": 0,
-              "maximum": 86400
+              "minimum": 0
             }
           }
         },
@@ -413,13 +424,11 @@
           "properties": {
             "depth": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 8
+              "minimum": 1
             },
             "barrierGlobs": {
               "type": "array",
               "uniqueItems": true,
-              "maxItems": 64,
               "items": { "type": "string", "minLength": 1, "maxLength": 200 }
             }
           }

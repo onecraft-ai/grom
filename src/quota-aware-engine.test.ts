@@ -523,3 +523,73 @@ test("exact configuration hash selects the repository fallback quota", async () 
   assert.equal(reservation?.repositoryLimit, 6);
   assert.equal(reservation?.instanceLimit, 9);
 });
+
+test("unlimited unreadable quota skips cap enforcement while still recording invocations", async () => {
+  const reservations: ReserveModelInvocation[] = [];
+  let calls = 0;
+  const repository = {
+    recordQuotaObservation() {},
+    reserveModelInvocation(input: ReserveModelInvocation) {
+      reservations.push(input);
+      return { admitted: true as const };
+    },
+    assertDurableInferenceState() {},
+    completeModelInvocation() {},
+    failModelInvocation() {},
+  } as unknown as CoordinatorRepository;
+  const delegate: EngineAdapter<EngineRequest> = {
+    descriptor: {
+      protocolVersion: engineAdapterProtocolVersion,
+      adapterId: "fixture",
+      adapterVersion: "1",
+      model: "fixture",
+      credentialMode: "fixture",
+      quotaVisibility: "unreadable",
+      workflows: ["pull_request_review"],
+      outputSchemaIds: ["urn:grom:schema:review:v5"],
+      requiredEnvironmentNames: [],
+    },
+    async execute(request) {
+      calls += 1;
+      return {
+        protocolVersion: engineAdapterProtocolVersion,
+        workflow: "pull_request_review",
+        outputContractVersion: "review.v5",
+        outputSchemaId: "urn:grom:schema:review:v5",
+        engine: {
+          adapterId: "fixture",
+          adapterVersion: "1",
+          model: "fixture",
+          credentialMode: "fixture",
+          quotaVisibility: "unreadable",
+        },
+        usage: { weightedTokens: 1, toolCalls: 0, costMicrounits: 0 },
+        responseDigest: `sha256:${request.invocationId.padEnd(64, "0").slice(0, 64)}`,
+        rawOutput: {},
+      };
+    },
+  };
+  const engine = new QuotaAwareEngine({
+    delegate,
+    repository,
+    policy: { windowMs: 60_000, repositoryLimit: "unlimited", instanceLimit: "unlimited" },
+    now: () => 500,
+  });
+
+  await engine.execute(
+    {
+      invocationId: "unlimited-1",
+      runId: "run-unlimited",
+      installationId: "10",
+      repository: { id: "20" },
+      workflow: "pull_request_review",
+      configurationHash: `sha256:${"b".repeat(64)}`,
+    } as unknown as EngineRequest,
+    new AbortController().signal,
+  );
+
+  assert.equal(calls, 1);
+  assert.equal(reservations.length, 1);
+  assert.equal(reservations[0]?.repositoryLimit, "unlimited");
+  assert.equal(reservations[0]?.instanceLimit, "unlimited");
+});

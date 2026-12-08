@@ -36,19 +36,39 @@ export function extractAdmissionMetadata(
   };
 }
 
-const compiledPatterns = new WeakMap<readonly string[], readonly RegExp[]>();
+function matchGlob(pattern: string, value: string): boolean {
+  const p = pattern.toLowerCase();
+  const s = value.toLowerCase();
+  let pi = 0;
+  let si = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (si < s.length) {
+    if (pi < p.length && p[pi] === s[si]) {
+      pi++;
+      si++;
+    } else if (pi < p.length && p[pi] === "*") {
+      starIdx = pi;
+      matchIdx = si;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") {
+    pi++;
+  }
+  return pi === p.length;
+}
 
 function any(patterns: readonly string[] | undefined, values: readonly string[]): boolean {
   if (patterns === undefined) return true;
-  let expressions = compiledPatterns.get(patterns);
-  if (expressions === undefined) {
-    expressions = patterns.map((pattern) => {
-      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-      return new RegExp(`^${escaped}$`, "iu");
-    });
-    compiledPatterns.set(patterns, expressions);
-  }
-  return expressions.some((expression) => values.some((value) => expression.test(value)));
+  return patterns.some((pattern) => values.some((value) => matchGlob(pattern, value)));
 }
 
 export function matchAutomaticAdmissionFilter(

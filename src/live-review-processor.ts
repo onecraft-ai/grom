@@ -58,7 +58,7 @@ import type { GromConfig } from "./grom-config.js";
 import { defaultGromConfig, resolveGromConfig, resolveOutputLanguage } from "./grom-config.js";
 import { type ModelConcurrencyGate, modelSlotScope } from "./model-concurrency.js";
 import { TrustedPublicationWorker } from "./publication.js";
-import { registerEngineQuotaPolicy } from "./quota-aware-engine.js";
+import { narrowQuotaLimit, registerEngineQuotaPolicy } from "./quota-aware-engine.js";
 import { executeReviewDelivery } from "./review-delivery.js";
 import { createReviewPolicy } from "./review-policy.js";
 import { hasMaterialContextGap } from "./review-validation.js";
@@ -1280,7 +1280,7 @@ export class LiveReviewProcessor {
         policy = createReviewPolicy(environment.configurationDigest);
         registerEngineQuotaPolicy(engine, policy.configurationHash, {
           windowMs: environment.config.quota.unreadable.windowMs,
-          repositoryLimit: Math.min(
+          repositoryLimit: narrowQuotaLimit(
             environment.config.quota.unreadable.maxInvocationsPerRepository,
             environment.config.quota.unreadable.maxInvocationsPerInstance,
           ),

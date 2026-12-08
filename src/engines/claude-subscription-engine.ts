@@ -232,7 +232,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
       billedInputTokens("claude", result.usage.inputTokens, result.usage.cacheWriteInputTokens) +
       result.usage.outputTokens +
       (result.usage.reasoningTokens ?? 0);
-    const budgetExhausted = weightedTokens > request.budgets.maxWeightedTokens;
+    const budgetExhausted =
+      request.budgets.maxWeightedTokens !== "unlimited" &&
+      weightedTokens > request.budgets.maxWeightedTokens;
     return {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: request.workflow,

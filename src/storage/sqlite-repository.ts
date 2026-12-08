@@ -3921,13 +3921,15 @@ class SqliteCoordinatorRepository implements CoordinatorRepository {
       this.#assertOwnership();
       const provider = input.provider ?? "codex";
       const invocationRole = input.invocationRole ?? "primary";
+      const validQuotaLimit = (value: number | "unlimited"): boolean =>
+        value === "unlimited" || (Number.isSafeInteger(value) && value >= 1);
       if (
         !Number.isSafeInteger(input.windowMs) ||
         input.windowMs < 1 ||
-        !Number.isSafeInteger(input.repositoryLimit) ||
-        input.repositoryLimit < 1 ||
-        !Number.isSafeInteger(input.instanceLimit) ||
-        input.instanceLimit < input.repositoryLimit ||
+        !validQuotaLimit(input.repositoryLimit) ||
+        !validQuotaLimit(input.instanceLimit) ||
+        (input.instanceLimit !== "unlimited" &&
+          (input.repositoryLimit === "unlimited" || input.instanceLimit < input.repositoryLimit)) ||
         !Number.isSafeInteger(input.atMs) ||
         input.atMs < 0 ||
         (input.executionStartedAtMs !== undefined &&
@@ -4053,26 +4055,30 @@ class SqliteCoordinatorRepository implements CoordinatorRepository {
         assignmentId = assignment.id;
       }
       const cutoff = Math.max(0, input.atMs - input.windowMs);
-      const repositoryCount = this.#database
-        .prepare(
-          `SELECT count(*) AS count FROM model_invocations
+      if (input.repositoryLimit !== "unlimited") {
+        const repositoryCount = this.#database
+          .prepare(
+            `SELECT count(*) AS count FROM model_invocations
         WHERE provider = ? AND installation_id = ? AND repository_id = ? AND reserved_at_ms >= ?
           AND execution_started_at_ms IS NOT NULL`,
-        )
-        .get(provider, input.installationId, input.repositoryId, cutoff) as {
-        readonly count: number;
-      };
-      if (repositoryCount.count >= input.repositoryLimit) {
-        return deepFreeze({ admitted: false, reason: "repository_quota_exhausted" as const });
+          )
+          .get(provider, input.installationId, input.repositoryId, cutoff) as {
+          readonly count: number;
+        };
+        if (repositoryCount.count >= input.repositoryLimit) {
+          return deepFreeze({ admitted: false, reason: "repository_quota_exhausted" as const });
+        }
       }
-      const instanceCount = this.#database
-        .prepare(
-          `SELECT count(*) AS count FROM model_invocations
+      if (input.instanceLimit !== "unlimited") {
+        const instanceCount = this.#database
+          .prepare(
+            `SELECT count(*) AS count FROM model_invocations
           WHERE provider = ? AND reserved_at_ms >= ? AND execution_started_at_ms IS NOT NULL`,
-        )
-        .get(provider, cutoff) as { readonly count: number };
-      if (instanceCount.count >= input.instanceLimit) {
-        return deepFreeze({ admitted: false, reason: "instance_quota_exhausted" as const });
+          )
+          .get(provider, cutoff) as { readonly count: number };
+        if (instanceCount.count >= input.instanceLimit) {
+          return deepFreeze({ admitted: false, reason: "instance_quota_exhausted" as const });
+        }
       }
       this.#database
         .prepare(

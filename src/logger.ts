@@ -80,7 +80,7 @@ interface LogFields {
   readonly effort?: "medium" | "high" | "xhigh";
   readonly fallback?: boolean;
   readonly timeoutMs?: number;
-  readonly maxWeightedTokens?: number;
+  readonly maxWeightedTokens?: number | "unlimited";
   readonly maxOutputBytes?: number;
   readonly toolCalls?: number;
   readonly publicationAttempts?: number;

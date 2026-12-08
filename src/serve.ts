@@ -832,6 +832,8 @@ export async function startGromServe(
       tokenProvider: reviewSourceTokenProvider,
     }),
     knownSecrets: outputKnownSecrets,
+    // Hosted admission debouncing runs before reading `.grom/grom.yaml` from the exact-base
+    // checkout, so it uses the resolved instance admission timing (`instanceDefaults`).
     debounceMs: instanceDefaults.admission.reviewDebounceMs,
     maxDebounceMs: instanceDefaults.admission.maxDebounceMs,
     manualSettleMs: instanceDefaults.admission.manualSettleMs,
@@ -998,6 +1000,8 @@ export async function startGromServe(
       tokenProvider: reviewSourceTokenProvider,
     }),
     knownSecrets: outputKnownSecrets,
+    // Hosted admission debouncing runs before reading `.grom/grom.yaml` from the exact-base
+    // checkout, so it uses the resolved instance admission timing (`instanceDefaults`).
     debounceMs: instanceDefaults.admission.triageDebounceMs,
     maxDebounceMs: instanceDefaults.admission.maxDebounceMs,
     manualSettleMs: instanceDefaults.admission.manualSettleMs,
