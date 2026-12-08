@@ -1,4 +1,4 @@
-import { type GromQueueCommand, parseGromQueueCommand } from "./queue-authority.js";
+import { type GromQueueCommand, parseGromQueueCommandDetails } from "./queue-authority.js";
 import {
   type QueueDeliveryDisposition,
   type QueueDeliveryRecord,
@@ -36,6 +36,7 @@ export interface QueueCommandDelivery {
   readonly repositoryId: string;
   readonly prNumber: number;
   readonly command: Exclude<GromQueueCommand, "unrecognized">;
+  readonly explicitHeadSha?: string | null;
   readonly commentId?: string;
   readonly checkRunId?: string;
   readonly checkRunExternalId?: string;
@@ -53,6 +54,7 @@ export interface QueueCommandDelivery {
    */
   readonly headBeforeCommand: string | null;
   readonly headChangedAfterCommand: boolean;
+  readonly headsAfterCommand?: readonly string[];
 }
 
 export type QueueWakeTrigger = "webhook" | "webhook_gap";
@@ -117,7 +119,10 @@ function settledAtMs(nowMs: number, receivedAtMs: number): number {
 /** Parses a recorded `issue_comment` or `check_run` (`requested_action`) delivery into a queue command, or null when it is none. */
 export function parseQueueCommandDelivery(
   delivery: QueueDeliveryRecord,
-): Omit<QueueCommandDelivery, "headBeforeCommand" | "headChangedAfterCommand"> | null {
+): Omit<
+  QueueCommandDelivery,
+  "headBeforeCommand" | "headChangedAfterCommand" | "headsAfterCommand"
+> | null {
   let payload: Record<string, unknown> | undefined;
   try {
     payload = record(JSON.parse(delivery.payloadJson));
@@ -174,7 +179,11 @@ export function parseQueueCommandDelivery(
   const comment = record(payload?.comment);
   const user = record(comment?.user);
   const body = comment?.body;
-  const command = typeof body === "string" ? parseGromQueueCommand(body) : "unrecognized";
+  const parsed =
+    typeof body === "string"
+      ? parseGromQueueCommandDetails(body)
+      : { command: "unrecognized" as const, explicitHeadSha: null };
+  const command = parsed.command;
   const commentId = decimal(comment?.id);
   const actorId = decimal(user?.id);
   const actorLogin = user?.login;
@@ -199,6 +208,7 @@ export function parseQueueCommandDelivery(
     repositoryId: delivery.repositoryId,
     prNumber: delivery.subjectNumber,
     command,
+    explicitHeadSha: parsed.explicitHeadSha,
     commentId,
     actorId,
     actorLogin,
@@ -369,13 +379,18 @@ export class QueueDeliveryConsumer {
         other.headSha !== null;
       const before = deliveries.slice(0, index).findLast(sameSubject);
       let headChangedAfterCommand = false;
+      const headsAfterCommand: string[] = [];
       for (const other of deliveries.slice(index + 1)) {
         if (!sameSubject(other)) continue;
-        const moved = before !== undefined && other.headSha !== before.headSha;
-        if (other.action === "synchronize" || moved) headChangedAfterCommand = true;
+        if (other.headSha !== null && !headsAfterCommand.includes(other.headSha)) {
+          headsAfterCommand.push(other.headSha);
+        }
+        if (before !== undefined && other.headSha !== before.headSha) {
+          headChangedAfterCommand = true;
+        }
       }
       const headBeforeCommand = before?.headSha ?? null;
-      commands.push({ ...parsed, headBeforeCommand, headChangedAfterCommand });
+      commands.push({ ...parsed, headBeforeCommand, headChangedAfterCommand, headsAfterCommand });
     }
     return {
       repositoryId,

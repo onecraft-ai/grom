@@ -179,7 +179,8 @@ test("a busy runner retains its command window while another repository wakes", 
   assert.deepEqual(remaining, []);
   assert.equal(delayed.repositoryId, "20");
   assert.deepEqual(delayed.deliveryIds, [command, synchronize]);
-  assert.equal(delayed.commands[0]?.headChangedAfterCommand, true);
+  assert.equal(delayed.commands[0]?.headChangedAfterCommand, false);
+  assert.deepEqual(delayed.commands[0]?.headsAfterCommand, [headB]);
   queue.settle(delayed);
   assert.deepEqual(
     marked.map(({ reasonCode }) => reasonCode),
@@ -319,6 +320,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
       repositoryId: "20",
       prNumber: 7,
       command: "enqueue",
+      explicitHeadSha: null,
       commentId: "501",
       actorId: "30003",
       actorLogin: "maintainer",
@@ -326,6 +328,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
       commentCreatedAtMs: Date.parse(commentCreatedAt),
       headBeforeCommand: headA,
       headChangedAfterCommand: true,
+      headsAfterCommand: [headB],
     },
     {
       source: "comment",
@@ -333,6 +336,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
       repositoryId: "20",
       prNumber: 7,
       command: "remove",
+      explicitHeadSha: null,
       commentId: "501",
       actorId: "30004",
       actorLogin: "lead",
@@ -340,8 +344,40 @@ test("queue commands carry the actor and whether the head moved around them", ()
       commentCreatedAtMs: Date.parse(commentCreatedAt),
       headBeforeCommand: headB,
       headChangedAfterCommand: false,
+      headsAfterCommand: [],
     },
   ]);
+});
+
+test("same-SHA synchronize after a command keeps headChangedAfterCommand false and records headsAfterCommand and explicitHeadSha", () => {
+  const clock = { now: 0 };
+  const { repository, add } = ledger();
+  const queue = consumer(repository, clock);
+  const bare = add({
+    eventName: "issue_comment",
+    action: "created",
+    headSha: null,
+    payloadJson: commentPayload("/grom queue"),
+  });
+  const explicit = add({
+    eventName: "issue_comment",
+    action: "created",
+    headSha: null,
+    payloadJson: commentPayload(`/grom queue ${headA.toUpperCase()}`),
+  });
+  add({ action: "synchronize", headSha: headA });
+  queue.poll();
+  clock.now = 1_000;
+  const [wake] = queue.takeDue();
+  assert.equal(wake?.commands.length, 2);
+  assert.equal(wake?.commands[0]?.deliveryId, bare);
+  assert.equal(wake?.commands[0]?.explicitHeadSha, null);
+  assert.equal(wake?.commands[0]?.headChangedAfterCommand, false);
+  assert.deepEqual(wake?.commands[0]?.headsAfterCommand, [headA]);
+  assert.equal(wake?.commands[1]?.deliveryId, explicit);
+  assert.equal(wake?.commands[1]?.explicitHeadSha, headA);
+  assert.equal(wake?.commands[1]?.headChangedAfterCommand, false);
+  assert.deepEqual(wake?.commands[1]?.headsAfterCommand, [headA]);
 });
 
 test("a released wake leaves its deliveries pending for the next poll", () => {
@@ -669,6 +705,7 @@ test("consumer parses check_run requested_action requeue commands and ignores ma
       commentCreatedAtMs: 42_000,
       headBeforeCommand: null,
       headChangedAfterCommand: false,
+      headsAfterCommand: [],
     },
   ]);
 });

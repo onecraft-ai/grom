@@ -63,6 +63,8 @@ export interface QueuePrHeadObservation {
   readonly synchronize: boolean;
   /** A `pull_request.opened` webhook: this head existed when the pull request was created. */
   readonly opened?: boolean;
+  /** Actor ID (`sender.id`) for `pull_request.synchronize` webhooks, when recorded. */
+  readonly senderId?: string | null;
 }
 
 export const queueOutboxKinds = { landRef: "land_ref" } as const;
