@@ -3,6 +3,7 @@ import { type QueueLander, type QueueLandingOutcome, queueLandingModes } from ".
 import { planQueueBatch } from "./queue-policy.js";
 import type { QueueCandidateInLane, QueueModeCycle, QueueModeRunner } from "./queue-runner.js";
 import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
+import type { QueueReason } from "./queue-state-machine.js";
 import {
   type QueueBatchComposition,
   type QueueRepository,
@@ -32,7 +33,9 @@ function candidateRefusal(outcome: QueueLandingOutcome): string | null {
     case "blocked":
       return outcome.reason === "linear_history" ||
         outcome.reason === "missing_approval" ||
-        outcome.reason === "workflow_permission_required"
+        outcome.reason === "workflow_permission_required" ||
+        outcome.reason === "merge_conflict" ||
+        outcome.reason === "github_merge_blocked"
         ? `blocked:${outcome.reason}`
         : null;
     case "superseded":
@@ -49,6 +52,31 @@ function candidateRefusal(outcome: QueueLandingOutcome): string | null {
       return null;
   }
 }
+function landingCancelReason(outcome: QueueLandingOutcome): QueueReason {
+  if (outcome.status === "checks_unsatisfied") return outcome.gate.reason;
+  if (outcome.status === "blocked") {
+    switch (outcome.reason) {
+      case "merge_conflict":
+      case "github_merge_blocked":
+      case "missing_approval":
+      case "workflow_permission_required":
+        return outcome.reason;
+      default:
+        return "landing_refused";
+    }
+  }
+  if (outcome.status === "not_ready") {
+    switch (outcome.reason) {
+      case "mergeability_pending":
+      case "approvals_unreadable":
+        return outcome.reason;
+      default:
+        return "landing_refused";
+    }
+  }
+  return "landing_refused";
+}
+
 export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdict {
   readonly mode = "active";
 
@@ -129,7 +157,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
         kind: "batch_cancelled",
         payload: {
           batchId,
-          reason: outcome.status === "checks_unsatisfied" ? outcome.gate.reason : "landing_refused",
+          reason: landingCancelReason(outcome),
         },
       });
     }
@@ -205,6 +233,10 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
         continue;
       }
       const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
+      if (member.fastPathAllowed === false) {
+        skipped.push({ prNumber: member.prNumber, reason: "mergeability_pending" });
+        continue;
+      }
       const selection = await lander.selectFastPath({ targetBranch: targetRef, baseSha, members });
       if (!selection.eligible) {
         skipped.push({ prNumber: member.prNumber, reason: selection.reason });
