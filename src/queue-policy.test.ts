@@ -160,18 +160,27 @@ test("speculation obeys batch configuration, lane boundaries and global barrier 
   assert.deepEqual(prs(plan(8, [afterHead])), [1]);
 });
 
-test("speculation accepts up to sixteen members and rejects a larger policy", () => {
-  const items = Array.from({ length: 17 }, (_, index) => speculativeMember(index + 1));
-  const plan = (maxSize: number) =>
+test("speculation assembles batches larger than sixteen members when configured", () => {
+  const items = Array.from({ length: 20 }, (_, index) => speculativeMember(index + 1));
+  const plan = (minSize: number, maxSize: number) =>
     planSpeculativeQueueBatch(items, {
       nowMs: 0,
       agingStepMs: 1,
-      batch: { minSize: 16, maxSize },
+      batch: { minSize, maxSize },
     });
 
-  assert.deepEqual(plan(16).members, items.slice(0, 16));
-  assert.deepEqual(plan(16).bypassed, [{ prNumber: 17, bypassCount: 1 }]);
-  assert.throws(() => plan(17), RangeError);
+  assert.deepEqual(plan(16, 16).members, items.slice(0, 16));
+  assert.deepEqual(
+    plan(16, 16).bypassed,
+    items.slice(16).map(({ prNumber }) => ({ prNumber, bypassCount: 1 })),
+  );
+  assert.deepEqual(plan(17, 18).members, items.slice(0, 18));
+  assert.deepEqual(
+    plan(17, 18).bypassed,
+    items.slice(18).map(({ prNumber }) => ({ prNumber, bypassCount: 1 })),
+  );
+  assert.deepEqual(plan(20, 20).members, items);
+  assert.deepEqual(plan(20, 20).bypassed, []);
 });
 
 test("a skipped item is pinned at the head once it hits the bypass limit", () => {

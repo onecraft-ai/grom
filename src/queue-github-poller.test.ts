@@ -411,3 +411,64 @@ for (const status of [403, 429]) {
     }
   });
 }
+
+test("poller respects custom maxPages and treats 0 as unbounded", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = 1_700_000_000_000;
+  const totalPages = 4;
+  const makePoller = (maxPages: number) => {
+    const poller = new QueueGitHubPoller({
+      appId: "3",
+      installationId: "17",
+      privateKey,
+      now: () => now,
+      maxPages,
+      fetch: async (target) => {
+        const url = new URL(String(target));
+        if (url.pathname === tokenPath) {
+          return Response.json({
+            token: "fixture-token",
+            expires_at: new Date(now + 3_600_000).toISOString(),
+            permissions: readPermissions,
+          });
+        }
+        const page = Number(url.searchParams.get("page") ?? "1");
+        const next =
+          page < totalPages
+            ? `<https://api.github.com/repos/acme/a/pulls?per_page=100&page=${String(page + 1)}>; rel="next"`
+            : null;
+        return Response.json(
+          [{ number: page }],
+          next === null ? undefined : { headers: { Link: next } },
+        );
+      },
+    });
+    poller.scopeToRepository(1);
+    return poller;
+  };
+
+  const limited = await makePoller(2).pages(
+    "/repos/acme/a/pulls",
+    (body) => body as { number: number }[],
+  );
+  assert.equal(limited.complete, false);
+  assert.deepEqual(limited.items, [{ number: 1 }, { number: 2 }]);
+
+  const unbounded = await makePoller(0).pages(
+    "/repos/acme/a/pulls",
+    (body) => body as { number: number }[],
+  );
+  assert.equal(unbounded.complete, true);
+  assert.deepEqual(unbounded.items, [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }]);
+
+  assert.throws(
+    () =>
+      new QueueGitHubPoller({
+        appId: "3",
+        installationId: "17",
+        privateKey,
+        maxPages: -1,
+      }),
+    RangeError,
+  );
+});

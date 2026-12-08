@@ -386,7 +386,8 @@ async function startRepositoryQueue(
     readonly dispatchDue: () => void;
   },
 ): Promise<void> {
-  const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
+  const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
+  const { commandActors } = resolvedInstance.admission;
   let counts = { http200: 0, http304: 0, httpErr: 0 };
   const api = new QueueGitHubPoller({
     initialRepositoryLookup: config.repositoryId,
@@ -395,6 +396,7 @@ async function startRepositoryQueue(
     privateKey,
     signal,
     installationGate,
+    maxPages: resolvedInstance.queue.poller.maxPages,
     onNetworkError: () => {
       counts.httpErr++;
     },
