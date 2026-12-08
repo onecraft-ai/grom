@@ -79,6 +79,7 @@ export const queueBlockedReasons = [
   "draft",
   "behind_base",
   "merge_conflict",
+  "github_merge_blocked",
   "missing_approval",
   "required_check_failed",
   "required_check_pending",

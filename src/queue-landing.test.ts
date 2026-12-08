@@ -7,7 +7,7 @@ import test from "node:test";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { evaluateQueueCiGate, type QueueCiObservation } from "./queue-ci-gate.js";
 import { queueEphemeralRef } from "./queue-ephemeral-ref.js";
-import { queueLandingChecks } from "./queue-github-observations.js";
+import { observeBranchPolicy, parsePull, queueLandingChecks } from "./queue-github-observations.js";
 import { QueueGitHubPoller, type QueueGitHubResponse } from "./queue-github-poller.js";
 import {
   createGitHubQueueLandingObserver,
@@ -61,6 +61,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   mergeMethods = { merge: true, rebase: true };
   unsupportedRule: string | null = null;
   requiredChecks: QueueLandingTargetState["requiredChecks"] = [build];
+  strictMergeability = false;
   // Runs inside the ref update before the compare-and-swap, as a concurrent push would.
   beforeUpdate: (() => void | Promise<void>) | undefined;
   updateFailure: "before_apply" | "after_apply" | "refuse" | undefined;
@@ -72,6 +73,8 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
       draft: false,
       headSha,
       baseRef: "main",
+      mergeable: true,
+      mergeableState: "clean",
       approvalsSatisfied: true,
       writeApprovalOnHead: true,
       ...overrides,
@@ -112,6 +115,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
       linearHistoryRequired: this.linearHistoryRequired,
       mergeMethods: this.mergeMethods,
       requiredChecks: this.requiredChecks,
+      strictMergeability: this.strictMergeability,
     };
   }
 
@@ -424,6 +428,8 @@ test("the live fast path verifies linear history and merge methods independently
           number: 7,
           state: "open",
           draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
           head: { sha: scenario.headSha ?? head },
           base: { ref: "main", sha: base, repo: { id: Number(repositoryId) } },
           merged_at: null,
@@ -1416,4 +1422,170 @@ test("live ref reads use the read-only branch endpoint", async () => {
   reply = { status: 502, headers: new Headers(), body: null };
   await assert.rejects(reader.readRef(main), /HTTP 502/u);
   await assert.rejects(reader.readRef("main"), /Invalid/u);
+});
+
+test("parsePull and observeBranchPolicy enforce mergeable and strictRequiredChecks contracts", async () => {
+  const basePull = {
+    number: 7,
+    state: "open",
+    draft: false,
+    mergeable_state: "unknown",
+    head: { sha: head, repo: { id: 20002 } },
+    base: { ref: "main", sha: base, repo: { id: 20002 } },
+    merged_at: null,
+    merge_commit_sha: null,
+  };
+  assert.equal(parsePull({ ...basePull, mergeable: null }).mergeable, null);
+  assert.equal(parsePull({ ...basePull, mergeable: true }).mergeable, true);
+  assert.equal(parsePull({ ...basePull, mergeable: false }).mergeable, false);
+  assert.throws(() => parsePull(basePull), /Invalid Queue GitHub observation/u);
+  assert.throws(
+    () => parsePull({ ...basePull, mergeable: "true" }),
+    /Invalid Queue GitHub observation/u,
+  );
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const policyOf = async (rules: unknown[], protection: Record<string, unknown>) => {
+    const api = new QueueGitHubPoller({
+      appId: "3",
+      installationId: "17",
+      privateKey,
+      fetch: async (url) => {
+        const pathname = new URL(String(url)).pathname;
+        if (pathname.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "fixture-token",
+              permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+              expires_at: new Date(3_601_000).toISOString(),
+            },
+            { status: 201 },
+          );
+        }
+        const path = pathname.replace("/repos/octo/repo", "");
+        if (path === "/rules/branches/main") return Response.json(rules);
+        if (path === "/branches/main") return Response.json({ commit: { sha: base }, protection });
+        return Response.json({}, { status: 404 });
+      },
+      now: () => 1_000,
+    });
+    return observeBranchPolicy(api, "/repos/octo/repo", "main");
+  };
+
+  const simple = await policyOf(
+    [
+      {
+        type: "required_status_checks",
+        parameters: {
+          strict_required_status_checks_policy: false,
+          required_status_checks: [{ context: "build", integration_id: 7 }],
+        },
+      },
+    ],
+    { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+  );
+  assert.equal(simple.policy?.strictRequiredChecks, false);
+
+  const strictRuleset = await policyOf(
+    [
+      {
+        type: "required_status_checks",
+        parameters: {
+          strict_required_status_checks_policy: true,
+          required_status_checks: [{ context: "build", integration_id: 7 }],
+        },
+      },
+    ],
+    { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+  );
+  assert.equal(strictRuleset.policy?.strictRequiredChecks, true);
+
+  const strictLegacy = await policyOf([], {
+    enabled: true,
+    required_status_checks: {
+      strict: true,
+      contexts: [],
+      checks: [{ context: "build", app_id: 7 }],
+    },
+  });
+  assert.equal(strictLegacy.policy?.strictRequiredChecks, true);
+  assert.equal(strictLegacy.policy?.legacyProtection, true);
+});
+
+test("QueueLander vetoes merge_conflict, github_merge_blocked, and strict mergeability before CAS, and fast-path skips mergeable null", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "queue-landing-mergeability-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = await openQueueRepository(join(dir, "queue.sqlite"));
+  t.after(() => ledger.close());
+
+  const github = new FakeGitHub();
+  readyBatch(github);
+  github.descends(head, base);
+  github.green(head);
+  const lander = new QueueLander({
+    repositoryId,
+    ledger,
+    transport: github,
+    observer: github,
+    verifyAuthority: async () => "verified",
+    now: () => 1_000,
+  });
+
+  // Fast-path skips mergeable: null and mergeable: false / dirty.
+  github.pull(7, head, { mergeable: null, mergeableState: null });
+  assert.deepEqual(
+    await lander.selectFastPath({
+      targetBranch: "main",
+      baseSha: base,
+      members: [{ prNumber: 7, headSha: head }],
+    }),
+    { eligible: false, reason: "mergeability_pending" },
+  );
+  github.pull(7, head, { mergeable: false, mergeableState: "dirty" });
+  assert.deepEqual(
+    await lander.selectFastPath({
+      targetBranch: "main",
+      baseSha: base,
+      members: [{ prNumber: 7, headSha: head }],
+    }),
+    { eligible: false, reason: "merge_conflict" },
+  );
+
+  // Speculative landing vetoes dirty / mergeable: false / blocked with 0 ref updates and 0 outbox intents.
+  github.pull(8, otherHead, { mergeable: true, mergeableState: "clean" });
+  recordBatch(ledger, "batch-dirty");
+  github.pull(7, head, { mergeable: null, mergeableState: "dirty" });
+  assert.deepEqual(await lander.land(speculative("batch-dirty")), {
+    status: "blocked",
+    reason: "merge_conflict",
+  });
+  assert.equal(github.updates.length, 0);
+  assert.equal(ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:batch-dirty`), undefined);
+
+  recordBatch(ledger, "batch-blocked");
+  github.pull(7, head, { mergeable: true, mergeableState: "blocked" });
+  assert.deepEqual(await lander.land(speculative("batch-blocked")), {
+    status: "blocked",
+    reason: "github_merge_blocked",
+  });
+  assert.equal(github.updates.length, 0);
+  assert.equal(
+    ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:batch-blocked`),
+    undefined,
+  );
+
+  // Strict mergeability withholds mergeable: null as not_ready: mergeability_pending.
+  github.strictMergeability = true;
+  recordBatch(ledger, "batch-strict-null");
+  github.pull(7, head, { mergeable: null, mergeableState: null });
+  assert.deepEqual(await lander.land(speculative("batch-strict-null")), {
+    status: "not_ready",
+    reason: "mergeability_pending",
+  });
+  assert.equal(github.updates.length, 0);
+
+  // Non-strict ruleset allows speculative mergeable: null (non-dirty, non-blocked) to land.
+  github.strictMergeability = false;
+  assert.equal((await lander.land(speculative("batch-strict-null"))).status, "landed");
+  assert.equal(github.updates.length, 1);
 });

@@ -364,6 +364,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               draft: false,
               headSha,
               baseRef: "main",
+              mergeable: true,
+              mergeableState: "clean",
               approvalsSatisfied: true,
               writeApprovalOnHead: true,
             };

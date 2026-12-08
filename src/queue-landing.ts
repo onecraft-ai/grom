@@ -456,6 +456,7 @@ export interface QueueLandingTargetState {
   readonly linearHistoryRequired: boolean | null;
   readonly mergeMethods: { readonly merge: boolean; readonly rebase: boolean };
   readonly requiredChecks: QueueReadinessInput["requiredChecks"];
+  readonly strictMergeability?: boolean;
 }
 
 export interface QueueLandingMemberState {
@@ -463,6 +464,8 @@ export interface QueueLandingMemberState {
   readonly draft: boolean;
   readonly headSha: string;
   readonly baseRef: string;
+  readonly mergeable: boolean | null;
+  readonly mergeableState: string | null;
   // The branch's review requirement, bound to the exact current head; null when unreadable.
   readonly approvalsSatisfied: boolean | null;
   // A human collaborator with write, maintain, or admin permission approved the exact current
@@ -519,6 +522,11 @@ export function createGitHubQueueLandingObserver(
           rebase: repositoryMethods.rebase && policy?.mergeMethods.rebase === true,
         },
         requiredChecks: policy?.requiredChecks ?? null,
+        strictMergeability:
+          policy === null ||
+          policy.legacyProtection ||
+          policy.advancedReviews ||
+          policy.strictRequiredChecks,
       };
     },
     async member(prNumber) {
@@ -529,6 +537,8 @@ export function createGitHubQueueLandingObserver(
         draft: pull.draft,
         headSha: pull.headSha,
         baseRef: pull.baseRef,
+        mergeable: pull.mergeable,
+        mergeableState: pull.mergeableState,
         approvalsSatisfied: approvals.complete ? approvals.satisfied : null,
         writeApprovalOnHead: pull.open ? await observeWriteApprovalOnHead(api, root, pull) : false,
       };
@@ -590,7 +600,9 @@ export type QueueLandingOutcome =
         | "linear_history"
         | "merge_method"
         | "missing_approval"
-        | "workflow_permission_required";
+        | "workflow_permission_required"
+        | "merge_conflict"
+        | "github_merge_blocked";
     }
   | {
       readonly status: "blocked";
@@ -613,7 +625,8 @@ export type QueueLandingOutcome =
         | "merge_policy_unreadable"
         | "approvals_unreadable"
         | "candidate_not_fast_forward"
-        | "ancestry_unreadable";
+        | "ancestry_unreadable"
+        | "mergeability_pending";
     }
   | {
       readonly status: "checks_unsatisfied";
@@ -634,6 +647,8 @@ export type QueueFastPathSelection =
         | "base_moved"
         | "member_head_changed"
         | "behind_base"
+        | "merge_conflict"
+        | "mergeability_pending"
         | Exclude<QueueCiGateResult, { status: "passed" }>["reason"];
     };
 
@@ -770,6 +785,15 @@ export class QueueLander {
     const live = await this.#observer.member(member.prNumber);
     if (live.headSha !== member.headSha) {
       return { eligible: false, reason: "member_head_changed" };
+    }
+    if (live.mergeable !== true || live.mergeableState === "blocked") {
+      return {
+        eligible: false,
+        reason:
+          live.mergeable === false || live.mergeableState === "dirty"
+            ? "merge_conflict"
+            : "mergeability_pending",
+      };
     }
     if ((await this.#contains(member.headSha, input.baseSha)) !== true) {
       return { eligible: false, reason: "behind_base" };
@@ -937,6 +961,18 @@ export class QueueLander {
       }
       if (live.headSha !== member.headSha) {
         return { status: "superseded", reason: "member_head_changed" };
+      }
+      if (live.mergeable === false || live.mergeableState === "dirty") {
+        return { status: "blocked", reason: "merge_conflict" };
+      }
+      if (live.mergeableState === "blocked") {
+        return { status: "blocked", reason: "github_merge_blocked" };
+      }
+      if (
+        target.strictMergeability &&
+        (live.mergeable !== true || live.mergeableState !== "clean")
+      ) {
+        return { status: "not_ready", reason: "mergeability_pending" };
       }
       if (live.approvalsSatisfied === null) {
         return { status: "not_ready", reason: "approvals_unreadable" };

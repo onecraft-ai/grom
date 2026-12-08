@@ -303,3 +303,182 @@ test("fast-path landing respects configured fastPathAttempts", async (t) => {
     await repository.close();
   }
 });
+
+test("fast-path skips merge_conflict and github_merge_blocked candidates, and speculative passed() propagates specific cancel reasons", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-mergeability-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { remote, base, heads, api, now, repositoryId } = await setupFastPathRepo(root, 808);
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const calls: string[] = [];
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      return { ready: true, outcomes: [] };
+    },
+    async selectFastPath(input) {
+      calls.push(`select:${input.members.map(({ prNumber }) => prNumber).join(",")}`);
+      return { eligible: true, candidateSha: input.members[0]?.headSha ?? "" };
+    },
+    async land(request) {
+      const [member] = request.members;
+      calls.push(`land:${String(member?.prNumber)}`);
+      if (member?.prNumber === 1) return { status: "blocked", reason: "github_merge_blocked" };
+      return { status: "landed", intentId: "landed-2", landedSha: request.candidateSha };
+    },
+  };
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: {
+        resolve: async () => ({
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active",
+        }),
+      },
+      commands: new QueueCommandLedger(),
+      lander,
+    });
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.deepEqual(calls, ["select:1", "land:1", "select:2", "land:2"]);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+
+  // Now verify passed() propagates github_merge_blocked and merge_conflict into batch_cancelled.
+  const { ActiveQueueRunner } = await import("./queue-active-runner.js");
+  const { QueueSpeculation } = await import("./queue-speculation.js");
+  const { QueueEventRecorder } = await import("./queue-flight-recorder.js");
+  for (const reason of ["github_merge_blocked", "merge_conflict"] as const) {
+    const subDir = await mkdtemp(join(tmpdir(), `queue-active-cancel-${reason}-`));
+    t.after(() => rm(subDir, { force: true, recursive: true }));
+    const repo = await openQueueRepository(join(subDir, "queue.sqlite"));
+    const fl = createQueueFlightRecorder({
+      directory: join(subDir, "logs"),
+      maxFileBytes: 1024 ** 2,
+      maxFiles: 3,
+      maxTotalBytes: 3 * 1024 ** 2,
+    });
+    try {
+      const repoId = 909;
+      const repoKey = String(repoId);
+      const batchId = `batch-${reason}`;
+      const batchSha = "c".repeat(40);
+      const events = new QueueEventRecorder(
+        {
+          repository: repo,
+          repositoryId: repoId,
+          now: () => now,
+          flight: fl,
+        },
+        false,
+      );
+      events.record({
+        kind: "pr_observed",
+        payload: {
+          prNumber: 1,
+          headSha: heads.get(1) ?? "1".repeat(40),
+          baseRef: "main",
+          draft: false,
+          readiness: "eligible",
+          readinessReason: null,
+          laneKey: "fifo",
+          priority: 0,
+        },
+      });
+      const itemId = [...repo.loadSnapshot(repoKey).items.values()][0]?.id ?? "";
+      events.record({
+        kind: "batch_assembly_started",
+        payload: {
+          batchId,
+          targetRef: "main",
+          scenarioId: "active",
+          attemptKind: "speculative",
+          laneKey: "fifo",
+          parentBatchId: null,
+          baseSha: base,
+          authorDateMs: now,
+          memberItemIds: [itemId],
+          depth: 0,
+        },
+      });
+      events.record({
+        kind: "batch_built",
+        payload: { batchId, treeSha: "d".repeat(40), batchSha, ortDurationMs: 1 },
+      });
+      events.record({ kind: "batch_testing_started", payload: { batchId } });
+      const composition = repo.getBatch(repoKey, batchId);
+      assert.ok(composition);
+
+      const mirror = await QueueGitMirror.open(subDir, repoId);
+      const speculation = new QueueSpeculation({
+        owner: "fixture",
+        name: "sample",
+        repositoryId: repoId,
+        repository: repo,
+        mirror,
+        targetRef: "main",
+        api,
+        flight: fl,
+        refPublisher: {
+          async create() {
+            throw new Error("not expected");
+          },
+          async delete() {},
+        },
+        now: () => now,
+      });
+      const active = new ActiveQueueRunner({
+        repositoryId: repoId,
+        repository: repo,
+        targetRef: "main",
+        lander: {
+          async selectFastPath() {
+            return { eligible: false, reason: "batch_size" };
+          },
+          async land() {
+            return { status: "blocked", reason };
+          },
+        },
+        speculation,
+      });
+      const detail: Record<string, unknown> = {};
+      await active.passed(composition, {
+        baseSha: base,
+        policy: { ...defaultGromConfig.queue, enabled: true, mode: "active" },
+        requiredChecks: [],
+        startedAtMs: now,
+        prepareCandidates: async () => null,
+        mirrorTransport: async () => ({ remote }),
+        localHeads: new Set(),
+        observedMembers: new Set([1]),
+        detail,
+        attemptRead: async (_gap, op) => op(),
+        requestWake: () => {},
+        verifySpeculation: async () => true,
+      });
+      const finished = repo.getBatch(repoKey, batchId)?.batch;
+      assert.equal(finished?.state, "cancelled");
+      assert.equal(finished?.failureReason, reason);
+    } finally {
+      fl.close();
+      await repo.close();
+    }
+  }
+});
