@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { evaluateQueueCiGate } from "./queue-ci-gate.js";
+import { evaluateQueueCiGate, type QueueCiGateResult } from "./queue-ci-gate.js";
 import { type QueueRefPublisher, queueEphemeralRef } from "./queue-ephemeral-ref.js";
 import { QueueEventRecorder, type QueueEventResources } from "./queue-flight-recorder.js";
 import type { QueueGitMirror } from "./queue-git-mirror.js";
@@ -9,6 +9,7 @@ import {
   queueLandingChecks,
 } from "./queue-github-observations.js";
 import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.js";
+import { detectRunnerShutdownInLog, type QueueJobLogFetcher } from "./queue-job-logs.js";
 import { planSpeculativeQueueBatch } from "./queue-policy.js";
 import type { PreparedCandidates, QueueModeCycle } from "./queue-runner.js";
 import {
@@ -42,6 +43,7 @@ type PipelineRole =
 const defaultMissingCheckWaitMs = 10 * 60_000;
 const defaultSiblingTransitionGraceMs = 2 * 60_000;
 const defaultSpeculativeAttempts = 3;
+const defaultRunnerShutdownTimeoutMs = 5_000;
 const retryableFailureReasons: ReadonlySet<QueueReason> = new Set([
   "ref_publish_failed",
   "queue_mode_changed",
@@ -91,6 +93,8 @@ export class QueueSpeculation {
       readonly api: QueueGitHubPoller;
       readonly mirror: QueueGitMirror;
       readonly refPublisher: QueueRefPublisher;
+      readonly jobLogFetcher?: QueueJobLogFetcher;
+      readonly runnerShutdownTimeoutMs?: number;
       readonly signal?: AbortSignal;
       readonly onCleanBeforeFinish?: (input: {
         readonly batchId: string;
@@ -409,7 +413,7 @@ export class QueueSpeculation {
       return "continue";
     }
 
-    const gate = await this.#observeGate(batch, batchSha, cycle.policy.speculation);
+    const gate = await this.#observeGate(batch, batchSha, cycle.policy.speculation, detail);
     report(gate.status, "reason" in gate ? gate.reason : undefined);
     if (gate.status === "pending") return "pending";
 
@@ -505,7 +509,8 @@ export class QueueSpeculation {
     batch: QueueBatchRecord,
     batchSha: string,
     speculationPolicy?: QueueModeCycle["policy"]["speculation"],
-  ) {
+    detail?: Record<string, unknown>,
+  ): Promise<QueueCiGateResult> {
     const { api, targetRef } = this.options;
     const required = await observeBranchPolicy(api, this.#root, targetRef);
     const observed = await observeQueueCommitChecks(api, this.#root, batchSha);
@@ -513,9 +518,10 @@ export class QueueSpeculation {
     const siblingGraceMs =
       speculationPolicy?.siblingTransitionGraceMs ?? defaultSiblingTransitionGraceMs;
     const maxWaitMs = this.options.maxWaitMs ?? speculationPolicy?.maxWaitMs;
-    return evaluateQueueCiGate({
+    const requiredChecks = required.complete ? (required.policy?.requiredChecks ?? null) : null;
+    const gate = evaluateQueueCiGate({
       candidateSha: batchSha,
-      requiredChecks: required.complete ? (required.policy?.requiredChecks ?? null) : null,
+      requiredChecks,
       observation: {
         sha: batchSha,
         complete: observed.checksComplete,
@@ -527,6 +533,82 @@ export class QueueSpeculation {
       startedAtMs: batch.createdAtMs,
       ...(maxWaitMs === undefined ? {} : { maxWaitMs }),
     });
+    if (
+      gate.status === "failed" &&
+      speculationPolicy?.detectRunnerShutdown === true &&
+      this.options.jobLogFetcher !== undefined &&
+      requiredChecks !== null
+    ) {
+      return this.#classifyRunnerShutdown(gate, observed, requiredChecks, detail);
+    }
+    return gate;
+  }
+
+  async #classifyRunnerShutdown(
+    gate: QueueCiGateResult,
+    observed: Awaited<ReturnType<typeof observeQueueCommitChecks>>,
+    requiredChecks: readonly { readonly name: string; readonly appId: number }[],
+    detail?: Record<string, unknown>,
+  ): Promise<QueueCiGateResult> {
+    const fetcher = this.options.jobLogFetcher;
+    if (fetcher === undefined) return gate;
+    const mergedChecks = queueLandingChecks(observed.gateChecks, observed.statusChecks);
+    const failedRequired = requiredChecks.filter(({ name, appId }) =>
+      mergedChecks.some(
+        (check) => check.name === name && check.appId === appId && check.conclusion === "failure",
+      ),
+    );
+    if (failedRequired.length === 0) return gate;
+
+    const failedStatusNames = new Set(
+      observed.statusChecks
+        .filter(({ conclusion }) => conclusion === "failure")
+        .map(({ name }) => name),
+    );
+    const jobIds = new Set<number>();
+    for (const { name, appId } of failedRequired) {
+      if (failedStatusNames.has(name)) return gate;
+      const matchingFacts = observed.latestCheckRunFacts.filter(
+        (fact) =>
+          fact.checkRunId !== null &&
+          fact.name === name &&
+          fact.appId === appId &&
+          fact.conclusion === "failure",
+      );
+      if (matchingFacts.length === 0) return gate;
+      for (const fact of matchingFacts) {
+        if (fact.checkRunId === null) return gate;
+        jobIds.add(fact.checkRunId);
+      }
+    }
+
+    const totalBudgetMs = this.options.runnerShutdownTimeoutMs ?? defaultRunnerShutdownTimeoutMs;
+    const deadlineMs = this.#now() + totalBudgetMs;
+    for (const jobId of jobIds) {
+      const remainingMs = deadlineMs - this.#now();
+      if (remainingMs <= 0) {
+        if (detail !== undefined) detail.runnerShutdownSkip = "timeout";
+        return gate;
+      }
+      const logResult = await fetcher(jobId, remainingMs);
+      if (logResult.status !== "ok") {
+        if (detail !== undefined) detail.runnerShutdownSkip = logResult.status;
+        return gate;
+      }
+      if (!detectRunnerShutdownInLog(logResult.text)) {
+        if (detail !== undefined) detail.runnerShutdownSkip = "not_matched";
+        return gate;
+      }
+    }
+    if (this.#now() > deadlineMs) {
+      if (detail !== undefined) detail.runnerShutdownSkip = "timeout";
+      return gate;
+    }
+
+    // Record `cancelled` in the ledger for v0.24.1 rollback compatibility while preserving the
+    // specific `runner_shutdown` diagnosis in operational diagnostics.
+    if (detail !== undefined) detail.infraFailureDetail = "runner_shutdown";
+    return { status: "infra_failure", reason: "cancelled" };
   }
 
   async advance(cycle: QueueModeCycle, mode: SpeculativeMode): Promise<void> {

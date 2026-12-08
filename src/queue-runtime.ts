@@ -10,6 +10,7 @@ import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { cancelSupersededActionRuns, createQueueActionsCancelApi } from "./queue-actions-cancel.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
+import { createQueueJobLogFetcher } from "./queue-job-logs.js";
 import {
   publishQueueCheckRun,
   publishQueueCheckRunRejectionNote,
@@ -590,6 +591,15 @@ async function startRepositoryQueue(
     speculation = new QueueSpeculation({
       ...resources,
       refPublisher,
+      jobLogFetcher: createQueueJobLogFetcher({
+        appId: config.appId,
+        installationId: config.installationId,
+        privateKey,
+        repositoryId,
+        owner: config.owner,
+        name: config.name,
+        signal,
+      }),
       onCleanBeforeFinish: async ({ batchId, batchSha, branch }) => {
         if (currentPolicy?.speculation.cancelSupersededRuns !== true) return;
         await cancelSupersededActionRuns({

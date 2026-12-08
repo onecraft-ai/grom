@@ -936,6 +936,7 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     speculation: {
       confirmFailedSingleton: false,
       cancelSupersededRuns: false,
+      detectRunnerShutdown: false,
       maxWaitMs: 60 * 60_000,
       missingCheckWaitMs: 10 * 60_000,
       siblingTransitionGraceMs: 2 * 60_000,
@@ -960,6 +961,28 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     parseGromConfig("version: 1\nqueue:\n  enabled: true\n"),
   );
   assert.notEqual(changed.digest, defaults.digest);
+
+  assert.equal(
+    resolveGromConfig(
+      parseGromConfig("version: 1\nqueue:\n  speculation:\n    detectRunnerShutdown: true\n"),
+      parseGromConfig("version: 1\n"),
+    ).config.queue.speculation.detectRunnerShutdown,
+    false,
+  );
+  assert.equal(
+    resolveGromConfig(
+      parseGromConfig("version: 1\n"),
+      parseGromConfig("version: 1\nqueue:\n  speculation:\n    detectRunnerShutdown: true\n"),
+    ).config.queue.speculation.detectRunnerShutdown,
+    false,
+  );
+  assert.equal(
+    resolveGromConfig(
+      parseGromConfig("version: 1\nqueue:\n  speculation:\n    detectRunnerShutdown: true\n"),
+      parseGromConfig("version: 1\nqueue:\n  speculation:\n    detectRunnerShutdown: true\n"),
+    ).config.queue.speculation.detectRunnerShutdown,
+    true,
+  );
 });
 
 test("queue merge fails closed across instance and repository", () => {

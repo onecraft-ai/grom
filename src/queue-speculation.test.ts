@@ -1143,3 +1143,276 @@ test("speculation retries after mergeability_pending, approvals_unreadable, and 
   assert.ok(base2Batches.some((b) => b.state === "technical_error"));
   assert.ok(base2Batches.some((b) => b.state === "testing"));
 });
+
+test("detectRunnerShutdown retries pure runner shutdowns once, refuses mixed failures, and falls back on log error", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-runner-shutdown-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "commit.gpgsign",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const runGit = async (directory: string, ...args: string[]) =>
+    (await execFileAsync("git", ["-C", directory, ...args], { env })).stdout.trim();
+
+  await execFileAsync("git", ["init", "--bare", "--initial-branch=main", remote], { env });
+  await execFileAsync("git", ["clone", remote, work], { env });
+  await writeFile(join(work, "a.txt"), "base\n", "utf8");
+  await runGit(work, "add", "a.txt");
+  await runGit(work, "commit", "-m", "base");
+  const baseSha = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "main");
+
+  await runGit(work, "checkout", "-b", "pr-1", baseSha);
+  await writeFile(join(work, "a.txt"), "pr-1\n", "utf8");
+  await runGit(work, "add", "a.txt");
+  await runGit(work, "commit", "-m", "pr-1");
+  const head1 = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "pr-1");
+
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+  const mirror = await QueueGitMirror.open(root, 100, join(root, "mirrors"));
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: baseSha },
+    pulls: [{ prNumber: 1, sha: head1 }],
+  });
+
+  const flight = {
+    record() {},
+    async close() {},
+  } as unknown as QueueFlightRecorder;
+  let now = 1_700_000_000_000;
+  const resources = {
+    repositoryId: 100,
+    repository,
+    flight,
+    now: () => (now += 100),
+  };
+  const recorder = new QueueEventRecorder(resources, false);
+  recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: baseSha } });
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 1,
+      headSha: head1,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "fifo",
+      priority: 0,
+    },
+  });
+
+  let checkMode: "shutdown" | "mixed" | "timeout" = "shutdown";
+  const api = {
+    async get(path: string) {
+      if (path.includes("/rules/branches/")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: [
+            {
+              type: "required_status_checks",
+              parameters: {
+                required_status_checks: [
+                  { context: "ci", integration_id: 15368 },
+                  ...(checkMode === "mixed" ? [{ context: "lint", integration_id: 15368 }] : []),
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (path.includes("/branches/main/protection"))
+        return { status: 404, headers: new Headers(), body: {} };
+      if (path.endsWith("/branches/main")) {
+        return { status: 200, headers: new Headers(), body: { protection: { enabled: false } } };
+      }
+      if (path.includes("/check-runs")) {
+        const match = /commits\/([0-9a-f]{40})\//u.exec(path);
+        const sha = match?.[1] ?? baseSha;
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            total_count: checkMode === "mixed" ? 2 : 1,
+            check_runs: [
+              {
+                id: 7001,
+                name: "ci",
+                app: { id: 15368 },
+                check_suite: { id: 10 },
+                head_sha: sha,
+                status: "completed",
+                conclusion: "failure",
+                started_at: "2026-12-08T10:00:00Z",
+                completed_at: "2026-12-08T10:05:00Z",
+              },
+              ...(checkMode === "mixed"
+                ? [
+                    {
+                      id: 7002,
+                      name: "lint",
+                      app: { id: 15368 },
+                      check_suite: { id: 10 },
+                      head_sha: sha,
+                      status: "completed",
+                      conclusion: "failure",
+                      started_at: "2026-12-08T10:00:00Z",
+                      completed_at: "2026-12-08T10:05:00Z",
+                    },
+                  ]
+                : []),
+            ],
+          },
+        };
+      }
+      if (path.includes("/statuses")) return { status: 200, headers: new Headers(), body: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    },
+    async pages(path: string, parse: (b: unknown) => unknown[]) {
+      const res = await api.get(path);
+      return { items: res.status === 200 ? parse(res.body) : [], complete: true };
+    },
+  } as unknown as QueueGitHubPoller;
+
+  const speculation = new QueueSpeculation({
+    ...resources,
+    owner: "fixture",
+    name: "sample",
+    targetRef: "main",
+    api,
+    mirror,
+    refPublisher: { async create() {}, async delete() {} },
+    jobLogFetcher: async (jobId) => {
+      if (checkMode === "timeout") return { status: "timeout" };
+      if (jobId === 7001) {
+        return { status: "ok", text: "##[error]The runner has received a shutdown signal." };
+      }
+      return { status: "ok", text: "Error: lint failed on src/index.ts" };
+    },
+  });
+
+  const policy = {
+    ...defaultGromConfig.queue,
+    enabled: true,
+    mode: "active" as const,
+    speculation: {
+      ...defaultGromConfig.queue.speculation,
+      detectRunnerShutdown: true,
+      confirmFailedSingleton: true,
+    },
+  };
+  const detail: Record<string, unknown> = {};
+  const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
+    ...item,
+    changedPaths: ["a.txt"],
+    barrier: false,
+    cohortLane: "/",
+  }));
+  const cycle = {
+    baseSha,
+    policy,
+    requiredChecks: [{ name: "ci", appId: 15368 }],
+    startedAtMs: 1_700_000_000_000,
+    prepareCandidates: async () => ({
+      candidates: items,
+      paths: items,
+    }),
+    mirrorTransport: async () => ({ remote }),
+    localHeads: new Set([head1]),
+    observedMembers: new Set([1]),
+    detail,
+    attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
+    requestWake() {},
+    verifySpeculation: async () => true,
+  };
+
+  // 1. First batch created in testing.
+  await speculation.advance(cycle as never, "active");
+  const [firstBatch] = [...repository.loadSnapshot("100").batches.values()];
+  assert.ok(firstBatch !== undefined);
+
+  // 2. Shutdown signal triggers infra_failure retry (not confirm/evict).
+  await speculation.settle(cycle as never, { mode: "active", passed: async () => "continue" });
+  assert.equal(detail.infraFailureDetail, "runner_shutdown");
+  const batchesAfterRetry = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(batchesAfterRetry.length, 2);
+  const retryBatch = batchesAfterRetry.find((b) => b.id !== firstBatch.id);
+  assert.equal(retryBatch?.attemptKind, "speculative_retry");
+  assert.equal(retryBatch?.state, "testing");
+
+  // 3. Second shutdown on the retry lineage does NOT trigger another retry.
+  await speculation.settle(cycle as never, { mode: "active", passed: async () => "continue" });
+  const batchesAfterSecond = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(batchesAfterSecond.length, 2);
+  assert.equal(batchesAfterSecond.find((b) => b.id === retryBatch?.id)?.state, "cancelled");
+
+  // 4. Mixed failure (7001 shutdown + 7002 real error) on a fresh PR stays `failed`.
+  await runGit(work, "checkout", "-b", "pr-2", baseSha);
+  await writeFile(join(work, "b.txt"), "pr-2\n", "utf8");
+  await runGit(work, "add", "b.txt");
+  await runGit(work, "commit", "-m", "pr-2");
+  const head2 = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "pr-2");
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: baseSha },
+    pulls: [{ prNumber: 2, sha: head2 }],
+  });
+
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 2,
+      headSha: head2,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "fifo",
+      priority: 0,
+    },
+  });
+  checkMode = "mixed";
+  const items2 = [...repository.loadSnapshot("100").items.values()]
+    .filter((item) => item.prNumber === 2)
+    .map((item) => ({ ...item, changedPaths: ["b.txt"], barrier: false, cohortLane: "/" }));
+  const mixedCycle = {
+    ...cycle,
+    localHeads: new Set([head2]),
+    observedMembers: new Set([2]),
+    requiredChecks: [
+      { name: "ci", appId: 15368 },
+      { name: "lint", appId: 15368 },
+    ],
+    prepareCandidates: async () => ({ candidates: items2, paths: items2 }),
+  };
+  delete detail.infraFailureDetail;
+  await speculation.advance(mixedCycle as never, "active");
+  await speculation.settle(mixedCycle as never, { mode: "active", passed: async () => "continue" });
+  assert.equal(detail.infraFailureDetail, undefined);
+  const allAfterMixed = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(
+    allAfterMixed.some((b) => b.attemptKind === "speculative_confirm"),
+    true,
+  );
+
+  // 5. Log timeout on the confirm batch falls back to `failed` and evicts PR 2.
+  checkMode = "timeout";
+  await speculation.settle(mixedCycle as never, { mode: "active", passed: async () => "continue" });
+  assert.equal(
+    (detail.speculation as { status: string; reason?: string }).reason,
+    "singleton_failure_confirmed",
+  );
+});
