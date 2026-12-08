@@ -6,6 +6,7 @@ import type { PublishQueueCheckRunResult } from "./queue-check-run.js";
 import type { QueueCommandDelivery } from "./queue-delivery-consumer.js";
 import {
   commandSawHead,
+  formatQueueCommandRejectionComment,
   gateQueueReadiness,
   parseQueueLabels,
   QueueCheckRunSync,
@@ -13,6 +14,7 @@ import {
   QueueExactBasePolicy,
   type QueuePolicy,
   queueCheckRunsAllowed,
+  queueCheckRunStateFor,
   queueCommandClockMarginMs,
   queueReadOnlyApi,
 } from "./queue-runtime-policy.js";
@@ -280,6 +282,60 @@ test("a command binds only to a head recorded before the comment and unchanged s
   // A different head or a push after the comment means the current head may postdate it.
   assert.equal(commandSawHead([at(head, 1), at(newerHead, commentAt)], commentAt, head), false);
   assert.equal(commandSawHead([at(head, 1), at(head, commentAt, true)], commentAt, head), false);
+  // A pull_request.opened webhook arriving a few seconds after comment.created_at still confirms
+  // the initial head, unless a later push or mismatched head was observed.
+  const openedAt = (headSha: string, atMs: number) => ({
+    headSha,
+    atMs,
+    synchronize: false,
+    opened: true,
+  });
+  assert.equal(commandSawHead([openedAt(head, commentAt + 2_000)], commentAt, head), true);
+  assert.equal(commandSawHead([openedAt(newerHead, commentAt + 2_000)], commentAt, head), false);
+  assert.equal(
+    commandSawHead(
+      [openedAt(head, commentAt + 2_000), at(head, commentAt + 3_000, true)],
+      commentAt,
+      head,
+    ),
+    false,
+  );
+  assert.equal(commandSawHead([openedAt(head, 1), at(newerHead, 2)], commentAt, head), false);
+  assert.equal(commandSawHead([openedAt(head, 1), at(newerHead, 2)], commentAt, newerHead), true);
+});
+
+test("queueCheckRunStateFor keeps opted-in PRs queued while waiting for CI or mergeability", () => {
+  assert.deepEqual(queueCheckRunStateFor({ status: "eligible" }), { state: "queued" });
+  assert.deepEqual(queueCheckRunStateFor({ status: "blocked", reason: "required_check_pending" }), {
+    state: "queued",
+    reasonCode: "required_check_pending",
+  });
+  assert.deepEqual(queueCheckRunStateFor({ status: "unknown", reason: "check_never_reported" }), {
+    state: "queued",
+    reasonCode: "check_never_reported",
+  });
+  assert.deepEqual(queueCheckRunStateFor({ status: "unknown", reason: "mergeability_pending" }), {
+    state: "queued",
+    reasonCode: "mergeability_pending",
+  });
+  assert.equal(queueCheckRunStateFor({ status: "unknown", reason: "coverage_partial" }), null);
+  assert.deepEqual(queueCheckRunStateFor({ status: "blocked", reason: "required_check_failed" }), {
+    state: "blocked",
+    reasonCode: "required_check_failed",
+  });
+});
+
+test("formatQueueCommandRejectionComment explains each rejection reason without echoing input", () => {
+  for (const reason of [
+    "command_unauthorized",
+    "command_stale_head",
+    "command_subject_unavailable",
+    "queue_disabled",
+  ] as const) {
+    const body = formatQueueCommandRejectionComment("enqueue", reason);
+    assert.ok(body.includes("/grom queue"));
+    assert.ok(body.includes(reason));
+  }
 });
 
 function commandDelivery(

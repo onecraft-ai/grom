@@ -891,7 +891,7 @@ test("slow poll cycles do not starve pending queue deliveries", {
   }
 });
 
-test("unauthorized queue commands post a confused reaction after settlement in active mode and log failures without blocking", {
+test("rejected queue commands post a confused reaction and PR comment after settlement in active mode and log failures without blocking", {
   timeout: 10_000,
 }, async (t) => {
   t.mock.method(Math, "random", () => 0);
@@ -922,7 +922,11 @@ test("unauthorized queue commands post a confused reaction after settlement in a
   });
   const base = "a".repeat(40);
   const reactions: { commentId: string; body: unknown; settledBeforePost: boolean }[] = [];
-  const bothPosted = Promise.withResolvers<void>();
+  const comments: { body: string; settledBeforePost: boolean }[] = [];
+  const allPosted = Promise.withResolvers<void>();
+  const maybeResolve = () => {
+    if (reactions.length === 2 && comments.length === 2) allPosted.resolve();
+  };
   mockQueueReads(t, [sample], (_reg, resource, _url, init) => {
     if (resource === "/contents/.grom/grom.yaml") {
       return Response.json({
@@ -960,7 +964,7 @@ test("unauthorized queue commands post a confused reaction after settlement in a
           .listPendingDeliveries()
           .some(({ id }) => id === "unauth-ok"),
       });
-      if (reactions.length === 2) bothPosted.resolve();
+      maybeResolve();
       return Response.json({ id: 1 }, { status: 201 });
     }
     if (resource === "/issues/comments/7002/reactions" && init?.method === "POST") {
@@ -971,8 +975,22 @@ test("unauthorized queue commands post a confused reaction after settlement in a
           .listPendingDeliveries()
           .some(({ id }) => id === "unauth-fail"),
       });
-      if (reactions.length === 2) bothPosted.resolve();
+      maybeResolve();
       return Response.json({}, { status: 403 });
+    }
+    if (resource === "/issues/1/comments" && init?.method === "POST") {
+      const parsed = JSON.parse(String(init.body)) as { body: string };
+      const isFail = comments.length === 1;
+      comments.push({
+        body: parsed.body,
+        settledBeforePost: !host.repository
+          .listPendingDeliveries()
+          .some(({ id }) => id === (isFail ? "unauth-fail" : "unauth-ok")),
+      });
+      maybeResolve();
+      return isFail
+        ? Response.json({}, { status: 403 })
+        : Response.json({ id: 2 }, { status: 201 });
     }
     return undefined;
   });
@@ -1006,12 +1024,16 @@ test("unauthorized queue commands post a confused reaction after settlement in a
   const stopped = Promise.withResolvers<never>();
   try {
     host.start(stopped.reject);
-    await Promise.race([bothPosted.promise, stopped.promise]);
+    await Promise.race([allPosted.promise, stopped.promise]);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.deepEqual(reactions, [
       { commentId: "7001", body: { content: "confused" }, settledBeforePost: true },
       { commentId: "7002", body: { content: "confused" }, settledBeforePost: true },
     ]);
+    assert.equal(comments.length, 2);
+    assert.ok(
+      comments.every((c) => c.settledBeforePost && c.body.includes("command_unauthorized")),
+    );
     assert.deepEqual(
       host.repository.listDeliveriesWithReason("100", "command_unauthorized").map(({ id }) => id),
       ["unauth-ok", "unauth-fail"],
@@ -1022,6 +1044,112 @@ test("unauthorized queue commands post a confused reaction after settlement in a
         .filter((l) => l.event === "queue.command_rejection_notify_failed")
         .map(({ status, reasonCode }) => ({ status, reasonCode })),
       [{ status: "403", reasonCode: "command_rejection_notify_failed" }],
+    );
+  } finally {
+    await host.close();
+  }
+});
+
+test("stale-head queue commands are never swallowed silently in active mode", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const activeInstance = parseGromConfig("version: 1\nqueue:\n  enabled: true\n  mode: active\n");
+  const { host } = await openRegisteredQueue(t, [sample], "60", activeInstance, "1");
+  t.after(() => host.close());
+  const logs: { event: string; reasonCode?: string }[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.command_')) logs.push(JSON.parse(line));
+    return write(...args);
+  });
+  const base = "a".repeat(40);
+  const reactions: string[] = [];
+  const comments: string[] = [];
+  const posted = Promise.withResolvers<void>();
+  const maybeResolve = () => {
+    if (reactions.length === 1 && comments.length === 1) posted.resolve();
+  };
+  mockQueueReads(t, [sample], (_reg, resource, _url, init) => {
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from("version: 1\nqueue:\n  enabled: true\n  mode: active\n").toString(
+          "base64",
+        ),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: 100 } },
+        head: { sha: "b".repeat(40), repo: { id: 100 } },
+      });
+    }
+    if (resource === "/issues/comments/7010/reactions" && init?.method === "POST") {
+      reactions.push(JSON.parse(String(init.body)).content as string);
+      maybeResolve();
+      return Response.json({ id: 1 }, { status: 201 });
+    }
+    if (resource === "/issues/1/comments" && init?.method === "POST") {
+      comments.push(JSON.parse(String(init.body)).body as string);
+      maybeResolve();
+      return Response.json({ id: 2 }, { status: 201 });
+    }
+    return undefined;
+  });
+  recordQueueWebhookDelivery({
+    repository: host.repository,
+    deliveryId: "stale-cmd",
+    eventName: "issue_comment",
+    payload: {
+      action: "created",
+      installation: { id: Number(sample.installationId) },
+      repository: {
+        id: Number(sample.repositoryId),
+        full_name: `${sample.owner}/${sample.name}`,
+      },
+      issue: { number: 1, pull_request: {} },
+      comment: {
+        id: 7010,
+        body: "/grom queue",
+        created_at: new Date().toISOString(),
+        user: { id: 30003, login: "maintainer", type: "User" },
+      },
+    },
+    receivedAtMs: Date.now(),
+    nextId: () => "stale-cmd",
+  });
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([posted.promise, stopped.promise]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(reactions, ["confused"]);
+    assert.equal(comments.length, 1);
+    assert.ok(comments[0]?.includes("command_stale_head"));
+    assert.deepEqual(
+      host.repository.listDeliveriesWithReason("100", "command_stale_head").map(({ id }) => id),
+      ["stale-cmd"],
+    );
+    assert.deepEqual(
+      logs,
+      [{ event: "queue.command_rejected", reasonCode: "command_stale_head" }].map((expected) => ({
+        ...logs[0],
+        ...expected,
+      })),
     );
   } finally {
     await host.close();

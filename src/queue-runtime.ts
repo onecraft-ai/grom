@@ -45,6 +45,7 @@ import {
 } from "./queue-landing.js";
 import { QueueRunner } from "./queue-runner.js";
 import {
+  formatQueueCommandRejectionComment,
   QueueCheckRunSync,
   QueueCommandLedger,
   QueueExactBasePolicy,
@@ -54,7 +55,7 @@ import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { QueueSpeculation } from "./queue-speculation.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
-import type { QueueRepository } from "./storage/queue-repository.js";
+import { queueDeliveryDispositions, type QueueRepository } from "./storage/queue-repository.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 async function prepareQueueDatabase(config: Pick<QueueConfig, "statePath">): Promise<string> {
@@ -432,25 +433,25 @@ async function startRepositoryQueue(
       permissions: queueCheckRunPermissions,
     }),
   );
-  // Bounded timeout + abort signal so a hung reaction write never stalls the queue cycle or shutdown.
-  const boundedReactionFetch: typeof globalThis.fetch = (input, init) => {
+  // Bounded timeout + abort signal so a hung issue write never stalls the queue cycle or shutdown.
+  const boundedIssueWriteFetch: typeof globalThis.fetch = (input, init) => {
     const timeout = AbortSignal.timeout(10_000);
     const requestSignal = init?.signal
       ? AbortSignal.any([signal, timeout, init.signal])
       : AbortSignal.any([signal, timeout]);
     return globalThis.fetch(input, { ...init, signal: requestSignal });
   };
-  // The reaction client mints its write token lazily only when canary/active rejects a command.
-  const reactionApi = new InstallationGitHubRestApi(
+  // The issue write client mints its write token lazily only when canary/active rejects a command.
+  const issueWriteApi = new InstallationGitHubRestApi(
     new GitHubInstallationTokenProvider({
       appId: config.appId,
       installationId: config.installationId,
       privateKey,
       repositoryIds: [repositoryId],
       permissions: { issues: "write" },
-      fetch: boundedReactionFetch,
+      fetch: boundedIssueWriteFetch,
     }),
-    boundedReactionFetch,
+    boundedIssueWriteFetch,
   );
   const checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
     publishQueueCheckRun(checkRunApi, {
@@ -615,10 +616,8 @@ async function startRepositoryQueue(
           // Commit command decisions before they can authorize a landing.
           consumer.settleSome(settlements);
           for (const command of commands) {
-            if (
-              applied.settlements.get(command.deliveryId)?.reasonCode !==
-              queueDeliveryReasonCodes.commandUnauthorized
-            ) {
+            const settlement = applied.settlements.get(command.deliveryId);
+            if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
               continue;
             }
             const repositoryName = `${config.owner}/${config.name}`;
@@ -627,24 +626,39 @@ async function startRepositoryQueue(
               repository: repositoryName,
               subject,
               deliveryId: command.deliveryId,
-              reasonCode: queueDeliveryReasonCodes.commandUnauthorized,
+              reasonCode: settlement.reasonCode,
             });
             if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
+            const notifyErrors: unknown[] = [];
             try {
-              await reactionApi.request(
+              await issueWriteApi.request(
                 "POST",
                 `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
                 { content: "confused" },
               );
             } catch (error) {
-              if (signal.aborted) continue;
+              if (!signal.aborted) notifyErrors.push(error);
+            }
+            if (!signal.aborted) {
+              try {
+                await issueWriteApi.request("POST", `${root}/issues/${command.prNumber}/comments`, {
+                  body: formatQueueCommandRejectionComment(command.command, settlement.reasonCode),
+                });
+              } catch (error) {
+                if (!signal.aborted) notifyErrors.push(error);
+              }
+            }
+            if (notifyErrors.length > 0 && !signal.aborted) {
+              const firstError = notifyErrors[0];
               logger.warn("queue.command_rejection_notify_failed", {
                 repository: repositoryName,
                 subject,
                 deliveryId: command.deliveryId,
                 reasonCode: "command_rejection_notify_failed",
-                ...(error instanceof GitHubRestError ? { status: String(error.status) } : {}),
-                error,
+                ...(firstError instanceof GitHubRestError
+                  ? { status: String(firstError.status) }
+                  : {}),
+                error: firstError,
               });
             }
           }

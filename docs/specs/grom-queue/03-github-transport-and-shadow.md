@@ -12,7 +12,7 @@ When exact-base policy leaves a repository disabled, its runner stays dormant. I
 
 ## Participation and feedback
 
-Queue policy is resolved from the instance and the repository's `.grom/grom.yaml` at the live base SHA. The label opts a PR in, while `/grom queue` binds to the head that received the command. An authorized remove or cancel overrides the label until re-enqueue. Status requests a fresh `grom/queue` Check Run sync when publication is enabled in canary or active. It leaves membership unchanged and posts no reply. In `canary` and `active` modes, unauthorized `/grom queue*` commands receive a `confused` reaction on the command comment; `dormant` and `shadow` queues perform zero GitHub writes.
+Queue policy is resolved from the instance and the repository's `.grom/grom.yaml` at the live base SHA. The label opts a PR in, while `/grom queue` binds to the head that received the command. An authorized remove or cancel overrides the label until re-enqueue. Status requests a fresh `grom/queue` Check Run sync when publication is enabled in canary or active. It leaves membership unchanged and posts no reply. In `canary` and `active` modes, rejected `/grom queue*` commands receive a `confused` reaction on the command comment and an explanatory PR comment; `dormant` and `shadow` queues perform zero GitHub writes.
 
 GitHub provides check and approval provenance. Required candidate checks use the exact SHA and the name and App ID specified by branch policy. Readiness remains unknown when required evidence is incomplete. Canary and active block workflow changes with `workflow_permission_required` because the repository-scoped ref write token lacks workflow write permission.
 

@@ -568,3 +568,192 @@ test("dormant applyCommands authorizes opt-out commands so labeled PRs stay opte
     await repository.close();
   }
 });
+
+test("immediate /grom queue on PR open queues check run while CI is pending and admits automatically once green", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-immediate-enqueue-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let now = Date.parse("2026-12-08T10:16:56Z");
+  const repositoryId = 55;
+  const repoPath = "/repos/fixture/sample";
+  const base = "c".repeat(40);
+  const head = "1".repeat(40);
+  let ciPassed = false;
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: {
+              metadata: "read",
+              contents: "read",
+              pull_requests: "read",
+              checks: "read",
+            },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/collaborators/maintainer/permission") {
+        return Response.json({ permission: "write", user: { id: 30003, login: "maintainer" } });
+      }
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          {
+            type: "required_status_checks",
+            parameters: {
+              required_status_checks: [{ context: "CI passed", integration_id: 15368 }],
+            },
+          },
+        ]);
+      }
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json([{ number: 1, updated_at: new Date(now).toISOString() }]);
+      }
+      if (path === "/pulls/1") {
+        return Response.json({
+          number: 1,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: ciPassed ? "clean" : "blocked",
+          labels: [],
+          head: { sha: head, repo: { id: repositoryId } },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (path === "/pulls/1/reviews") {
+        return Response.json([{ user: { id: 30004, login: "reviewer" }, state: "APPROVED" }]);
+      }
+      if (path === `/commits/${head}/check-runs`) {
+        return Response.json({
+          check_runs: ciPassed
+            ? [
+                {
+                  id: 10,
+                  name: "CI passed",
+                  head_sha: head,
+                  status: "completed",
+                  conclusion: "success",
+                  app: { id: 15368 },
+                  check_suite: { id: 99 },
+                  started_at: new Date(now).toISOString(),
+                  completed_at: new Date(now).toISOString(),
+                },
+              ]
+            : [],
+        });
+      }
+      if (path === `/commits/${head}/statuses`) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const published: string[] = [];
+  const checkRuns = new QueueCheckRunSync(async ({ prNumber, state, reasonCode }) => {
+    published.push(`${String(prNumber)}:${state}:${reasonCode ?? ""}`);
+    return { status: "created", checkRunId: String(prNumber) };
+  });
+  const commands = new QueueCommandLedger();
+  try {
+    // PR opened webhook arrives 2s after comment.created_at (10:16:57Z vs 10:16:59Z).
+    repository.recordDelivery({
+      id: "pr-opened-delivery",
+      githubDeliveryId: "gh-pr-opened",
+      installationId: "93",
+      repositoryId: String(repositoryId),
+      eventName: "pull_request",
+      action: "opened",
+      subjectNumber: 1,
+      headSha: head,
+      payloadDigest: `sha256:${"d".repeat(64)}`,
+      payloadJson: "{}",
+      disposition: "pending",
+      receivedAtMs: Date.parse("2026-12-08T10:16:59Z"),
+    });
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => {
+        throw new Error("the mirror is not part of this test");
+      },
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: {
+        resolve: async () => ({
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active",
+          checkRun: { enabled: true },
+        }),
+      },
+      commands,
+      checkRuns,
+    });
+    const applied = await runner.applyCommands([
+      {
+        deliveryId: "enqueue-immediate",
+        repositoryId: String(repositoryId),
+        prNumber: 1,
+        command: "enqueue",
+        commentId: "501",
+        actorId: "30003",
+        actorLogin: "maintainer",
+        actorType: "User",
+        commentCreatedAtMs: Date.parse("2026-12-08T10:16:57Z"),
+        headBeforeCommand: null,
+        headChangedAfterCommand: false,
+      },
+    ]);
+    assert.deepEqual(Object.fromEntries(applied.settlements), {
+      "enqueue-immediate": { disposition: "processed", reasonCode: "command_authorized" },
+    });
+
+    // Cycle 1: CI has not reported yet -> check run is published as queued:check_never_reported.
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.deepEqual(published, ["1:queued:check_never_reported"]);
+
+    // Cycle 2: CI passes -> PR automatically moves to eligible and check run updates to queued.
+    now += 120_000;
+    ciPassed = true;
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.deepEqual(published, ["1:queued:check_never_reported", "1:queued:"]);
+    const items = [...repository.loadSnapshot(String(repositoryId)).items.values()];
+    assert.equal(items.find((item) => item.prNumber === 1)?.state, "queued");
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
