@@ -419,14 +419,20 @@ export class SqliteQueueRepository implements QueueRepository {
     // head may have moved away and back.
     const rows = this.#database
       .prepare(
-        `SELECT head_sha AS headSha, observed_at_ms AS atMs, 0 AS synchronize, 0 AS opened
+        `SELECT head_sha AS headSha, observed_at_ms AS atMs, 0 AS synchronize, 0 AS opened,
+          NULL AS senderId
           FROM pr_snapshots WHERE repository_id = ? AND pr_number = ?
         UNION ALL
-        SELECT head_sha, last_seen_at_ms, 0, 0
+        SELECT head_sha, last_seen_at_ms, 0, 0, NULL
           FROM pr_snapshots
           WHERE repository_id = ? AND pr_number = ? AND last_seen_at_ms IS NOT NULL
         UNION ALL
-        SELECT head_sha, received_at_ms, action = 'synchronize', action = 'opened'
+        SELECT head_sha, received_at_ms, action = 'synchronize', action = 'opened',
+          CASE
+            WHEN action = 'synchronize' AND json_valid(payload_json)
+            THEN CAST(json_extract(payload_json, '$.sender.id') AS TEXT)
+            ELSE NULL
+          END
           FROM queue_deliveries
           WHERE repository_id = ? AND subject_number = ? AND event_name = 'pull_request'
             AND head_sha IS NOT NULL
@@ -437,11 +443,14 @@ export class SqliteQueueRepository implements QueueRepository {
       atMs: number;
       synchronize: number;
       opened: number;
+      senderId: string | null;
     }[];
     return rows.map((row) => ({
-      ...row,
+      headSha: row.headSha,
+      atMs: row.atMs,
       synchronize: row.synchronize === 1,
       opened: row.opened === 1,
+      senderId: row.senderId === null || row.senderId === "" ? null : row.senderId,
     }));
   }
 

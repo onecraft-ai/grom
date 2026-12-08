@@ -369,6 +369,12 @@ test("head observations merge poll sightings with pull request webhooks in time 
       ...delivery("push", 300),
       action: "synchronize",
       headSha: sha("b"),
+      payloadJson: JSON.stringify({ sender: { id: 30003 } }),
+    });
+    repository.recordDelivery({
+      ...delivery("legacy-push", 350),
+      action: "synchronize",
+      headSha: sha("b"),
     });
     repository.recordDelivery({ ...delivery("other-pull", 200), subjectNumber: 43 });
     repository.recordDelivery({
@@ -378,10 +384,11 @@ test("head observations merge poll sightings with pull request webhooks in time 
       headSha: null,
     });
     assert.deepEqual(repository.listPrHeadObservations(repositoryId, 42), [
-      { headSha: sha("a"), atMs: 50, synchronize: false, opened: true },
-      { headSha: sha("a"), atMs: 100, synchronize: false, opened: false },
-      { headSha: sha("b"), atMs: 300, synchronize: true, opened: false },
-      { headSha: sha("a"), atMs: 400, synchronize: false, opened: false },
+      { headSha: sha("a"), atMs: 50, synchronize: false, opened: true, senderId: null },
+      { headSha: sha("a"), atMs: 100, synchronize: false, opened: false, senderId: null },
+      { headSha: sha("b"), atMs: 300, synchronize: true, opened: false, senderId: "30003" },
+      { headSha: sha("b"), atMs: 350, synchronize: true, opened: false, senderId: null },
+      { headSha: sha("a"), atMs: 400, synchronize: false, opened: false, senderId: null },
     ]);
     assert.deepEqual(repository.listPrHeadObservations("99999", 42), []);
   });
@@ -1135,6 +1142,7 @@ test("migration 0007 compacts a populated v0.19.0 ledger and preserves delivery 
           atMs: 100,
           synchronize: false,
           opened: true,
+          senderId: null,
         })),
       );
       for (const [id, event, payload] of [

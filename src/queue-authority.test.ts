@@ -7,6 +7,7 @@ import {
   authorizeQueueCommand,
   evaluateQueueOptIn,
   parseGromQueueCommand,
+  parseGromQueueCommandDetails,
   type QueueCommandFact,
 } from "./queue-authority.js";
 
@@ -46,6 +47,42 @@ test("queue command parser accepts only exact command lines", () => {
     "toString",
   ]) {
     assert.equal(parseGromQueueCommand(raw), "unrecognized", JSON.stringify(raw));
+  }
+});
+
+test("queue command parser accepts explicit 40-hex SHA and normalizes to lowercase", () => {
+  const upper = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678";
+  const lower = upper.toLowerCase();
+  assert.equal(parseGromQueueCommand(`/grom queue ${lower}`), "enqueue");
+  assert.equal(parseGromQueueCommand(`  /grom queue ${upper}\r\n`), "enqueue");
+  assert.deepEqual(parseGromQueueCommandDetails(`/grom queue ${lower}`), {
+    command: "enqueue",
+    explicitHeadSha: lower,
+  });
+  assert.deepEqual(parseGromQueueCommandDetails(`  /grom queue ${upper}\r\n`), {
+    command: "enqueue",
+    explicitHeadSha: lower,
+  });
+  assert.deepEqual(parseGromQueueCommandDetails("/grom queue"), {
+    command: "enqueue",
+    explicitHeadSha: null,
+  });
+  for (const raw of [
+    `/grom queue ${"a".repeat(7)}`,
+    `/grom queue ${"a".repeat(39)}`,
+    `/grom queue ${"a".repeat(41)}`,
+    `/grom queue ${"g".repeat(40)}`,
+    `/grom queue  ${lower}`,
+    `please /grom queue ${lower}`,
+    `/grom queue ${lower} thanks`,
+    `/grom queue remove ${lower}`,
+  ]) {
+    assert.equal(parseGromQueueCommand(raw), "unrecognized", JSON.stringify(raw));
+    assert.deepEqual(
+      parseGromQueueCommandDetails(raw),
+      { command: "unrecognized", explicitHeadSha: null },
+      JSON.stringify(raw),
+    );
   }
 });
 

@@ -13,12 +13,30 @@ const queueCommands = new Map<string, Exclude<GromQueueCommand, "unrecognized">>
   ["/grom queue status", "status"],
 ]);
 
+const explicitQueueCommandPattern = /^\/grom queue ([0-9a-fA-F]{40})$/u;
+
+export interface ParsedGromQueueCommand {
+  readonly command: GromQueueCommand;
+  readonly explicitHeadSha: string | null;
+}
+
 /**
  * A comment is a queue command only when its whole body, without surrounding whitespace, is one
  * supported command line. Prose that mentions a command stays an ordinary comment.
  */
+export function parseGromQueueCommandDetails(raw: string): ParsedGromQueueCommand {
+  const trimmed = raw.trim();
+  const exact = queueCommands.get(trimmed);
+  if (exact !== undefined) return { command: exact, explicitHeadSha: null };
+  const explicit = explicitQueueCommandPattern.exec(trimmed);
+  if (explicit?.[1] !== undefined) {
+    return { command: "enqueue", explicitHeadSha: explicit[1].toLowerCase() };
+  }
+  return { command: "unrecognized", explicitHeadSha: null };
+}
+
 export function parseGromQueueCommand(raw: string): GromQueueCommand {
-  return queueCommands.get(raw.trim()) ?? "unrecognized";
+  return parseGromQueueCommandDetails(raw).command;
 }
 
 /** An authorized command together with the pull request head it was posted for. */
