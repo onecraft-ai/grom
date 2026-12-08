@@ -338,6 +338,22 @@ async function runQueueHost(
   }
 }
 
+/**
+ * A cycle can ask to run again before the regular poll, as a batch waiting below its minimum
+ * size does at its deadline. The earlier start still keeps GitHub's X-Poll-Interval spacing.
+ */
+export function nextQueuePollMs(input: {
+  readonly startMs: number;
+  readonly scheduledMs: number;
+  readonly wakeAtMs: number | null;
+  readonly minSpacingMs: number;
+}): number {
+  const { startMs, scheduledMs, wakeAtMs, minSpacingMs } = input;
+  return wakeAtMs === null
+    ? scheduledMs
+    : Math.min(scheduledMs, Math.max(wakeAtMs, startMs + minSpacingMs));
+}
+
 function pollJitterMs(intervalMs: number): number {
   return Math.floor(Math.random() * intervalMs * 0.1);
 }
@@ -680,7 +696,12 @@ async function startRepositoryQueue(
       if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
       const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
       // Space cycle starts even when GitHub gives many identical installations the same interval.
-      nextPoll = start + interval + pollJitterMs(interval);
+      nextPoll = nextQueuePollMs({
+        startMs: start,
+        scheduledMs: start + interval + pollJitterMs(interval),
+        wakeAtMs: runner.wakeAtMs,
+        minSpacingMs: api.pollIntervalMs,
+      });
     }
     // Webhooks bring the next read forward within GitHub's X-Poll-Interval spacing.
     wakes.readyAt = lastStartMs + api.pollIntervalMs;

@@ -92,7 +92,11 @@ const speculativeScenarios = [
   "mode_retry_cap",
   "receipt_shadow",
   "receipt_disabled",
+  "min_wait",
+  "min_wait_full",
 ] as const;
+
+const minWaitSeconds = 300;
 
 export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)[number]): void {
   test(`hosted speculative queue: ${scenario}`, async (t) => {
@@ -376,6 +380,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             enabled,
             mode,
             checkRun: { enabled: true },
+            // Two pull requests share the lane: a minimum of three leaves the batch undersized.
+            ...(scenario === "min_wait" && { batch: { minSize: 3, maxSize: 3, minWaitSeconds } }),
+            ...(scenario === "min_wait_full" && {
+              batch: { minSize: 2, maxSize: 3, minWaitSeconds },
+            }),
           }),
         },
         refPublisher,
@@ -401,10 +410,76 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       scenario === "opt_out" ||
       scenario === "bisect" ||
       scenario === "retry" ||
-      scenario === "missing"
+      scenario === "missing" ||
+      scenario === "min_wait" ||
+      scenario === "min_wait_full"
         ? "canary"
         : "active";
     await cycle();
+    if (scenario === "min_wait") {
+      const eligibleAt = () =>
+        [...repository.loadSnapshot(String(repositoryId)).items.values()]
+          .filter(({ state }) => state === "queued")
+          .map(({ eligibleAtMs }) => eligibleAtMs);
+      const becameEligibleAtMs = now;
+      const deadline = becameEligibleAtMs + minWaitSeconds * 1_000;
+      const batchesBefore = repository.loadSnapshot(String(repositoryId)).batches.size;
+      const waiting = () => {
+        assert.equal(publications.length, 0);
+        assert.equal(runner.wakeAtMs, deadline);
+        assert.deepEqual(eligibleAt(), [becameEligibleAtMs, becameEligibleAtMs]);
+        assert.equal(repository.loadSnapshot(String(repositoryId)).batches.size, batchesBefore);
+      };
+      waiting();
+
+      // Cycles triggered by unrelated webhook chatter recompute the same deadline.
+      for (let chatter = 0; chatter < 3; chatter++) {
+        now += 30_000;
+        await cycle();
+        waiting();
+      }
+
+      // A restarted process reads the same anchor from the ledger instead of starting over.
+      await repository.close();
+      repository = await openQueueRepository(database);
+      runner = makeRunner();
+      assert.equal(runner.wakeAtMs, null);
+      now += 30_000;
+      await cycle();
+      waiting();
+
+      now = deadline - 1;
+      await cycle();
+      waiting();
+
+      // No GitHub fact changes between these cycles: time alone starts the undersized batch.
+      now = deadline;
+      await cycle();
+      assert.equal(runner.wakeAtMs, null);
+      assert.equal(publications.length, 1);
+      const started = publications[0];
+      assert.ok(started);
+      assert.equal(batchFor(started.afterOid)?.state, "testing");
+      assert.deepEqual(
+        batchFor(started.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),
+        [...heads.values()],
+      );
+      assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
+      return;
+    }
+    if (scenario === "min_wait_full") {
+      // The batch reached its minimum, so it starts in the first writable cycle without a wait.
+      assert.equal(runner.wakeAtMs, null);
+      assert.equal(publications.length, 1);
+      const started = publications[0];
+      assert.ok(started);
+      assert.equal(batchFor(started.afterOid)?.state, "testing");
+      assert.deepEqual(
+        batchFor(started.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),
+        [...heads.values()],
+      );
+      return;
+    }
     if (fast) {
       const expected = scenario === "fast_land" ? heads.get(1) : advancedBase;
       assert.equal(await readRef(target), expected);

@@ -85,7 +85,7 @@ test("the deployment templates show valid, disabled merge queue settings", () =>
         enabled: false,
         mode: "shadow",
         optIn: { commands: true, label: "queue" },
-        batch: { minSize: 1, maxSize: 3 },
+        batch: { minSize: 1, maxSize: 3, minWaitSeconds: 0 },
         lanes: { depth: 2, barrierGlobs: [] },
         checkRun: { enabled: false },
       });
