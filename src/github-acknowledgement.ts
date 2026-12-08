@@ -49,19 +49,23 @@ export async function acknowledgeGitHubWork(input: {
     input.target.kind === "comment"
       ? `${repositoryPath}/issues/comments/${pathSegment(input.target.id)}`
       : `${repositoryPath}/issues/${pathSegment(String(input.target.number))}`;
-  const reactions = await input.api.request(
-    "GET",
-    `${targetPath}/reactions?content=eyes&per_page=100`,
-  );
-  if (!Array.isArray(reactions)) throw new Error("GitHub reactions response is invalid");
+  const basePath = `${targetPath}/reactions?content=eyes&per_page=100`;
   const botLogin = `${input.appSlug}[bot]`;
-  for (const candidate of reactions) {
-    const reaction = record(candidate);
-    const user = record(reaction?.user);
-    const reactionId = decimalId(reaction?.id);
-    if (reaction?.content === "eyes" && user?.login === botLogin && reactionId !== undefined) {
-      return { disposition: "existing", reactionId };
+  for (let page = 1; ; page += 1) {
+    const reactions = await input.api.request(
+      "GET",
+      page === 1 ? basePath : `${basePath}&page=${String(page)}`,
+    );
+    if (!Array.isArray(reactions)) throw new Error("GitHub reactions response is invalid");
+    for (const candidate of reactions) {
+      const reaction = record(candidate);
+      const user = record(reaction?.user);
+      const reactionId = decimalId(reaction?.id);
+      if (reaction?.content === "eyes" && user?.login === botLogin && reactionId !== undefined) {
+        return { disposition: "existing", reactionId };
+      }
     }
+    if (reactions.length < 100) break;
   }
   const created = record(
     await input.api.request("POST", `${targetPath}/reactions`, {

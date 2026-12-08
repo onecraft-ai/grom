@@ -250,3 +250,149 @@ test("project.yaml manifest over 64 KiB loads cleanly", async () => {
   assert.ok(project);
   assert.equal(project.projectKey, "grom");
 });
+
+test("paginates fields, >20 projectItems, and fieldValues past page 1 without overwriting existing Size", async () => {
+  const baseApi = new ProjectApi();
+  let mutations = 0;
+  const paginatedApi: GitHubReviewContextApi = {
+    request: (method, path) => {
+      if (method === "DELETE") throw new Error("unexpected DELETE");
+      return baseApi.request(method, path);
+    },
+    requestText: () => baseApi.requestText(),
+    async requestGraphql(query, variables) {
+      if (query.includes("GromProjectManifest")) {
+        const after = (variables as { fieldsAfter?: string | null })?.fieldsAfter ?? null;
+        if (after === null) {
+          return {
+            data: {
+              organization: {
+                projectV2: {
+                  id: "PVT_grom",
+                  number: 3,
+                  closed: false,
+                  fields: {
+                    nodes: Array.from({ length: 100 }, (_, i) => ({
+                      id: `F_${String(i)}`,
+                      name: `Other-${String(i)}`,
+                      options: [],
+                    })),
+                    pageInfo: { hasNextPage: true, endCursor: "fields-p2" },
+                  },
+                },
+              },
+            },
+          };
+        }
+        assert.equal(after, "fields-p2");
+        return {
+          data: {
+            organization: {
+              projectV2: {
+                id: "PVT_grom",
+                number: 3,
+                closed: false,
+                fields: {
+                  nodes: [
+                    {
+                      id: "F_size",
+                      name: "Size",
+                      options: [
+                        { id: "O_small", name: "S" },
+                        { id: "O_large", name: "L" },
+                      ],
+                    },
+                  ],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes("GromIssueProjectItem")) {
+        const after = (variables as { itemsAfter?: string | null })?.itemsAfter ?? null;
+        if (after === null) {
+          return {
+            data: {
+              repository: {
+                issue: {
+                  projectItems: {
+                    nodes: Array.from({ length: 21 }, (_, i) => ({
+                      id: `PVTI_other_${String(i)}`,
+                      project: { id: `PVT_other_${String(i)}` },
+                      fieldValues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                    })),
+                    pageInfo: { hasNextPage: true, endCursor: "items-p2" },
+                  },
+                },
+              },
+            },
+          };
+        }
+        assert.equal(after, "items-p2");
+        return {
+          data: {
+            repository: {
+              issue: {
+                projectItems: {
+                  nodes: [
+                    {
+                      id: "PVTI_grom",
+                      project: { id: "PVT_grom" },
+                      fieldValues: {
+                        nodes: [{ name: "OtherVal", field: { name: "Status" } }],
+                        pageInfo: { hasNextPage: true, endCursor: "fv-p2" },
+                      },
+                    },
+                  ],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes("GromProjectItemFieldValues")) {
+        assert.deepEqual(variables, { itemId: "PVTI_grom", valuesAfter: "fv-p2" });
+        return {
+          data: {
+            node: {
+              fieldValues: {
+                nodes: [{ name: "L", field: { name: "Size" } }],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes("GromSetProjectField")) {
+        mutations += 1;
+        throw new Error("should not overwrite existing Size past page 1");
+      }
+      throw new Error(`unexpected GraphQL query: ${query}`);
+    },
+  };
+
+  const project = await loadProjectSizeBinding({
+    api: paginatedApi,
+    owner: "acme",
+    repository: "grom",
+    issueNumber: 150,
+    baseSha: "a".repeat(40),
+  });
+  assert.ok(project);
+  assert.equal(project.itemId, "PVTI_grom");
+  assert.equal(project.currentValue, "L");
+
+  const result = await applyProjectSize({
+    api: paginatedApi,
+    owner: "acme",
+    repository: "grom",
+    issueNumber: 150,
+    binding: project,
+    option: "small",
+  });
+  assert.deepEqual(result, { status: "preserved", option: "small", currentValue: "L" });
+  assert.equal(mutations, 0);
+});
