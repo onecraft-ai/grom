@@ -1189,3 +1189,68 @@ test("QueueCheckRunSync republishes testing when batchId changes directly or via
     { state: "testing", batchId: "batch-3", startedAt: "2026-12-08T18:20:00Z" },
   ]);
 });
+
+test("QueueCheckRunSync deduplicates identical conflictContext updates via fingerprint", async () => {
+  const published: unknown[] = [];
+  const sync = new QueueCheckRunSync(async (input) => {
+    published.push(input.conflictContext);
+    return { status: "updated", checkRunId: "1" };
+  });
+  const active = {
+    ...defaultGromConfig.queue,
+    enabled: true,
+    mode: "active" as const,
+    checkRun: { enabled: true },
+  };
+  const head = "a".repeat(40);
+  const optIn = {
+    eligible: true,
+    via: "command",
+    headSha: head,
+  } as const;
+  const blocked = { status: "blocked", reason: "merge_conflict" } as const;
+  const verify = async () => true;
+  const conflictContext = {
+    kind: "target_base" as const,
+    baseSha: "b".repeat(40),
+    conflictPaths: ["src/index.ts"],
+  };
+
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 8,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    conflictContext,
+    verify,
+  });
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 8,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    conflictContext,
+    verify,
+  });
+  assert.equal(published.length, 1);
+
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 8,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    conflictContext: {
+      kind: "target_base",
+      baseSha: "b".repeat(40),
+      conflictPaths: ["src/index.ts", "src/other.ts"],
+    },
+    verify,
+  });
+  assert.equal(published.length, 2);
+});

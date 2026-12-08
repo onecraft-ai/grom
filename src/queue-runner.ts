@@ -166,6 +166,10 @@ export class QueueRunner {
   #reconcileFromMs: number | null;
   #needsReconcile = false;
   #wakeAtMs: number | null = null;
+  readonly #mergeTreeCache = new Map<
+    string,
+    { readonly status: "clean" | "conflict"; readonly paths: readonly string[] }
+  >();
 
   constructor(
     private readonly options: QueueEventResources & {
@@ -1028,6 +1032,63 @@ export class QueueRunner {
                 testing.has(item.id),
             );
             const testedInfo = tested === undefined ? undefined : testing.get(tested.id);
+            const effectiveReadiness =
+              optIn?.eligible === true && stillEvicted(pull, items) ? confirmedFailure : readiness;
+            let conflictContext:
+              | Parameters<typeof checkRuns.sync>[0]["conflictContext"]
+              | undefined;
+            if (
+              optIn?.eligible === true &&
+              effectiveReadiness.status === "blocked" &&
+              effectiveReadiness.reason === "merge_conflict"
+            ) {
+              if (this.#mergeTreeCache.size > 256) this.#mergeTreeCache.clear();
+              const cacheKey = `${base}:${pull.headSha}`;
+              let cached = this.#mergeTreeCache.get(cacheKey);
+              if (cached === undefined) {
+                const mergeResult = await this.options.mirror.mergeTree(
+                  base,
+                  pull.headSha,
+                  this.options.signal,
+                );
+                if (mergeResult.status === "clean") {
+                  cached = { status: "clean", paths: [] };
+                  this.#mergeTreeCache.set(cacheKey, cached);
+                } else if (mergeResult.status === "conflict") {
+                  cached = { status: "conflict", paths: mergeResult.paths };
+                  this.#mergeTreeCache.set(cacheKey, cached);
+                }
+              }
+              if (cached?.status === "conflict") {
+                conflictContext = {
+                  kind: "target_base",
+                  baseSha: base,
+                  conflictPaths: cached.paths,
+                };
+              }
+            } else if (
+              optIn?.eligible === true &&
+              testedInfo === undefined &&
+              effectiveReadiness.status === "eligible"
+            ) {
+              const latestConflict = repository.getLatestBatchConflict?.(
+                this.#repositoryId,
+                targetRef,
+                base,
+                mode,
+                pull.prNumber,
+                pull.headSha,
+              );
+              if (latestConflict !== undefined) {
+                conflictContext = {
+                  kind: "batch_composition",
+                  baseSha: latestConflict.baseSha,
+                  batchId: latestConflict.batchId,
+                  conflictPaths: latestConflict.conflictPaths,
+                  prefixMembers: latestConflict.prefixMembers,
+                };
+              }
+            }
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1036,10 +1097,7 @@ export class QueueRunner {
                 headSha: pull.headSha,
                 optIn,
                 // An eviction recorded in this cycle is shown now, not one poll later.
-                readiness:
-                  optIn?.eligible === true && stillEvicted(pull, items)
-                    ? confirmedFailure
-                    : readiness,
+                readiness: effectiveReadiness,
                 testing: testedInfo !== undefined,
                 confirming: testedInfo?.confirming === true,
                 ...(testedInfo === undefined
@@ -1050,6 +1108,7 @@ export class QueueRunner {
                         .toISOString()
                         .replace(/\.\d{3}Z$/u, "Z"),
                     }),
+                ...(conflictContext === undefined ? {} : { conflictContext }),
                 verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
               }),
             );

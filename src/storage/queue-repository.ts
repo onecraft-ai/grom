@@ -149,6 +149,16 @@ export interface QueueBatchComposition {
   }[];
 }
 
+export interface QueueBatchConflictContext {
+  readonly batchId: string;
+  readonly baseSha: string;
+  readonly conflictPaths: readonly string[];
+  readonly prefixMembers: readonly {
+    readonly prNumber: number;
+    readonly headSha: string;
+  }[];
+}
+
 export interface QueuePollCycleRecord {
   readonly id: string;
   readonly repositoryId: string;
@@ -256,6 +266,14 @@ export interface QueueRepository {
   recordOutboxIntent(input: RecordQueueOutboxIntentInput): QueueOutboxIntentResult;
   getOutboxIntent(repositoryId: string, id: string): QueueOutboxRecord | undefined;
   getBatch(repositoryId: string, id: string): QueueBatchComposition | undefined;
+  getLatestBatchConflict?(
+    repositoryId: string,
+    targetRef: string,
+    baseSha: string,
+    scenarioId: string,
+    prNumber: number,
+    headSha: string,
+  ): QueueBatchConflictContext | undefined;
   getPendingRef(repositoryId: string, batchId: string): QueuePendingRef | undefined;
   maintain?(options?: { readonly incrementalVacuumPages?: number }): QueueStorageMaintenanceResult;
   listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[];

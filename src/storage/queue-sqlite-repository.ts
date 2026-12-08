@@ -30,6 +30,7 @@ import {
   isQueueOutboxStatus,
   type QueueAppendResult,
   type QueueBatchComposition,
+  type QueueBatchConflictContext,
   type QueueCiObservationRecord,
   type QueueDeliveryDisposition,
   type QueueDeliveryRecord,
@@ -1152,6 +1153,119 @@ export class SqliteQueueRepository implements QueueRepository {
           prNumber,
           headSha: prHeadSha,
         })),
+      };
+    });
+    return read.deferred();
+  }
+
+  getLatestBatchConflict(
+    repositoryId: string,
+    targetRef: string,
+    baseSha: string,
+    scenarioId: string,
+    prNumber: number,
+    headSha: string,
+  ): QueueBatchConflictContext | undefined {
+    const read = this.#database.transaction((): QueueBatchConflictContext | undefined => {
+      const hit = this.#database
+        .prepare(
+          `SELECT b.id AS batchId, b.base_sha AS baseSha, b.state AS batchState,
+            b.attempt_kind AS attemptKind,
+            m.position AS conflictPosition, m.step_outcome AS stepOutcome
+          FROM queue_items i
+          JOIN queue_batch_members m ON m.item_id = i.id
+          JOIN queue_batches b ON b.id = m.batch_id
+          WHERE i.repository_id = ? AND i.pr_number = ?
+            AND b.repository_id = ? AND b.target_ref = ? AND b.base_sha = ?
+            AND b.scenario_id = ? AND b.simulated = 0 AND m.pr_head_sha = ?
+          ORDER BY b.created_at_ms DESC, b.id DESC
+          LIMIT 1`,
+        )
+        .get(repositoryId, prNumber, repositoryId, targetRef, baseSha, scenarioId, headSha) as
+        | {
+            readonly batchId: string;
+            readonly baseSha: string;
+            readonly batchState: string;
+            readonly attemptKind: string;
+            readonly conflictPosition: number;
+            readonly stepOutcome: string | null;
+          }
+        | undefined;
+      if (hit === undefined || hit.batchState !== "conflicted" || hit.stepOutcome !== "conflict") {
+        return undefined;
+      }
+      const eventRow = this.#database
+        .prepare(
+          `SELECT e.payload_json AS payloadJson
+          FROM queue_transitions t
+          JOIN queue_events e ON e.seq = t.event_seq
+          WHERE t.entity_type = 'batch' AND t.entity_id = ? AND t.to_state = 'conflicted'
+          ORDER BY t.seq DESC LIMIT 1`,
+        )
+        .get(hit.batchId) as { readonly payloadJson: string } | undefined;
+      let conflictPaths: readonly string[] = [];
+      if (eventRow !== undefined) {
+        const parsed = JSON.parse(eventRow.payloadJson) as Record<string, unknown>;
+        const steps = Array.isArray(parsed.steps) ? parsed.steps : [];
+        const step = steps[hit.conflictPosition];
+        if (step !== null && typeof step === "object" && !Array.isArray(step)) {
+          const rawPaths = Reflect.get(step, "conflictPaths");
+          if (Array.isArray(rawPaths)) {
+            conflictPaths = rawPaths.filter((p): p is string => typeof p === "string");
+          }
+        }
+      }
+      const prefixMembers: { readonly prNumber: number; readonly headSha: string }[] = [];
+      if (hit.attemptKind === speculativeQueueAttemptKinds.dependent) {
+        const predRow = this.#database
+          .prepare(
+            `SELECT json_extract(e.payload_json, '$.predecessor.batchId') AS predecessorBatchId
+            FROM queue_transitions t
+            JOIN queue_events e ON e.seq = t.event_seq
+            WHERE t.entity_type = 'batch' AND t.entity_id = ? AND t.from_state IS NULL
+            ORDER BY t.seq ASC LIMIT 1`,
+          )
+          .get(hit.batchId) as { readonly predecessorBatchId: string | null } | undefined;
+        if (
+          predRow?.predecessorBatchId !== null &&
+          predRow?.predecessorBatchId !== undefined &&
+          predRow.predecessorBatchId !== hit.batchId
+        ) {
+          const predMembers = this.#database
+            .prepare(
+              `SELECT i.pr_number AS prNumber, m.pr_head_sha AS headSha
+              FROM queue_batch_members m
+              JOIN queue_items i ON i.id = m.item_id
+              JOIN queue_batches b ON b.id = m.batch_id
+              WHERE m.batch_id = ? AND b.repository_id = ? AND b.base_sha = ?
+                AND b.simulated = 0 AND m.step_outcome != 'conflict'
+              ORDER BY m.position ASC`,
+            )
+            .all(predRow.predecessorBatchId, repositoryId, baseSha) as {
+            readonly prNumber: number;
+            readonly headSha: string;
+          }[];
+          prefixMembers.push(...predMembers);
+        }
+      }
+      const currentPrefix = this.#database
+        .prepare(
+          `SELECT i.pr_number AS prNumber, m.pr_head_sha AS headSha
+          FROM queue_batch_members m
+          JOIN queue_items i ON i.id = m.item_id
+          WHERE m.batch_id = ? AND i.repository_id = ? AND m.position < ?
+          ORDER BY m.position ASC`,
+        )
+        .all(hit.batchId, repositoryId, hit.conflictPosition) as {
+        readonly prNumber: number;
+        readonly headSha: string;
+      }[];
+      prefixMembers.push(...currentPrefix);
+      return {
+        batchId: hit.batchId,
+        baseSha: hit.baseSha,
+        conflictPaths,
+        prefixMembers,
       };
     });
     return read.deferred();

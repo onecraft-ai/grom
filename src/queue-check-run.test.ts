@@ -1057,3 +1057,110 @@ test("publishQueueCheckRun updates started_at and summary on PATCH when a new ba
   assert.equal(github.bodies.length, 1);
   assert.equal((github.bodies[0] as { started_at?: string }).started_at, "2026-12-08T18:06:00Z");
 });
+
+test("buildQueueCheckRun renders conflict context safely within 65535 chars without ellipsis truncation", () => {
+  const composition = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 14,
+    headSha: "a".repeat(40),
+    state: "queued",
+    conflictContext: {
+      kind: "batch_composition",
+      baseSha: "b".repeat(40),
+      batchId: "batch-conflict-1234",
+      prefixMembers: [{ prNumber: 11, headSha: "c".repeat(40) }],
+      conflictPaths: ["src/app.ts", "weird`name\nline.ts"],
+    },
+  });
+  assert.match(
+    composition.output.summary,
+    /Merge conflict in batch `batch-confli` at base `bbbbbbbbbbbb`/u,
+  );
+  assert.match(
+    composition.output.summary,
+    /Prefix PRs ahead of this step: #11 \(`cccccccccccc`\)\./u,
+  );
+  assert.match(composition.output.summary, /- `src\/app\.ts`/u);
+  assert.match(composition.output.summary, /`` weird`name line\.ts ``/u);
+
+  const manyPaths = Array.from(
+    { length: 2000 },
+    (_, i) => `packages/pkg-${String(i)}/src/index.ts`,
+  );
+  const bounded = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 15,
+    headSha: "d".repeat(40),
+    state: "blocked",
+    reasonCode: "merge_conflict",
+    conflictContext: {
+      kind: "target_base",
+      baseSha: "e".repeat(40),
+      conflictPaths: manyPaths,
+    },
+  });
+  assert.ok(bounded.output.summary.length <= 65_535);
+  assert.equal(bounded.output.summary.includes("…"), false);
+  assert.match(
+    bounded.output.summary,
+    /additional conflicting paths omitted due to GitHub summary size limit/u,
+  );
+});
+
+test("publishQueueCheckRunRejectionNote stays within 65535 chars when conflict context fills budget", async () => {
+  const manyPaths = Array.from(
+    { length: 2000 },
+    (_, i) => `packages/pkg-${String(i)}/src/index.ts`,
+  );
+  const payload = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 15,
+    headSha: "d".repeat(40),
+    state: "blocked",
+    reasonCode: "merge_conflict",
+    conflictContext: {
+      kind: "target_base",
+      baseSha: "e".repeat(40),
+      conflictPaths: manyPaths,
+    },
+  });
+  let patchedSummary = "";
+  const api = {
+    async request(method: string, path: string, body?: unknown): Promise<unknown> {
+      if (method === "GET" && path === "/repos/octo/repo") return { id: 20002 };
+      if (method === "GET" && path.includes("/check-runs")) {
+        return {
+          check_runs: [
+            {
+              id: 99,
+              name: "grom/queue",
+              external_id: payload.external_id,
+              status: "completed",
+              conclusion: "failure",
+              app: { id: 42 },
+              output: payload.output,
+            },
+          ],
+        };
+      }
+      if (method === "PATCH" && path.endsWith("/check-runs/99")) {
+        const out = (body as { output?: { summary?: string } })?.output;
+        patchedSummary = out?.summary ?? "";
+        return {};
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  };
+  const res = await publishQueueCheckRunRejectionNote(api, {
+    config: activeConfig(),
+    repositoryId: "20002",
+    prNumber: 15,
+    headSha: "d".repeat(40),
+    repository: { owner: "octo", name: "repo" },
+    appId: 42,
+    rejectionNote: "Command `/grom queue` ignored because another command is pending.",
+  });
+  assert.equal(res.status, "updated");
+  assert.ok(patchedSummary.length <= 65_535);
+  assert.match(patchedSummary, /Command `\/grom queue` ignored/u);
+});
