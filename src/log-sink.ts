@@ -16,11 +16,14 @@ const defaultFileStem = "grom";
 // another stream's archives (for example `grom-1.jsonl` against `grom-<timestamp>.jsonl`).
 const fileStemPattern = /^[a-z]+(?:-[a-z]+)*$/u;
 
-export interface LogFileOptions {
-  readonly directory: string;
+export interface LogRotationOptions {
   readonly maxFileBytes: number;
   readonly maxFiles: number;
   readonly maxTotalBytes: number;
+}
+
+export interface LogFileOptions extends LogRotationOptions {
+  readonly directory: string;
 }
 
 export interface RotatingFileSink {
@@ -28,20 +31,38 @@ export interface RotatingFileSink {
   close(): void;
 }
 
-function readBoundedInteger(
+function readMinimumInteger(
   environment: NodeJS.ProcessEnv,
   name: string,
   fallback: number,
   minimum: number,
-  maximum: number,
 ): number {
   const raw = environment[name];
   if (raw === undefined) return fallback;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`${name} must be an integer >= ${minimum}`);
+  }
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < minimum || value > maximum) {
-    throw new Error(`${name} must be an integer between ${minimum} and ${maximum}`);
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(`${name} must be an integer >= ${minimum}`);
   }
   return value;
+}
+
+export function loadLogRotationOptions(
+  environment: NodeJS.ProcessEnv = process.env,
+): LogRotationOptions {
+  const maxFileMib = readMinimumInteger(environment, "GROM_LOG_MAX_FILE_MIB", 32, 1);
+  const maxFiles = readMinimumInteger(environment, "GROM_LOG_MAX_FILES", 16, 2);
+  const maxTotalMib = readMinimumInteger(environment, "GROM_LOG_MAX_TOTAL_MIB", 512, 2);
+  if (maxTotalMib < maxFileMib * 2) {
+    throw new Error("GROM_LOG_MAX_TOTAL_MIB must be at least twice GROM_LOG_MAX_FILE_MIB");
+  }
+  return {
+    maxFileBytes: maxFileMib * 1024 * 1024,
+    maxFiles,
+    maxTotalBytes: maxTotalMib * 1024 * 1024,
+  };
 }
 
 export function loadLogFileOptions(
@@ -63,17 +84,9 @@ export function loadLogFileOptions(
   // incarnation's entire durable log would silently go to an unlinked inode.
   assertHostVisiblePath(directory, resolveHostStatePath(environment), "GROM_LOG_DIRECTORY");
 
-  const maxFileMib = readBoundedInteger(environment, "GROM_LOG_MAX_FILE_MIB", 32, 1, 256);
-  const maxFiles = readBoundedInteger(environment, "GROM_LOG_MAX_FILES", 16, 2, 64);
-  const maxTotalMib = readBoundedInteger(environment, "GROM_LOG_MAX_TOTAL_MIB", 512, 8, 8192);
-  if (maxTotalMib < maxFileMib * 2) {
-    throw new Error("GROM_LOG_MAX_TOTAL_MIB must be at least twice GROM_LOG_MAX_FILE_MIB");
-  }
   return {
     directory,
-    maxFileBytes: maxFileMib * 1024 * 1024,
-    maxFiles,
-    maxTotalBytes: maxTotalMib * 1024 * 1024,
+    ...loadLogRotationOptions(environment),
   };
 }
 
