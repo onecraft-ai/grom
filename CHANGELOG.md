@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-08
+
+### Changed
+- **Parallel CI jobs & pinned runner (#113):** Removed the `needs: agent-contract` gate in `.github/workflows/ci.yml` so `agent-contract`, `smoke` shards, and `security-container` start in parallel on `ubuntu-24.04`, with `package-manager-cache: false` on `agent-contract`.
+- **Split container isolation from path-triggered Claude SDK acceptance (#114):** Separated the fast 13-test container isolation suite (`--mode=isolation`) in `ci.yml` from the host-built `grom-claude` Agent SDK `safeInit` test (`--mode=claude-sdk`) in `.github/workflows/claude-sdk-acceptance.yml` triggered on Claude/dependency path changes, allowing `security-container` to be restored as a required check without slowing down regular PRs.
+- **Dockerfile layer caching (#115):** Split a `deps` stage before `COPY src` so TypeScript edits preserve `npm prune` cache, moved OCI labels after `apt-get install`, added an npm cache mount for local/server builds, and ran compiled tests directly in `Dockerfile:test` without re-invoking `tsc`.
+- **Native multi-arch GHCR releases without QEMU (#116):** Replaced the single emulated QEMU job in `.github/workflows/release-images.yml` with a `preflight` job, native `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) builds with `--help` smoke, `docker buildx imagetools create` index merging, and `actions/attest-build-provenance` on the merged multi-arch digests.
+- **Dependabot automation (#117):** Added `.github/dependabot.yml` for weekly updates across GitHub Actions, npm (root and provider Dockerfiles), and Docker base images.
+
 ## [0.22.0] - 2026-12-08
 
 ### Added
