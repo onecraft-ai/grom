@@ -492,6 +492,7 @@ export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: str
   }
   return {
     facts: [...checks.items.map(({ checkSuiteId: _suite, ...fact }) => fact), ...statuses.items],
+    latestCheckRunFacts: pairs.map(({ fact }) => fact),
     readinessChecks,
     gateChecks,
     statusChecks: [...statusChecks].map(([name, conclusion]) => ({ name, conclusion })),

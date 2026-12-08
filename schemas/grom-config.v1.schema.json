@@ -468,6 +468,10 @@
               "description": "When cleaning up a superseded or cancelled speculative batch, best-effort cancel in-progress and queued GitHub Actions workflow runs for that batch's ephemeral ref. Applies only when both the instance and the repository set true.",
               "type": "boolean"
             },
+            "detectRunnerShutdown": {
+              "description": "When a speculative batch fails required checks, inspect exact failed GitHub Actions job logs within a short bounded window for runner shutdown signals and treat pure runner shutdowns as a retryable infrastructure failure. Applies only when both the instance and the repository set true.",
+              "type": "boolean"
+            },
             "maxWaitMs": {
               "description": "Maximum time in milliseconds to wait for speculative CI checks before timing out.",
               "type": "integer",

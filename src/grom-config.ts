@@ -145,6 +145,7 @@ export interface GromConfig {
     readonly speculation: {
       readonly confirmFailedSingleton: boolean;
       readonly cancelSupersededRuns: boolean;
+      readonly detectRunnerShutdown: boolean;
       readonly maxWaitMs: number;
       readonly missingCheckWaitMs: number;
       readonly siblingTransitionGraceMs: number;
@@ -298,6 +299,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     speculation: Object.freeze({
       confirmFailedSingleton: false,
       cancelSupersededRuns: false,
+      detectRunnerShutdown: false,
       maxWaitMs: 60 * 60_000,
       missingCheckWaitMs: 10 * 60_000,
       siblingTransitionGraceMs: 2 * 60_000,
@@ -521,6 +523,9 @@ function resolveQueue(
       cancelSupersededRuns:
         instanceSpeculation.cancelSupersededRuns === true &&
         repositorySpeculation.cancelSupersededRuns === true,
+      detectRunnerShutdown:
+        instanceSpeculation.detectRunnerShutdown === true &&
+        repositorySpeculation.detectRunnerShutdown === true,
       maxWaitMs: Math.min(
         Number(instanceSpeculation.maxWaitMs ?? defaults.speculation.maxWaitMs),
         Number(repositorySpeculation.maxWaitMs ?? Number.MAX_SAFE_INTEGER),
