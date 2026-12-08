@@ -23,5 +23,9 @@ queue:
     includeDefaultBarriers: true
   speculation:
     confirmFailedSingleton: true
+    detectRunnerShutdown: true
+  advisor:
+    enabled: true
+    publish: true
   checkRun:
     enabled: true
