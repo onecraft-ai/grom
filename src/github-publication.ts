@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { digestJson } from "./engines/contract.js";
-import type { GitHubInstallationTokenProvider } from "./github-app.js";
+import type { GitHubInstallationTokenSource } from "./github-app.js";
 import { loadHumanReviewDiscussion } from "./github-review-context.js";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -39,7 +39,11 @@ export interface GitHubRestApi {
 
 export interface GitHubReviewContextApi extends GitHubRestApi {
   requestText(path: string, accept: string, maxBytes: number): Promise<string>;
-  requestGraphql(query: string, variables: Readonly<Record<string, unknown>>): Promise<unknown>;
+  requestGraphql(
+    query: string,
+    variables: Readonly<Record<string, unknown>>,
+    repository?: { readonly owner: string; readonly name: string },
+  ): Promise<unknown>;
 }
 
 class GitHubTextResponseTooLargeError extends Error {
@@ -50,15 +54,62 @@ class GitHubTextResponseTooLargeError extends Error {
 }
 
 export class InstallationGitHubRestApi implements GitHubReviewContextApi {
-  readonly #tokenProvider: GitHubInstallationTokenProvider;
+  readonly #tokenProvider: GitHubInstallationTokenSource;
   readonly #fetch: typeof globalThis.fetch;
+  readonly #resolveRepositoryId: ((owner: string, name: string) => string | undefined) | undefined;
 
   constructor(
-    tokenProvider: GitHubInstallationTokenProvider,
+    tokenProvider: GitHubInstallationTokenSource,
     fetchImplementation: typeof globalThis.fetch = globalThis.fetch,
+    options?: {
+      readonly resolveRepositoryId?: (owner: string, name: string) => string | undefined;
+    },
   ) {
     this.#tokenProvider = tokenProvider;
     this.#fetch = fetchImplementation;
+    this.#resolveRepositoryId = options?.resolveRepositoryId;
+  }
+
+  #targetRepositoryId(
+    path: string,
+    body?: unknown,
+    repository?: { readonly owner: string; readonly name: string },
+  ): string | undefined {
+    if (repository !== undefined) {
+      return this.#resolveRepositoryId?.(repository.owner, repository.name);
+    }
+    const repositoryIdMatch = /^\/repositories\/([1-9][0-9]*)(?:\/|\?|$)/.exec(path);
+    if (repositoryIdMatch !== null) {
+      return repositoryIdMatch[1];
+    }
+    const repoSlugMatch = /^\/repos\/([^/?#]+)\/([^/?#]+)(?:\/|\?|$)/.exec(path);
+    if (repoSlugMatch !== null && this.#resolveRepositoryId !== undefined) {
+      try {
+        return this.#resolveRepositoryId(
+          decodeURIComponent(repoSlugMatch[1] as string),
+          decodeURIComponent(repoSlugMatch[2] as string),
+        );
+      } catch {
+        return undefined;
+      }
+    }
+    if (
+      path === "/graphql" &&
+      this.#resolveRepositoryId !== undefined &&
+      body !== null &&
+      typeof body === "object" &&
+      !Array.isArray(body)
+    ) {
+      const variables = Reflect.get(body, "variables");
+      if (variables !== null && typeof variables === "object" && !Array.isArray(variables)) {
+        const owner = Reflect.get(variables, "owner");
+        const name = Reflect.get(variables, "name") ?? Reflect.get(variables, "repository");
+        if (typeof owner === "string" && typeof name === "string") {
+          return this.#resolveRepositoryId(owner, name);
+        }
+      }
+    }
+    return undefined;
   }
 
   async request(
@@ -66,8 +117,19 @@ export class InstallationGitHubRestApi implements GitHubReviewContextApi {
     path: string,
     body?: unknown,
   ): Promise<unknown> {
+    return this.#requestWithRepository(method, path, body);
+  }
+
+  async #requestWithRepository(
+    method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    repository?: { readonly owner: string; readonly name: string },
+  ): Promise<unknown> {
     if (!path.startsWith("/") || path.startsWith("//")) throw new Error("invalid GitHub API path");
-    const { token } = await this.#tokenProvider.getToken();
+    const { token } = await this.#tokenProvider.getToken(
+      this.#targetRepositoryId(path, body, repository),
+    );
     const response = await this.#fetch(`https://api.github.com${path}`, {
       method,
       headers: {
@@ -100,7 +162,7 @@ export class InstallationGitHubRestApi implements GitHubReviewContextApi {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
       throw new Error("invalid GitHub text response limit");
     }
-    const { token } = await this.#tokenProvider.getToken();
+    const { token } = await this.#tokenProvider.getToken(this.#targetRepositoryId(path));
     const response = await this.#fetch(`https://api.github.com${path}`, {
       method: "GET",
       headers: {
@@ -136,8 +198,9 @@ export class InstallationGitHubRestApi implements GitHubReviewContextApi {
   async requestGraphql(
     query: string,
     variables: Readonly<Record<string, unknown>>,
+    repository?: { readonly owner: string; readonly name: string },
   ): Promise<unknown> {
-    return this.request("POST", "/graphql", { query, variables });
+    return this.#requestWithRepository("POST", "/graphql", { query, variables }, repository);
   }
 }
 
@@ -602,15 +665,8 @@ function validateReviewMutation(claim: ClaimedPublicationOutbox): ValidatedRevie
     };
   });
   const body = `${review.body}\n\n${markerFor(claim)}`;
-  const wirePayload = {
-    commit_id: claim.headSha,
-    event: claim.reviewEvent,
-    body,
-    comments: reviewWireComments(comments),
-  };
-  if (Buffer.byteLength(JSON.stringify(wirePayload)) > 2 * 1024 * 1024) {
-    throw new PublicationTransportError("unsupported_review_mutation", false);
-  }
+  // Do not impose an arbitrary local aggregate wire-size cap (Constitution §10); the persisted
+  // outbox draft remains preserved if GitHub's API rejects an oversized payload at transport time.
   return { event: claim.reviewEvent, body, comments };
 }
 

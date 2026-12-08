@@ -64,7 +64,7 @@ import {
   issueCommentStaleReason,
 } from "./github-triage-publication.js";
 import type { GromConfig } from "./grom-config.js";
-import { defaultGromConfig, resolveOutputLanguage } from "./grom-config.js";
+import { defaultGromConfig, resolveGromConfig, resolveOutputLanguage } from "./grom-config.js";
 import {
   duplicateDecision,
   renderIssueAnalysis,
@@ -85,7 +85,7 @@ import {
   type ProjectSizeResult,
 } from "./project-size.js";
 import { TrustedPublicationWorker } from "./publication.js";
-import { registerEngineQuotaPolicy } from "./quota-aware-engine.js";
+import { narrowQuotaLimit, registerEngineQuotaPolicy } from "./quota-aware-engine.js";
 import { createAnalysisSnapshotDirectory } from "./runtime-paths.js";
 import { type RunState, terminalRunStates } from "./state-machines.js";
 import type {
@@ -112,8 +112,6 @@ const publicationRetryBackoffMs = 500;
 const publicationRetryLeaseReserveMs = 15_000;
 // Publishing the analysis before the specification bypasses the outbox, so its retry window is explicit.
 const publicationRetryWindowMs = 10_000;
-// The pause between outbox attempts matches the triage TrustedPublicationWorker.
-const publicationAttemptBackoffMs = 1_000;
 
 function requestWithResultIdentity<
   T extends TriageEngineRequest | IssueSpecificationEngineRequest,
@@ -287,7 +285,7 @@ export class LiveIssueTriageProcessor {
     readonly phase?: string;
     readonly workflow?: "issue_triage" | "issue_specification";
     readonly timeoutMs?: number;
-    readonly maxWeightedTokens?: number;
+    readonly maxWeightedTokens?: number | "unlimited";
     readonly maxOutputBytes?: number;
     readonly projectKey?: string;
     readonly ownershipReason?: string;
@@ -403,7 +401,7 @@ export class LiveIssueTriageProcessor {
       readonly phase?: string;
       readonly workflow?: "issue_triage" | "issue_specification";
       readonly timeoutMs?: number;
-      readonly maxWeightedTokens?: number;
+      readonly maxWeightedTokens?: number | "unlimited";
       readonly maxOutputBytes?: number;
       readonly projectKey?: string;
       readonly ownershipReason?: string;
@@ -1034,7 +1032,7 @@ export class LiveIssueTriageProcessor {
       throw error;
     }
     const atMs = this.#now();
-    const availableAtMs = atMs + Math.min(publicationAttemptBackoffMs, claim.maxRetryBackoffMs);
+    const availableAtMs = atMs + claim.maxRetryBackoffMs;
     this.#repository.retryPublicationOutbox({
       outboxId: claim.outboxId,
       leaseOwner: input.leaseOwner,
@@ -1116,7 +1114,6 @@ export class LiveIssueTriageProcessor {
     const worker = new TrustedPublicationWorker(this.#repository, publisher, publisher, {
       leaseOwner: "live-triage-recovery",
       leaseDurationMs: 60_000,
-      retryBackoffMs: 1_000,
       workflow: "issue_triage",
       now: this.#now,
     });
@@ -1584,16 +1581,22 @@ export class LiveIssueTriageProcessor {
             })
           : null;
       if (labelsEnabled) {
-        const labels = await this.#api.request(
-          "GET",
-          `/repos/${encodeURIComponent(observed.repository.owner)}/${encodeURIComponent(observed.repository.name)}/labels?per_page=100`,
-        );
-        if (!Array.isArray(labels)) throw new GitHubTriageContextError("invalid_context");
-        repositoryLabelVocabulary = labels.flatMap((item) => {
-          if (item === null || typeof item !== "object" || Array.isArray(item)) return [];
-          const name = (item as Record<string, unknown>).name;
-          return typeof name === "string" && name.length > 0 ? [name] : [];
-        });
+        const firstPagePath = `/repos/${encodeURIComponent(observed.repository.owner)}/${encodeURIComponent(observed.repository.name)}/labels?per_page=100`;
+        const labels: string[] = [];
+        for (let page = 1; ; page += 1) {
+          const response = await this.#api.request(
+            "GET",
+            page === 1 ? firstPagePath : `${firstPagePath}&page=${String(page)}`,
+          );
+          if (!Array.isArray(response)) throw new GitHubTriageContextError("invalid_context");
+          for (const item of response) {
+            if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+            const name = (item as Record<string, unknown>).name;
+            if (typeof name === "string" && name.length > 0) labels.push(name);
+          }
+          if (response.length < 100) break;
+        }
+        repositoryLabelVocabulary = labels;
       }
       if (projectSizeBinding !== null) {
         const projectContext = addProjectContextToGitHubTriageContext(context, {
@@ -1633,11 +1636,15 @@ export class LiveIssueTriageProcessor {
       | undefined;
     let effectiveConfig = defaultGromConfig;
     let instructionStructuralConflict: string | undefined;
-    let modelConcurrencyLimit = 2;
-    let repositoryConcurrencyLimit = 1;
+    let modelConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRuns;
+    let repositoryConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRunsPerRepository;
     let promptOverrides: Readonly<Partial<Record<"triage" | "specification", string>>> = {};
     let sourcesAdvisory: string | undefined;
     let instructionManifestDigest = digestJson({ instructions: [] });
+    const instanceOnlyConfig =
+      this.#instanceConfig === undefined
+        ? defaultGromConfig
+        : resolveGromConfig(this.#instanceConfig, undefined).config;
     if (this.#instanceConfig !== undefined) {
       const environment = await resolveGitHubRepositoryEnvironment({
         api: this.#api,
@@ -1664,7 +1671,7 @@ export class LiveIssueTriageProcessor {
       }
       effectiveConfig = environment.config;
       instructionStructuralConflict = environment.instructionManifest.structural_conflicts[0];
-      modelConcurrencyLimit = environment.config.admission.maxConcurrentRuns;
+      modelConcurrencyLimit = instanceOnlyConfig.admission.maxConcurrentRuns;
       repositoryConcurrencyLimit = environment.config.admission.maxConcurrentRunsPerRepository;
       effectiveConfigurationHash = environment.configurationDigest;
       instructionManifestDigest = digestJson(environment.instructionManifest);
@@ -1708,11 +1715,12 @@ export class LiveIssueTriageProcessor {
     }
     registerEngineQuotaPolicy(this.#engine, effectiveConfigurationHash, {
       windowMs: effectiveConfig.quota.unreadable.windowMs,
-      repositoryLimit: Math.min(
+      instanceWindowMs: instanceOnlyConfig.quota.unreadable.windowMs,
+      repositoryLimit: narrowQuotaLimit(
         effectiveConfig.quota.unreadable.maxInvocationsPerRepository,
         effectiveConfig.quota.unreadable.maxInvocationsPerInstance,
       ),
-      instanceLimit: effectiveConfig.quota.unreadable.maxInvocationsPerInstance,
+      instanceLimit: instanceOnlyConfig.quota.unreadable.maxInvocationsPerInstance,
     });
     registerEngineRoutingPolicy(this.#engine, effectiveConfigurationHash, effectiveConfig.engine);
     if (!isValidGitHubTriageContext(context)) {
@@ -2342,7 +2350,7 @@ export class LiveIssueTriageProcessor {
           atMs: this.#now(),
         });
       }
-      if (Buffer.byteLength(plan.body) > 64 * 1024) {
+      if (plan.body.length > 65_536) {
         throw codedError(
           "publication_output_too_large",
           "Issue analysis draft exceeds the GitHub comment hard limit",
@@ -2654,7 +2662,30 @@ export class LiveIssueTriageProcessor {
     const body = `${input.analysisBody}\n\n---\n\n${renderedSpecification.body}`;
     const rendered = { body, bodyDigest: digestJson(body) };
     const specificationId = `${input.runId}:specification:${String(revision)}`;
-    if (Buffer.byteLength(body) > 64 * 1024) {
+    if (body.length > 65_536) {
+      // Preserve the full specification draft before failing on GitHub's 65,536-char comment limit
+      // (Constitution §10), omitting runPublication so no unpublishable outbox entry is queued.
+      this.#repository.saveIssueSpecification({
+        specificationId,
+        eventId: `${specificationId}:created`,
+        outboxId: `${specificationId}:outbox`,
+        installationId: request.installationId,
+        repositoryId: request.repository.id,
+        issueNumber: request.issueNumber,
+        revision,
+        specificationDigest,
+        issueDigest,
+        baseSha: request.baseSha,
+        instructionManifestDigest: input.instructionManifestDigest,
+        configurationHash: request.configurationHash,
+        policyHash: request.policyHash,
+        readiness: readiness.state,
+        payload: value as unknown as JsonObject,
+        body: rendered.body,
+        bodyDigest: rendered.bodyDigest,
+        githubCommentId: input.analysisCommentId,
+        atMs: this.#now(),
+      });
       this.#repository.transitionRun({
         eventId: `${input.runId}:publication-output-too-large`,
         runId: input.runId,

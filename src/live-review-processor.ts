@@ -58,7 +58,7 @@ import type { GromConfig } from "./grom-config.js";
 import { defaultGromConfig, resolveGromConfig, resolveOutputLanguage } from "./grom-config.js";
 import { type ModelConcurrencyGate, modelSlotScope } from "./model-concurrency.js";
 import { TrustedPublicationWorker } from "./publication.js";
-import { registerEngineQuotaPolicy } from "./quota-aware-engine.js";
+import { narrowQuotaLimit, registerEngineQuotaPolicy } from "./quota-aware-engine.js";
 import { executeReviewDelivery } from "./review-delivery.js";
 import { createReviewPolicy } from "./review-policy.js";
 import { hasMaterialContextGap } from "./review-validation.js";
@@ -821,7 +821,6 @@ export class LiveReviewProcessor {
     const worker = new TrustedPublicationWorker(this.#repository, authority, this.#transport, {
       leaseOwner: "live-review-recovery",
       leaseDurationMs: 60_000,
-      retryBackoffMs: 1_000,
       workflow: "pull_request_review",
       now: this.#now,
     });
@@ -1229,8 +1228,8 @@ export class LiveReviewProcessor {
       };
       let structuralConflict = false;
       let instructionContextGap = false;
-      let modelConcurrencyLimit = 2;
-      let repositoryConcurrencyLimit = 1;
+      let modelConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRuns;
+      let repositoryConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRunsPerRepository;
       let acknowledgementReaction = defaultGromConfig.output.acknowledgementReaction;
       let reviewBudgets = defaultGromConfig.review.budgets;
       let reviewPasses = defaultGromConfig.review.passes;
@@ -1262,9 +1261,10 @@ export class LiveReviewProcessor {
           }
           return;
         }
+        const instanceOnlyConfig = resolveGromConfig(this.#instanceConfig, undefined).config;
         structuralConflict = environment.instructionManifest.structural_conflicts.length > 0;
         instructionContextGap = environment.instructionManifest.omissions.length > 0;
-        modelConcurrencyLimit = environment.config.admission.maxConcurrentRuns;
+        modelConcurrencyLimit = instanceOnlyConfig.admission.maxConcurrentRuns;
         repositoryConcurrencyLimit = environment.config.admission.maxConcurrentRunsPerRepository;
         acknowledgementReaction = environment.config.output.acknowledgementReaction;
         reviewBudgets = environment.config.review.budgets;
@@ -1280,11 +1280,12 @@ export class LiveReviewProcessor {
         policy = createReviewPolicy(environment.configurationDigest);
         registerEngineQuotaPolicy(engine, policy.configurationHash, {
           windowMs: environment.config.quota.unreadable.windowMs,
-          repositoryLimit: Math.min(
+          instanceWindowMs: instanceOnlyConfig.quota.unreadable.windowMs,
+          repositoryLimit: narrowQuotaLimit(
             environment.config.quota.unreadable.maxInvocationsPerRepository,
             environment.config.quota.unreadable.maxInvocationsPerInstance,
           ),
-          instanceLimit: environment.config.quota.unreadable.maxInvocationsPerInstance,
+          instanceLimit: instanceOnlyConfig.quota.unreadable.maxInvocationsPerInstance,
         });
         registerEngineRoutingPolicy(engine, policy.configurationHash, environment.config.engine);
         effectiveObserved = {

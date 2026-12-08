@@ -5,8 +5,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
 import { GitHubRestError, InstallationGitHubRestApi } from "./github-publication.js";
 import { type GromConfig, resolveGromConfig } from "./grom-config.js";
+import { loadLogRotationOptions } from "./log-sink.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
+import { cancelSupersededActionRuns, createQueueActionsCancelApi } from "./queue-actions-cancel.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
 import { publishQueueCheckRun, queueCheckRunPermissions } from "./queue-check-run.js";
 import {
@@ -266,11 +268,10 @@ async function runQueueHost(
     }),
   );
   if (signal.aborted) return;
+  const rotation = loadLogRotationOptions();
   const flight = createQueueFlightRecorder({
     directory,
-    maxFileBytes: 32 * 1024 ** 2,
-    maxFiles: 16,
-    maxTotalBytes: 512 * 1024 ** 2,
+    ...rotation,
     onFailure: () => logger.warn("queue.flight_recorder_failed"),
   });
   const readyAt = (repositoryId: string): number => {
@@ -386,7 +387,8 @@ async function startRepositoryQueue(
     readonly dispatchDue: () => void;
   },
 ): Promise<void> {
-  const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
+  const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
+  const { commandActors } = resolvedInstance.admission;
   let counts = { http200: 0, http304: 0, httpErr: 0 };
   const api = new QueueGitHubPoller({
     initialRepositoryLookup: config.repositoryId,
@@ -395,6 +397,7 @@ async function startRepositoryQueue(
     privateKey,
     signal,
     installationGate,
+    maxPages: resolvedInstance.queue.poller.maxPages,
     onNetworkError: () => {
       counts.httpErr++;
     },
@@ -495,6 +498,14 @@ async function startRepositoryQueue(
   } = { shadow: new ShadowQueueRunner(resources) };
   const logLanding = (status: string) =>
     logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
+  const actionsCancelApi = createQueueActionsCancelApi({
+    appId: config.appId,
+    installationId: config.installationId,
+    privateKey,
+    repositoryId,
+    signal,
+  });
+  let currentPolicy: GromConfig["queue"] | undefined;
   let runner: QueueRunner;
   let lander: QueueLander | undefined;
   let speculation: QueueSpeculation | undefined;
@@ -530,7 +541,32 @@ async function startRepositoryQueue(
         tokens,
       }),
     });
-    speculation = new QueueSpeculation({ ...resources, refPublisher });
+    speculation = new QueueSpeculation({
+      ...resources,
+      refPublisher,
+      onCleanBeforeFinish: async ({ batchId, batchSha, branch }) => {
+        if (currentPolicy?.speculation.cancelSupersededRuns !== true) return;
+        await cancelSupersededActionRuns({
+          enabled: true,
+          api: actionsCancelApi,
+          repositoryId,
+          owner: config.owner,
+          name: config.name,
+          ephemeralBranchName: branch,
+          batchSha,
+          signal,
+          onFailure: (error, context) => {
+            logger.warn("runtime.error", {
+              repository: `${config.owner}/${config.name}`,
+              reasonCode: "actions_cancel_failed",
+              batchId,
+              ...(context.runId === undefined ? {} : { runId: String(context.runId) }),
+              error,
+            });
+          },
+        });
+      },
+    });
     modes.canary = new CanaryQueueRunner(speculation, repository);
     modes.active = new ActiveQueueRunner({
       ...resources,
@@ -571,6 +607,7 @@ async function startRepositoryQueue(
     }),
     commands,
     commandActors,
+    appId: Number(config.appId),
     checkRuns,
     recentClosedMs: config.reconcileIntervalMs,
     onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
@@ -586,6 +623,7 @@ async function startRepositoryQueue(
   await runner.finishInterruptedAttempts();
   let nextReconcile = 0;
   let nextPoll = 0;
+  let nextFullPoll = 0;
   let lastStartMs = Number.NEGATIVE_INFINITY;
   while (!signal.aborted) {
     const pause = api.pauseUntilMs - Date.now();
@@ -594,7 +632,8 @@ async function startRepositoryQueue(
       continue;
     }
     const start = Date.now();
-    if (start >= nextPoll) {
+    const pollDue = start >= nextPoll || start >= nextFullPoll;
+    if (pollDue) {
       // Claim due deliveries synchronously before starting a scheduled cycle; otherwise a cycle
       // slower than pollIntervalMs starves dispatch() and leaves pending deliveries undrained.
       wakes.readyAt = lastStartMs + api.pollIntervalMs;
@@ -602,9 +641,12 @@ async function startRepositoryQueue(
       dispatchDue();
     }
     const due = wakes.pending.splice(0);
-    if (start >= nextPoll || due.length > 0) {
+    if (pollDue || due.length > 0) {
       wakes.readyAt = Infinity;
       const reconcile = start >= nextReconcile || due.some((item) => item.reconcile);
+      const fullPoll = pollDue;
+      const subjectNumbers = [...new Set(due.flatMap((item) => item.subjectNumbers))];
+      const hasAmbiguousEvent = due.some((item) => item.hasAmbiguousEvent);
       for (const item of due) {
         if (item.trigger === "webhook_gap") {
           logger.warn("queue.webhook_gap", {
@@ -620,67 +662,86 @@ async function startRepositoryQueue(
         let paused = false;
         counts = { http200: 0, http304: 0, httpErr: 0 };
         api.resetPollInterval();
-        await runner.cycle(reconcile, counts, async (policy) => {
-          if (policy.enabled) delete wakes.dormantTargetRef;
-          else wakes.dormantTargetRef = identity.targetRef;
-          if (commands.length === 0) return true;
-          const applied = await runner.applyCommands(commands, policy.enabled);
-          for (const [deliveryId, settlement] of applied.settlements) {
-            settlements.set(deliveryId, settlement);
-            deferred.delete(deliveryId);
-          }
-          // Commit command decisions before they can authorize a landing.
-          consumer.settleSome(settlements);
-          for (const command of commands) {
-            const settlement = applied.settlements.get(command.deliveryId);
-            if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
-              continue;
+        await runner.cycle(
+          reconcile,
+          counts,
+          async (policy) => {
+            currentPolicy = policy;
+            if (policy.enabled) delete wakes.dormantTargetRef;
+            else wakes.dormantTargetRef = identity.targetRef;
+            if (commands.length === 0) return true;
+            const applied = await runner.applyCommands(
+              commands,
+              policy.enabled,
+              policy.optIn.commands,
+            );
+            for (const [deliveryId, settlement] of applied.settlements) {
+              settlements.set(deliveryId, settlement);
+              deferred.delete(deliveryId);
             }
-            const repositoryName = `${config.owner}/${config.name}`;
-            const subject = `pull_request#${command.prNumber}`;
-            logger.info("queue.command_rejected", {
-              repository: repositoryName,
-              subject,
-              deliveryId: command.deliveryId,
-              reasonCode: settlement.reasonCode,
-            });
-            if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
-            const notifyErrors: unknown[] = [];
-            try {
-              await issueWriteApi.request(
-                "POST",
-                `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
-                { content: "confused" },
-              );
-            } catch (error) {
-              if (!signal.aborted) notifyErrors.push(error);
-            }
-            if (!signal.aborted) {
-              try {
-                await issueWriteApi.request("POST", `${root}/issues/${command.prNumber}/comments`, {
-                  body: formatQueueCommandRejectionComment(command.command, settlement.reasonCode),
-                });
-              } catch (error) {
-                if (!signal.aborted) notifyErrors.push(error);
+            // Commit command decisions before they can authorize a landing.
+            consumer.settleSome(settlements);
+            for (const command of commands) {
+              const settlement = applied.settlements.get(command.deliveryId);
+              if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
+                continue;
               }
-            }
-            if (notifyErrors.length > 0 && !signal.aborted) {
-              const firstError = notifyErrors[0];
-              logger.warn("queue.command_rejection_notify_failed", {
+              const repositoryName = `${config.owner}/${config.name}`;
+              const subject = `pull_request#${command.prNumber}`;
+              logger.info("queue.command_rejected", {
                 repository: repositoryName,
                 subject,
                 deliveryId: command.deliveryId,
-                reasonCode: "command_rejection_notify_failed",
-                ...(firstError instanceof GitHubRestError
-                  ? { status: String(firstError.status) }
-                  : {}),
-                error: firstError,
+                reasonCode: settlement.reasonCode,
               });
+              if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
+              const notifyErrors: unknown[] = [];
+              if (command.commentId !== undefined) {
+                try {
+                  await issueWriteApi.request(
+                    "POST",
+                    `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
+                    { content: "confused" },
+                  );
+                } catch (error) {
+                  if (!signal.aborted) notifyErrors.push(error);
+                }
+              }
+              if (!signal.aborted) {
+                try {
+                  await issueWriteApi.request(
+                    "POST",
+                    `${root}/issues/${command.prNumber}/comments`,
+                    {
+                      body: formatQueueCommandRejectionComment(
+                        command.command,
+                        settlement.reasonCode,
+                      ),
+                    },
+                  );
+                } catch (error) {
+                  if (!signal.aborted) notifyErrors.push(error);
+                }
+              }
+              if (notifyErrors.length > 0 && !signal.aborted) {
+                const firstError = notifyErrors[0];
+                logger.warn("queue.command_rejection_notify_failed", {
+                  repository: repositoryName,
+                  subject,
+                  deliveryId: command.deliveryId,
+                  reasonCode: "command_rejection_notify_failed",
+                  ...(firstError instanceof GitHubRestError
+                    ? { status: String(firstError.status) }
+                    : {}),
+                  error: firstError,
+                });
+              }
             }
-          }
-          paused = applied.paused;
-          return !paused;
-        });
+            paused = applied.paused;
+            return !paused;
+          },
+          { subjectNumbers, hasAmbiguousEvent, fullPoll },
+        );
         if (paused) {
           for (const item of due) consumer.release(item);
           wakes.readyAt = lastStartMs + api.pollIntervalMs;
@@ -691,14 +752,18 @@ async function startRepositoryQueue(
       } catch (error) {
         for (const item of due) consumer.release(item);
         throw error;
+      } finally {
+        currentPolicy = undefined;
       }
       lastStartMs = start;
       if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
       const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
+      const scheduledMs = start + interval + pollJitterMs(interval);
+      if (fullPoll || reconcile || hasAmbiguousEvent) nextFullPoll = scheduledMs;
       // Space cycle starts even when GitHub gives many identical installations the same interval.
       nextPoll = nextQueuePollMs({
         startMs: start,
-        scheduledMs: start + interval + pollJitterMs(interval),
+        scheduledMs,
         wakeAtMs: runner.wakeAtMs,
         minSpacingMs: api.pollIntervalMs,
       });
@@ -706,6 +771,6 @@ async function startRepositoryQueue(
     // Webhooks bring the next read forward within GitHub's X-Poll-Interval spacing.
     wakes.readyAt = lastStartMs + api.pollIntervalMs;
     delivery.signal.notify();
-    await wakes.signal.wait(nextPoll - Date.now(), signal);
+    await wakes.signal.wait(Math.min(nextPoll, nextFullPoll) - Date.now(), signal);
   }
 }

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import Ajv2020Module from "ajv/dist/2020.js";
+import type { AnalysisContainerResources } from "../analysis-container.js";
 import { GitDiffStore } from "../git-review-source.js";
 import {
   RepositoryToolBroker,
@@ -465,6 +466,7 @@ interface AgenticReviewOptions {
   readonly outputSchema: JsonValue;
   readonly computeImage: string;
   readonly forbiddenCredentialValues: readonly string[];
+  readonly sandboxResources?: AnalysisContainerResources;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
   readonly now?: () => number;
   readonly onToolEvent?: (event: AgenticToolEventV1) => Promise<void>;
@@ -635,8 +637,11 @@ export async function runAgenticReview(
     image: options.computeImage,
     knownSecrets: options.forbiddenCredentialValues,
     ...(diffStore === undefined ? {} : { diffStore }),
-    commandTimeoutMs: Math.min(120_000, request.budgets.deadlineAtMs - now()),
-    maxCommandOutputBytes: Math.min(128 * 1024, request.budgets.maxOutputBytes),
+    ...(options.sandboxResources === undefined
+      ? {}
+      : { sandboxResources: options.sandboxResources }),
+    commandTimeoutMs: request.budgets.deadlineAtMs - now(),
+    maxCommandOutputBytes: request.budgets.maxOutputBytes,
     now,
   });
   const seenOpenedSources = new Set<string>();

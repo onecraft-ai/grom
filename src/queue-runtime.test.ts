@@ -1424,3 +1424,280 @@ test("authorized /grom queue command persists head_sha across host restarts", {
     await reopened.close();
   }
 });
+
+test("rejected check_run requeue command skips comment reaction and posts explanatory PR comment", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const activeInstance = parseGromConfig(
+    "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n",
+  );
+  const { host } = await openRegisteredQueue(t, [sample], "60", activeInstance, "1");
+  const head = "1".repeat(40);
+  const base = "b".repeat(40);
+  const logs: { event: string; status?: string; reasonCode?: string }[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.command_')) logs.push(JSON.parse(line));
+    return write(...args);
+  });
+  const postedComments: { prNumber: string; body: string }[] = [];
+  const postedReactions: string[] = [];
+  const commented = Promise.withResolvers<void>();
+  mockQueueReads(t, [sample], (_reg, resource, _url, init) => {
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(
+          "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n  optIn:\n    commands: true\n",
+        ).toString("base64"),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: Number(sample.repositoryId) } },
+        head: { sha: head, repo: { id: Number(sample.repositoryId) } },
+      });
+    }
+    if (resource === `/commits/${head}/check-runs`) {
+      return Response.json({
+        total_count: 1,
+        check_runs: [
+          {
+            id: 9001,
+            name: "grom/queue",
+            external_id: `grom-queue:${sample.repositoryId}:1:${head}`,
+            status: "completed",
+            app: { id: 1, slug: "grom" },
+          },
+        ],
+      });
+    }
+    if (resource === "/collaborators/outsider/permission") {
+      return Response.json({ permission: "read", user: { id: 40004, login: "outsider" } });
+    }
+    if (/^\/issues\/comments\/\d+\/reactions$/u.test(resource) && init?.method === "POST") {
+      postedReactions.push(resource);
+      return Response.json({}, { status: 201 });
+    }
+    if (resource === "/issues/1/comments" && init?.method === "POST") {
+      postedComments.push({
+        prNumber: "1",
+        body: String((JSON.parse(String(init.body ?? "{}")) as { body?: string }).body ?? ""),
+      });
+      commented.resolve();
+      return Response.json({ id: 2 }, { status: 201 });
+    }
+    return undefined;
+  });
+  recordQueueWebhookDelivery({
+    repository: host.repository,
+    deliveryId: "cr-unauth-1",
+    eventName: "check_run",
+    payload: {
+      action: "requested_action",
+      installation: { id: Number(sample.installationId) },
+      repository: { id: Number(sample.repositoryId), full_name: `${sample.owner}/${sample.name}` },
+      check_run: {
+        id: 9001,
+        name: "grom/queue",
+        external_id: `grom-queue:${sample.repositoryId}:1:${head}`,
+        head_sha: head,
+        app: { id: 1 },
+        pull_requests: [{ number: 1 }],
+      },
+      requested_action: { identifier: "requeue" },
+      sender: { id: 40004, login: "outsider", type: "User" },
+    },
+    receivedAtMs: Date.now(),
+    nextId: () => "cr-unauth-1",
+  });
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([commented.promise, stopped.promise]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(postedReactions, []);
+    assert.equal(postedComments.length, 1);
+    assert.match(postedComments[0]?.body ?? "", /command_unauthorized/u);
+    assert.equal(logs.filter((l) => l.event === "queue.command_rejected").length, 1);
+  } finally {
+    await host.close();
+  }
+});
+
+test("continuous targeted webhooks still trigger a scheduled full poll on nextFullPoll", {
+  timeout: 15_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  const root = await mkdtemp(join(tmpdir(), "queue-runtime-full-poll-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const keyPath = join(root, "queue.pem");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  await writeFile(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+
+  const base = "a".repeat(40);
+  const head = "1".repeat(40);
+  const cycleRequests: string[][] = [];
+  let currentRequests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(input);
+    const { pathname, search } = url;
+    if (pathname.endsWith("/access_tokens")) {
+      return Response.json(
+        {
+          token: "fixture-token",
+          permissions: JSON.parse(String(init?.body)).permissions,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    const repoPath = `/repos/${sample.owner}/${sample.name}`;
+    if (pathname === repoPath) {
+      return Response.json({
+        id: Number(sample.repositoryId),
+        full_name: `${sample.owner}/${sample.name}`,
+        default_branch: "main",
+      });
+    }
+    const resource = pathname.slice(repoPath.length);
+    currentRequests.push(`${resource}${search}`);
+    if (resource === "/branches/main") {
+      return Response.json({
+        commit: { sha: base },
+        protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+      });
+    }
+    if (resource === "/rules/branches/main") return Response.json([]);
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from("version: 1\nqueue:\n  enabled: true\n  mode: shadow\n").toString(
+          "base64",
+        ),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls") {
+      return Response.json([{ number: 1, updated_at: new Date().toISOString() }]);
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        labels: [],
+        head: { sha: head, repo: { id: Number(sample.repositoryId) } },
+        base: { ref: "main", sha: base, repo: { id: Number(sample.repositoryId) } },
+        merged_at: null,
+        merge_commit_sha: null,
+      });
+    }
+    if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(resource)) {
+      return Response.json({ check_runs: [] });
+    }
+    if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(resource)) return Response.json([]);
+    if (resource === "/actions/runs") return Response.json({ workflow_runs: [] });
+    return Response.json({}, { status: 404 });
+  });
+
+  const host = await openHostedQueueRuntime(
+    {
+      appId: "7",
+      installationId: "8",
+      privateKeyPath: keyPath,
+      repositories: [sample],
+      instanceConfig: enabledInstance,
+    },
+    {
+      GROM_HOST_STATE_PATH: root,
+      GROM_QUEUE_POLL_INTERVAL_SECONDS: "3",
+      GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS: "1",
+      GROM_QUEUE_RECONCILE_INTERVAL_SECONDS: "60",
+    },
+  );
+  assert.ok(host);
+
+  let cycleCount = 0;
+  const firstDone = Promise.withResolvers<void>();
+  const targetedDone = Promise.withResolvers<void>();
+  const fullPollDone = Promise.withResolvers<void>();
+  const recordCycle = host.repository.recordPollCycle.bind(host.repository);
+  t.mock.method(host.repository, "recordPollCycle", (cycle: Parameters<typeof recordCycle>[0]) => {
+    const recorded = recordCycle(cycle);
+    cycleCount += 1;
+    cycleRequests.push(currentRequests);
+    currentRequests = [];
+    if (cycleCount === 1) firstDone.resolve();
+    else if (cycleCount === 2) targetedDone.resolve();
+    else if (cycleRequests.at(-1)?.some((req) => req.includes("/pulls?state=open"))) {
+      if (cycleCount > 2) fullPollDone.resolve();
+    }
+    return recorded;
+  });
+
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([firstDone.promise, stopped.promise]);
+    assert.ok(
+      cycleRequests[0]?.some((req) => req.includes("/pulls?state=open")),
+      "initial cycle must perform a full open-PR crawl",
+    );
+
+    // Deliver a targeted webhook before nextFullPoll; it must not list open PRs,
+    // and it must not starve the scheduled full poll at +2s.
+    recordQueueWebhookDelivery({
+      repository: host.repository,
+      deliveryId: "targeted-1",
+      eventName: "pull_request",
+      payload: {
+        action: "labeled",
+        installation: { id: Number(sample.installationId) },
+        repository: {
+          id: Number(sample.repositoryId),
+          full_name: `${sample.owner}/${sample.name}`,
+        },
+        pull_request: { number: 1, head: { sha: head } },
+      },
+      receivedAtMs: Date.now(),
+      nextId: () => "targeted-1",
+    });
+    host.notify(sample.repositoryId);
+    await Promise.race([targetedDone.promise, stopped.promise]);
+    assert.equal(
+      cycleRequests[1]?.some((req) => req.includes("/pulls?state=open")),
+      false,
+      "targeted webhook cycle must skip /pulls?state=open",
+    );
+    assert.ok(
+      cycleRequests[1]?.some((req) => req === "/pulls/1"),
+      "targeted webhook cycle must still refresh PR #1",
+    );
+
+    await Promise.race([fullPollDone.promise, stopped.promise]);
+    assert.ok(
+      cycleRequests.slice(2).some((reqs) => reqs.some((req) => req.includes("/pulls?state=open"))),
+      "scheduled full poll must still fire on nextFullPoll despite earlier targeted webhook",
+    );
+  } finally {
+    await host.close();
+  }
+});

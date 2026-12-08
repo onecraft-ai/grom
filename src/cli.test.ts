@@ -410,12 +410,19 @@ test("grom report defaults to seven-day Markdown and validates bounds and JSON f
     );
     assert.equal(json.status, 0, json.stderr);
     assert.equal(JSON.parse(json.stdout).schema_version, "grom-report.v1");
-    const invalid = spawnSync(process.execPath, [cliPath, "report", "--since", "91d"], {
+    const yearWindow = spawnSync(
+      process.execPath,
+      [cliPath, "report", "--since", "365d", "--format", "json"],
+      { encoding: "utf8", env: { ...process.env, GROM_DATABASE_PATH: databasePath } },
+    );
+    assert.equal(yearWindow.status, 0, yearWindow.stderr);
+    assert.equal(JSON.parse(yearWindow.stdout).window.duration_ms, 365 * 24 * 60 * 60_000);
+    const invalid = spawnSync(process.execPath, [cliPath, "report", "--since", "0h"], {
       encoding: "utf8",
       env: { ...process.env, GROM_DATABASE_PATH: databasePath },
     });
     assert.equal(invalid.status, 1);
-    assert.match(invalid.stderr, /from 1h to 90d/);
+    assert.match(invalid.stderr, /report duration/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

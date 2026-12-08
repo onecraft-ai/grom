@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import {
+  type AnalysisContainerResources,
   type AnalysisContainerResult,
   type AnalysisContainerSessionRequest,
   openAnalysisContainerSession,
@@ -50,6 +51,7 @@ interface CodexAgenticReviewOptions {
   // Every secret the coordinator knows, guarding the offline compute containers and tool input.
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly outputSchema: JsonValue;
+  readonly sandboxResources?: AnalysisContainerResources;
   readonly turnDriver?: AgenticTurnDriver;
   readonly openSession?: typeof openAnalysisContainerSession;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
@@ -58,9 +60,9 @@ interface CodexAgenticReviewOptions {
 }
 
 // Cap for a SINGLE JSONL line of an app-server session: the envelope event exceeds the artifact
-// budget, and a 4x cap with a 512 KiB floor truncated the legitimate final output of a large review.
+// budget, and a 4x cap with a 4 MiB floor prevents truncating the final output of a large review.
 export function sessionOutputLimit(maxOutputBytes: number): number {
-  return Math.min(16 * 1024 * 1024, Math.max(4 * 1024 * 1024, maxOutputBytes * 4));
+  return Math.max(4 * 1024 * 1024, maxOutputBytes * 4);
 }
 
 const apiKeyCodexHome = "/tmp/codex-home";
@@ -208,7 +210,10 @@ export class CodexTurnDriver implements AgenticTurnDriver {
         forbiddenCredentialValues: this.#options.forbiddenCredentialValues,
         timeoutMs: input.budgets.deadlineAtMs - this.#now(),
         maxOutputBytes: sessionOutputLimit(input.budgets.maxOutputBytes),
-        maxInputBytes: 16 * 1024 * 1024,
+        maxInputBytes: Math.max(16 * 1024 * 1024, Buffer.byteLength(input.prompt) + 1024 * 1024),
+        ...(this.#options.sandboxResources === undefined
+          ? {}
+          : { resources: this.#options.sandboxResources }),
         signal: input.signal,
         providerControlPlane: this.#session.providerControlPlane,
       };
@@ -401,6 +406,9 @@ export class CodexAgenticReviewRunner {
       computeImage: this.#options.computeImage ?? this.#options.providerImage,
       forbiddenCredentialValues:
         this.#options.computeForbiddenCredentialValues ?? this.#options.forbiddenCredentialValues,
+      ...(this.#options.sandboxResources === undefined
+        ? {}
+        : { sandboxResources: this.#options.sandboxResources }),
       ...(this.#options.brokerFactory === undefined
         ? {}
         : { brokerFactory: this.#options.brokerFactory }),

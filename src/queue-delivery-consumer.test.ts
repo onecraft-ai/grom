@@ -125,6 +125,8 @@ test("deliveries for one repository coalesce into a single debounced wake", () =
     reconcile: false,
     deliveryIds: [first, second],
     commands: [],
+    subjectNumbers: [7, 9],
+    hasAmbiguousEvent: false,
   });
   // Claimed deliveries stay pending until the wake completes.
   assert.equal(pending.length, 2);
@@ -244,6 +246,8 @@ test("a silent webhook stream triggers one reconciliation per gap", () => {
       reconcile: true,
       deliveryIds: [],
       commands: [],
+      subjectNumbers: [],
+      hasAmbiguousEvent: true,
     },
   ]);
   // The gap is signaled once, then measured again from the signal.
@@ -310,6 +314,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
   const [wake] = queue.takeDue();
   assert.deepEqual(wake?.commands, [
     {
+      source: "comment",
       deliveryId: enqueue,
       repositoryId: "20",
       prNumber: 7,
@@ -323,6 +328,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
       headChangedAfterCommand: true,
     },
     {
+      source: "comment",
       deliveryId: dequeue,
       repositoryId: "20",
       prNumber: 7,
@@ -599,4 +605,95 @@ test("settle and settleSome forward settlement headSha to markDeliveryProcessed"
     { id: id1, disposition: "processed", reasonCode: "command_authorized", headSha: headA },
     { id: id2, disposition: "processed", reasonCode: "command_authorized", headSha: headB },
   ]);
+});
+
+test("consumer parses check_run requested_action requeue commands and ignores malformed ones", () => {
+  const clock = { now: 0 };
+  const { repository, add, marked } = ledger();
+  const queue = consumer(repository, clock);
+  const { invalidPayload } = queueDeliveryReasonCodes;
+
+  const valid = add({
+    eventName: "check_run",
+    action: "requested_action",
+    subjectNumber: 7,
+    receivedAtMs: 42_000,
+    payloadJson: JSON.stringify({
+      check_run: {
+        id: 801,
+        external_id: `grom-queue:20:7:${headA}`,
+        head_sha: headA,
+        app: { id: 99 },
+      },
+      requested_action: { identifier: "requeue" },
+      sender: { id: 30003, login: "maintainer", type: "User" },
+    }),
+  });
+  const malformed = add({
+    eventName: "check_run",
+    action: "requested_action",
+    subjectNumber: 7,
+    receivedAtMs: 42_000,
+    payloadJson: JSON.stringify({
+      check_run: { id: 802, external_id: "x", head_sha: "bad", app: { id: 99 } },
+      requested_action: { identifier: "requeue" },
+      sender: { id: 30003, login: "maintainer", type: "User" },
+    }),
+  });
+  // Non-command check_run actions are not validated as command payloads.
+  add({
+    eventName: "check_run",
+    action: "completed",
+    subjectNumber: 7,
+    payloadJson: "{}",
+  });
+
+  assert.deepEqual(queue.poll(), { claimed: 2, ignored: 1 });
+  assert.deepEqual(marked, [{ id: malformed, disposition: "ignored", reasonCode: invalidPayload }]);
+  clock.now = 1_000;
+  const [wake] = queue.takeDue();
+  assert.deepEqual(wake?.commands, [
+    {
+      source: "check_run",
+      deliveryId: valid,
+      repositoryId: "20",
+      prNumber: 7,
+      command: "enqueue",
+      checkRunId: "801",
+      checkRunExternalId: `grom-queue:20:7:${headA}`,
+      checkRunHeadSha: headA,
+      checkRunAppId: "99",
+      actorId: "30003",
+      actorLogin: "maintainer",
+      actorType: "User",
+      commentCreatedAtMs: 42_000,
+      headBeforeCommand: null,
+      headChangedAfterCommand: false,
+    },
+  ]);
+});
+
+test("wakes deduplicate subjectNumbers and flag null-subject deliveries as ambiguous", () => {
+  const clock = { now: 0 };
+  const { repository, add } = ledger();
+  const queue = consumer(repository, clock);
+  add({ subjectNumber: 7, action: "synchronize" });
+  add({ subjectNumber: 12, eventName: "check_run", action: "completed", headSha: headB });
+  add({ subjectNumber: 7, action: "labeled" });
+  queue.poll();
+  clock.now = 1_000;
+  const [targeted] = queue.takeDue();
+  assert.ok(targeted);
+  assert.deepEqual(targeted.subjectNumbers, [7, 12]);
+  assert.equal(targeted.hasAmbiguousEvent, false);
+  queue.settle(targeted);
+
+  add({ subjectNumber: 15, action: "opened" });
+  add({ eventName: "push", action: null, subjectNumber: null, headSha: headB });
+  queue.poll();
+  clock.now = 2_000;
+  const [ambiguous] = queue.takeDue();
+  assert.ok(ambiguous);
+  assert.deepEqual(ambiguous.subjectNumbers, [15]);
+  assert.equal(ambiguous.hasAmbiguousEvent, true);
 });

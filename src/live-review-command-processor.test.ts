@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { digestJson } from "./engines/contract.js";
 import type { GitHubRestApi } from "./github-publication.js";
 import { codedError, runFailureReasonCode } from "./github-run-status-comment.js";
 import { createGitHubWebhookServer } from "./github-webhook-server.js";
@@ -829,4 +830,81 @@ test("a delivery a parallel pass already admitted gets no refusal published", as
   await processor.processPending();
   assert.equal(failures, 0, "the rejection must not overtake a run already started in parallel");
   assert.equal(errors.length, 1);
+});
+
+test("bursts of over 100 queued commands drain past already-inspected entries", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-command-burst-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const repository = await openCoordinatorRepository(join(directory, "grom.sqlite"));
+  t.after(() => repository.close());
+
+  const payload = { comment: { body: "/grom review" } };
+  const payloadDigest = digestJson(payload);
+  const baseMs = Date.now() - 10_000;
+  // First 105 deliveries target busy subject 1; the remaining 5 target subject 2.
+  for (let index = 0; index < 110; index += 1) {
+    const id = `burst-${String(index).padStart(3, "0")}`;
+    const subjectNumber = index < 105 ? 1 : 2;
+    repository.recordDelivery(
+      {
+        id,
+        githubDeliveryId: `gh-${id}`,
+        installationId: "100000001",
+        repositoryId: "200000001",
+        eventName: "issue_comment",
+        action: "created",
+        subjectNumber,
+        actorId: "7",
+        actorLogin: "reviewer",
+        payload,
+        payloadDigest,
+        receivedAtMs: baseMs + index,
+      },
+      {
+        id: `route-${id}`,
+        deliveryId: id,
+        installationId: "100000001",
+        repositoryId: "200000001",
+        subjectType: "pull_request",
+        subjectNumber,
+        commentId: `comment-${id}`,
+        actorId: "7",
+        actorLogin: "reviewer",
+        rawCommandDigest: digestJson("/grom review"),
+        route: "review",
+        createdAtMs: baseMs + index,
+      },
+    );
+    repository.authorizeCommandRoute({
+      deliveryId: id,
+      authorization: "allowed",
+      permission: "write",
+      authorizedAtMs: baseMs + index,
+    });
+  }
+
+  const processed: string[] = [];
+  const processor = new LiveReviewCommandProcessor({
+    repository,
+    api: unusedAuthorityApi,
+    onAuthorizedReview: () => {
+      for (const candidate of repository.listPendingCommandDeliveries(200)) {
+        if (candidate.subjectNumber === 2) {
+          processed.push(candidate.id);
+          repository.decideDelivery({
+            deliveryId: candidate.id,
+            disposition: "ignored",
+            reasonCode: "command_superseded",
+          });
+        }
+      }
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  await processor.processPending();
+  assert.deepEqual(processed, ["burst-105", "burst-106", "burst-107", "burst-108", "burst-109"]);
+  assert.equal(repository.listPendingCommandDeliveries(200).length, 105);
 });

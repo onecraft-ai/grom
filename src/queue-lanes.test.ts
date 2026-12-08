@@ -148,3 +148,34 @@ test("barrier globs match root and nested dot paths with exact casing", () => {
     ],
   );
 });
+
+test("includeDefaultBarriers false disables built-in barriers while preserving custom barrierGlobs", () => {
+  const items = [
+    { prNumber: 1, changedPaths: ["package-lock.json"] },
+    { prNumber: 2, changedPaths: [".grom/grom.yaml"] },
+    { prNumber: 3, changedPaths: ["config/settings.json"] },
+    { prNumber: 4, changedPaths: ["db/migrations/001.sql"] },
+    { prNumber: 5, changedPaths: ["../escape.ts"] },
+  ];
+  const lanes = partitionQueueLanes(items, {
+    includeDefaultBarriers: false,
+    barrierGlobs: ["db/migrations/**"],
+  });
+  assert.deepEqual(
+    lanes.map(({ key, barrier, items: laneItems }) => [
+      key,
+      barrier,
+      laneItems.map(({ prNumber }) => prNumber),
+    ]),
+    [
+      [".grom", false, [2]],
+      ["/", false, [1]],
+      ["config", false, [3]],
+      ["global", true, [4, 5]],
+    ],
+  );
+  assert.deepEqual(lanes.find((l) => l.barrier)?.barrierReasons, [
+    { prNumber: 4, reason: "barrier_glob", matchedPath: "db/migrations/001.sql" },
+    { prNumber: 5, reason: "invalid_path", matchedPath: "../escape.ts" },
+  ]);
+});

@@ -79,6 +79,7 @@ export const queueBlockedReasons = [
   "draft",
   "behind_base",
   "merge_conflict",
+  "github_merge_blocked",
   "missing_approval",
   "required_check_failed",
   "required_check_pending",
@@ -260,6 +261,7 @@ export interface BatchAssemblyStartedPayload {
   readonly predecessor?: QueueBatchPredecessor;
   readonly baseSha: string;
   readonly memberItemIds: readonly string[];
+  readonly bypassedItemIds?: readonly string[];
   readonly depth: number;
   readonly authorDateMs: number;
 }
@@ -640,6 +642,25 @@ class QueueStep {
     }
   }
 
+  incrementBypassCount(item: QueueItemRecord): void {
+    const next: QueueItemRecord = {
+      ...item,
+      bypassCount: item.bypassCount + 1,
+      stateVersion: item.stateVersion + 1,
+    };
+    this.#items.set(item.id, next);
+    this.#transitions.push({
+      entityType: "item",
+      entityId: item.id,
+      fromState: item.state,
+      toState: item.state,
+      reason: null,
+      atMs: this.#atMs,
+      expectedVersion: item.stateVersion,
+      next,
+    });
+  }
+
   createBatch(batch: QueueBatchRecord): void {
     this.#batches.set(batch.id, batch);
     this.#transitions.push({
@@ -699,6 +720,13 @@ class QueueStep {
         outcome: to,
       });
       if (to === "landed") {
+        if (next.batchSha !== null) {
+          for (const dependent of this.activeBatches()) {
+            if (dependent.predecessor?.batchId === next.id) {
+              this.promoteBatch(dependent, next.batchSha);
+            }
+          }
+        }
         for (const member of next.members) {
           const item = this.item(member.itemId);
           if (item !== undefined && !terminalQueueItemStates.has(item.state)) {
@@ -708,7 +736,10 @@ class QueueStep {
       }
       this.releaseMembers(next);
     }
-    if (to === "failed" || (terminal && to !== "passed")) {
+    if (
+      to === "failed" ||
+      (terminal && to !== "passed" && (to !== "landed" || next.batchSha === null))
+    ) {
       for (const dependent of this.activeBatches()) {
         if (dependent.predecessor?.batchId === batch.id) {
           this.moveBatch(
@@ -719,6 +750,26 @@ class QueueStep {
         }
       }
     }
+  }
+
+  promoteBatch(batch: QueueBatchRecord, baseSha: string): void {
+    const { predecessor: _predecessor, ...rest } = batch;
+    const next: QueueBatchRecord = {
+      ...rest,
+      baseSha,
+      stateVersion: batch.stateVersion + 1,
+    };
+    this.#batches.set(batch.id, next);
+    this.#transitions.push({
+      entityType: "batch",
+      entityId: batch.id,
+      fromState: batch.state,
+      toState: batch.state,
+      reason: "batch_landed",
+      atMs: this.#atMs,
+      expectedVersion: batch.stateVersion,
+      next,
+    });
   }
 
   // A member returns to the queue once no unfinished batch holds it any more.
@@ -856,6 +907,14 @@ function planBaseAdvanced(step: QueueStep, payload: BaseAdvancedPayload): QueueS
     if (listed.targetRef !== payload.targetRef || listed.baseSha === payload.sha) continue;
     const batch = step.batch(listed.id) ?? listed;
     if (batch.finishedAtMs !== null || landingBatchStates.has(batch.state)) continue;
+    const predecessor = batch.predecessor && step.batch(batch.predecessor.batchId);
+    if (
+      predecessor !== undefined &&
+      landingBatchStates.has(predecessor.state) &&
+      batch.predecessor?.candidateSha === payload.sha
+    ) {
+      continue;
+    }
     step.moveBatch(batch, "superseded", "base_moved");
   }
   return step.plan(null);
@@ -883,10 +942,10 @@ function planBatchAssemblyStarted(
     const predecessor = payload.predecessor && step.batch(payload.predecessor.batchId);
     if (
       event.simulated ||
-      payload.scenarioId !== "canary" ||
+      (payload.scenarioId !== "canary" && payload.scenarioId !== "active") ||
       payload.parentBatchId !== null ||
       payload.depth !== 0 ||
-      predecessor?.scenarioId !== "canary" ||
+      predecessor?.scenarioId !== payload.scenarioId ||
       predecessor.simulated ||
       predecessor.attemptKind !== speculativeQueueAttemptKinds.initial ||
       predecessor.parentBatchId !== null ||
@@ -945,6 +1004,12 @@ function planBatchAssemblyStarted(
   });
   for (const item of members) {
     if (item.state === "queued") step.moveItem(item, "batched", null);
+  }
+  for (const itemId of new Set(payload.bypassedItemIds ?? [])) {
+    const item = step.item(itemId);
+    if (item !== undefined && !terminalQueueItemStates.has(item.state)) {
+      step.incrementBypassCount(item);
+    }
   }
   return step.plan(null);
 }
@@ -1471,10 +1536,13 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
           "depth",
           "authorDateMs",
         ],
-        ["predecessor"],
+        ["predecessor", "bypassedItemIds"],
       );
       const predecessor = reader.has("predecessor")
         ? parseQueueBatchPredecessor(reader.value("predecessor"))
+        : undefined;
+      const bypassedItemIds = reader.has("bypassedItemIds")
+        ? reader.textList("bypassedItemIds", true)
         : undefined;
       return {
         kind,
@@ -1488,6 +1556,7 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
           ...(predecessor && { predecessor }),
           baseSha: reader.sha("baseSha"),
           memberItemIds: reader.textList("memberItemIds"),
+          ...(bypassedItemIds && { bypassedItemIds }),
           depth: reader.integer("depth", 0),
           authorDateMs: reader.integer("authorDateMs", 0),
         },

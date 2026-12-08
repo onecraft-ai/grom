@@ -63,6 +63,7 @@ export function parsePull(body: unknown) {
   const mergeCommitSha = pull.merge_commit_sha === null ? null : sha(pull.merge_commit_sha);
   if (mergedAtMs !== null && (open || mergeCommitSha === null)) invalid();
   const mergeableState = typeof pull.mergeable_state === "string" ? pull.mergeable_state : null;
+  if (pull.mergeable !== null && typeof pull.mergeable !== "boolean") invalid();
   return {
     prNumber: id(pull.number),
     headSha: sha(object(pull.head).sha),
@@ -72,7 +73,7 @@ export function parsePull(body: unknown) {
     draft: pull.draft,
     open,
     mergeableState,
-    mergeable: pull.mergeable === true ? true : pull.mergeable === false ? false : null,
+    mergeable: pull.mergeable,
     mergedAtMs,
     mergeCommitSha,
   };
@@ -92,6 +93,7 @@ interface BranchPolicy {
   readonly reviewCount: number;
   readonly advancedReviews: boolean;
   readonly legacyProtection: boolean;
+  readonly strictRequiredChecks: boolean;
   readonly linearHistoryRequired: boolean;
   readonly mergeMethods: { readonly merge: boolean; readonly rebase: boolean };
   readonly unsupportedRule: string | null;
@@ -115,9 +117,10 @@ export async function observeBranchPolicy(
     if (typeof protection.enabled !== "boolean") invalid();
     const status = protection.required_status_checks;
     if (status === undefined || status === null) {
-      return { enabled: protection.enabled, checks: protection.enabled ? null : [] };
+      return { enabled: protection.enabled, strict: false, checks: protection.enabled ? null : [] };
     }
     const requirements = object(status);
+    if (requirements.strict !== undefined && typeof requirements.strict !== "boolean") invalid();
     const contexts = array(requirements.contexts).map(string);
     const checks = array(requirements.checks ?? []).map((value) => {
       const check = object(value);
@@ -130,17 +133,30 @@ export async function observeBranchPolicy(
       if (!checks.some((check) => check.name === name)) {
         checks.push({ name, appId: null });
       }
-    return { enabled: protection.enabled, checks };
+    return {
+      enabled: protection.enabled,
+      strict: protection.enabled && requirements.strict === true,
+      checks,
+    };
   });
   const requiredChecks = [...(legacy.checks ?? [])];
   let reviewCount = 0;
   let advancedReviews = false;
+  let strictRequiredChecks = legacy.strict;
   let merge = true;
   let rebase = true;
   let unsupportedRule: string | null = null;
   for (const { type, parameters } of rules.items) {
     if (type === "required_status_checks") {
-      for (const value of array(object(parameters).required_status_checks)) {
+      const rule = object(parameters);
+      if (
+        rule.strict_required_status_checks_policy !== undefined &&
+        typeof rule.strict_required_status_checks_policy !== "boolean"
+      ) {
+        invalid();
+      }
+      strictRequiredChecks ||= rule.strict_required_status_checks_policy === true;
+      for (const value of array(rule.required_status_checks)) {
         const check = object(value);
         requiredChecks.push({
           name: string(check.context),
@@ -186,6 +202,7 @@ export async function observeBranchPolicy(
       reviewCount,
       advancedReviews,
       legacyProtection: legacy.enabled,
+      strictRequiredChecks,
       linearHistoryRequired: rules.items.some(({ type }) => type === "required_linear_history"),
       mergeMethods: { merge, rebase },
       unsupportedRule,

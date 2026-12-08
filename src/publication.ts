@@ -128,7 +128,7 @@ function authorityFailureCode(cause: string | null): string {
 interface PublicationWorkerOptions {
   readonly leaseOwner: string;
   readonly leaseDurationMs: number;
-  readonly retryBackoffMs: number;
+  readonly retryBackoffMs?: number;
   readonly workflow?: "pull_request_review" | "issue_triage";
   readonly runId?: string;
   readonly now?: () => number;
@@ -220,8 +220,8 @@ export class TrustedPublicationWorker {
       options.leaseOwner.length === 0 ||
       !Number.isSafeInteger(options.leaseDurationMs) ||
       options.leaseDurationMs <= 0 ||
-      !Number.isSafeInteger(options.retryBackoffMs) ||
-      options.retryBackoffMs < 0
+      (options.retryBackoffMs !== undefined &&
+        (!Number.isSafeInteger(options.retryBackoffMs) || options.retryBackoffMs < 0))
     ) {
       throw new Error("publication worker options are invalid");
     }
@@ -231,7 +231,7 @@ export class TrustedPublicationWorker {
     this.#options = {
       leaseOwner: options.leaseOwner,
       leaseDurationMs: options.leaseDurationMs,
-      retryBackoffMs: options.retryBackoffMs,
+      ...(options.retryBackoffMs === undefined ? {} : { retryBackoffMs: options.retryBackoffMs }),
       ...(options.workflow === undefined ? {} : { workflow: options.workflow }),
       ...(options.runId === undefined ? {} : { runId: options.runId }),
       ...(options.onObservationFailure === undefined
@@ -393,8 +393,7 @@ export class TrustedPublicationWorker {
           leaseToken: claim.leaseToken,
           errorCode: transportError.code,
           releaseUnmutatedAttempt: false,
-          availableAtMs:
-            failedAtMs + Math.min(this.#options.retryBackoffMs, claim.maxRetryBackoffMs),
+          availableAtMs: failedAtMs + this.#retryBackoffMs(claim),
           atMs: failedAtMs,
         });
         this.#lastStopReason = "publication_retry_scheduled";
@@ -429,9 +428,7 @@ export class TrustedPublicationWorker {
               leaseToken: claim.leaseToken,
               errorCode: code,
               releaseUnmutatedAttempt: false,
-              availableAtMs:
-                compensationFailedAtMs +
-                Math.min(this.#options.retryBackoffMs, claim.maxRetryBackoffMs),
+              availableAtMs: compensationFailedAtMs + this.#retryBackoffMs(claim),
               atMs: compensationFailedAtMs,
             });
             return true;
@@ -474,6 +471,12 @@ export class TrustedPublicationWorker {
     return this.#lastStopReason;
   }
 
+  #retryBackoffMs(claim: ClaimedPublicationOutbox): number {
+    return this.#options.retryBackoffMs === undefined
+      ? claim.maxRetryBackoffMs
+      : Math.min(this.#options.retryBackoffMs, claim.maxRetryBackoffMs);
+  }
+
   #degrade(claim: ClaimedPublicationOutbox, errorCode: string, atMs: number): void {
     this.#repository.degradePublicationAuthorityUnavailable({
       outboxId: claim.outboxId,
@@ -509,7 +512,7 @@ export class TrustedPublicationWorker {
       leaseToken: claim.leaseToken,
       errorCode,
       releaseUnmutatedAttempt,
-      availableAtMs: failedAtMs + Math.min(this.#options.retryBackoffMs, claim.maxRetryBackoffMs),
+      availableAtMs: failedAtMs + this.#retryBackoffMs(claim),
       atMs: failedAtMs,
     });
     this.#reportObservationFailure(claim, errorCode, "retry");

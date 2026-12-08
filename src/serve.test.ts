@@ -342,6 +342,71 @@ test("serve never requests the organization projects scope", async (t) => {
   }
 });
 
+test("serve starts with >500 registered repositories and never exceeds 500 repository_ids per token", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-scale-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+
+  const repositories = Array.from({ length: 505 }, (_, index) => ({
+    installationId: "100000001",
+    repositoryId: String(200000001 + index),
+    owner: "acme",
+    name: `repo-${String(index).padStart(3, "0")}`,
+  }));
+  const tokenRepositoryIds: number[][] = [];
+  const running = await startGromServe(
+    {
+      databasePath: join(directory, "grom.sqlite"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      githubAppId: "4000001",
+      githubAppPrivateKeyPath: privateKeyPath,
+      githubWebhookSecretPath: webhookSecretPath,
+      githubInstallationId: "100000001",
+      githubRepositoryId: "200000001",
+      githubRepositoryRegistry: { version: 1, repositories },
+      codexImage: `sha256:${"a".repeat(64)}`,
+      codexHomePath: directory,
+    },
+    {
+      fetch: async (input, init) => {
+        if (String(input) === "https://api.github.com/app") {
+          return new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), {
+            status: 200,
+          });
+        }
+        if (String(input).endsWith("/access_tokens")) {
+          const body = JSON.parse(String(init?.body)) as { repository_ids?: number[] };
+          if (body.repository_ids !== undefined) {
+            tokenRepositoryIds.push(body.repository_ids);
+          }
+        }
+        return new Response(
+          JSON.stringify({
+            token: "installation-token",
+            expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+            permissions: { metadata: "read" },
+          }),
+          { status: 201 },
+        );
+      },
+    },
+  );
+  await running.close();
+
+  assert.ok(tokenRepositoryIds.length > 0, "serve must request an installation token");
+  for (const ids of tokenRepositoryIds) {
+    assert.ok(ids.length <= 500, `expected <= 500 repository_ids, got ${String(ids.length)}`);
+    assert.equal(ids.length, 1);
+  }
+});
+
 test("serve rejects credential files readable by other users", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "grom-serve-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

@@ -237,17 +237,14 @@ export async function readSourcesAdvisory(
   if (sourcesEntry.type !== "blob" || sourcesEntry.mode === "120000") {
     throw new Error(".grom/sources.md must be a regular exact-base file");
   }
-  const content = (await snapshot.read(".grom/sources.md")).content;
-  if (Buffer.byteLength(content) > 64 * 1024) {
-    throw new Error(".grom/sources.md exceeds 64 KiB");
-  }
-  return content;
+  return (await snapshot.read(".grom/sources.md")).content;
 }
 
 export async function resolveRepositoryEnvironment(input: {
   readonly snapshot: InstructionSnapshot;
   readonly changedPaths?: readonly string[];
   readonly instanceConfig?: Partial<GromConfig>;
+  readonly maxContextBytes?: number | "unlimited";
 }): Promise<GitHubRepositoryEnvironment> {
   const { snapshot } = input;
   const paths = new Set(
@@ -266,18 +263,14 @@ export async function resolveRepositoryEnvironment(input: {
   for (const name of ["review", "triage", "specification"] as const) {
     const path = `.grom/prompts/${name}.md`;
     if (paths.has(path)) {
-      const content = (await snapshot.read(path)).content;
-      if (Buffer.byteLength(content) > 64 * 1024) throw new Error(`${path} exceeds 64 KiB`);
-      promptOverrides[name] = content;
+      promptOverrides[name] = (await snapshot.read(path)).content;
     }
   }
   const templateOverrides: Partial<Record<"review" | "triage", string>> = {};
   for (const name of ["review", "triage"] as const) {
     const path = `.grom/templates/${name}.md`;
     if (paths.has(path)) {
-      const content = (await snapshot.read(path)).content;
-      if (Buffer.byteLength(content) > 64 * 1024) throw new Error(`${path} exceeds 64 KiB`);
-      templateOverrides[name] = content;
+      templateOverrides[name] = (await snapshot.read(path)).content;
     }
   }
   const sourcesAdvisory = await readSourcesAdvisory(snapshot);
@@ -311,17 +304,19 @@ export async function resolveRepositoryEnvironment(input: {
       ],
     },
   ];
+  const maxContextBytes = input.maxContextBytes ?? 64 * 1024;
   let contextBytes = 0;
   for (const candidate of candidates) {
     for (const path of candidate.paths) {
       if (!paths.has(path)) continue;
       const content = (await snapshot.read(path)).content;
       const bytes = Buffer.byteLength(content);
-      if (contextBytes + bytes > 64 * 1024) {
+      if (maxContextBytes !== "unlimited" && contextBytes + bytes > maxContextBytes) {
+        const budgetLabel =
+          maxContextBytes === 64 * 1024 ? "64 KiB" : `${String(maxContextBytes)} byte`;
         contextOmissions.push({
           subject: path,
-          reason:
-            "Skipped because the 64 KiB supplemental repository context budget was exhausted.",
+          reason: `Skipped because the ${budgetLabel} supplemental repository context budget was exhausted.`,
           material: input.changedPaths?.includes(path) ?? false,
         });
         continue;
@@ -355,11 +350,13 @@ export async function resolveGitHubRepositoryEnvironment(input: {
   readonly baseSha: string;
   readonly changedPaths?: readonly string[];
   readonly instanceConfig?: Partial<GromConfig>;
+  readonly maxContextBytes?: number | "unlimited";
 }): Promise<GitHubRepositoryEnvironment> {
   const snapshot = await GitHubRepositorySnapshot.create(input);
   return await resolveRepositoryEnvironment({
     snapshot,
     ...(input.changedPaths === undefined ? {} : { changedPaths: input.changedPaths }),
     ...(input.instanceConfig === undefined ? {} : { instanceConfig: input.instanceConfig }),
+    ...(input.maxContextBytes === undefined ? {} : { maxContextBytes: input.maxContextBytes }),
   });
 }

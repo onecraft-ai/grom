@@ -863,15 +863,21 @@ setInterval(() => {}, 1000);
 test("analysis container: grom-claude agent_sdk init passes safeInit under CLAUDE_CODE_OAUTH_TOKEN", {
   skip: process.env.GROM_SECURITY_CONTAINER_ACCEPTANCE !== "1",
 }, () => {
-  const imageTag = `grom-claude:acceptance-${String(process.pid)}-${String(Date.now())}`;
-  const build = spawnSync(
-    "docker",
-    ["build", "--quiet", "-t", imageTag, "-f", "docker/claude.Dockerfile", "."],
-    {
-      encoding: "utf8",
-    },
-  );
-  assert.equal(build.status, 0, build.stderr);
+  const prebuiltTag = process.env.GROM_SECURITY_CLAUDE_IMAGE?.trim();
+  const ownsImage = prebuiltTag === undefined || prebuiltTag.length === 0;
+  const imageTag = ownsImage
+    ? `grom-claude:acceptance-${String(process.pid)}-${String(Date.now())}`
+    : prebuiltTag;
+  if (ownsImage) {
+    const build = spawnSync(
+      "docker",
+      ["build", "--quiet", "-t", imageTag, "-f", "docker/claude.Dockerfile", "."],
+      {
+        encoding: "utf8",
+      },
+    );
+    assert.equal(build.status, 0, build.stderr);
+  }
   try {
     const request = {
       type: "request",
@@ -959,6 +965,8 @@ srv.listen(0, "127.0.0.1", () => {
       `expected SDK to pass init and hit 400 probe, got: ${terminal.diagnostic ?? ""}`,
     );
   } finally {
-    spawnSync("docker", ["rmi", imageTag], { encoding: "utf8" });
+    if (ownsImage) {
+      spawnSync("docker", ["rmi", imageTag], { encoding: "utf8" });
+    }
   }
 });

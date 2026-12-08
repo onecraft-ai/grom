@@ -3,6 +3,7 @@ import { type QueueLander, type QueueLandingOutcome, queueLandingModes } from ".
 import { planQueueBatch } from "./queue-policy.js";
 import type { QueueCandidateInLane, QueueModeCycle, QueueModeRunner } from "./queue-runner.js";
 import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
+import type { QueueReason } from "./queue-state-machine.js";
 import {
   type QueueBatchComposition,
   type QueueRepository,
@@ -20,7 +21,7 @@ interface FastPathAttempt {
 
 // Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
 // skipped until the base or the head moves.
-const fastPathAttempts = 3;
+const defaultFastPathAttempts = 3;
 
 /**
  * The reason a landing refusal concerns only its own candidate, so the next queued pull request
@@ -32,7 +33,9 @@ function candidateRefusal(outcome: QueueLandingOutcome): string | null {
     case "blocked":
       return outcome.reason === "linear_history" ||
         outcome.reason === "missing_approval" ||
-        outcome.reason === "workflow_permission_required"
+        outcome.reason === "workflow_permission_required" ||
+        outcome.reason === "merge_conflict" ||
+        outcome.reason === "github_merge_blocked"
         ? `blocked:${outcome.reason}`
         : null;
     case "superseded":
@@ -49,6 +52,31 @@ function candidateRefusal(outcome: QueueLandingOutcome): string | null {
       return null;
   }
 }
+function landingCancelReason(outcome: QueueLandingOutcome): QueueReason {
+  if (outcome.status === "checks_unsatisfied") return outcome.gate.reason;
+  if (outcome.status === "blocked") {
+    switch (outcome.reason) {
+      case "merge_conflict":
+      case "github_merge_blocked":
+      case "missing_approval":
+      case "workflow_permission_required":
+        return outcome.reason;
+      default:
+        return "landing_refused";
+    }
+  }
+  if (outcome.status === "not_ready") {
+    switch (outcome.reason) {
+      case "mergeability_pending":
+      case "approvals_unreadable":
+        return outcome.reason;
+      default:
+        return "landing_refused";
+    }
+  }
+  return "landing_refused";
+}
+
 export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdict {
   readonly mode = "active";
 
@@ -72,7 +100,11 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     const prepared = await cycle.prepareCandidates();
     if (prepared === null) return;
     const landed = await cycle.attemptRead("landing", () =>
-      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs),
+      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs, {
+        agingStepMs: cycle.policy.batch.agingStepMs,
+        maxBypass: cycle.policy.batch.maxBypass,
+        fastPathAttempts: cycle.policy.landing.fastPathAttempts,
+      }),
     );
     if (landed === null) return;
     cycle.detail.landing = landed;
@@ -125,7 +157,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
         kind: "batch_cancelled",
         payload: {
           batchId,
-          reason: outcome.status === "checks_unsatisfied" ? outcome.gate.reason : "landing_refused",
+          reason: landingCancelReason(outcome),
         },
       });
     }
@@ -137,7 +169,11 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
    * update that never reached GitHub allows a bounded number of new attempts; any other recorded
    * landing is reported again instead of being retried. Null once every attempt was refused.
    */
-  #fastPathBatchId(baseSha: string, member: QueueCandidateInLane): string | null {
+  #fastPathBatchId(
+    baseSha: string,
+    member: QueueCandidateInLane,
+    fastPathAttempts: number,
+  ): string | null {
     const { repository, repositoryId, targetRef } = this.options;
     const digest = createHash("sha256")
       .update(
@@ -172,21 +208,35 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     baseSha: string,
     candidates: readonly QueueCandidateInLane[],
     nowMs: number,
+    policy: {
+      readonly agingStepMs: number;
+      readonly maxBypass: number;
+      readonly fastPathAttempts: number;
+    } = { agingStepMs: 60_000, maxBypass: 3, fastPathAttempts: defaultFastPathAttempts },
   ): Promise<FastPathAttempt> {
     const { lander, targetRef, signal, onLanding } = this.options;
     const skipped: { prNumber: number; reason: string }[] = [];
     let remaining = candidates;
     while (remaining.length > 0) {
       signal?.throwIfAborted();
-      const [member] = planQueueBatch(remaining, { nowMs, agingStepMs: 60_000, size: 1 }).members;
+      const [member] = planQueueBatch(remaining, {
+        nowMs,
+        agingStepMs: policy.agingStepMs,
+        maxBypass: policy.maxBypass,
+        size: 1,
+      }).members;
       if (member === undefined) break;
       remaining = remaining.filter(({ id }) => id !== member.id);
-      const batchId = this.#fastPathBatchId(baseSha, member);
+      const batchId = this.#fastPathBatchId(baseSha, member, policy.fastPathAttempts);
       if (batchId === null) {
         skipped.push({ prNumber: member.prNumber, reason: "attempts_exhausted" });
         continue;
       }
       const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
+      if (member.fastPathAllowed === false) {
+        skipped.push({ prNumber: member.prNumber, reason: "mergeability_pending" });
+        continue;
+      }
       const selection = await lander.selectFastPath({ targetBranch: targetRef, baseSha, members });
       if (!selection.eligible) {
         skipped.push({ prNumber: member.prNumber, reason: selection.reason });

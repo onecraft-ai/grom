@@ -10,11 +10,11 @@ import {
 import { defaultUnreadableQuotaPolicy, QuotaAwareEngine } from "./quota-aware-engine.js";
 import type { CoordinatorRepository, ReserveModelInvocation } from "./storage/repository.js";
 
-test("default unreadable quota allows ten invocations per repository and instance", () => {
+test("default unreadable quota allows twelve invocations per repository and instance", () => {
   assert.deepEqual(defaultUnreadableQuotaPolicy, {
     windowMs: 24 * 60 * 60_000,
-    repositoryLimit: 10,
-    instanceLimit: 10,
+    repositoryLimit: 12,
+    instanceLimit: 12,
   });
 });
 
@@ -520,6 +520,129 @@ test("exact configuration hash selects the repository fallback quota", async () 
     EngineExecutionError,
   );
   assert.equal(reservation?.windowMs, 2000);
+  assert.equal(reservation?.instanceWindowMs, 2000);
   assert.equal(reservation?.repositoryLimit, 6);
   assert.equal(reservation?.instanceLimit, 9);
+});
+
+test("unlimited unreadable quota skips cap enforcement while still recording invocations", async () => {
+  const reservations: ReserveModelInvocation[] = [];
+  let calls = 0;
+  const repository = {
+    recordQuotaObservation() {},
+    reserveModelInvocation(input: ReserveModelInvocation) {
+      reservations.push(input);
+      return { admitted: true as const };
+    },
+    assertDurableInferenceState() {},
+    completeModelInvocation() {},
+    failModelInvocation() {},
+  } as unknown as CoordinatorRepository;
+  const delegate: EngineAdapter<EngineRequest> = {
+    descriptor: {
+      protocolVersion: engineAdapterProtocolVersion,
+      adapterId: "fixture",
+      adapterVersion: "1",
+      model: "fixture",
+      credentialMode: "fixture",
+      quotaVisibility: "unreadable",
+      workflows: ["pull_request_review"],
+      outputSchemaIds: ["urn:grom:schema:review:v5"],
+      requiredEnvironmentNames: [],
+    },
+    async execute(request) {
+      calls += 1;
+      return {
+        protocolVersion: engineAdapterProtocolVersion,
+        workflow: "pull_request_review",
+        outputContractVersion: "review.v5",
+        outputSchemaId: "urn:grom:schema:review:v5",
+        engine: {
+          adapterId: "fixture",
+          adapterVersion: "1",
+          model: "fixture",
+          credentialMode: "fixture",
+          quotaVisibility: "unreadable",
+        },
+        usage: { weightedTokens: 1, toolCalls: 0, costMicrounits: 0 },
+        responseDigest: `sha256:${request.invocationId.padEnd(64, "0").slice(0, 64)}`,
+        rawOutput: {},
+      };
+    },
+  };
+  const engine = new QuotaAwareEngine({
+    delegate,
+    repository,
+    policy: { windowMs: 60_000, repositoryLimit: "unlimited", instanceLimit: "unlimited" },
+    now: () => 500,
+  });
+
+  await engine.execute(
+    {
+      invocationId: "unlimited-1",
+      runId: "run-unlimited",
+      installationId: "10",
+      repository: { id: "20" },
+      workflow: "pull_request_review",
+      configurationHash: `sha256:${"b".repeat(64)}`,
+    } as unknown as EngineRequest,
+    new AbortController().signal,
+  );
+
+  assert.equal(calls, 1);
+  assert.equal(reservations.length, 1);
+  assert.equal(reservations[0]?.repositoryLimit, "unlimited");
+  assert.equal(reservations[0]?.instanceLimit, "unlimited");
+});
+
+test("instanceWindowMs separates instance quota window from repository quota window", async () => {
+  let reservation: ReserveModelInvocation | undefined;
+  const repository = {
+    recordQuotaObservation() {},
+    reserveModelInvocation(input: ReserveModelInvocation) {
+      reservation = input;
+      return { admitted: false as const, reason: "instance_quota_exhausted" as const };
+    },
+  } as unknown as CoordinatorRepository;
+  const delegate = {
+    descriptor: {
+      protocolVersion: engineAdapterProtocolVersion,
+      adapterId: "fixture",
+      adapterVersion: "1",
+      model: "fixture",
+      credentialMode: "fixture",
+      quotaVisibility: "unreadable" as const,
+      workflows: ["pull_request_review"] as const,
+      outputSchemaIds: ["urn:grom:schema:review:v5"] as const,
+      requiredEnvironmentNames: [],
+    },
+    async execute() {
+      throw new Error("quota must reject first");
+    },
+  };
+  const engine = new QuotaAwareEngine({ delegate, repository, now: () => 500 });
+  const configurationHash = `sha256:${"b".repeat(64)}`;
+  engine.registerConfigurationPolicy(configurationHash, {
+    windowMs: 10_000,
+    instanceWindowMs: 2_000,
+    repositoryLimit: 3,
+    instanceLimit: 5,
+  });
+
+  await assert.rejects(
+    engine.execute(
+      {
+        invocationId: "configured-instance-window",
+        runId: "run-configured-instance-window",
+        installationId: "10",
+        repository: { id: "20" },
+        workflow: "pull_request_review",
+        configurationHash,
+      } as unknown as EngineRequest,
+      new AbortController().signal,
+    ),
+    (error: unknown) => error instanceof EngineExecutionError && error.retryAfterMs === 2_500,
+  );
+  assert.equal(reservation?.windowMs, 10_000);
+  assert.equal(reservation?.instanceWindowMs, 2_000);
 });

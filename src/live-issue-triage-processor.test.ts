@@ -4302,7 +4302,7 @@ test("analysis and specification receive the configured 30-minute deep deadline"
   const budgetEvents: Array<{
     workflow?: "issue_triage" | "issue_specification";
     timeoutMs?: number;
-    maxWeightedTokens?: number;
+    maxWeightedTokens?: number | "unlimited";
   }> = [];
   const processor = new LiveIssueTriageProcessor({
     repository,
@@ -6804,4 +6804,190 @@ test("disabling triage in .grom/grom.yaml suppresses events and replies while co
     ],
   );
   assert.equal(database.prepare("SELECT COUNT(*) FROM runs").pluck().get(), 0);
+});
+
+test("repository labels paginate past 100 labels into the triage project vocabulary", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-paginated-repo-labels-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, "grom.sqlite");
+  const repository = await openCoordinatorRepository(databasePath);
+  t.after(() => repository.close());
+  const baseApi = new FakeIssueApi();
+  baseApi.projectEnabled = true;
+  baseApi.appliedMetadataFields = ["labels", "size"];
+  const api: GitHubReviewContextApi = {
+    requestText: (path, accept, maxBytes) => baseApi.requestText(path, accept, maxBytes),
+    requestGraphql: (query) => baseApi.requestGraphql(query),
+    async request(method, path, body) {
+      if (method === "DELETE" || method === "PUT") throw new Error(`unexpected ${method}`);
+      if (method === "GET" && path === "/repos/acme/grom/labels?per_page=100") {
+        return Array.from({ length: 100 }, (_, i) => ({
+          id: 9000 + i,
+          name: `label-${String(i).padStart(3, "0")}`,
+        }));
+      }
+      if (method === "GET" && path === "/repos/acme/grom/labels?per_page=100&page=2") {
+        return [
+          { id: 9100, name: "label-100" },
+          { id: 9101, name: "label-101" },
+        ];
+      }
+      return baseApi.request(method, path, body);
+    },
+  };
+  let capturedPrompt = "";
+  class CapturePromptEngine extends DispositionTriageEngine {
+    override async execute(request: EngineRequest): Promise<EngineAdapterResult> {
+      if (request.workflow === "issue_triage") capturedPrompt = request.prompt.content;
+      return super.execute(request);
+    }
+  }
+  const engine = new CapturePromptEngine("needs_human");
+  const errors: unknown[] = [];
+  const processor = new LiveIssueTriageProcessor({
+    repository,
+    api,
+    appSlug: "grom-app",
+    engine,
+    knownSecrets: [],
+    onError: (error) => errors.push(error),
+  });
+  const payload = { action: "opened", issue: { number: 7 } };
+  repository.recordDelivery({
+    id: "delivery-paginated-labels",
+    githubDeliveryId: "github-paginated-labels",
+    installationId: "10001",
+    repositoryId: "20002",
+    eventName: "issues",
+    action: "opened",
+    subjectNumber: 7,
+    payload,
+    payloadDigest: digestJson(payload),
+    receivedAtMs: 1,
+  });
+
+  await processor.processPending();
+
+  assert.deepEqual(errors, []);
+  const parsedPrompt = JSON.parse(capturedPrompt) as {
+    readonly project_metadata_vocabulary?: { readonly labels?: readonly string[] };
+  };
+  const vocabularyLabels = parsedPrompt.project_metadata_vocabulary?.labels ?? [];
+  assert.equal(vocabularyLabels.length, 102);
+  assert.ok(vocabularyLabels.includes("label-101"));
+});
+
+test("Cyrillic issue analysis comments exceeding 64 KiB UTF-8 bytes but within 65,536 chars publish cleanly", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-cyrillic-limit-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, "grom.sqlite");
+  const repository = await openCoordinatorRepository(databasePath);
+  t.after(() => repository.close());
+  const api = new FakeIssueApi();
+  const cyrillicSummary = "б".repeat(50_000);
+  class CyrillicTriageEngine extends DispositionTriageEngine {
+    override async execute(request: EngineRequest): Promise<EngineAdapterResult> {
+      const result = await super.execute(request);
+      if (request.workflow !== "issue_triage") return result;
+      const rawOutput = {
+        ...(result.rawOutput as Record<string, unknown>),
+        summary: cyrillicSummary,
+      };
+      return triageResult(this.descriptor, rawOutput);
+    }
+  }
+  const engine = new CyrillicTriageEngine("needs_human");
+  const errors: unknown[] = [];
+  const processor = new LiveIssueTriageProcessor({
+    repository,
+    api,
+    appSlug: "grom-app",
+    engine,
+    knownSecrets: [],
+    onError: (error) => errors.push(error),
+  });
+  const payload = { action: "opened", issue: { number: 7 } };
+  repository.recordDelivery({
+    id: "delivery-cyrillic-ok",
+    githubDeliveryId: "github-cyrillic-ok",
+    installationId: "10001",
+    repositoryId: "20002",
+    eventName: "issues",
+    action: "opened",
+    subjectNumber: 7,
+    payload,
+    payloadDigest: digestJson(payload),
+    receivedAtMs: 1,
+  });
+
+  await processor.processPending();
+
+  assert.deepEqual(errors, []);
+  assert.equal(api.comments.length, 1);
+  const publishedBody = String(api.comments[0]?.body);
+  assert.ok(Buffer.byteLength(publishedBody) > 64 * 1024);
+  assert.ok(publishedBody.length <= 65_536);
+});
+
+test("specification overflow preserves full draft before transitioning run to failed", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-spec-overflow-draft-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, "grom.sqlite");
+  const repository = await openCoordinatorRepository(databasePath);
+  t.after(() => repository.close());
+  const api = new FakeIssueApi();
+  const oversizedText = "x".repeat(66_000);
+  class OversizedSpecEngine extends DispositionTriageEngine {
+    override async execute(request: EngineRequest): Promise<EngineAdapterResult> {
+      const result = await super.execute(request);
+      if (request.workflow !== "issue_specification") return result;
+      const rawOutput = {
+        ...(result.rawOutput as Record<string, unknown>),
+        goal: oversizedText,
+      };
+      return { ...result, responseDigest: digestJson(rawOutput), rawOutput };
+    }
+  }
+  const engine = new OversizedSpecEngine("ready_for_specification");
+  const errors: unknown[] = [];
+  const processor = new LiveIssueTriageProcessor({
+    repository,
+    api,
+    appSlug: "grom-app",
+    engine,
+    knownSecrets: [],
+    onError: (error) => errors.push(error),
+  });
+  const payload = { action: "opened", issue: { number: 7 } };
+  repository.recordDelivery({
+    id: "delivery-spec-overflow",
+    githubDeliveryId: "github-spec-overflow",
+    installationId: "10001",
+    repositoryId: "20002",
+    eventName: "issues",
+    action: "opened",
+    subjectNumber: 7,
+    payload,
+    payloadDigest: digestJson(payload),
+    receivedAtMs: 1,
+  });
+
+  await processor.processPending();
+
+  assert.equal(errors.length, 1);
+  assert.equal((errors[0] as { code?: string })?.code, "publication_output_too_large");
+
+  const database = new Database(databasePath, { readonly: true });
+  t.after(() => database.close());
+  const runRow = database
+    .prepare("SELECT state, reason_code AS reasonCode FROM runs LIMIT 1")
+    .get() as { state: string; reasonCode: string };
+  assert.deepEqual(runRow, { state: "failed", reasonCode: "internal_error" });
+
+  const specRow = database
+    .prepare("SELECT state, payload_json AS payloadJson FROM issue_specifications LIMIT 1")
+    .get() as { state: string; payloadJson: string } | undefined;
+  assert.ok(specRow);
+  assert.equal(specRow.state, "current");
+  assert.equal((JSON.parse(specRow.payloadJson) as { goal: string }).goal, oversizedText);
 });

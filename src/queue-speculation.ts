@@ -39,9 +39,9 @@ type PipelineRole =
       readonly predecessorMembers: readonly BatchMember[];
       readonly orderCurrent: boolean;
     };
-const missingCheckWaitMs = 10 * 60_000;
-const siblingTransitionGraceMs = 2 * 60_000;
-const speculativeAttempts = 3;
+const defaultMissingCheckWaitMs = 10 * 60_000;
+const defaultSiblingTransitionGraceMs = 2 * 60_000;
+const defaultSpeculativeAttempts = 3;
 
 function digest(value: object): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -84,6 +84,12 @@ export class QueueSpeculation {
       readonly mirror: QueueGitMirror;
       readonly refPublisher: QueueRefPublisher;
       readonly signal?: AbortSignal;
+      readonly onCleanBeforeFinish?: (input: {
+        readonly batchId: string;
+        readonly batchSha: string;
+        readonly ref: string;
+        readonly branch: string;
+      }) => Promise<void>;
     },
   ) {
     this.#repositoryId = String(options.repositoryId);
@@ -98,7 +104,17 @@ export class QueueSpeculation {
 
   async cleanBeforeFinish(batchId: string, detail: Record<string, unknown>): Promise<void> {
     const ref = this.options.repository.getPendingRef(this.#repositoryId, batchId);
-    if (ref !== undefined) await this.#delete(ref, detail);
+    if (ref === undefined) return;
+    await this.#delete(ref, detail);
+    if (this.options.onCleanBeforeFinish !== undefined) {
+      const fullRef = speculativeRef(ref);
+      await this.options.onCleanBeforeFinish({
+        batchId: ref.id,
+        batchSha: ref.batchSha,
+        ref: fullRef,
+        branch: fullRef.startsWith("refs/heads/") ? fullRef.slice("refs/heads/".length) : fullRef,
+      });
+    }
   }
 
   async sweep(detail: Record<string, unknown>): Promise<void> {
@@ -128,6 +144,7 @@ export class QueueSpeculation {
       readonly mode: SpeculativeMode;
       readonly laneKey: string;
       readonly members: readonly BatchMember[];
+      readonly bypassedItemIds?: readonly string[];
       readonly parent?: QueueBatchRecord;
       readonly predecessor?: QueueBatchComposition;
       readonly attemptKind?: string;
@@ -150,6 +167,8 @@ export class QueueSpeculation {
         baseSha,
         authorDateMs,
         memberItemIds: members.map(({ itemId }) => itemId),
+        ...(input.bypassedItemIds &&
+          input.bypassedItemIds.length > 0 && { bypassedItemIds: input.bypassedItemIds }),
         scenarioId: mode,
         attemptKind: input.attemptKind ?? speculativeQueueAttemptKinds.initial,
         laneKey,
@@ -255,8 +274,15 @@ export class QueueSpeculation {
         await this.#supersede(dependent.id, "predecessor_invalidated", cycle);
         return false;
       }
+      if (landingBatchStates.has(prefix.batch.state)) return false;
 
-      const order = await this.#pipelineOrder(cycle, snapshot, prefix.batch, dependent);
+      const order = await this.#pipelineOrder(
+        cycle,
+        snapshot,
+        prefix.batch,
+        dependent,
+        verdict.mode,
+      );
       if (order === "prefix_reordered" && prefix.batch.finishedAtMs === null) {
         await this.#supersede(prefix.batch.id, "queue_reordered", cycle);
         return false;
@@ -271,7 +297,7 @@ export class QueueSpeculation {
         if (outcome !== "stop") return false;
       }
       const current = repository.getBatch(this.#repositoryId, prefix.batch.id)?.batch;
-      if (current?.state === "passed") {
+      if (current?.state === "passed" && current.scenarioId === "canary") {
         if (prefix.batch.finishedAtMs !== null) {
           const gate = await cycle.attemptRead("speculation", () =>
             this.#observeGate(prefix.batch, dependency.candidateSha),
@@ -306,7 +332,7 @@ export class QueueSpeculation {
 
   #canPrecede(batch: QueueBatchRecord): boolean {
     return (
-      batch.scenarioId === "canary" &&
+      (batch.scenarioId === "canary" || batch.scenarioId === "active") &&
       batch.state === "testing" &&
       batch.batchSha !== null &&
       batch.attemptKind === speculativeQueueAttemptKinds.initial &&
@@ -319,6 +345,7 @@ export class QueueSpeculation {
     snapshot: QueueSnapshot,
     prefix: QueueBatchRecord,
     suffix: QueueBatchRecord,
+    mode: SpeculativeMode,
   ): Promise<"current" | "prefix_reordered" | "suffix_reordered" | "unavailable"> {
     const prepared = await cycle.prepareCandidates();
     if (prepared === null) return "unavailable";
@@ -327,10 +354,10 @@ export class QueueSpeculation {
     if ([...prefix.members, ...suffix.members].some(({ itemId }) => !present.has(itemId))) {
       return "unavailable";
     }
-    if (this.#select(cycle, "canary", snapshot, paths, undefined, prefix)?.batchId !== prefix.id) {
+    if (this.#select(cycle, mode, snapshot, paths, undefined, prefix)?.batchId !== prefix.id) {
       return "prefix_reordered";
     }
-    return this.#select(cycle, "canary", snapshot, paths, prefix, suffix)?.batchId === suffix.id
+    return this.#select(cycle, mode, snapshot, paths, prefix, suffix)?.batchId === suffix.id
       ? "current"
       : "suffix_reordered";
   }
@@ -374,7 +401,7 @@ export class QueueSpeculation {
       return "continue";
     }
 
-    const gate = await this.#observeGate(batch, batchSha);
+    const gate = await this.#observeGate(batch, batchSha, cycle.policy.speculation);
     report(gate.status, "reason" in gate ? gate.reason : undefined);
     if (gate.status === "pending") return "pending";
 
@@ -466,10 +493,18 @@ export class QueueSpeculation {
     return "stop";
   }
 
-  async #observeGate(batch: QueueBatchRecord, batchSha: string) {
+  async #observeGate(
+    batch: QueueBatchRecord,
+    batchSha: string,
+    speculationPolicy?: QueueModeCycle["policy"]["speculation"],
+  ) {
     const { api, targetRef } = this.options;
     const required = await observeBranchPolicy(api, this.#root, targetRef);
     const observed = await observeQueueCommitChecks(api, this.#root, batchSha);
+    const missingCheckWaitMs = speculationPolicy?.missingCheckWaitMs ?? defaultMissingCheckWaitMs;
+    const siblingGraceMs =
+      speculationPolicy?.siblingTransitionGraceMs ?? defaultSiblingTransitionGraceMs;
+    const maxWaitMs = this.options.maxWaitMs ?? speculationPolicy?.maxWaitMs;
     return evaluateQueueCiGate({
       candidateSha: batchSha,
       requiredChecks: required.complete ? (required.policy?.requiredChecks ?? null) : null,
@@ -480,9 +515,9 @@ export class QueueSpeculation {
       },
       nowMs: this.#now(),
       missingDeadlineMs: batch.createdAtMs + missingCheckWaitMs,
-      siblingGraceMs: siblingTransitionGraceMs,
+      siblingGraceMs,
       startedAtMs: batch.createdAtMs,
-      ...(this.options.maxWaitMs === undefined ? {} : { maxWaitMs: this.options.maxWaitMs }),
+      ...(maxWaitMs === undefined ? {} : { maxWaitMs }),
     });
   }
 
@@ -494,9 +529,12 @@ export class QueueSpeculation {
     const { repository } = this.options;
     const snapshot = repository.loadSnapshot(this.#repositoryId);
     const paths = prepared.paths.filter(({ headSha }) => cycle.localHeads.has(headSha));
-    const [running] = this.#inFlight(snapshot, mode);
-    if (running !== undefined) {
-      if (this.#canPrecede(running)) await this.#fillCanary(cycle, snapshot, paths, running);
+    const inFlight = this.#inFlight(snapshot, mode);
+    if (inFlight.length > 0) {
+      const [running] = inFlight;
+      if (inFlight.length === 1 && running !== undefined && this.#canPrecede(running)) {
+        await this.#fillPipeline(cycle, snapshot, paths, running, mode);
+      }
       return;
     }
 
@@ -510,31 +548,31 @@ export class QueueSpeculation {
       if (published === null) return;
       current = repository.loadSnapshot(this.#repositoryId);
       if (published.kind === "conflicted" && selection.members.length > 1) continue;
-      if (mode !== "canary") return;
       const prefix = current.batches.get(selection.batchId);
       if (prefix !== undefined && this.#canPrecede(prefix)) {
-        await this.#fillCanary(cycle, current, paths, prefix);
+        await this.#fillPipeline(cycle, current, paths, prefix, mode);
       }
       return;
     }
   }
 
-  async #fillCanary(
+  async #fillPipeline(
     cycle: QueueModeCycle,
     snapshot: QueueSnapshot,
     paths: CandidatePaths,
     prefix: QueueBatchRecord,
+    mode: SpeculativeMode,
   ): Promise<void> {
-    if (this.#select(cycle, "canary", snapshot, paths, undefined, prefix)?.batchId !== prefix.id)
+    if (this.#select(cycle, mode, snapshot, paths, undefined, prefix)?.batchId !== prefix.id)
       return;
-    const selection = this.#select(cycle, "canary", snapshot, paths, prefix);
+    const selection = this.#select(cycle, mode, snapshot, paths, prefix);
     if (selection === undefined) return;
     const predecessor = this.options.repository.getBatch(this.#repositoryId, prefix.id);
     if (predecessor === undefined) throw new Error("Missing predecessor queue batch");
     await cycle.attemptRead("speculation", () =>
       this.publish(cycle, {
         ...selection,
-        mode: "canary",
+        mode,
         predecessor,
         attemptKind: speculativeQueueAttemptKinds.dependent,
       }),
@@ -548,7 +586,14 @@ export class QueueSpeculation {
     paths: CandidatePaths,
     predecessor?: QueueBatchRecord,
     expected?: QueueBatchRecord,
-  ): { batchId: string; laneKey: string; members: BatchMember[] } | undefined {
+  ):
+    | {
+        batchId: string;
+        laneKey: string;
+        members: BatchMember[];
+        bypassedItemIds?: string[];
+      }
+    | undefined {
     const { baseSha, policy, startedAtMs } = cycle;
     const { targetRef } = this.options;
     const excluded = new Set(predecessor?.members.map(({ itemId }) => itemId));
@@ -567,11 +612,12 @@ export class QueueSpeculation {
     }
     let remaining = paths.filter(({ id }) => !excluded.has(id));
     while (remaining.length > 0) {
-      const { laneKey, members, waitUntilMs } = planSpeculativeQueueBatch(remaining, {
+      const { laneKey, members, bypassed, waitUntilMs } = planSpeculativeQueueBatch(remaining, {
         batch: policy.batch,
         lanes: policy.lanes,
         nowMs: startedAtMs,
-        agingStepMs: 60_000,
+        agingStepMs: policy.batch.agingStepMs,
+        maxBypass: policy.batch.maxBypass,
       });
       if (laneKey === null) {
         if (expected === undefined && waitUntilMs !== null) {
@@ -601,9 +647,10 @@ export class QueueSpeculation {
       ) {
         return { batchId: expected.id, laneKey, members: selectedMembers };
       }
+      const maxAttempts = policy.speculation.speculativeAttempts ?? defaultSpeculativeAttempts;
       let batchId = compositionId;
       let attempt = 1;
-      for (; attempt <= speculativeAttempts; attempt++) {
+      for (; attempt <= maxAttempts; attempt++) {
         const prior = snapshot.batches.get(batchId);
         if (prior === undefined) break;
         if (
@@ -618,7 +665,7 @@ export class QueueSpeculation {
         // Each attempt needs its own ledger identity and ephemeral ref.
         batchId = digest({ compositionId, attempt: attempt + 1 });
       }
-      if (attempt > speculativeAttempts || snapshot.batches.has(batchId)) {
+      if (attempt > maxAttempts || snapshot.batches.has(batchId)) {
         const prior = snapshot.batches.get(batchId);
         if (prior?.state === "conflicted" && members.length > 1) {
           const conflictIndex = prior.members.findIndex((m) => m.stepOutcome === "conflict");
@@ -633,7 +680,16 @@ export class QueueSpeculation {
         remaining = remaining.filter(({ id }) => !tested.has(id));
         continue;
       }
-      return { batchId, laneKey, members: selectedMembers };
+      const itemIdByPr = new Map(remaining.map(({ prNumber, id }) => [prNumber, id]));
+      const bypassedItemIds = bypassed
+        .map(({ prNumber }) => itemIdByPr.get(prNumber))
+        .filter((id): id is string => id !== undefined);
+      return {
+        batchId,
+        laneKey,
+        members: selectedMembers,
+        ...(bypassedItemIds.length > 0 && { bypassedItemIds }),
+      };
     }
   }
 }

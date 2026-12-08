@@ -364,6 +364,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               draft: false,
               headSha,
               baseRef: "main",
+              mergeable: true,
+              mergeableState: "clean",
               approvalsSatisfied: true,
               writeApprovalOnHead: true,
             };
@@ -422,16 +424,30 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             ...defaultGromConfig.queue,
             enabled,
             mode,
-            batch: pipeline ? { minSize: 1, maxSize: 1, minWaitSeconds: 0 } : batchPolicy,
+            batch: pipeline
+              ? { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1, minWaitSeconds: 0 }
+              : batchPolicy,
             checkRun: { enabled: true },
             ...(confirms && {
               batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1 },
-              speculation: { confirmFailedSingleton: true },
+              speculation: { ...defaultGromConfig.queue.speculation, confirmFailedSingleton: true },
             }),
             // Two pull requests share the lane: a minimum of three leaves the batch undersized.
-            ...(scenario === "min_wait" && { batch: { minSize: 3, maxSize: 3, minWaitSeconds } }),
+            ...(scenario === "min_wait" && {
+              batch: {
+                ...defaultGromConfig.queue.batch,
+                minSize: 3,
+                maxSize: 3,
+                minWaitSeconds,
+              },
+            }),
             ...(scenario === "min_wait_full" && {
-              batch: { minSize: 2, maxSize: 3, minWaitSeconds },
+              batch: {
+                ...defaultGromConfig.queue.batch,
+                minSize: 2,
+                maxSize: 3,
+                minWaitSeconds,
+              },
             }),
           }),
         },
@@ -469,15 +485,6 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     if (pipeline) {
       const [first, second] = publications;
       assert.ok(first);
-      if (scenario === "pipeline_active") {
-        assert.equal(second, undefined);
-        checks.set(first.afterOid, "pending");
-        await cycle();
-        assert.equal(publications.length, 1);
-        assert.equal(await readRef(target), advancedBase);
-        return;
-      }
-
       assert.ok(second);
       assert.equal(publications.length, 2);
       const prefix = batchFor(first.afterOid);
@@ -509,6 +516,19 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       );
       assert.equal(await readRef(first.ref), first.afterOid);
       assert.equal(await readRef(second.ref), second.afterOid);
+      if (scenario === "pipeline_active") {
+        checks.set(first.afterOid, "success");
+        checks.set(second.afterOid, "success");
+        await cycle();
+        assert.equal(await readRef(target), first.afterOid);
+        const promoted = batchFor(second.afterOid);
+        assert.equal(promoted?.baseSha, first.afterOid);
+        assert.equal(promoted?.predecessor, undefined);
+        await cycle();
+        assert.equal(await readRef(target), second.afterOid);
+        assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
+        return;
+      }
 
       const restart = async () => {
         await repository.close();
@@ -756,12 +776,12 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         const ended = batchFor(first.afterOid);
         assert.equal(ended?.state, missing ? "checks_missing" : "cancelled");
         assert.equal(ended?.failureReason, missing ? "check_never_reported" : "timed_out");
-        const next = publications[1];
+        const next = publications[2];
         assert.ok(next);
         assert.notEqual(next.afterOid, first.afterOid);
         const retried = batchFor(next.afterOid)?.attemptKind;
         assert.equal(retried, missing ? kinds.initial : kinds.retry);
-        assert.equal(publications.length, 2);
+        assert.equal(publications.length, missing ? 4 : 3);
         assert.deepEqual(confirmed(), []);
         assert.ok(items(1).every(({ state }) => state !== "evicted"));
         assert.ok(writesFor(1).every((write) => !write.startsWith("1:evicted")));
@@ -775,9 +795,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       checks.set(first.afterOid, "failure");
       now += 60_000;
       await cycle();
-      const second = publications[1];
+      const second = publications[2];
       assert.ok(second);
-      assert.equal(publications.length, 2);
+      assert.equal(publications.length, 3);
       assert.notEqual(second.afterOid, first.afterOid);
       assert.notEqual(second.ref, first.ref);
       assert.equal(await readRef(first.ref), null);
@@ -831,7 +851,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       assert.equal(batchFor(second.afterOid)?.failureReason, "required_check_failed");
       assert.equal(await readRef(second.ref), null);
       assert.equal(await readRef(target), advancedBase);
-      assert.equal(publications.length, 2);
+      assert.equal(publications.length, 3);
       assert.deepEqual(fates(1), ["evicted:singleton_failure_confirmed"]);
       assert.equal(writesFor(1).at(-1), "1:evicted:singleton_failure_confirmed");
       assert.deepEqual(telemetry(), [0, 1]);
@@ -839,7 +859,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       // The same head stays out while the queue moves on to the next pull request.
       now += 60_000;
       await cycle();
-      const third = publications[2];
+      const third = publications[3];
       assert.ok(third);
       assert.deepEqual(
         batchFor(third.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),

@@ -62,4 +62,4 @@ jobs:
             node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 \
             sh -lc 'npm ci --no-audit --no-fund && npm run build'
       - name: Prove the analysis-container boundary
-        run: node scripts/security-container-acceptance.mjs
+        run: node scripts/security-container-acceptance.mjs --mode=isolation

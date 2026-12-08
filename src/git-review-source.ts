@@ -26,7 +26,7 @@ import {
   splitNul,
   withTemporaryGitCredentials,
 } from "./git-process.js";
-import type { GitHubInstallationTokenProvider } from "./github-app.js";
+import type { GitHubInstallationTokenSource } from "./github-app.js";
 import type { InstructionSnapshot, SnapshotTreeEntry } from "./instruction-manifest.js";
 import { createAnalysisSnapshotDirectory } from "./runtime-paths.js";
 
@@ -291,7 +291,6 @@ function readLocalSourcesAdvisory(root: string): string | undefined {
     if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new Error(".grom/sources.md must be a regular exact-base file");
     }
-    if (stat.size > 64 * 1024) throw new Error(".grom/sources.md exceeds 64 KiB");
     return readFileSync(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -924,7 +923,8 @@ export async function createLocalGitReviewSource(input: {
 }
 
 export function createGitHubGitReviewSourceFactory(input: {
-  readonly tokenProvider: GitHubInstallationTokenProvider;
+  readonly tokenProvider: GitHubInstallationTokenSource;
+  readonly resolveRepositoryId?: (owner: string, name: string) => string | undefined;
 }): GitReviewSourceFactory {
   return async (request) => {
     if (!repositoryCoordinate.test(request.owner) || !repositoryCoordinate.test(request.name)) {
@@ -950,7 +950,9 @@ export function createGitHubGitReviewSourceFactory(input: {
       knownSecrets: request.knownSecrets,
       signal: request.signal,
       acquire: async (repositoryPath, root, ephemeralSecrets) => {
-        const token = await input.tokenProvider.getToken();
+        const token = await input.tokenProvider.getToken(
+          input.resolveRepositoryId?.(request.owner, request.name),
+        );
         if (!["read", "write"].includes(token.permissions.contents ?? "")) {
           throw new Error("GitHub contents permission is unavailable");
         }
@@ -1002,7 +1004,8 @@ export function createGitHubGitReviewSourceFactory(input: {
 }
 
 export function createGitHubGitSnapshotSourceFactory(input: {
-  readonly tokenProvider: GitHubInstallationTokenProvider;
+  readonly tokenProvider: GitHubInstallationTokenSource;
+  readonly resolveRepositoryId?: (owner: string, name: string) => string | undefined;
 }): GitSnapshotSourceFactory {
   return async (request) => {
     if (!repositoryCoordinate.test(request.owner) || !repositoryCoordinate.test(request.name)) {
@@ -1013,7 +1016,9 @@ export function createGitHubGitSnapshotSourceFactory(input: {
       knownSecrets: request.knownSecrets,
       signal: request.signal,
       acquire: async (repositoryPath, root, ephemeralSecrets) => {
-        const token = await input.tokenProvider.getToken();
+        const token = await input.tokenProvider.getToken(
+          input.resolveRepositoryId?.(request.owner, request.name),
+        );
         if (!["read", "write"].includes(token.permissions.contents ?? "")) {
           throw new Error("GitHub contents permission is unavailable");
         }

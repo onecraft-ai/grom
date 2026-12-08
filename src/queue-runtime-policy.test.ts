@@ -121,6 +121,7 @@ test("an invalid exact-base queue config fails instead of falling back", async (
 
 function command(overrides: Partial<QueueCommandDelivery> = {}): QueueCommandDelivery {
   return {
+    source: "comment",
     deliveryId: "delivery-1",
     repositoryId: "20002",
     prNumber: 7,
@@ -679,4 +680,165 @@ test("active check runs publish each state once and withdraw a pull request that
   restarted.invalidate(7);
   await restarted.sync({ ...target, optIn: optedOut, readiness: blocked });
   assert.equal(calls.length, 6);
+});
+
+test("check_run requeue command binds via check run metadata, skips commandSawHead, and restores across restarts", async () => {
+  const ledger = new QueueCommandLedger();
+  const { api } = permissionApi("write");
+  const checkRunCmd: QueueCommandDelivery = {
+    source: "check_run",
+    deliveryId: "cr-1",
+    repositoryId: "20002",
+    prNumber: 7,
+    command: "enqueue",
+    checkRunId: "9001",
+    checkRunExternalId: `grom-queue:20002:7:${head}`,
+    checkRunHeadSha: head,
+    checkRunAppId: "777",
+    actorId: "30003",
+    actorLogin: "maintainer",
+    actorType: "User",
+    commentCreatedAtMs: commentAt,
+    headBeforeCommand: newerHead,
+    headChangedAfterCommand: true,
+  };
+
+  // Even with empty headHistory and moved-head flags, check_run proves exact head binding.
+  const settled = await ledger.apply({
+    api,
+    commandActors: [],
+    command: checkRunCmd,
+    currentHeadSha: head,
+    headHistory: [],
+    appId: 777,
+    isLatestOwnedCompletedCheckRun: async () => true,
+  });
+  assert.deepEqual(settled, {
+    disposition: "processed",
+    reasonCode: "command_authorized",
+    headSha: head,
+  });
+  assert.equal(ledger.latestEnqueueAtMs(7, head), commentAt);
+
+  // Rejects foreign appId, changed headSha, mismatched externalId, and stale check run ID.
+  assert.deepEqual(
+    await ledger.apply({
+      api,
+      commandActors: [],
+      command: { ...checkRunCmd, deliveryId: "cr-foreign", checkRunAppId: "888" },
+      currentHeadSha: head,
+      headHistory: [],
+      appId: 777,
+    }),
+    { disposition: "ignored", reasonCode: "command_unauthorized" },
+  );
+  assert.deepEqual(
+    await ledger.apply({
+      api,
+      commandActors: [],
+      command: { ...checkRunCmd, deliveryId: "cr-moved" },
+      currentHeadSha: newerHead,
+      headHistory: [],
+      appId: 777,
+    }),
+    { disposition: "ignored", reasonCode: "command_stale_head" },
+  );
+  assert.deepEqual(
+    await ledger.apply({
+      api,
+      commandActors: [],
+      command: {
+        ...checkRunCmd,
+        deliveryId: "cr-ext",
+        checkRunExternalId: `grom-queue:20002:99:${head}`,
+      },
+      currentHeadSha: head,
+      headHistory: [],
+      appId: 777,
+    }),
+    { disposition: "ignored", reasonCode: "command_stale_head" },
+  );
+  assert.deepEqual(
+    await ledger.apply({
+      api,
+      commandActors: [],
+      command: { ...checkRunCmd, deliveryId: "cr-stale" },
+      currentHeadSha: head,
+      headHistory: [],
+      appId: 777,
+      isLatestOwnedCompletedCheckRun: async () => false,
+    }),
+    { disposition: "ignored", reasonCode: "command_stale_head" },
+  );
+
+  // Restores across restarts.
+  const restarted = new QueueCommandLedger();
+  restarted.restore([
+    {
+      id: "cr-1",
+      githubDeliveryId: "gh-cr-1",
+      installationId: "100",
+      repositoryId: "20002",
+      eventName: "check_run",
+      action: "requested_action",
+      subjectNumber: 7,
+      headSha: head,
+      payloadDigest: "sha256:test",
+      payloadJson: JSON.stringify({
+        check_run: {
+          id: 9001,
+          external_id: `grom-queue:20002:7:${head}`,
+          head_sha: head,
+          app: { id: 777 },
+        },
+        requested_action: { identifier: "requeue" },
+        sender: { id: 30003, login: "maintainer", type: "User" },
+      }),
+      disposition: "processed",
+      reasonCode: "command_authorized",
+      receivedAtMs: commentAt,
+      processedAtMs: commentAt + 10,
+    },
+  ]);
+  assert.equal(restarted.latestEnqueueAtMs(7, head), commentAt);
+});
+
+test("QueueCheckRunSync updates evicted check run when optIn.commands toggles", async () => {
+  const seenActions: boolean[] = [];
+  const sync = new QueueCheckRunSync(async (content) => {
+    seenActions.push(Boolean(content.enableRequeueAction));
+    return { status: "updated", checkRunId: "9001" };
+  });
+  const verify = async () => true;
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const readiness = { status: "blocked", reason: "singleton_failure_confirmed" } as const;
+
+  await sync.sync({
+    policy: { ...active, optIn: { ...active.optIn, commands: false } },
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness,
+    verify,
+  });
+  await sync.sync({
+    policy: { ...active, optIn: { ...active.optIn, commands: true } },
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness,
+    verify,
+  });
+  await sync.sync({
+    policy: { ...active, optIn: { ...active.optIn, commands: true } },
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness,
+    verify,
+  });
+  assert.deepEqual(seenActions, [false, true]);
 });

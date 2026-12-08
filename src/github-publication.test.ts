@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import { digestJson } from "./engines/contract.js";
-import { GitHubInstallationTokenProvider } from "./github-app.js";
+import {
+  GitHubInstallationTokenProvider,
+  RepositoryScopedGitHubInstallationTokenProvider,
+} from "./github-app.js";
 import {
   GitHubPublicationAuthority,
   type GitHubRestApi,
@@ -461,6 +464,56 @@ test("installation REST client uses a cached installation token without exposing
   assert.equal(authorization, "Bearer installation-token");
 });
 
+test("installation REST client selects per-repository scoped tokens across REST and GraphQL", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const repositoryIds = Array.from({ length: 505 }, (_, i) => String(200000001 + i));
+  const mintedIds: number[][] = [];
+  const provider = new RepositoryScopedGitHubInstallationTokenProvider({
+    appId: "4000001",
+    installationId: "100000001",
+    privateKey,
+    repositoryIds,
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { repository_ids: number[] };
+      mintedIds.push(body.repository_ids);
+      return new Response(
+        JSON.stringify({
+          token: `token-${String(body.repository_ids[0])}`,
+          expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+        }),
+        { status: 201 },
+      );
+    },
+  });
+  const seenAuths: string[] = [];
+  const api = new InstallationGitHubRestApi(
+    provider,
+    async (_input, init) => {
+      seenAuths.push(new Headers(init?.headers).get("authorization") ?? "");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    {
+      resolveRepositoryId: (owner, name) =>
+        owner === "acme" && name === "repo-504" ? "200000505" : undefined,
+    },
+  );
+  await api.request("GET", "/repositories/200000502");
+  await api.request("GET", "/repos/acme/repo-504/pulls/1");
+  await api.requestGraphql("query { viewer { login } }", { owner: "acme", name: "repo-504" });
+  await api.requestGraphql(
+    "mutation { resolveReviewThread { thread { id } } }",
+    { threadId: "t1" },
+    { owner: "acme", name: "repo-504" },
+  );
+  assert.deepEqual(mintedIds, [[200000502], [200000505]]);
+  assert.deepEqual(seenAuths, [
+    "Bearer token-200000502",
+    "Bearer token-200000505",
+    "Bearer token-200000505",
+    "Bearer token-200000505",
+  ]);
+});
+
 test("live authority observes exact repository, PR head, base, and merge-base", async () => {
   const api = new MemoryGitHubApi();
   const authority = new GitHubPublicationAuthority({ api, policyHash, configurationHash });
@@ -783,7 +836,7 @@ test("invalid persisted inline comments reject the entire Review before observat
   }
 });
 
-test("aggregate Review wire payload is bounded before observation or mutation", async () => {
+test("large valid Review wire payloads above 2 MiB are delivered without an arbitrary local cap", async () => {
   const inlineComments = Array.from({ length: 100 }, (_, index) => ({
     findingLocalId: `candidate-${String(index)}`,
     findingId: `grom-${index.toString(16).padStart(32, "0")}`,
@@ -795,25 +848,17 @@ test("aggregate Review wire payload is bounded before observation or mutation", 
   }));
   const api = new MemoryGitHubApi();
   const transport = new LiveGitHubPublicationTransport({ api, appSlug: "grom-app" });
-  let observations = 0;
 
-  await assert.rejects(
-    transport.execute(
-      claim("review", { inlineComments }),
-      async () => {
-        observations += 1;
-        return observation();
-      },
-      () => true,
-    ),
-    (error: unknown) =>
-      error instanceof PublicationTransportError && error.code === "unsupported_review_mutation",
+  await transport.execute(
+    claim("review", { inlineComments }),
+    async () => observation(),
+    () => true,
   );
-  assert.equal(observations, 0);
-  assert.equal(
-    api.calls.some(({ method }) => method === "POST" || method === "PATCH"),
-    false,
+  const postedReview = api.calls.find(
+    ({ method, path }) => method === "POST" && path === "/repos/maintainer/grom/pulls/1/reviews",
   );
+  assert.ok(postedReview);
+  assert.equal((postedReview.body as { comments: unknown[] }).comments.length, 100);
 });
 
 test("transport rejects stale heads and foreign check predecessors before mutation", async () => {

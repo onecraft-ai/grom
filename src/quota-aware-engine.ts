@@ -10,8 +10,22 @@ import { randomUUID } from "node:crypto";
 
 export interface UnreadableQuotaPolicy {
   readonly windowMs: number;
-  readonly repositoryLimit: number;
-  readonly instanceLimit: number;
+  readonly instanceWindowMs?: number;
+  readonly repositoryLimit: number | "unlimited";
+  readonly instanceLimit: number | "unlimited";
+}
+
+export function isValidQuotaLimit(value: number | "unlimited"): boolean {
+  return value === "unlimited" || (Number.isSafeInteger(value) && value >= 1);
+}
+
+export function narrowQuotaLimit(
+  repositoryLimit: number | "unlimited",
+  instanceLimit: number | "unlimited",
+): number | "unlimited" {
+  if (instanceLimit === "unlimited") return repositoryLimit;
+  if (repositoryLimit === "unlimited") return instanceLimit;
+  return Math.min(repositoryLimit, instanceLimit);
 }
 
 interface QuotaObservationEvent {
@@ -39,8 +53,8 @@ interface TerminalUsageEvent {
 
 export const defaultUnreadableQuotaPolicy: UnreadableQuotaPolicy = Object.freeze({
   windowMs: 24 * 60 * 60_000,
-  repositoryLimit: 10,
-  instanceLimit: 10,
+  repositoryLimit: 12,
+  instanceLimit: 12,
 });
 
 export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
@@ -77,10 +91,12 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
     if (
       !Number.isSafeInteger(policy.windowMs) ||
       policy.windowMs < 1 ||
-      !Number.isSafeInteger(policy.repositoryLimit) ||
-      policy.repositoryLimit < 1 ||
-      !Number.isSafeInteger(policy.instanceLimit) ||
-      policy.instanceLimit < policy.repositoryLimit
+      (policy.instanceWindowMs !== undefined &&
+        (!Number.isSafeInteger(policy.instanceWindowMs) || policy.instanceWindowMs < 1)) ||
+      !isValidQuotaLimit(policy.repositoryLimit) ||
+      !isValidQuotaLimit(policy.instanceLimit) ||
+      (policy.instanceLimit !== "unlimited" &&
+        (policy.repositoryLimit === "unlimited" || policy.instanceLimit < policy.repositoryLimit))
     ) {
       throw new Error("quota configuration policy is invalid");
     }
@@ -222,16 +238,21 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
           }),
       quotaVisibility,
       windowMs: policy.windowMs,
+      instanceWindowMs: policy.instanceWindowMs ?? policy.windowMs,
       repositoryLimit: readableQuota ? Number.MAX_SAFE_INTEGER : policy.repositoryLimit,
       instanceLimit: readableQuota ? Number.MAX_SAFE_INTEGER : policy.instanceLimit,
       executionStartedAtMs: startupFailure === null ? reservedAtMs : null,
       atMs: reservedAtMs,
     });
     if (!reservation.admitted) {
+      const retryWindowMs =
+        reservation.reason === "instance_quota_exhausted"
+          ? (policy.instanceWindowMs ?? policy.windowMs)
+          : policy.windowMs;
       throw new EngineExecutionError(
         reservation.reason,
         "budget_exhausted",
-        reservedAtMs + policy.windowMs,
+        reservedAtMs + retryWindowMs,
         reservation.reason,
       );
     }

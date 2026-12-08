@@ -7,10 +7,14 @@ interface CreateGitHubAppJwtInput {
   readonly nowMs: number;
 }
 
-interface GitHubInstallationToken {
+export interface GitHubInstallationToken {
   readonly token: string;
   readonly expiresAtMs: number;
   readonly permissions: Readonly<Record<string, string>>;
+}
+
+export interface GitHubInstallationTokenSource {
+  getToken(repositoryId?: string): Promise<GitHubInstallationToken>;
 }
 
 interface GitHubInstallationTokenProviderOptions {
@@ -23,6 +27,16 @@ interface GitHubInstallationTokenProviderOptions {
   readonly permissions?: Readonly<Record<string, "read" | "write">>;
 }
 
+export interface RepositoryScopedGitHubInstallationTokenProviderOptions {
+  readonly appId: string;
+  readonly installationId: string;
+  readonly privateKey: KeyLike;
+  readonly nowMs?: () => number;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly repositoryIds: readonly string[];
+  readonly permissions?: Readonly<Record<string, "read" | "write">>;
+}
+
 interface GitHubAppIdentity {
   readonly id: string;
   readonly slug: string;
@@ -31,6 +45,10 @@ interface GitHubAppIdentity {
 // GitHub signs App JWTs only with RS256 and generates 2048-bit App keys; refusing anything else
 // at load time turns a later opaque authentication failure into a startup diagnostic.
 const minimumGitHubAppKeyBits = 2048;
+
+// GitHub's POST /app/installations/{installation_id}/access_tokens accepts at most 500
+// repository_ids per token request.
+export const maxGitHubTokenRepositoryIds = 500;
 
 export function loadGitHubAppPrivateKey(pem: string): KeyObject {
   let key: KeyObject;
@@ -135,7 +153,35 @@ function parseInstallationToken(value: unknown, nowMs: number): GitHubInstallati
   return { token, expiresAtMs, permissions: Object.freeze(Object.fromEntries(permissions)) };
 }
 
-export class GitHubInstallationTokenProvider {
+function parseTokenRepositoryIds(rawIds: readonly string[]): readonly number[] {
+  const repositoryIds = rawIds.map((id) => {
+    if (!/^[1-9][0-9]*$/.test(id)) throw new Error("invalid GitHub token repository ID");
+    const value = Number(id);
+    if (!Number.isSafeInteger(value)) throw new Error("GitHub token repository ID is unsafe");
+    return value;
+  });
+  if (new Set(repositoryIds).size !== repositoryIds.length) {
+    throw new Error("duplicate GitHub token repository ID");
+  }
+  return repositoryIds;
+}
+
+function parseTokenPermissions(
+  rawPermissions: Readonly<Record<string, "read" | "write">> | undefined,
+): Readonly<Record<string, "read" | "write">> | undefined {
+  if (rawPermissions === undefined) return undefined;
+  const permissions = { ...rawPermissions };
+  if (
+    Object.entries(permissions).some(
+      ([name, level]) => !/^[a-z][a-z0-9_]{0,63}$/.test(name) || !["read", "write"].includes(level),
+    )
+  ) {
+    throw new Error("invalid GitHub token permission scope");
+  }
+  return permissions;
+}
+
+export class GitHubInstallationTokenProvider implements GitHubInstallationTokenSource {
   readonly #appId: string;
   readonly #installationId: string;
   readonly #privateKey: KeyLike;
@@ -150,25 +196,16 @@ export class GitHubInstallationTokenProvider {
     this.#privateKey = options.privateKey;
     this.#nowMs = options.nowMs ?? Date.now;
     this.#fetch = options.fetch ?? globalThis.fetch;
-    const repositoryIds = options.repositoryIds?.map((id) => {
-      if (!/^[1-9][0-9]*$/.test(id)) throw new Error("invalid GitHub token repository ID");
-      const value = Number(id);
-      if (!Number.isSafeInteger(value)) throw new Error("GitHub token repository ID is unsafe");
-      return value;
-    });
-    if (repositoryIds !== undefined && new Set(repositoryIds).size !== repositoryIds.length) {
-      throw new Error("duplicate GitHub token repository ID");
+    const repositoryIds =
+      options.repositoryIds === undefined
+        ? undefined
+        : parseTokenRepositoryIds(options.repositoryIds);
+    if (repositoryIds !== undefined && repositoryIds.length > maxGitHubTokenRepositoryIds) {
+      throw new Error(
+        `GitHub token repositoryIds cannot exceed ${String(maxGitHubTokenRepositoryIds)}`,
+      );
     }
-    const permissions = options.permissions === undefined ? undefined : { ...options.permissions };
-    if (
-      permissions !== undefined &&
-      Object.entries(permissions).some(
-        ([name, level]) =>
-          !/^[a-z][a-z0-9_]{0,63}$/.test(name) || !["read", "write"].includes(level),
-      )
-    ) {
-      throw new Error("invalid GitHub token permission scope");
-    }
+    const permissions = parseTokenPermissions(options.permissions);
     this.#requestBody =
       repositoryIds === undefined && permissions === undefined
         ? undefined
@@ -178,7 +215,7 @@ export class GitHubInstallationTokenProvider {
           });
   }
 
-  async getToken(): Promise<GitHubInstallationToken> {
+  async getToken(_repositoryId?: string): Promise<GitHubInstallationToken> {
     const nowMs = this.#nowMs();
     if (this.#cached !== undefined && this.#cached.expiresAtMs > nowMs + 60_000) {
       return this.#cached;
@@ -213,5 +250,48 @@ export class GitHubInstallationTokenProvider {
     }
     this.#cached = parseInstallationToken(value, nowMs);
     return this.#cached;
+  }
+}
+
+export class RepositoryScopedGitHubInstallationTokenProvider
+  implements GitHubInstallationTokenSource
+{
+  readonly #options: Omit<RepositoryScopedGitHubInstallationTokenProviderOptions, "repositoryIds">;
+  readonly #allowedRepositoryIds: ReadonlySet<string>;
+  readonly #defaultRepositoryId: string;
+  readonly #providers = new Map<string, GitHubInstallationTokenProvider>();
+
+  constructor(options: RepositoryScopedGitHubInstallationTokenProviderOptions) {
+    if (options.repositoryIds.length === 0) {
+      throw new Error("GitHub token repositoryIds must not be empty");
+    }
+    parseTokenRepositoryIds(options.repositoryIds);
+    const permissions = parseTokenPermissions(options.permissions);
+    this.#options = {
+      appId: options.appId,
+      installationId: options.installationId,
+      privateKey: options.privateKey,
+      ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(permissions === undefined ? {} : { permissions }),
+    };
+    this.#allowedRepositoryIds = new Set(options.repositoryIds);
+    this.#defaultRepositoryId = options.repositoryIds[0] as string;
+  }
+
+  async getToken(repositoryId?: string): Promise<GitHubInstallationToken> {
+    const targetId = repositoryId ?? this.#defaultRepositoryId;
+    if (!this.#allowedRepositoryIds.has(targetId)) {
+      throw new Error(`GitHub repository ${targetId} is not in the token scope`);
+    }
+    let provider = this.#providers.get(targetId);
+    if (provider === undefined) {
+      provider = new GitHubInstallationTokenProvider({
+        ...this.#options,
+        repositoryIds: [targetId],
+      });
+      this.#providers.set(targetId, provider);
+    }
+    return await provider.getToken();
   }
 }

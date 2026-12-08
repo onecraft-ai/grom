@@ -1,4 +1,8 @@
-import type { AnalysisContainerRequest, AnalysisContainerResult } from "../analysis-container.js";
+import type {
+  AnalysisContainerRequest,
+  AnalysisContainerResources,
+  AnalysisContainerResult,
+} from "../analysis-container.js";
 import {
   issueAnalysisInstructions,
   issueSpecificationInstructions,
@@ -53,6 +57,8 @@ interface CodexSubscriptionEngineOptions {
   readonly runner?: AnalysisContainerRunner;
   readonly now?: () => number;
   readonly computeImage?: string;
+  readonly sandboxResources?: AnalysisContainerResources;
+  readonly inputCharacterLimit?: number | "unlimited";
   readonly agenticReviewRunner?: Pick<CodexAgenticReviewRunner, "run">;
   readonly onToolEvent?: (event: AgenticToolEventV1) => Promise<void>;
 }
@@ -473,8 +479,6 @@ export function promptFor(
   });
 }
 
-const codexInputCharacterLimit = 1_048_576;
-
 function redactedDiagnostic(value: string, forbiddenValues: readonly string[]): string {
   let diagnostic = value;
   for (const value of forbiddenValues) {
@@ -497,6 +501,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
   readonly #diagnosticSecrets: readonly string[];
   readonly #now: () => number;
   readonly #effort: "medium" | "high" | "xhigh";
+  readonly #inputCharacterLimit: number | "unlimited";
   readonly #agenticReview: Pick<CodexAgenticReviewRunner, "run">;
 
   constructor(options: CodexSubscriptionEngineOptions) {
@@ -506,6 +511,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
       throw new Error("Codex subscription mode requires a credential directory");
     }
     this.#effort = options.effort;
+    this.#inputCharacterLimit = options.inputCharacterLimit ?? "unlimited";
     this.descriptor = Object.freeze({
       protocolVersion: engineAdapterProtocolVersion,
       adapterId: "codex-subscription",
@@ -546,6 +552,9 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
           ? {}
           : { computeForbiddenCredentialValues: options.computeForbiddenCredentialValues }),
         outputSchema: codexAgenticReviewOutputSchema,
+        ...(options.sandboxResources === undefined
+          ? {}
+          : { sandboxResources: options.sandboxResources }),
         now: this.#now,
         ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),
       });
@@ -571,12 +580,12 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
     const prompt = promptFor(request, this.descriptor, this.#effort);
     const providerPromptDigest = digestJson(prompt);
     const stablePrefixChars = stablePrefixLength(prompt);
-    if (prompt.length > codexInputCharacterLimit) {
+    if (this.#inputCharacterLimit !== "unlimited" && prompt.length > this.#inputCharacterLimit) {
       throw new EngineExecutionError(
         "Codex input budget was exhausted",
         "budget_exhausted",
         null,
-        `input_chars=${String(prompt.length)} limit_chars=${String(codexInputCharacterLimit)}`,
+        `input_chars=${String(prompt.length)} limit_chars=${String(this.#inputCharacterLimit)}`,
       );
     }
     const startedAtMs = this.#now();
@@ -614,7 +623,9 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
       Math.min(result.usage.inputTokens, result.usage.cachedInputTokens) +
       result.usage.outputTokens +
       (result.usage.reasoningTokens ?? 0);
-    const budgetExhausted = weightedTokens > request.budgets.maxWeightedTokens;
+    const budgetExhausted =
+      request.budgets.maxWeightedTokens !== "unlimited" &&
+      weightedTokens > request.budgets.maxWeightedTokens;
     return {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: request.workflow,

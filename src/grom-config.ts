@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import Ajv2020Module, { type ErrorObject } from "ajv/dist/2020.js";
 import { parse } from "yaml";
+import {
+  type AnalysisContainerResources,
+  analysisContainerProcessFloorBytes,
+  defaultAnalysisContainerResources,
+} from "./analysis-container.js";
 import { digestJson } from "./engines/contract.js";
 import { parseConfiguredActor } from "./github-command-routing.js";
 
@@ -8,7 +13,7 @@ const schemaV1 = JSON.parse(
   readFileSync(new URL("../schemas/grom-config.v1.schema.json", import.meta.url), "utf8"),
 );
 const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
-const validateConfig = ajv.compile(schemaV1);
+const validateConfigInput = ajv.compile(schemaV1);
 
 export type ClaudeRuntimeMode = "agent_sdk" | "messages_api";
 
@@ -74,7 +79,7 @@ export interface GromConfig {
     };
     readonly budgets: {
       readonly timeoutMs: number;
-      readonly maxWeightedTokens: number;
+      readonly maxWeightedTokens: number | "unlimited";
       readonly maxOutputBytes: number;
     };
     // Independent model passes per admitted run. 1 is the historical single pass.
@@ -100,8 +105,8 @@ export interface GromConfig {
   readonly quota: {
     readonly unreadable: {
       readonly windowMs: number;
-      readonly maxInvocationsPerRepository: number;
-      readonly maxInvocationsPerInstance: number;
+      readonly maxInvocationsPerRepository: number | "unlimited";
+      readonly maxInvocationsPerInstance: number | "unlimited";
     };
   };
   readonly triage: {
@@ -109,7 +114,7 @@ export interface GromConfig {
     readonly budgets: {
       readonly deep: {
         readonly timeoutMs: number;
-        readonly maxWeightedTokens: number;
+        readonly maxWeightedTokens: number | "unlimited";
         readonly maxOutputBytes: number;
       };
     };
@@ -126,18 +131,33 @@ export interface GromConfig {
       readonly maxSize: number;
       /** Ceiling on how long a batch below `minSize` waits; `0` waits without one. */
       readonly minWaitSeconds: number;
+      readonly maxBypass: number;
+      readonly agingStepMs: number;
     };
     readonly lanes: {
       readonly depth: number;
       readonly barrierGlobs: readonly string[];
+      readonly includeDefaultBarriers: boolean;
     };
     readonly checkRun: {
       readonly enabled: boolean;
     };
     readonly speculation: {
       readonly confirmFailedSingleton: boolean;
+      readonly cancelSupersededRuns: boolean;
+      readonly maxWaitMs: number;
+      readonly missingCheckWaitMs: number;
+      readonly siblingTransitionGraceMs: number;
+      readonly speculativeAttempts: number;
+    };
+    readonly landing: {
+      readonly fastPathAttempts: number;
+    };
+    readonly poller: {
+      readonly maxPages: number;
     };
   };
+  readonly sandbox: AnalysisContainerResources;
 }
 
 export interface AdmissionFilter {
@@ -262,11 +282,31 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     enabled: false,
     mode: "shadow",
     optIn: Object.freeze({ commands: true, label: "queue" }),
-    batch: Object.freeze({ minSize: 1, maxSize: 3, minWaitSeconds: 0 }),
-    lanes: Object.freeze({ depth: 2, barrierGlobs: Object.freeze([]) }),
+    batch: Object.freeze({
+      minSize: 1,
+      maxSize: 3,
+      minWaitSeconds: 0,
+      maxBypass: 3,
+      agingStepMs: 60_000,
+    }),
+    lanes: Object.freeze({
+      depth: 2,
+      barrierGlobs: Object.freeze([]),
+      includeDefaultBarriers: true,
+    }),
     checkRun: Object.freeze({ enabled: false }),
-    speculation: Object.freeze({ confirmFailedSingleton: false }),
+    speculation: Object.freeze({
+      confirmFailedSingleton: false,
+      cancelSupersededRuns: false,
+      maxWaitMs: 60 * 60_000,
+      missingCheckWaitMs: 10 * 60_000,
+      siblingTransitionGraceMs: 2 * 60_000,
+      speculativeAttempts: 3,
+    }),
+    landing: Object.freeze({ fastPathAttempts: 3 }),
+    poller: Object.freeze({ maxPages: 100 }),
   }),
+  sandbox: defaultAnalysisContainerResources,
 });
 
 function record(value: unknown): Record<string, unknown> {
@@ -301,6 +341,71 @@ function uniqueCommandActors(entries: readonly string[]): string[] {
     byLogin.set(login, entry);
   }
   return [...new Set(entries)];
+}
+
+function resolveLimit(
+  instanceValue: number | "unlimited",
+  repositoryValue: unknown,
+  path: string,
+): number | "unlimited" {
+  if (repositoryValue === undefined) return instanceValue;
+  if (repositoryValue === "unlimited") {
+    if (instanceValue !== "unlimited") {
+      throw new GromConfigError([`${path} repository cannot widen instance limit to unlimited`]);
+    }
+    return "unlimited";
+  }
+  const repositoryNumber = Number(repositoryValue);
+  return instanceValue === "unlimited"
+    ? repositoryNumber
+    : Math.min(instanceValue, repositoryNumber);
+}
+
+function assertResolvedConfigInvariants(merged: GromConfig): void {
+  const selectedProvider = merged.engine.routing.provider;
+  if (!merged.engine.providers[selectedProvider].enabled) {
+    throw new GromConfigError(["/engine/routing/provider selected provider is disabled"]);
+  }
+  if (
+    merged.engine.routing.mode === "weighted" &&
+    (Object.entries(merged.engine.routing.weights) as ["codex" | "claude", number][]).every(
+      ([provider, weight]) => weight === 0 || !merged.engine.providers[provider].enabled,
+    )
+  ) {
+    throw new GromConfigError(["/engine/routing/weights no enabled provider has positive weight"]);
+  }
+  if (merged.engine.routing.mode === "weighted") {
+    for (const provider of ["codex", "claude"] as const) {
+      if (
+        !merged.engine.providers[provider].enabled &&
+        merged.engine.routing.weights[provider] !== 0
+      ) {
+        throw new GromConfigError([
+          `/engine/routing/weights/${provider} disabled provider must have zero weight`,
+        ]);
+      }
+    }
+  }
+  if (
+    merged.engine.fallback.enabled &&
+    (!merged.engine.providers[merged.engine.fallback.provider].enabled ||
+      merged.engine.fallback.provider === selectedProvider)
+  ) {
+    throw new GromConfigError(["/engine/fallback/provider fallback provider is invalid"]);
+  }
+  if (merged.queue.batch.minSize > merged.queue.batch.maxSize) {
+    throw new GromConfigError([
+      `/queue/batch/minSize ${String(merged.queue.batch.minSize)} exceeds /queue/batch/maxSize ${String(merged.queue.batch.maxSize)}`,
+    ]);
+  }
+  if (
+    merged.sandbox.workspaceBytes + merged.sandbox.tmpBytes + analysisContainerProcessFloorBytes >
+    merged.sandbox.memoryBytes
+  ) {
+    throw new GromConfigError([
+      "/sandbox/workspaceBytes + /sandbox/tmpBytes + process floor exceeds /sandbox/memoryBytes",
+    ]);
+  }
 }
 
 export class GromConfigError extends Error {
@@ -338,6 +443,12 @@ function resolveQueue(
   const repositoryBatch = record(repositoryQueue.batch);
   const instanceLanes = record(instanceQueue.lanes);
   const repositoryLanes = record(repositoryQueue.lanes);
+  const instanceSpeculation = record(instanceQueue.speculation);
+  const repositorySpeculation = record(repositoryQueue.speculation);
+  const instanceLanding = record(instanceQueue.landing);
+  const repositoryLanding = record(repositoryQueue.landing);
+  const instancePoller = record(instanceQueue.poller);
+  const repositoryPoller = record(repositoryQueue.poller);
   const minSize = Math.max(
     Number(instanceBatch.minSize ?? defaults.batch.minSize),
     Number(repositoryBatch.minSize ?? 1),
@@ -368,15 +479,35 @@ function resolveQueue(
       commands: instanceOptIn.commands !== false && repositoryOptIn.commands !== false,
       label: String(repositoryOptIn.label ?? instanceOptIn.label ?? defaults.optIn.label),
     },
-    batch: { minSize, maxSize, minWaitSeconds },
+    batch: {
+      minSize,
+      maxSize,
+      minWaitSeconds,
+      maxBypass: Math.min(
+        Number(instanceBatch.maxBypass ?? defaults.batch.maxBypass),
+        Number(repositoryBatch.maxBypass ?? Number.MAX_SAFE_INTEGER),
+      ),
+      agingStepMs: Number(
+        repositoryBatch.agingStepMs ?? instanceBatch.agingStepMs ?? defaults.batch.agingStepMs,
+      ),
+    },
     lanes: {
-      depth: Number(repositoryLanes.depth ?? instanceLanes.depth ?? defaults.lanes.depth),
+      depth: Math.min(
+        Number(instanceLanes.depth ?? defaults.lanes.depth),
+        Number(repositoryLanes.depth ?? Number.MAX_SAFE_INTEGER),
+      ),
       barrierGlobs: [
         ...new Set([
           ...((instanceLanes.barrierGlobs ?? []) as string[]),
           ...((repositoryLanes.barrierGlobs ?? []) as string[]),
         ]),
       ],
+      includeDefaultBarriers:
+        typeof repositoryLanes.includeDefaultBarriers === "boolean"
+          ? repositoryLanes.includeDefaultBarriers
+          : typeof instanceLanes.includeDefaultBarriers === "boolean"
+            ? instanceLanes.includeDefaultBarriers
+            : defaults.lanes.includeDefaultBarriers,
     },
     checkRun: {
       enabled:
@@ -385,10 +516,88 @@ function resolveQueue(
     },
     speculation: {
       confirmFailedSingleton:
-        record(instanceQueue.speculation).confirmFailedSingleton === true &&
-        record(repositoryQueue.speculation).confirmFailedSingleton === true,
+        instanceSpeculation.confirmFailedSingleton === true &&
+        repositorySpeculation.confirmFailedSingleton === true,
+      cancelSupersededRuns:
+        instanceSpeculation.cancelSupersededRuns === true &&
+        repositorySpeculation.cancelSupersededRuns === true,
+      maxWaitMs: Math.min(
+        Number(instanceSpeculation.maxWaitMs ?? defaults.speculation.maxWaitMs),
+        Number(repositorySpeculation.maxWaitMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      missingCheckWaitMs: Math.min(
+        Number(instanceSpeculation.missingCheckWaitMs ?? defaults.speculation.missingCheckWaitMs),
+        Number(repositorySpeculation.missingCheckWaitMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      siblingTransitionGraceMs: Math.min(
+        Number(
+          instanceSpeculation.siblingTransitionGraceMs ??
+            defaults.speculation.siblingTransitionGraceMs,
+        ),
+        Number(repositorySpeculation.siblingTransitionGraceMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      speculativeAttempts: Math.min(
+        Number(instanceSpeculation.speculativeAttempts ?? defaults.speculation.speculativeAttempts),
+        Number(repositorySpeculation.speculativeAttempts ?? Number.MAX_SAFE_INTEGER),
+      ),
+    },
+    landing: {
+      fastPathAttempts: Math.min(
+        Number(instanceLanding.fastPathAttempts ?? defaults.landing.fastPathAttempts),
+        Number(repositoryLanding.fastPathAttempts ?? Number.MAX_SAFE_INTEGER),
+      ),
+    },
+    poller: {
+      maxPages: Number(
+        repositoryPoller.maxPages ?? instancePoller.maxPages ?? defaults.poller.maxPages,
+      ),
     },
   };
+}
+
+function isDefaultSandbox(sandbox: GromConfig["sandbox"]): boolean {
+  return (
+    sandbox.memoryBytes === defaultGromConfig.sandbox.memoryBytes &&
+    sandbox.cpus === defaultGromConfig.sandbox.cpus &&
+    sandbox.pidsLimit === defaultGromConfig.sandbox.pidsLimit &&
+    sandbox.tmpBytes === defaultGromConfig.sandbox.tmpBytes &&
+    sandbox.workspaceBytes === defaultGromConfig.sandbox.workspaceBytes &&
+    sandbox.maxStdoutBufferBytes === defaultGromConfig.sandbox.maxStdoutBufferBytes
+  );
+}
+
+function resolveSandbox(
+  instanceRecord: Record<string, unknown>,
+  repositoryRecord: Record<string, unknown>,
+): GromConfig["sandbox"] {
+  const instanceSandbox = record(instanceRecord.sandbox);
+  const repositorySandbox = record(repositoryRecord.sandbox);
+  const defaults = defaultGromConfig.sandbox;
+  const resolved: GromConfig["sandbox"] = {
+    memoryBytes: Number(instanceSandbox.memoryBytes ?? defaults.memoryBytes),
+    cpus: Number(instanceSandbox.cpus ?? defaults.cpus),
+    pidsLimit: Number(instanceSandbox.pidsLimit ?? defaults.pidsLimit),
+    tmpBytes: Number(instanceSandbox.tmpBytes ?? defaults.tmpBytes),
+    workspaceBytes: Number(instanceSandbox.workspaceBytes ?? defaults.workspaceBytes),
+    maxStdoutBufferBytes: Number(
+      instanceSandbox.maxStdoutBufferBytes ?? defaults.maxStdoutBufferBytes,
+    ),
+  };
+  for (const key of [
+    "memoryBytes",
+    "cpus",
+    "pidsLimit",
+    "tmpBytes",
+    "workspaceBytes",
+    "maxStdoutBufferBytes",
+  ] as const) {
+    if (repositorySandbox[key] !== undefined && Number(repositorySandbox[key]) !== resolved[key]) {
+      throw new GromConfigError([
+        `/sandbox/${key} repository sandbox setting cannot override instance`,
+      ]);
+    }
+  }
+  return resolved;
 }
 
 function isDefaultQueue(queue: GromConfig["queue"]): boolean {
@@ -402,9 +611,9 @@ export function parseGromConfig(text: string): Partial<GromConfig> & { readonly 
   } catch (error) {
     throw new GromConfigError([error instanceof Error ? error.message : "invalid YAML"]);
   }
-  if (!validateConfig(value)) {
+  if (!validateConfigInput(value)) {
     throw new GromConfigError(
-      (validateConfig.errors ?? []).map(
+      (validateConfigInput.errors ?? []).map(
         ({ instancePath, message }: ErrorObject) =>
           `${instancePath || "/"} ${message ?? "is invalid"}`,
       ),
@@ -685,12 +894,11 @@ export function resolveGromConfig(
           Number(instanceReviewBudgets.timeoutMs ?? defaultGromConfig.review.budgets.timeoutMs),
           Number(repositoryReviewBudgets.timeoutMs ?? Number.MAX_SAFE_INTEGER),
         ),
-        maxWeightedTokens: Math.min(
-          Number(
-            instanceReviewBudgets.maxWeightedTokens ??
-              defaultGromConfig.review.budgets.maxWeightedTokens,
-          ),
-          Number(repositoryReviewBudgets.maxWeightedTokens ?? Number.MAX_SAFE_INTEGER),
+        maxWeightedTokens: resolveLimit(
+          (instanceReviewBudgets.maxWeightedTokens ??
+            defaultGromConfig.review.budgets.maxWeightedTokens) as number | "unlimited",
+          repositoryReviewBudgets.maxWeightedTokens,
+          "/review/budgets/maxWeightedTokens",
         ),
         maxOutputBytes: Math.min(
           Number(
@@ -787,19 +995,17 @@ export function resolveGromConfig(
           Number(instanceQuota.windowMs ?? defaultGromConfig.quota.unreadable.windowMs),
           Number(repositoryQuota.windowMs ?? 0),
         ),
-        maxInvocationsPerRepository: Math.min(
-          Number(
-            instanceQuota.maxInvocationsPerRepository ??
-              defaultGromConfig.quota.unreadable.maxInvocationsPerRepository,
-          ),
-          Number(repositoryQuota.maxInvocationsPerRepository ?? Number.MAX_SAFE_INTEGER),
+        maxInvocationsPerRepository: resolveLimit(
+          (instanceQuota.maxInvocationsPerRepository ??
+            defaultGromConfig.quota.unreadable.maxInvocationsPerRepository) as number | "unlimited",
+          repositoryQuota.maxInvocationsPerRepository,
+          "/quota/unreadable/maxInvocationsPerRepository",
         ),
-        maxInvocationsPerInstance: Math.min(
-          Number(
-            instanceQuota.maxInvocationsPerInstance ??
-              defaultGromConfig.quota.unreadable.maxInvocationsPerInstance,
-          ),
-          Number(repositoryQuota.maxInvocationsPerInstance ?? Number.MAX_SAFE_INTEGER),
+        maxInvocationsPerInstance: resolveLimit(
+          (instanceQuota.maxInvocationsPerInstance ??
+            defaultGromConfig.quota.unreadable.maxInvocationsPerInstance) as number | "unlimited",
+          repositoryQuota.maxInvocationsPerInstance,
+          "/quota/unreadable/maxInvocationsPerInstance",
         ),
       },
     },
@@ -813,12 +1019,11 @@ export function resolveGromConfig(
             ),
             Number(repositoryDeepBudgets.timeoutMs ?? Number.MAX_SAFE_INTEGER),
           ),
-          maxWeightedTokens: Math.min(
-            Number(
-              instanceDeepBudgets.maxWeightedTokens ??
-                defaultGromConfig.triage.budgets.deep.maxWeightedTokens,
-            ),
-            Number(repositoryDeepBudgets.maxWeightedTokens ?? Number.MAX_SAFE_INTEGER),
+          maxWeightedTokens: resolveLimit(
+            (instanceDeepBudgets.maxWeightedTokens ??
+              defaultGromConfig.triage.budgets.deep.maxWeightedTokens) as number | "unlimited",
+            repositoryDeepBudgets.maxWeightedTokens,
+            "/triage/budgets/deep/maxWeightedTokens",
           ),
           maxOutputBytes: Math.min(
             Number(
@@ -831,55 +1036,27 @@ export function resolveGromConfig(
       },
     },
     queue: resolveQueue(instanceRecord, repositoryRecord),
+    sandbox: resolveSandbox(instanceRecord, repositoryRecord),
   } as unknown as GromConfig;
-  const selectedProvider = merged.engine.routing.provider;
-  if (!merged.engine.providers[selectedProvider].enabled) {
-    throw new GromConfigError(["/engine/routing/provider selected provider is disabled"]);
-  }
-  if (
-    merged.engine.routing.mode === "weighted" &&
-    (Object.entries(merged.engine.routing.weights) as ["codex" | "claude", number][]).every(
-      ([provider, weight]) => weight === 0 || !merged.engine.providers[provider].enabled,
-    )
-  ) {
-    throw new GromConfigError(["/engine/routing/weights no enabled provider has positive weight"]);
-  }
-  if (merged.engine.routing.mode === "weighted") {
-    for (const provider of ["codex", "claude"] as const) {
-      if (
-        !merged.engine.providers[provider].enabled &&
-        merged.engine.routing.weights[provider] !== 0
-      ) {
-        throw new GromConfigError([
-          `/engine/routing/weights/${provider} disabled provider must have zero weight`,
-        ]);
-      }
-    }
-  }
-  if (
-    merged.engine.fallback.enabled &&
-    (!merged.engine.providers[merged.engine.fallback.provider].enabled ||
-      merged.engine.fallback.provider === selectedProvider)
-  ) {
-    throw new GromConfigError(["/engine/fallback/provider fallback provider is invalid"]);
-  }
-  if (!validateConfig(merged)) {
-    throw new GromConfigError(
-      (validateConfig.errors ?? []).map(
-        ({ instancePath, message }: ErrorObject) => `${instancePath} ${message ?? "is invalid"}`,
-      ),
-    );
-  }
+  assertResolvedConfigInvariants(merged);
   const config = freeze(structuredClone(merged));
   // Settings that equal their defaults stay out of the digest so that adding them does not change
   // the digest of configurations written before they existed.
   const { runtime: _defaultRuntime, ...claudeWithoutRuntime } = config.engine.providers.claude;
-  const { queue: _defaultQueue, ...configWithoutQueue } = config;
-  const queueTarget = isDefaultQueue(config.queue) ? configWithoutQueue : config;
+  const {
+    queue: _defaultQueue,
+    sandbox: _defaultSandbox,
+    ...configWithoutOptionalDefaults
+  } = config;
+  const baseDigestTarget: Record<string, unknown> = {
+    ...configWithoutOptionalDefaults,
+    ...(isDefaultQueue(config.queue) ? {} : { queue: config.queue }),
+    ...(isDefaultSandbox(config.sandbox) ? {} : { sandbox: config.sandbox }),
+  };
   const digestTarget =
     config.engine.providers.claude.runtime === "agent_sdk"
       ? {
-          ...queueTarget,
+          ...baseDigestTarget,
           engine: {
             ...config.engine,
             providers: {
@@ -888,7 +1065,7 @@ export function resolveGromConfig(
             },
           },
         }
-      : queueTarget;
+      : baseDigestTarget;
   return { config, digest: digestJson(digestTarget) };
 }
 

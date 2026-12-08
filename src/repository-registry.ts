@@ -43,12 +43,8 @@ export function parseRepositoryRegistry(text: string): RepositoryRegistry {
   if (Object.keys(record).sort().join("\0") !== "repositories\0version") {
     throw new Error("repository registry v1 has unknown or missing fields");
   }
-  if (
-    !Array.isArray(record.repositories) ||
-    record.repositories.length < 1 ||
-    record.repositories.length > 100
-  ) {
-    throw new Error("repository registry must contain 1 to 100 repositories");
+  if (!Array.isArray(record.repositories) || record.repositories.length < 1) {
+    throw new Error("repository registry must contain at least 1 repository");
   }
   const scopes = new Set<string>();
   const names = new Set<string>();

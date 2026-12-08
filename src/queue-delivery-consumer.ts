@@ -29,17 +29,22 @@ export interface QueueDeliverySettlement {
   readonly headSha?: string;
 }
 
-/** A `/grom queue` command comment, still unauthorized, as GitHub delivered it. */
+/** A `/grom queue` command comment or check run action, still unauthorized, as GitHub delivered it. */
 export interface QueueCommandDelivery {
+  readonly source: "comment" | "check_run";
   readonly deliveryId: string;
   readonly repositoryId: string;
   readonly prNumber: number;
   readonly command: Exclude<GromQueueCommand, "unrecognized">;
-  readonly commentId: string;
+  readonly commentId?: string;
+  readonly checkRunId?: string;
+  readonly checkRunExternalId?: string;
+  readonly checkRunHeadSha?: string;
+  readonly checkRunAppId?: string;
   readonly actorId: string;
   readonly actorLogin: string;
   readonly actorType: string;
-  /** GitHub's `comment.created_at`: the moment whose head the command may authorize. */
+  /** GitHub's `comment.created_at` (or delivery receipt time for check_run): the moment whose head the command may authorize. */
   readonly commentCreatedAtMs: number;
   /**
    * Heads GitHub reported for this pull request in the same wake window. A command can only bind
@@ -59,6 +64,8 @@ export interface QueueWake {
   readonly reconcile: boolean;
   readonly deliveryIds: readonly string[];
   readonly commands: readonly QueueCommandDelivery[];
+  readonly subjectNumbers: readonly number[];
+  readonly hasAmbiguousEvent: boolean;
 }
 
 export interface QueueDeliveryConsumerOptions {
@@ -107,7 +114,7 @@ function settledAtMs(nowMs: number, receivedAtMs: number): number {
   return Math.max(nowMs, receivedAtMs);
 }
 
-/** Parses a recorded `issue_comment` delivery into a queue command, or null when it is none. */
+/** Parses a recorded `issue_comment` or `check_run` (`requested_action`) delivery into a queue command, or null when it is none. */
 export function parseQueueCommandDelivery(
   delivery: QueueDeliveryRecord,
 ): Omit<QueueCommandDelivery, "headBeforeCommand" | "headChangedAfterCommand"> | null {
@@ -117,6 +124,53 @@ export function parseQueueCommandDelivery(
   } catch {
     return null;
   }
+  if (delivery.eventName === "check_run") {
+    if (delivery.action !== "requested_action") return null;
+    const checkRun = record(payload?.check_run);
+    const app = record(checkRun?.app);
+    const requestedAction = record(payload?.requested_action);
+    const sender = record(payload?.sender);
+    const checkRunId = decimal(checkRun?.id);
+    const checkRunExternalId = checkRun?.external_id;
+    const checkRunHeadSha = checkRun?.head_sha;
+    const checkRunAppId = decimal(app?.id);
+    const actorId = decimal(sender?.id);
+    const actorLogin = sender?.login;
+    const actorType = sender?.type;
+    if (
+      requestedAction?.identifier !== "requeue" ||
+      delivery.subjectNumber === null ||
+      checkRunId === null ||
+      typeof checkRunExternalId !== "string" ||
+      checkRunExternalId.length === 0 ||
+      typeof checkRunHeadSha !== "string" ||
+      !/^[0-9a-f]{40}$/u.test(checkRunHeadSha) ||
+      checkRunAppId === null ||
+      actorId === null ||
+      typeof actorLogin !== "string" ||
+      actorLogin.length === 0 ||
+      typeof actorType !== "string" ||
+      !Number.isFinite(delivery.receivedAtMs)
+    ) {
+      return null;
+    }
+    return {
+      source: "check_run",
+      deliveryId: delivery.id,
+      repositoryId: delivery.repositoryId,
+      prNumber: delivery.subjectNumber,
+      command: "enqueue",
+      checkRunId,
+      checkRunExternalId,
+      checkRunHeadSha,
+      checkRunAppId,
+      actorId,
+      actorLogin,
+      actorType,
+      commentCreatedAtMs: delivery.receivedAtMs,
+    };
+  }
+  if (delivery.eventName !== "issue_comment") return null;
   const comment = record(payload?.comment);
   const user = record(comment?.user);
   const body = comment?.body;
@@ -140,6 +194,7 @@ export function parseQueueCommandDelivery(
     return null;
   }
   return {
+    source: "comment",
     deliveryId: delivery.id,
     repositoryId: delivery.repositoryId,
     prNumber: delivery.subjectNumber,
@@ -196,8 +251,10 @@ export class QueueDeliveryConsumer {
     for (const delivery of repository.listPendingDeliveries(batchLimit)) {
       if (this.#suspended.has(delivery.repositoryId)) continue;
       if (this.#claimed.has(delivery.id)) continue;
-      const badCommand =
-        delivery.eventName === "issue_comment" && parseQueueCommandDelivery(delivery) === null;
+      const isCommandDelivery =
+        delivery.eventName === "issue_comment" ||
+        (delivery.eventName === "check_run" && delivery.action === "requested_action");
+      const badCommand = isCommandDelivery && parseQueueCommandDelivery(delivery) === null;
       if (!this.#served.has(delivery.repositoryId) || badCommand) {
         const reason = badCommand ? invalidPayload : repositoryNotServed;
         repository.markDeliveryProcessed(
@@ -279,6 +336,8 @@ export class QueueDeliveryConsumer {
         reconcile: true,
         deliveryIds: [],
         commands: [],
+        subjectNumbers: [],
+        hasAmbiguousEvent: true,
       });
     }
     return wakes;
@@ -286,8 +345,22 @@ export class QueueDeliveryConsumer {
 
   #wake(repositoryId: string, deliveries: readonly QueueDeliveryRecord[]): QueueWake {
     const commands: QueueCommandDelivery[] = [];
+    const subjectNumbers: number[] = [];
+    const seenSubjects = new Set<number>();
+    let hasAmbiguousEvent = false;
     for (const [index, delivery] of deliveries.entries()) {
-      if (delivery.eventName !== "issue_comment") continue;
+      if (delivery.subjectNumber === null) {
+        hasAmbiguousEvent = true;
+      } else if (!seenSubjects.has(delivery.subjectNumber)) {
+        seenSubjects.add(delivery.subjectNumber);
+        subjectNumbers.push(delivery.subjectNumber);
+      }
+      if (
+        delivery.eventName !== "issue_comment" &&
+        !(delivery.eventName === "check_run" && delivery.action === "requested_action")
+      ) {
+        continue;
+      }
       const parsed = parseQueueCommandDelivery(delivery);
       if (parsed === null) continue;
       const sameSubject = (other: QueueDeliveryRecord) =>
@@ -310,6 +383,8 @@ export class QueueDeliveryConsumer {
       reconcile: false,
       deliveryIds: deliveries.map(({ id }) => id),
       commands,
+      subjectNumbers,
+      hasAmbiguousEvent,
     };
   }
 

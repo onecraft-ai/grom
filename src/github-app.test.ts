@@ -5,6 +5,8 @@ import {
   createGitHubAppJwt,
   GitHubInstallationTokenProvider,
   loadGitHubAppPrivateKey,
+  maxGitHubTokenRepositoryIds,
+  RepositoryScopedGitHubInstallationTokenProvider,
 } from "./github-app.js";
 
 function pkcs8Pem(privateKey: KeyObject): string {
@@ -176,4 +178,59 @@ test("installation token can be downscoped to exact repositories and permissions
       checks: "write",
     },
   });
+});
+
+test("GitHubInstallationTokenProvider rejects more than 500 repositoryIds", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const tooMany = Array.from({ length: maxGitHubTokenRepositoryIds + 1 }, (_, i) => String(i + 1));
+  assert.throws(
+    () =>
+      new GitHubInstallationTokenProvider({
+        appId: "4000001",
+        installationId: "100000001",
+        privateKey,
+        repositoryIds: tooMany,
+      }),
+    /cannot exceed 500/,
+  );
+});
+
+test("RepositoryScopedGitHubInstallationTokenProvider issues cached per-repository tokens for >500 repositories", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
+  const repositoryIds = Array.from({ length: 505 }, (_, i) => String(1000 + i));
+  const requests: Array<{ repository_ids: number[] }> = [];
+  const provider = new RepositoryScopedGitHubInstallationTokenProvider({
+    appId: "4000001",
+    installationId: "100000001",
+    privateKey,
+    repositoryIds,
+    permissions: { metadata: "read", contents: "read" },
+    nowMs: () => nowMs,
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { repository_ids: number[] };
+      requests.push(body);
+      return new Response(
+        JSON.stringify({
+          token: `token-${String(body.repository_ids[0])}`,
+          expires_at: new Date(nowMs + 60 * 60_000).toISOString(),
+          permissions: { metadata: "read", contents: "read" },
+        }),
+        { status: 201 },
+      );
+    },
+  });
+
+  const first = await provider.getToken();
+  assert.equal(first.token, "token-1000");
+  const last = await provider.getToken("1504");
+  assert.equal(last.token, "token-1504");
+  const cachedLast = await provider.getToken("1504");
+  assert.equal(cachedLast.token, "token-1504");
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.ok(request.repository_ids.length <= maxGitHubTokenRepositoryIds);
+    assert.equal(request.repository_ids.length, 1);
+  }
+  await assert.rejects(provider.getToken("9999"), /not in the token scope/);
 });

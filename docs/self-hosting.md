@@ -105,7 +105,7 @@ Then run plain `init` as described in step 2 and place the key and the webhook s
 
 If you registered the App with `--github-app` in step 1, `init` has already scaffolded the directory, written both secret files, and created `.env`: skip the `init` command and the secret placement below and only apply the permissions (the `.env` line keeps the `.env` it created). Plain `init` never overwrites existing files, so running it again is harmless.
 
-Otherwise, create the instance directory owned by the operating user, then run `init` from the released coordinator image with that directory mounted at `/out` (or copy [`deploy/reference/`](../deploy/reference/README.md) from the repository instead). Copy the pinned reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of the [GitHub Release](https://github.com/onecraft-ai/grom/releases); the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>` (for example `:0.22.0` for release `v0.22.0`), but only the digest is immutable:
+Otherwise, create the instance directory owned by the operating user, then run `init` from the released coordinator image with that directory mounted at `/out` (or copy [`deploy/reference/`](../deploy/reference/README.md) from the repository instead). Copy the pinned reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of the [GitHub Release](https://github.com/onecraft-ai/grom/releases); the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>` (for example `:0.23.0` for release `v0.23.0`), but only the digest is immutable:
 
 ```sh
 sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/grom
@@ -160,10 +160,10 @@ The Claude provider has two runtimes, and `GROM_CLAUDE_IMAGE` must point to the 
 cd /srv/grom
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.22.0
+docker image inspect --format '{{.Id}}' grom-claude:0.23.0
 ```
 
-The build tags `grom-claude:0.22.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
+The build tags `grom-claude:0.23.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
 
 ### Building from Source (or Pre-Release Checkout)
 
@@ -180,7 +180,7 @@ docker build -t grom:local .
 docker build -f docker/codex.Dockerfile -t grom-codex:local .
 
 # 3. Claude provider image (if using Claude with the default agent_sdk runtime)
-docker build -f docker/claude.Dockerfile -t grom-claude:0.22.0 .
+docker build -f docker/claude.Dockerfile -t grom-claude:0.23.0 .
 
 # 3b. Claude Messages provider image (if using Claude with runtime: messages_api)
 docker build -f docker/claude-messages.Dockerfile -t grom-claude-messages:local .
@@ -213,10 +213,10 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 - `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
-- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.22.0` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
+- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.23.0` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
 - `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider explicitly set to `credential: subscription` (not available with `runtime: messages_api`), or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optionally supplemented by `ANTHROPIC_CUSTOM_HEADERS`, which does not replace the token) for Claude `credential: gateway`; with `runtime: messages_api`, an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the place of the token, and `CLAUDE_CODE_OAUTH_TOKEN` does not authenticate that runtime
 
-`config/repositories.json` lists the repositories GROM serves: 1–100 repositories of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
+`config/repositories.json` lists the repositories GROM serves: at least 1 repository of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" \
@@ -233,7 +233,7 @@ grom discover-repos --directory ./grom-instance --output ./grom-instance/config/
 
 `discover-repos` needs only the App ID and the App private key. With `--directory <dir>` it reads them from `<dir>/.env`, in Compose `.env` syntax (single- or double-quoted values and `#` comments, including `VALUE # comment`), and `<dir>/secrets/github-app.pem` (the Compose path `/run/secrets/github-app.pem` in `.env` is mapped to `<dir>/secrets/github-app.pem`); `--app-id <id>` and `--private-key-path <path>` set them explicitly, and without either it falls back to `GROM_GITHUB_APP_ID` and `GROM_GITHUB_APP_PRIVATE_KEY_PATH` in the environment. The key must be a regular file with mode `0600`, not a symlink.
 
-It lists the App's installations and uses the only one. With several installations it fails and lists `installationId (account)` pairs: pass `--installation-id <id>` to choose one. With none it tells you to install the App first. Only `User` and `Organization` installations are supported; an enterprise installation is refused before any token is requested. It then lists the repositories that installation can access, using an installation token restricted to `metadata: read`, and refuses to use a token GitHub issued with any other permission. `--repo <owner/name>` (repeatable or comma-separated) narrows the result; an installation with access to more than 100 repositories needs it.
+It lists the App's installations and uses the only one. With several installations it fails and lists `installationId (account)` pairs: pass `--installation-id <id>` to choose one. With none it tells you to install the App first. Only `User` and `Organization` installations are supported; an enterprise installation is refused before any token is requested. It then lists the repositories that installation can access, using an installation token restricted to `metadata: read`, and refuses to use a token GitHub issued with any other permission. `--repo <owner/name>` (repeatable or comma-separated) narrows the result.
 
 Without `--output`, the formatted registry JSON goes to stdout. `--output <file>` writes it with mode `0600` and refuses to overwrite an existing file unless `--force` is given; the scaffolded `config/repositories.json` is a placeholder, so the first run needs `--force`. `--force` replaces the file atomically: the complete registry is written to a temporary file next to it and renamed over it, so a failed write leaves the previous registry intact. A symlink target or a symlinked parent directory is always refused. Any GitHub API or pagination failure, including a `Link` header that cannot be parsed, aborts without partial output, and the result always passes the same validation the coordinator applies at start. Exit codes: `0` success, `1` runtime failure, `2` usage error.
 
@@ -362,6 +362,16 @@ Measured container TLS baseline (Node `26.14.0` / OpenSSL `3.5.9`, Debian Trixie
   - Periodically verify backup integrity on an encrypted disk with `grom restore --input <backup> --database <temp-path>` (never overwriting the live database).
 - **Host SSH administration:**
   - Use **OpenSSH 9.9 or 10+** on both server and operator workstations (`mlkem768x25519-sha256` key exchange enabled by default) with `Ed25519` host and user keys.
+
+### Upgrading to `0.23.0`
+
+Existing `grom-config.v1` instance and repository configurations continue to work without changes using safe built-in defaults (`defaultGromConfig`).
+
+- **Optional `"unlimited"` opt-out:** Operators can remove quota or token ceilings by setting `"unlimited"` on `quota.unreadable.maxInvocationsPerInstance`, `quota.unreadable.maxInvocationsPerRepository`, `review.budgets.maxWeightedTokens`, or `triage.budgets.deep.maxWeightedTokens`.
+- **Analysis container resources (`sandbox.*`):** Tune `sandbox.memoryBytes`, `sandbox.cpus`, `sandbox.pidsLimit`, `sandbox.tmpBytes`, `sandbox.workspaceBytes`, and `sandbox.maxStdoutBufferBytes` in the instance configuration (instance-only; repository configs cannot override them).
+- **Queue policies (`queue.*`):** Operators and repositories can now tune `queue.batch.{maxBypass,agingStepMs}`, `queue.lanes.includeDefaultBarriers`, `queue.speculation.{maxWaitMs,missingCheckWaitMs,siblingTransitionGraceMs,speculativeAttempts}`, `queue.landing.fastPathAttempts`, and `queue.poller.maxPages` (see [`configuration.md`](configuration.md)).
+- **Operational environment variables:** Set `GROM_WEBHOOK_MAX_BODY_BYTES` (default `26214400` / 25 MiB) to adjust the webhook body limit, or raise `GROM_LOG_MAX_FILE_MIB`, `GROM_LOG_MAX_FILES`, and `GROM_LOG_MAX_TOTAL_MIB` without arbitrary upper caps (these rotation settings also apply to the queue flight recorder).
+- **Schema compatibility:** [`schemas/grom-config.v1.schema.json`](../schemas/grom-config.v1.schema.json) is closed (`additionalProperties: false`), so upgrade the coordinator image before adding any new `0.23.0` YAML keys.
 
 ### Upgrading from `0.17.0` or Earlier (`credential` Default Change)
 

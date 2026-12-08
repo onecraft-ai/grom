@@ -277,6 +277,68 @@ test("project context adds board state and semantic vocabulary to the triage pro
   assert.equal(prompt.instruction, "triage");
 });
 
+test("issue observation paginates >100 labels and preserves >100 assignees", async () => {
+  const page1Labels = Array.from({ length: 100 }, (_, i) => ({
+    name: `label-${String(i).padStart(3, "0")}`,
+  }));
+  const page2Labels = [{ name: "label-100" }, { name: "label-101" }];
+  const allAssignees = Array.from({ length: 105 }, (_, i) => ({
+    login: `user-${String(i).padStart(3, "0")}`,
+  }));
+  const api: GitHubTriageApi = {
+    async request(_method, path) {
+      if (path === "/repositories/7") {
+        return { id: 7, name: "grom", default_branch: "main", owner: { login: "acme" } };
+      }
+      if (path === "/repos/acme/grom/issues/3") {
+        return {
+          number: 3,
+          state: "open",
+          title: "Many labels",
+          body: "Body",
+          labels: page1Labels,
+          assignees: allAssignees,
+        };
+      }
+      if (path === "/repos/acme/grom/issues/3/labels?per_page=100&page=1") {
+        return page1Labels;
+      }
+      if (path === "/repos/acme/grom/issues/3/labels?per_page=100&page=2") {
+        return page2Labels;
+      }
+      if (path === "/repos/acme/grom/issues/3/parent") {
+        throw new GitHubRestError(404);
+      }
+      if (
+        path === "/repos/acme/grom/issues/3/sub_issues?per_page=100&page=1" ||
+        path === "/repos/acme/grom/issues/3/dependencies/blocked_by?per_page=100&page=1" ||
+        path === "/repos/acme/grom/issues/3/dependencies/blocking?per_page=100&page=1"
+      ) {
+        return [];
+      }
+      if (path === "/repos/acme/grom/branches/main") {
+        return { commit: { sha: "a".repeat(40) } };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+    async requestText() {
+      throw new Error("unexpected requestText");
+    },
+  };
+
+  const observed = await observeGitHubIssue(api, {
+    installationId: "5",
+    repositoryId: "7",
+    subjectNumber: 3,
+    policyHash: `sha256:${"b".repeat(64)}`,
+    configurationHash: `sha256:${"c".repeat(64)}`,
+  });
+  assert.equal(observed.labels.length, 102);
+  assert.ok(observed.labels.includes("label-101"));
+  assert.equal(observed.assignees.length, 105);
+  assert.ok(observed.assignees.includes("user-104"));
+});
+
 test("issue absent from the board is stated instead of omitted", () => {
   const enriched = addProjectContextToGitHubTriageContext(
     {
@@ -301,6 +363,68 @@ test("source advisory can enrich Issue analysis without repository configuration
   const prompt = JSON.parse(enriched.promptContent) as Record<string, unknown>;
   assert.equal(prompt.sources_advisory, "- Node: https://nodejs.org/api/");
   assert.equal(prompt.instruction, "triage");
+});
+
+test("issue observation paginates >100 labels and preserves >100 assignees", async () => {
+  const page1Labels = Array.from({ length: 100 }, (_, i) => ({
+    name: `label-${String(i).padStart(3, "0")}`,
+  }));
+  const page2Labels = [{ name: "label-100" }, { name: "label-101" }];
+  const allAssignees = Array.from({ length: 105 }, (_, i) => ({
+    login: `user-${String(i).padStart(3, "0")}`,
+  }));
+  const api: GitHubTriageApi = {
+    async request(_method, path) {
+      if (path === "/repositories/7") {
+        return { id: 7, name: "grom", default_branch: "main", owner: { login: "acme" } };
+      }
+      if (path === "/repos/acme/grom/issues/3") {
+        return {
+          number: 3,
+          state: "open",
+          title: "Many labels",
+          body: "Body",
+          labels: page1Labels,
+          assignees: allAssignees,
+        };
+      }
+      if (path === "/repos/acme/grom/issues/3/labels?per_page=100&page=1") {
+        return page1Labels;
+      }
+      if (path === "/repos/acme/grom/issues/3/labels?per_page=100&page=2") {
+        return page2Labels;
+      }
+      if (path === "/repos/acme/grom/issues/3/parent") {
+        throw new GitHubRestError(404);
+      }
+      if (
+        path === "/repos/acme/grom/issues/3/sub_issues?per_page=100&page=1" ||
+        path === "/repos/acme/grom/issues/3/dependencies/blocked_by?per_page=100&page=1" ||
+        path === "/repos/acme/grom/issues/3/dependencies/blocking?per_page=100&page=1"
+      ) {
+        return [];
+      }
+      if (path === "/repos/acme/grom/branches/main") {
+        return { commit: { sha: "a".repeat(40) } };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+    async requestText() {
+      throw new Error("unexpected requestText");
+    },
+  };
+
+  const observed = await observeGitHubIssue(api, {
+    installationId: "5",
+    repositoryId: "7",
+    subjectNumber: 3,
+    policyHash: `sha256:${"b".repeat(64)}`,
+    configurationHash: `sha256:${"c".repeat(64)}`,
+  });
+  assert.equal(observed.labels.length, 102);
+  assert.ok(observed.labels.includes("label-101"));
+  assert.equal(observed.assignees.length, 105);
+  assert.ok(observed.assignees.includes("user-104"));
 });
 
 // Issue closure is reversible and gets its own code. A PR number or a subject number mismatch still

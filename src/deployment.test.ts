@@ -5,7 +5,10 @@ import { parse } from "yaml";
 import { parseGromConfig, resolveGromConfig } from "./grom-config.js";
 
 test("coordinator OCI label matches the package release version", () => {
-  const packageJson = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
+  const packageJson = JSON.parse(readFileSync("package.json", "utf8")) as {
+    version: string;
+    scripts: { test: string };
+  };
   const dockerfile = readFileSync("Dockerfile", "utf8");
   const versionSource = readFileSync("src/version.ts", "utf8");
   assert.match(
@@ -27,6 +30,15 @@ test("coordinator OCI label matches the package release version", () => {
   assert.match(testStage, /COPY docs \.\/docs/);
   assert.match(testStage, /apt-get install -y --no-install-recommends git/);
   assert.match(testStage, /COPY \.github\/workflows\/ci\.yml \.\/\.github\/workflows\/ci\.yml/);
+  // A version bump must not invalidate the dependency, apt, or payload layers.
+  const stageBeforeLabel = finalStage(dockerfile).split("\nLABEL org.opencontainers.image.")[0];
+  assert.ok(stageBeforeLabel);
+  assert.match(stageBeforeLabel, /apt-get install/);
+  assert.match(stageBeforeLabel, /COPY --from=runtime-payload/);
+  assert.match(dockerfile, /^FROM deps AS build$/m);
+  assert.match(dockerfile, /^FROM deps AS production-deps$/m);
+  // The test stage runs the already compiled suite instead of rebuilding through `pretest`.
+  assert.equal(testStage.includes(`RUN ${packageJson.scripts.test}\n`), true);
   const workflow = readFileSync(".github/workflows/ci.yml", "utf8");
   const smokeJob = /^ {2}smoke:\n([\s\S]*?)(?=^ {2}[a-z-]+:)/m.exec(workflow)?.[1];
   assert.ok(smokeJob);
@@ -61,9 +73,16 @@ test("CI runs an enforced sharded gate after a dependency-free preflight", () =>
   const security = /^ {2}security-container:\n([\s\S]*)$/m.exec(workflow)?.[1];
   assert.ok(security);
   assert.doesNotMatch(security, /needs:/);
+  assert.match(security, /scripts\/security-container-acceptance\.mjs --mode=isolation/);
   assert.doesNotMatch(workflow, /ubuntu-latest/);
   assert.doesNotMatch(workflow, /actions\/checkout@11d5960|actions\/setup-node@a0853c/);
   assert.doesNotMatch(workflow, /npm ci(?! --no-audit --no-fund)/);
+
+  const claudeSdkWorkflow = readFileSync(".github/workflows/claude-sdk-acceptance.yml", "utf8");
+  assert.match(claudeSdkWorkflow, /scripts\/security-container-acceptance\.mjs --mode=claude-sdk/);
+  assert.match(claudeSdkWorkflow, /docker\/claude\.Dockerfile/);
+  assert.match(claudeSdkWorkflow, /runs-on: ubuntu-24\.04$/m);
+  assert.doesNotMatch(claudeSdkWorkflow, /packages:\s*write/);
 });
 
 test("coordinator package and image exclude test-only payload with one schema allowlist", () => {

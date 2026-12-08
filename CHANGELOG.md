@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-08
+
+### Added
+- **Operator sovereignty & explicit `"unlimited"` opt-out (#151, #153):** Removed opinionated `maximum` and `maxItems` ceilings from `schemas/grom-config.v1.schema.json` and added explicit `"unlimited"` support for `quota.unreadable.maxInvocationsPerInstance`, `quota.unreadable.maxInvocationsPerRepository`, `review.budgets.maxWeightedTokens`, and `triage.budgets.deep.maxWeightedTokens`.
+- **Configurable sandbox resources (#157):** Added instance-only `sandbox.*` settings (`memoryBytes`, `cpus`, `pidsLimit`, `tmpBytes`, `workspaceBytes`, `maxStdoutBufferBytes`), removed silent `repo_shell` clamps, and made Codex input/IPC limits configurable.
+- **Context & tool pagination (#158):** Removed 64 KiB caps on `.grom/*` files, replaced silent supplemental context drops with explicit `contextOmissions`, and added cursor pagination to `repo_search`.
+- **Configurable queue policies (#159):** Removed the runtime `16` batch cap in `src/queue-policy.ts` and exposed queue timing, attempt, poller, and default barrier settings in `grom-config.v1`.
+- **Registry scaling & operational limits (#155, #160):** Removed the 100-repository registry/discovery cap, switched to per-repository scoped installation tokens, raised default webhook payload limit to 25 MiB (`GROM_WEBHOOK_MAX_BODY_BYTES`), uncapped log rotation (shared with queue flight recorder), lifted the 90-day report window cap, and removed the 100-command sweep cap.
+
+### Fixed
+- **Instance vs repository quota & concurrency isolation (#152):** Separated instance-wide quota windows/limits and global concurrency gates from per-repository overrides.
+- **Review pass & retry backoff clamps (#156):** Removed hardcoded `maxReviewPasses = 4` and `1_000` ms publication retry backoff clamps.
+- **Paginated GitHub reads & draft preservation (#154):** Paginated labels, assignees, reactions, linked closing issues, and Projects v2 fields/items/values; measured GitHub comment limits in characters (`65_536`); and preserved full specification drafts before overflow failure.
+- **Documentation & upgrade notes (#161):** Documented the four-layer limit model and `0.23.0` upgrade notes in `docs/configuration.md`, `docs/self-hosting.md`, and `deploy/reference/grom.example.yaml`.
+
+## [0.22.1] - 2026-12-08
+
+### Changed
+- **Parallel CI jobs & pinned runner (#113):** Removed the `needs: agent-contract` gate in `.github/workflows/ci.yml` so `agent-contract`, `smoke` shards, and `security-container` start in parallel on `ubuntu-24.04`, with `package-manager-cache: false` on `agent-contract`.
+- **Split container isolation from path-triggered Claude SDK acceptance (#114):** Separated the fast 13-test container isolation suite (`--mode=isolation`) in `ci.yml` from the host-built `grom-claude` Agent SDK `safeInit` test (`--mode=claude-sdk`) in `.github/workflows/claude-sdk-acceptance.yml` triggered on Claude/dependency path changes, allowing `security-container` to be restored as a required check without slowing down regular PRs.
+- **Dockerfile layer caching (#115):** Split a `deps` stage before `COPY src` so TypeScript edits preserve `npm prune` cache, moved OCI labels after `apt-get install`, added an npm cache mount for local/server builds, and ran compiled tests directly in `Dockerfile:test` without re-invoking `tsc`.
+- **Native multi-arch GHCR releases without QEMU (#116):** Replaced the single emulated QEMU job in `.github/workflows/release-images.yml` with a `preflight` job, native `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) builds with `--help` smoke, `docker buildx imagetools create` index merging, and `actions/attest-build-provenance` on the merged multi-arch digests.
+- **Dependabot automation (#117):** Added `.github/dependabot.yml` for weekly updates across GitHub Actions, npm (root and provider Dockerfiles), and Docker base images.
+
 ## [0.22.0] - 2026-12-08
 
 ### Added
