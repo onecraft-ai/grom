@@ -31,6 +31,7 @@ COPY deploy ./deploy
 COPY docker ./docker
 COPY docs ./docs
 COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
+COPY .github/workflows/claude-sdk-acceptance.yml ./.github/workflows/claude-sdk-acceptance.yml
 COPY .github/workflows/release-images.yml ./.github/workflows/release-images.yml
 COPY LICENSE NOTICE ./
 COPY AGENTS.md CLAUDE.md CONSTITUTION.md README.md biome.json .dockerignore ./
