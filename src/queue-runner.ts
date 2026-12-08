@@ -132,6 +132,26 @@ function observationDigest(fact: object): string {
   return createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 }
 
+export interface QueueCycleWakeTarget {
+  readonly subjectNumbers: readonly number[];
+  readonly hasAmbiguousEvent: boolean;
+  readonly fullPoll?: boolean;
+}
+
+interface CachedPullObservation {
+  readonly pull: ObservedPull;
+  readonly labels: readonly string[];
+  readonly localHead: boolean;
+  readonly readiness: Readiness;
+  readonly optIn: ReturnType<typeof gateQueueReadiness>["optIn"];
+}
+
+interface CachedCycleObservations {
+  readonly baseSha: string;
+  readonly policyDigest: string;
+  readonly entries: Map<number, CachedPullObservation>;
+}
+
 export class QueueRunner {
   readonly #repositoryId: string;
   readonly #root: string;
@@ -142,6 +162,7 @@ export class QueueRunner {
   readonly #publishedLandings = new Set<string>();
   readonly #landingCheckRunSinceMs: number;
   #policy: BranchPolicy = null;
+  #cachedObservations: CachedCycleObservations | null = null;
   #reconcileFromMs: number | null;
   #needsReconcile = false;
   #wakeAtMs: number | null = null;
@@ -613,6 +634,7 @@ export class QueueRunner {
     reconcile: boolean,
     counts: { http200: number; http304: number; httpErr: number },
     applyCommands?: (policy: QueuePolicy) => Promise<boolean>,
+    wake?: QueueCycleWakeTarget,
   ) {
     const { api, repository, targetRef, signal } = this.options;
     const cycleId = randomUUID();
@@ -659,6 +681,7 @@ export class QueueRunner {
       if (!policy.enabled) {
         this.#needsReconcile = true;
         this.#policy = null;
+        this.#cachedObservations = null;
         reconcile = false;
       }
       if (applyCommands !== undefined && !(await applyCommands(policy))) {
@@ -685,6 +708,7 @@ export class QueueRunner {
           cleanupDetail,
         );
         this.#lastBase = base;
+        this.#cachedObservations = null;
       }
       if (!enabled) return;
       if (reconcile || this.#policy === null) {
@@ -694,29 +718,20 @@ export class QueueRunner {
         this.#policy = result?.policy ?? null;
         if (!result?.complete) coverageGaps.add("branch_policy");
       }
-      const filters = `base=${encodeURIComponent(targetRef)}&direction=desc`;
-      const open = await api.pages(
-        `${this.#root}/pulls?state=open&${filters}&sort=created`,
-        pullNumbers,
-        { number: (pull) => pull.number },
-      );
-      if (!open.complete) coverageGaps.add("open_prs");
-      const cutoff =
-        this.#reconcileFromMs === null
-          ? startedAtMs - this.options.recentClosedMs
-          : this.#reconcileFromMs - closedReconcileOverlapMs;
-      const closed = reconcile
-        ? await api.pages(`${this.#root}/pulls?state=closed&${filters}&sort=updated`, pullNumbers, {
-            cutoffMs: cutoff,
-            number: (pull) => pull.number,
-            updatedAtMs: (pull) => pull.updatedAtMs,
-          })
-        : { items: [], complete: true };
-      const closedPending = new Set(
-        closed.items.filter((pull) => pull.updatedAtMs >= cutoff).map((pull) => pull.number),
-      );
-      const numbers = new Set([...open.items.map((pull) => pull.number), ...closedPending]);
-      const knownItems = [...repository.loadSnapshot(this.#repositoryId).items.values()];
+      const policyDigest = observationDigest(policy);
+      const cached = this.#cachedObservations;
+      const targeted =
+        wake !== undefined &&
+        wake.fullPoll !== true &&
+        !wake.hasAmbiguousEvent &&
+        !reconcile &&
+        this.#policy !== null &&
+        cached !== null &&
+        cached.baseSha === base &&
+        cached.policyDigest === policyDigest;
+
+      const snapshotBeforeCrawl = repository.loadSnapshot(this.#repositoryId);
+      const knownItems = [...snapshotBeforeCrawl.items.values()];
       const stillEvicted = (pull: ObservedPull, items: readonly QueueItemRecord[]) =>
         confirmedFailureStands({
           items,
@@ -727,8 +742,58 @@ export class QueueRunner {
             ? (this.options.commands?.latestEnqueueAtMs(pull.prNumber, pull.headSha) ?? null)
             : null,
         });
-      for (const item of knownItems) {
-        if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
+
+      let openComplete = true;
+      let closed: { items: readonly { number: number; updatedAtMs: number }[]; complete: boolean } =
+        {
+          items: [],
+          complete: true,
+        };
+      const closedPending = new Set<number>();
+      const numbers = new Set<number>();
+
+      if (targeted) {
+        for (const number of wake.subjectNumbers) numbers.add(number);
+        for (const batch of snapshotBeforeCrawl.batches.values()) {
+          if (batch.targetRef === targetRef && batch.finishedAtMs === null) {
+            for (const member of batch.members) {
+              const item = snapshotBeforeCrawl.items.get(member.itemId);
+              if (item !== undefined) numbers.add(item.prNumber);
+            }
+          }
+        }
+      } else {
+        const filters = `base=${encodeURIComponent(targetRef)}&direction=desc`;
+        const open = await api.pages(
+          `${this.#root}/pulls?state=open&${filters}&sort=created`,
+          pullNumbers,
+          { number: (pull) => pull.number },
+        );
+        if (!open.complete) coverageGaps.add("open_prs");
+        openComplete = open.complete;
+        const cutoff =
+          this.#reconcileFromMs === null
+            ? startedAtMs - this.options.recentClosedMs
+            : this.#reconcileFromMs - closedReconcileOverlapMs;
+        closed = reconcile
+          ? await api.pages(
+              `${this.#root}/pulls?state=closed&${filters}&sort=updated`,
+              pullNumbers,
+              {
+                cutoffMs: cutoff,
+                number: (pull) => pull.number,
+                updatedAtMs: (pull) => pull.updatedAtMs,
+              },
+            )
+          : { items: [], complete: true };
+        for (const pull of closed.items) {
+          if (pull.updatedAtMs >= cutoff) closedPending.add(pull.number);
+        }
+        for (const pull of open.items) numbers.add(pull.number);
+        for (const number of closedPending) numbers.add(number);
+        for (const item of knownItems) {
+          if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
+        }
       }
 
       const ci = new Map<string, Ci | null>();
@@ -736,6 +801,9 @@ export class QueueRunner {
       const localHeads = new Set<string>();
       const observedMembers = new Set<number>();
       const optIns = new Map<ObservedPull, ReturnType<typeof gateQueueReadiness>["optIn"]>();
+      const nextEntries = new Map<number, CachedPullObservation>(
+        targeted ? cached.entries : undefined,
+      );
       for (const number of numbers) {
         const path = `${this.#root}/pulls/${number}`;
         const details = await attemptRead("pull_details", () =>
@@ -766,6 +834,7 @@ export class QueueRunner {
             cleanupDetail,
           );
           closedPending.delete(number);
+          nextEntries.delete(number);
           continue;
         }
         const revisions = new Set([pull.headSha]);
@@ -802,7 +871,7 @@ export class QueueRunner {
           open: pull.open,
           draft: pull.draft,
           mergeability,
-          coverageComplete: open.complete && !!observed?.checksComplete,
+          coverageComplete: openComplete && !!observed?.checksComplete,
           requiredChecks: this.#policy?.requiredChecks ?? null,
           approvalsSatisfied: approvals?.satisfied ?? null,
           checks: observed?.readinessChecks ?? [],
@@ -827,6 +896,33 @@ export class QueueRunner {
         }
         optIns.set(pull, gated.optIn);
         observations.set(pull, readiness);
+        if (pull.open) {
+          nextEntries.set(number, {
+            pull,
+            labels,
+            localHead: details.localHead,
+            readiness,
+            optIn: gated.optIn,
+          });
+        } else {
+          nextEntries.delete(number);
+        }
+      }
+      if (targeted) {
+        for (const [number, entry] of cached.entries) {
+          if (numbers.has(number)) continue;
+          observedMembers.add(number);
+          if (entry.localHead) localHeads.add(entry.pull.headSha);
+          const readiness =
+            entry.optIn?.eligible === true && stillEvicted(entry.pull, knownItems)
+              ? confirmedFailure
+              : entry.readiness;
+          optIns.set(entry.pull, entry.optIn);
+          observations.set(entry.pull, readiness);
+          if (readiness !== entry.readiness) {
+            nextEntries.set(number, { ...entry, readiness });
+          }
+        }
       }
 
       for (const [oid, observed] of ci) {
@@ -939,7 +1035,33 @@ export class QueueRunner {
           this.#verifySpeculation(baseSha, members, speculativeMode),
       };
       if (await runner.settle(cycle)) await runner.advance(cycle);
+      const observationsComplete =
+        !coverageGaps.has("open_prs") &&
+        !coverageGaps.has("pull_details") &&
+        !coverageGaps.has("ci") &&
+        !coverageGaps.has("approvals") &&
+        !coverageGaps.has("branch_policy");
+      if (observationsComplete) {
+        for (const [pull, readiness] of observations) {
+          const existing = nextEntries.get(pull.prNumber);
+          if (
+            existing !== undefined &&
+            existing.pull === pull &&
+            existing.readiness !== readiness
+          ) {
+            nextEntries.set(pull.prNumber, { ...existing, readiness });
+          }
+        }
+        this.#cachedObservations = {
+          baseSha: base,
+          policyDigest,
+          entries: nextEntries,
+        };
+      } else {
+        this.#cachedObservations = null;
+      }
     } catch (error) {
+      this.#cachedObservations = null;
       outcome = signal?.aborted ? "cancelled" : "failed";
       coverageGaps.add(outcome);
       throw error;

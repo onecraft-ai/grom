@@ -125,6 +125,8 @@ test("deliveries for one repository coalesce into a single debounced wake", () =
     reconcile: false,
     deliveryIds: [first, second],
     commands: [],
+    subjectNumbers: [7, 9],
+    hasAmbiguousEvent: false,
   });
   // Claimed deliveries stay pending until the wake completes.
   assert.equal(pending.length, 2);
@@ -244,6 +246,8 @@ test("a silent webhook stream triggers one reconciliation per gap", () => {
       reconcile: true,
       deliveryIds: [],
       commands: [],
+      subjectNumbers: [],
+      hasAmbiguousEvent: true,
     },
   ]);
   // The gap is signaled once, then measured again from the signal.
@@ -599,4 +603,29 @@ test("settle and settleSome forward settlement headSha to markDeliveryProcessed"
     { id: id1, disposition: "processed", reasonCode: "command_authorized", headSha: headA },
     { id: id2, disposition: "processed", reasonCode: "command_authorized", headSha: headB },
   ]);
+});
+
+test("wakes deduplicate subjectNumbers and flag null-subject deliveries as ambiguous", () => {
+  const clock = { now: 0 };
+  const { repository, add } = ledger();
+  const queue = consumer(repository, clock);
+  add({ subjectNumber: 7, action: "synchronize" });
+  add({ subjectNumber: 12, eventName: "check_run", action: "completed", headSha: headB });
+  add({ subjectNumber: 7, action: "labeled" });
+  queue.poll();
+  clock.now = 1_000;
+  const [targeted] = queue.takeDue();
+  assert.ok(targeted);
+  assert.deepEqual(targeted.subjectNumbers, [7, 12]);
+  assert.equal(targeted.hasAmbiguousEvent, false);
+  queue.settle(targeted);
+
+  add({ subjectNumber: 15, action: "opened" });
+  add({ eventName: "push", action: null, subjectNumber: null, headSha: headB });
+  queue.poll();
+  clock.now = 2_000;
+  const [ambiguous] = queue.takeDue();
+  assert.ok(ambiguous);
+  assert.deepEqual(ambiguous.subjectNumbers, [15]);
+  assert.equal(ambiguous.hasAmbiguousEvent, true);
 });
