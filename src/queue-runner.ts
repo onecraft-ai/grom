@@ -168,7 +168,7 @@ export class QueueRunner {
   #wakeAtMs: number | null = null;
   readonly #mergeTreeCache = new Map<
     string,
-    { readonly status: "clean" | "conflict"; readonly paths: readonly string[] }
+    { readonly status: "clean" | "conflict" | "unavailable"; readonly paths: readonly string[] }
   >();
 
   constructor(
@@ -1046,18 +1046,37 @@ export class QueueRunner {
               const cacheKey = `${base}:${pull.headSha}`;
               let cached = this.#mergeTreeCache.get(cacheKey);
               if (cached === undefined) {
-                const mergeResult = await this.options.mirror.mergeTree(
+                let mergeResult = await this.options.mirror.mergeTree(
                   base,
                   pull.headSha,
                   this.options.signal,
                 );
+                if (mergeResult.status === "technical_error") {
+                  const transport = await attemptRead("mirror", this.options.mirrorTransport);
+                  if (transport !== null) {
+                    const fetched = await this.options.mirror.fetch({
+                      ...transport,
+                      base: { ref: targetRef, sha: base },
+                      pulls: [{ prNumber: pull.prNumber, sha: pull.headSha }],
+                      ...(this.options.signal && { signal: this.options.signal }),
+                    });
+                    if (fetched.status === "fetched") {
+                      mergeResult = await this.options.mirror.mergeTree(
+                        base,
+                        pull.headSha,
+                        this.options.signal,
+                      );
+                    }
+                  }
+                }
                 if (mergeResult.status === "clean") {
                   cached = { status: "clean", paths: [] };
-                  this.#mergeTreeCache.set(cacheKey, cached);
                 } else if (mergeResult.status === "conflict") {
                   cached = { status: "conflict", paths: mergeResult.paths };
-                  this.#mergeTreeCache.set(cacheKey, cached);
+                } else {
+                  cached = { status: "unavailable", paths: [] };
                 }
+                this.#mergeTreeCache.set(cacheKey, cached);
               }
               if (cached?.status === "conflict") {
                 conflictContext = {
