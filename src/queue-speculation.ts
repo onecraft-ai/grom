@@ -30,6 +30,7 @@ export interface QueueSpeculativeVerdict {
 
 type BatchMember = QueueBatchComposition["members"][number];
 const missingCheckWaitMs = 10 * 60_000;
+const siblingTransitionGraceMs = 2 * 60_000;
 const speculativeAttempts = 3;
 
 function digest(value: object): string {
@@ -228,6 +229,7 @@ export class QueueSpeculation {
       },
       nowMs: this.#now(),
       missingDeadlineMs: batch.createdAtMs + missingCheckWaitMs,
+      siblingGraceMs: siblingTransitionGraceMs,
       startedAtMs: batch.createdAtMs,
       ...(this.options.maxWaitMs === undefined ? {} : { maxWaitMs: this.options.maxWaitMs }),
     });
