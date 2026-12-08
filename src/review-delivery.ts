@@ -148,8 +148,6 @@ interface ExecuteReviewDeliveryOptions {
   }) => void;
 }
 
-const maxReviewPasses = 4;
-
 interface PassRejectionRow {
   readonly passNumber: number;
   readonly reasonCode: string;
@@ -767,7 +765,7 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
         validationDurationMs += now() - startedAtMs;
         return outcome;
       };
-      const passCount = Math.min(Math.max(1, Math.trunc(options.passes ?? 1)), maxReviewPasses);
+      const passCount = Math.max(1, Math.trunc(options.passes ?? 1));
       // One pass failing must not cost the whole run's work: otherwise a dual pass would be twice as
       // fragile as a single one. The run fails only when no pass survives.
       const settled = await runInModelSlot(reviewSlot, signal, () =>
@@ -1165,7 +1163,6 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
   const publisher = new TrustedPublicationWorker(repositoryStore, authority, transport, {
     leaseOwner: `${runId}:publisher`,
     leaseDurationMs: 60_000,
-    retryBackoffMs: 1_000,
     workflow: "pull_request_review",
     runId,
     now,
