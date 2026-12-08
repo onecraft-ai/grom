@@ -14,6 +14,7 @@ import {
   GitHubInstallationTokenProvider,
   loadGitHubAppPrivateKey,
   observeGitHubAppIdentity,
+  RepositoryScopedGitHubInstallationTokenProvider,
 } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
@@ -561,8 +562,14 @@ export async function createReport(
       protectedFile(configuration.githubAppPrivateKeyPath, "GitHub App private key"),
     );
     repositories = configuration.githubRepositories ?? [];
+    const repositoryIdByFullName = new Map(
+      repositories.map((entry) => [
+        `${entry.owner.toLocaleLowerCase("en-US")}/${entry.name.toLocaleLowerCase("en-US")}`,
+        entry.repositoryId,
+      ]),
+    );
     api = new InstallationGitHubRestApi(
-      new GitHubInstallationTokenProvider({
+      new RepositoryScopedGitHubInstallationTokenProvider({
         appId: configuration.githubAppId,
         installationId: configuration.githubInstallationId,
         privateKey,
@@ -572,6 +579,13 @@ export async function createReport(
             : repositories.map(({ repositoryId }) => repositoryId),
         permissions: reportFeedbackTokenPermissions,
       }),
+      globalThis.fetch,
+      {
+        resolveRepositoryId: (owner, name) =>
+          repositoryIdByFullName.get(
+            `${owner.toLocaleLowerCase("en-US")}/${name.toLocaleLowerCase("en-US")}`,
+          ),
+      },
     );
   }
   const nowMs = options.nowMs ?? Date.now();

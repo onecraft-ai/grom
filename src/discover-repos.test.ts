@@ -651,7 +651,7 @@ test(
 );
 
 test(
-  "enforces the registry's 1 to 100 repositories and syntax by construction",
+  "discovers more than 500 repositories and enforces non-empty registry and syntax by construction",
   withTempDirectory(async (directory) => {
     const keyPath = writeKey(join(directory, "key.pem"));
     const base = options({ appId: "1", privateKeyPath: keyPath });
@@ -660,24 +660,43 @@ test(
       /no accessible repositories; grant repository access/,
     );
 
-    const page2 = `${api}/installation/repositories?per_page=100&page=2`;
-    const many = Array.from({ length: 101 }, (_, index) =>
+    const total = 505;
+    const many = Array.from({ length: total }, (_, index) =>
       repository(index + 1, "acme", `repo-${String(index).padStart(3, "0")}`),
     );
+    const pageUrl = (page: number) => `${api}/installation/repositories?per_page=100&page=${page}`;
     const routes = {
       ...singleInstallationRoutes([]),
       [`GET ${repositoriesUrl}`]: {
-        body: { total_count: 101, repositories: many.slice(0, 100) },
-        next: page2,
+        body: { total_count: total, repositories: many.slice(0, 100) },
+        next: pageUrl(2),
       },
-      [`GET ${page2}`]: { body: { total_count: 101, repositories: many.slice(100) } },
+      [`GET ${pageUrl(2)}`]: {
+        body: { total_count: total, repositories: many.slice(100, 200) },
+        next: pageUrl(3),
+      },
+      [`GET ${pageUrl(3)}`]: {
+        body: { total_count: total, repositories: many.slice(200, 300) },
+        next: pageUrl(4),
+      },
+      [`GET ${pageUrl(4)}`]: {
+        body: { total_count: total, repositories: many.slice(300, 400) },
+        next: pageUrl(5),
+      },
+      [`GET ${pageUrl(5)}`]: {
+        body: { total_count: total, repositories: many.slice(400, 500) },
+        next: pageUrl(6),
+      },
+      [`GET ${pageUrl(6)}`]: {
+        body: { total_count: total, repositories: many.slice(500) },
+      },
     };
-    assertFailure(
-      await run(base, routes),
-      /can access 101 repositories, but the registry accepts 1 to 100; narrow .*--repo/,
-    );
+    const all = await run(base, routes);
+    assert.equal(all.code, 0, all.stderr);
+    assert.equal(parseRepositoryRegistry(all.stdout).repositories.length, total);
+
     const narrowed = await run(
-      { ...base, repositories: ["acme/repo-100", "acme/repo-000"] },
+      { ...base, repositories: ["acme/repo-504", "acme/repo-000"] },
       routes,
     );
     assert.equal(narrowed.code, 0, narrowed.stderr);
