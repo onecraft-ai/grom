@@ -3,7 +3,7 @@ import { mkdir, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
-import { InstallationGitHubRestApi } from "./github-publication.js";
+import { GitHubRestError, InstallationGitHubRestApi } from "./github-publication.js";
 import { type GromConfig, resolveGromConfig } from "./grom-config.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
@@ -272,6 +272,25 @@ async function runQueueHost(
     maxTotalBytes: 512 * 1024 ** 2,
     onFailure: () => logger.warn("queue.flight_recorder_failed"),
   });
+  const readyAt = (repositoryId: string): number => {
+    const route = targets.get(repositoryId);
+    return route === undefined
+      ? Infinity
+      : Math.max(route.wakes.readyAt, gates.get(route.target.installationId)?.pauseUntilMs ?? 0);
+  };
+  const dispatchDue = (): void => {
+    if (delivery.pollRequested) {
+      delivery.pollRequested = false;
+      consumer.poll();
+    }
+    for (const due of consumer.takeDue(readyAt)) {
+      const route = targets.get(due.repositoryId);
+      if (route === undefined) throw new Error("Queue wake is outside the configured repositories");
+      route.wakes.readyAt = Infinity;
+      route.wakes.pending.push(due);
+      route.wakes.signal.notify();
+    }
+  };
   const runners = swept
     .filter((route) => route !== null)
     .map(async (route) => {
@@ -293,31 +312,15 @@ async function runQueueHost(
           logger,
           wakes,
           delivery,
+          dispatchDue,
         });
       } catch (error) {
         stopped(route, "queue_repository_failed", error);
       }
     });
-  const readyAt = (repositoryId: string): number => {
-    const route = targets.get(repositoryId);
-    return route === undefined
-      ? Infinity
-      : Math.max(route.wakes.readyAt, gates.get(route.target.installationId)?.pauseUntilMs ?? 0);
-  };
   const dispatch = async () => {
     while (!signal.aborted) {
-      if (delivery.pollRequested) {
-        delivery.pollRequested = false;
-        consumer.poll();
-      }
-      for (const due of consumer.takeDue(readyAt)) {
-        const route = targets.get(due.repositoryId);
-        if (route === undefined)
-          throw new Error("Queue wake is outside the configured repositories");
-        route.wakes.readyAt = Infinity;
-        route.wakes.pending.push(due);
-        route.wakes.signal.notify();
-      }
+      dispatchDue();
       const deadline = consumer.nextDeadlineMs(readyAt);
       await delivery.signal.wait(deadline === null ? 2_147_483_647 : deadline - Date.now(), signal);
     }
@@ -351,6 +354,7 @@ async function startRepositoryQueue(
     logger,
     wakes,
     delivery,
+    dispatchDue,
   }: {
     readonly repository: QueueRepository;
     readonly flight: QueueFlightRecorder;
@@ -362,6 +366,7 @@ async function startRepositoryQueue(
     readonly logger: ReturnType<typeof createLogger>;
     readonly wakes: RepositoryWakes;
     readonly delivery: DeliverySignal;
+    readonly dispatchDue: () => void;
   },
 ): Promise<void> {
   const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
@@ -426,6 +431,26 @@ async function startRepositoryQueue(
       repositoryIds: [repositoryId],
       permissions: queueCheckRunPermissions,
     }),
+  );
+  // Bounded timeout + abort signal so a hung reaction write never stalls the queue cycle or shutdown.
+  const boundedReactionFetch: typeof globalThis.fetch = (input, init) => {
+    const timeout = AbortSignal.timeout(10_000);
+    const requestSignal = init?.signal
+      ? AbortSignal.any([signal, timeout, init.signal])
+      : AbortSignal.any([signal, timeout]);
+    return globalThis.fetch(input, { ...init, signal: requestSignal });
+  };
+  // The reaction client mints its write token lazily only when canary/active rejects a command.
+  const reactionApi = new InstallationGitHubRestApi(
+    new GitHubInstallationTokenProvider({
+      appId: config.appId,
+      installationId: config.installationId,
+      privateKey,
+      repositoryIds: [repositoryId],
+      permissions: { issues: "write" },
+      fetch: boundedReactionFetch,
+    }),
+    boundedReactionFetch,
   );
   const checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
     publishQueueCheckRun(checkRunApi, {
@@ -552,10 +577,15 @@ async function startRepositoryQueue(
       continue;
     }
     const start = Date.now();
+    if (start >= nextPoll) {
+      // Claim due deliveries synchronously before starting a scheduled cycle; otherwise a cycle
+      // slower than pollIntervalMs starves dispatch() and leaves pending deliveries undrained.
+      wakes.readyAt = lastStartMs + api.pollIntervalMs;
+      delivery.pollRequested = true;
+      dispatchDue();
+    }
     const due = wakes.pending.splice(0);
     if (start >= nextPoll || due.length > 0) {
-      // The scheduled poll also gives deferred commands another chance to be claimed.
-      if (start >= nextPoll) requestDeliveryPoll(delivery);
       wakes.readyAt = Infinity;
       const reconcile = start >= nextReconcile || due.some((item) => item.reconcile);
       for (const item of due) {
@@ -584,6 +614,40 @@ async function startRepositoryQueue(
           }
           // Commit command decisions before they can authorize a landing.
           consumer.settleSome(settlements);
+          for (const command of commands) {
+            if (
+              applied.settlements.get(command.deliveryId)?.reasonCode !==
+              queueDeliveryReasonCodes.commandUnauthorized
+            ) {
+              continue;
+            }
+            const repositoryName = `${config.owner}/${config.name}`;
+            const subject = `pull_request#${command.prNumber}`;
+            logger.info("queue.command_rejected", {
+              repository: repositoryName,
+              subject,
+              deliveryId: command.deliveryId,
+              reasonCode: queueDeliveryReasonCodes.commandUnauthorized,
+            });
+            if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
+            try {
+              await reactionApi.request(
+                "POST",
+                `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
+                { content: "confused" },
+              );
+            } catch (error) {
+              if (signal.aborted) continue;
+              logger.warn("queue.command_rejection_notify_failed", {
+                repository: repositoryName,
+                subject,
+                deliveryId: command.deliveryId,
+                reasonCode: "command_rejection_notify_failed",
+                ...(error instanceof GitHubRestError ? { status: String(error.status) } : {}),
+                error,
+              });
+            }
+          }
           paused = applied.paused;
           return !paused;
         });

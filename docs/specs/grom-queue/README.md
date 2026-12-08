@@ -6,7 +6,7 @@ GROM Queue runs in `grom serve` for one configured repository and its default br
 | --- | --- | --- |
 | Disabled policy | Observe the base, pull requests, and CI | None |
 | Shadow | Assemble local singleton and size-three scenarios | None |
-| Canary | Publish exact speculative commits and evaluate required CI | Ephemeral refs and optional Check Runs |
+| Canary | Publish exact speculative commits and evaluate required CI | Ephemeral refs, optional Check Runs, and `confused` reactions on unauthorized commands |
 | Active | Try an already-green head on the live base, then fall back to speculative CI | Canary writes and verified target-branch landing |
 
 The instance and repository both enable the queue. The safer of their modes wins. An unresolved landing receipt blocks new speculative work until the live target resolves it. On a downgrade the queue reconciles receipts, supersedes other open speculative batches, and defers ref cleanup until canary or active mode allows writes.

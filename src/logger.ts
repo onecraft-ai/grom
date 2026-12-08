@@ -41,6 +41,8 @@ type LogEvent =
   | "queue.repository_stopped"
   | "queue.landing"
   | "queue.landing_degraded"
+  | "queue.command_rejected"
+  | "queue.command_rejection_notify_failed"
   | "runtime.error"
   | "state.transition"
   | "specification.publication_recovered"
