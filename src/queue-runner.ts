@@ -30,6 +30,7 @@ import { partitionQueueLanes } from "./queue-lanes.js";
 import { evaluateQueueEligibility } from "./queue-policy.js";
 import {
   compareQueueCommands,
+  confirmedFailureStands,
   gateQueueReadiness,
   parseQueueLabels,
   type QueueCheckRunSync,
@@ -40,11 +41,14 @@ import {
 } from "./queue-runtime-policy.js";
 import type { QueueSpeculation, SpeculativeMode } from "./queue-speculation.js";
 import {
+  confirmedQueueBatchId,
   isSpeculativeQueueBatch,
   landingBatchStates,
   planRecordedQueueStep,
+  type QueueBatchRecord,
   type QueueEvent,
   type QueueItemRecord,
+  type QueueSnapshot,
   shadowQueueAttemptKind,
   terminalQueueItemStates,
 } from "./queue-state-machine.js";
@@ -118,6 +122,7 @@ function touchesWorkflow(paths: readonly string[]): boolean {
   );
 }
 
+const confirmedFailure = { status: "blocked", reason: "singleton_failure_confirmed" } as const;
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
 // GitHub timestamps have second precision, and changes can become visible during the crawl.
 const closedReconcileOverlapMs = 5_000;
@@ -563,6 +568,10 @@ export class QueueRunner {
         if (!Array.isArray(members) || members.length === 0) {
           throw new Error("Missing landed Queue members");
         }
+        const snapshot = repository.loadSnapshot(this.#repositoryId);
+        const landedBatch = snapshot.batches.get(receipt.batchId);
+        const flake =
+          landedBatch !== undefined && this.#confirmedBatchId(landedBatch, snapshot) !== null;
         let published = true;
         for (const value of members) {
           const member = object(value);
@@ -571,6 +580,7 @@ export class QueueRunner {
             repositoryId: this.#repositoryId,
             prNumber: id(member.prNumber),
             headSha: sha(member.headSha),
+            ...(flake ? { reasonCode: "flake_confirmed" } : {}),
             verify: async () => {
               const live = await this.#livePolicy();
               return live !== null && queueCheckRunsAllowed(live);
@@ -581,6 +591,12 @@ export class QueueRunner {
         if (published) this.#publishedLandings.add(receipt.id);
       });
     }
+  }
+
+  #confirmedBatchId(batch: QueueBatchRecord, snapshot: QueueSnapshot): string | null {
+    const parent =
+      batch.parentBatchId === null ? undefined : snapshot.batches.get(batch.parentBatchId);
+    return confirmedQueueBatchId(batch, parent);
   }
 
   async #sweepPullPins(): Promise<void> {
@@ -699,7 +715,18 @@ export class QueueRunner {
         closed.items.filter((pull) => pull.updatedAtMs >= cutoff).map((pull) => pull.number),
       );
       const numbers = new Set([...open.items.map((pull) => pull.number), ...closedPending]);
-      for (const item of repository.loadSnapshot(this.#repositoryId).items.values()) {
+      const knownItems = [...repository.loadSnapshot(this.#repositoryId).items.values()];
+      const stillEvicted = (pull: ObservedPull, items: readonly QueueItemRecord[]) =>
+        confirmedFailureStands({
+          items,
+          prNumber: pull.prNumber,
+          headSha: pull.headSha,
+          baseRef: pull.baseRef,
+          requeuedAtMs: policy.optIn.commands
+            ? (this.options.commands?.latestEnqueueAtMs(pull.prNumber, pull.headSha) ?? null)
+            : null,
+        });
+      for (const item of knownItems) {
         if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
       }
 
@@ -785,6 +812,9 @@ export class QueueRunner {
           readiness,
         });
         readiness = gated.readiness;
+        if (gated.optIn?.eligible === true && stillEvicted(pull, knownItems)) {
+          readiness = confirmedFailure;
+        }
         optIns.set(pull, gated.optIn);
         observations.set(pull, readiness);
       }
@@ -820,23 +850,30 @@ export class QueueRunner {
       if (checkRuns !== undefined && queueCheckRunsAllowed(policy)) {
         syncCheckRuns = async () => {
           const snapshot = repository.loadSnapshot(this.#repositoryId);
-          const testing = new Set(
-            [...snapshot.batches.values()]
-              .filter(
-                (batch) =>
-                  batch.state === "testing" &&
-                  isSpeculativeQueueBatch(batch) &&
-                  batch.targetRef === targetRef &&
-                  batch.baseSha === base &&
-                  batch.scenarioId === mode,
-              )
-              .flatMap(({ members }) => members.map(({ itemId }) => itemId)),
-          );
+          const testing = new Map<string, boolean>();
+          for (const batch of snapshot.batches.values()) {
+            if (
+              batch.state !== "testing" ||
+              !isSpeculativeQueueBatch(batch) ||
+              batch.targetRef !== targetRef ||
+              batch.baseSha !== base ||
+              batch.scenarioId !== mode
+            )
+              continue;
+            const confirming = this.#confirmedBatchId(batch, snapshot) !== null;
+            for (const { itemId } of batch.members) testing.set(itemId, confirming);
+          }
           const items = [...snapshot.items.values()];
           const published: Record<string, number> = {};
           for (const [pull, readiness] of observations) {
             if (!pull.open || pull.baseRef !== targetRef) continue;
             const optIn = optIns.get(pull) ?? null;
+            const tested = items.find(
+              (item) =>
+                item.prNumber === pull.prNumber &&
+                item.headSha === pull.headSha &&
+                testing.has(item.id),
+            );
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -844,13 +881,13 @@ export class QueueRunner {
                 prNumber: pull.prNumber,
                 headSha: pull.headSha,
                 optIn,
-                readiness,
-                testing: items.some(
-                  (item) =>
-                    item.prNumber === pull.prNumber &&
-                    item.headSha === pull.headSha &&
-                    testing.has(item.id),
-                ),
+                // An eviction recorded in this cycle is shown now, not one poll later.
+                readiness:
+                  optIn?.eligible === true && stillEvicted(pull, items)
+                    ? confirmedFailure
+                    : readiness,
+                testing: tested !== undefined,
+                confirming: tested !== undefined && testing.get(tested.id) === true,
                 verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
               }),
             );

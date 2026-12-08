@@ -219,3 +219,7 @@ speculativeQueueScenario("workflow");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
 speculativeQueueScenario("hung");
+speculativeQueueScenario("confirm_flake");
+speculativeQueueScenario("confirm_evict");
+speculativeQueueScenario("confirm_missing");
+speculativeQueueScenario("confirm_infra");

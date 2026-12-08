@@ -10,9 +10,9 @@ import {
   recordQueueWebhookDelivery,
 } from "./queue-webhook.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
-import { queueDeliveryDispositions, type QueueRepository } from "./storage/queue-repository.js";
-import { issueSemanticActions } from "./storage/repository.js";
+import { type QueueRepository, queueDeliveryDispositions } from "./storage/queue-repository.js";
 import type { CoordinatorRepository, JsonObject, RecordDelivery } from "./storage/repository.js";
+import { issueSemanticActions } from "./storage/repository.js";
 
 export const maxGitHubWebhookBodyBytes = 5 * 1024 * 1024;
 
@@ -227,6 +227,7 @@ async function handleWebhook(
       deliveryId,
       eventName,
       payload,
+      rawBody: body,
       receivedAtMs,
       nextId: options.nextId,
     });

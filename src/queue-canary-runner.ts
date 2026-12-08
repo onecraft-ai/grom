@@ -23,8 +23,11 @@ export class CanaryQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
   async passed({ batch, members }: QueueBatchComposition, cycle: QueueModeCycle): Promise<"stop"> {
     const { parentBatchId, attemptKind, id: batchId } = batch;
     const payload = { batchId };
+    // A retry or a confirmation stands in for the batch it re-tested.
     const original =
-      attemptKind === speculativeQueueAttemptKinds.retry && parentBatchId !== null
+      (attemptKind === speculativeQueueAttemptKinds.retry ||
+        attemptKind === speculativeQueueAttemptKinds.confirm) &&
+      parentBatchId !== null
         ? this.repository.getBatch(batch.repositoryId, parentBatchId)?.batch
         : batch;
 

@@ -77,6 +77,22 @@ const presentation: Readonly<
   },
 };
 
+/** What a reason code means for the pull request author, where the code alone does not say. */
+const reasonHints: ReadonlyMap<string, string> = new Map([
+  [
+    "confirming_failure",
+    "A required check failed on the first merge candidate. One freshly assembled candidate is being tested before the pull request is removed.",
+  ],
+  [
+    "flake_confirmed",
+    "A required check failed on the first merge candidate and passed on a freshly assembled one. The first failure was recorded as a flake.",
+  ],
+  [
+    "singleton_failure_confirmed",
+    "A required check failed on two independently assembled merge candidates. The pull request re-enters the queue on a new commit or, where command opt-in is enabled, on a new `/grom queue` comment.",
+  ],
+]);
+
 function assertTarget(target: QueueCheckRunTarget): void {
   if (!/^[1-9][0-9]*$/u.test(target.repositoryId)) {
     throw new Error("queue check run repository ID is invalid");
@@ -100,9 +116,11 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
   if (input.reasonCode !== undefined && !/^[a-z0-9_]{1,64}$/u.test(input.reasonCode)) {
     throw new Error("queue check run reason code is invalid");
   }
+  const hint = input.reasonCode === undefined ? undefined : reasonHints.get(input.reasonCode);
   const summary = [
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
     ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
+    ...(hint === undefined ? [] : [hint]),
   ].join("\n\n");
   const conclusion =
     input.state === "evicted" &&

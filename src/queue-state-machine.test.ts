@@ -313,6 +313,91 @@ test("the ledger replays an interaction and releases both members without evicti
   assert.equal(snapshot.batches.get("batch-1")?.failureReason, "interaction");
 });
 
+test("a confirmed singleton failure evicts the head and a flake changes no state", () => {
+  const built = (at: number, batchId: string): QueueEvent =>
+    queueEvent(at, {
+      kind: "batch_built",
+      payload: { batchId, treeSha: sha("e"), batchSha: sha("f"), ortDurationMs: 3 },
+    });
+  const red = (at: number, batchId: string): QueueEvent =>
+    queueEvent(at, {
+      kind: "batch_cancelled",
+      payload: { batchId, reason: "required_check_failed" },
+    });
+  const flake = queueEvent(8_000, {
+    kind: "batch_flake_confirmed",
+    payload: { batchId: "confirm-1", failedBatchId: "batch-1" },
+  });
+  const events = [
+    prObserved(1_000, 1, "b"),
+    batchStarted(2_000, "batch-1", [item(1)]),
+    built(3_000, "batch-1"),
+    signal(4_000, "batch_testing_started", "batch-1"),
+    red(5_000, "batch-1"),
+    batchStarted(6_000, "confirm-1", [item(1)], {
+      attemptKind: "speculative_confirm",
+      parentBatchId: "batch-1",
+      depth: 1,
+    }),
+    built(6_500, "confirm-1"),
+    signal(7_000, "batch_testing_started", "confirm-1"),
+    flake,
+    queueEvent(8_500, {
+      kind: "batch_flake_confirmed",
+      payload: { batchId: "confirm-1", failedBatchId: "batch-9" },
+    }),
+    red(9_000, "confirm-1"),
+    queueEvent(9_500, {
+      kind: "item_evicted",
+      payload: { itemId: item(1), reason: "singleton_failure_confirmed" },
+    }),
+    // The same head observed again on a moved base is a new generation, never the evicted one.
+    prObserved(10_000, 1, "b", {
+      readiness: "blocked",
+      readinessReason: "singleton_failure_confirmed",
+    }),
+    queueEvent(11_000, { kind: "base_advanced", payload: { targetRef: "main", sha: sha("d") } }),
+  ];
+  assert.deepEqual(validateQueueEvent(flake), flake);
+  const { snapshot, plans } = fold(events);
+  assert.deepEqual(replayQueueEvents(events.map(validateQueueEvent)), snapshot);
+  // The first red run only releases the member: nothing is blamed before the confirmation.
+  assert.deepEqual(brief(plans[4]), [
+    ["batch", "batch-1", "testing", "cancelled", "required_check_failed"],
+    ["item", item(1), "batched", "queued", "batch_released"],
+  ]);
+  assert.equal(plans[8]?.ignoredReason, null);
+  assert.deepEqual(brief(plans[8]), []);
+  assert.deepEqual(plans[8]?.effects, []);
+  assert.equal(plans[9]?.ignoredReason, "unknown_batch");
+  assert.deepEqual(brief(plans[11]), [
+    ["item", item(1), "queued", "evicted", "singleton_failure_confirmed"],
+  ]);
+  assert.deepEqual(brief(plans[12]), [["item", item(1, 2), null, "observed", null]]);
+  assert.deepEqual(brief(plans[13]), []);
+  assert.equal(snapshot.items.get(item(1))?.terminalReason, "singleton_failure_confirmed");
+  assert.equal(snapshot.items.get(item(1, 2))?.state, "observed");
+  assert.equal(snapshot.batches.get("confirm-1")?.attemptKind, "speculative_confirm");
+  for (const payload of [
+    { batchId: "confirm-1" },
+    { batchId: "confirm-1", failedBatchId: "" },
+    { batchId: "confirm-1", failedBatchId: "batch-1", extra: true },
+  ]) {
+    assert.throws(
+      () =>
+        parseQueueEvent({
+          eventId: "event-8000",
+          repositoryId,
+          kind: "batch_flake_confirmed",
+          observedAtMs: 8_000,
+          simulated: true,
+          payloadJson: JSON.stringify(payload),
+        }),
+      /queue event payload batch_flake_confirmed is invalid/u,
+    );
+  }
+});
+
 test("recorded batch splits require a registered reason", () => {
   for (const reason of [undefined, null, "bogus"]) {
     assert.throws(

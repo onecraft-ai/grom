@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -118,12 +118,17 @@ async function queueWebhookFixture(
     event: string,
     payload: Record<string, unknown>,
     headers: Record<string, string> = {},
+    indent?: number,
   ): Promise<number> => {
-    const body = JSON.stringify({
-      installation: { id: 100000001 },
-      repository: { id: 200000001, full_name: "Acme/Work" },
-      ...payload,
-    });
+    const body = JSON.stringify(
+      {
+        installation: { id: 100000001 },
+        repository: { id: 200000001, full_name: "Acme/Work" },
+        ...payload,
+      },
+      null,
+      indent,
+    );
     const request = new IncomingMessage(new Socket());
     request.method = "POST";
     request.url = "/webhooks/github";
@@ -190,16 +195,32 @@ test("queue-only webhook deliveries require signature, delivery ID and repositor
 test("queue webhooks wake pending deliveries, retain ignored deliveries and reject digest conflicts", async (t) => {
   const { send, queue, queuePath, callbacks, errors } = await queueWebhookFixture(t);
   const headers = { "x-github-delivery": "same-delivery" };
-  const status = { sha: "b".repeat(40) };
-  assert.equal(await send("status", status, headers), 202);
-  assert.equal(await send("status", status, headers), 202);
+  const status = { sha: "b".repeat(40), extra: "unused" };
+  assert.equal(await send("status", status, headers, 2), 202);
+  assert.equal(await send("status", status, headers, 2), 202);
   assert.equal(callbacks.queue, 2);
   const [delivery] = queue.listPendingDeliveries();
   assert.ok(delivery);
+  const rawBody = JSON.stringify(
+    {
+      installation: { id: 100000001 },
+      repository: { id: 200000001, full_name: "Acme/Work" },
+      ...status,
+    },
+    null,
+    2,
+  );
+  assert.equal(
+    delivery.payloadDigest,
+    `sha256:${createHash("sha256").update(rawBody).digest("hex")}`,
+  );
+  assert.equal(delivery.payloadJson, "{}");
   assert.equal(queue.markDeliveryProcessed(delivery.id, "processed", delivery.receivedAtMs), true);
-  assert.equal(await send("status", status, headers), 202);
-  assert.equal(await send("status", { sha: "a".repeat(40) }, headers), 503);
-  assert.ok(errors[0] instanceof QueueEventConflictError);
+  assert.equal(await send("status", status, headers, 2), 202);
+  assert.equal(await send("status", status, headers), 503);
+  assert.equal(await send("status", { ...status, extra: "changed" }, headers, 2), 503);
+  assert.equal(errors.length, 2);
+  assert.ok(errors.every((error) => error instanceof QueueEventConflictError));
   assert.equal(await send("check_run", { action: "requested_action" }), 202);
   assert.equal(await send("push", { after: "0".repeat(40) }), 202);
   assert.equal(callbacks.queue, 2);

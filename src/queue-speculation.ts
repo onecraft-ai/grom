@@ -12,6 +12,7 @@ import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.
 import { planSpeculativeQueueBatch } from "./queue-policy.js";
 import type { PreparedCandidates, QueueModeCycle } from "./queue-runner.js";
 import {
+  confirmedQueueBatchId,
   isSpeculativeQueueBatch,
   landingBatchStates,
   type QueueBatchRecord,
@@ -48,6 +49,23 @@ function digest(value: object): string {
 
 function speculativeRef(batch: Pick<QueueBatchRecord, "id" | "laneKey">): string {
   return queueEphemeralRef(batch.laneKey, batch.id.replaceAll("-", "").slice(0, 20));
+}
+
+export type SpeculationPublishOutcome =
+  | { readonly kind: "done" }
+  | { readonly kind: "conflicted"; readonly conflictIndex: number };
+
+function excludeConflictingMember<T extends { readonly id: string }>(
+  remaining: readonly T[],
+  members: readonly { readonly id: string }[],
+  conflictIndex: number,
+): T[] {
+  if (members.length <= 1) {
+    const tested = new Set(members.map(({ id }) => id));
+    return remaining.filter(({ id }) => !tested.has(id));
+  }
+  const culprit = members[conflictIndex] ?? members.at(-1);
+  return culprit === undefined ? [...remaining] : remaining.filter(({ id }) => id !== culprit.id);
 }
 
 export class QueueSpeculation {
@@ -114,7 +132,7 @@ export class QueueSpeculation {
       readonly predecessor?: QueueBatchComposition;
       readonly attemptKind?: string;
     },
-  ): Promise<void> {
+  ): Promise<SpeculationPublishOutcome> {
     const { batchId, mode, laneKey, members, parent, predecessor } = input;
     const { baseSha, detail, verifySpeculation } = cycle;
     const { mirror, repository, targetRef, refPublisher, signal } = this.options;
@@ -122,7 +140,7 @@ export class QueueSpeculation {
     if (candidateBaseSha === null) throw new Error("Missing predecessor candidate SHA");
     const verifiedMembers =
       predecessor === undefined ? members : [...predecessor.members, ...members];
-    if (!(await verifySpeculation(baseSha, verifiedMembers, mode))) return;
+    if (!(await verifySpeculation(baseSha, verifiedMembers, mode))) return { kind: "done" };
     const authorDateMs = this.#now();
     this.record({
       kind: "batch_assembly_started",
@@ -158,7 +176,7 @@ export class QueueSpeculation {
             kind: "batch_assembly_failed",
             payload: { batchId, ortDurationMs: null, steps: [] },
           });
-          return;
+          return { kind: "done" };
         }
       }
       const result = await mirror.assembleBatch(
@@ -169,14 +187,22 @@ export class QueueSpeculation {
         this.options.signal,
       );
       this.record(result);
-      if (result.kind !== "batch_built") return;
+      if (result.kind === "batch_conflicted") {
+        const conflictIndex =
+          result.payload.steps?.findIndex((step) => step.outcome === "conflict") ?? -1;
+        return {
+          kind: "conflicted",
+          conflictIndex: conflictIndex === -1 ? members.length - 1 : conflictIndex,
+        };
+      }
+      if (result.kind !== "batch_built") return { kind: "done" };
       const candidateSha = result.payload.batchSha;
       if (!(await verifySpeculation(baseSha, verifiedMembers, mode))) {
         this.record({
           kind: "batch_superseded",
           payload: { batchId, reason: "member_withdrawn" },
         });
-        return;
+        return { kind: "done" };
       }
       const composition = repository.getBatch(this.#repositoryId, batchId);
       if (composition?.batch.state !== "built") throw new Error("Missing built queue batch");
@@ -194,6 +220,7 @@ export class QueueSpeculation {
         });
         detail.speculation = { batchId, status: "ref_publish_failed" };
       }
+      return { kind: "done" };
     } finally {
       await mirror.releaseBatch(batchId);
     }
@@ -355,11 +382,23 @@ export class QueueSpeculation {
       batch.parentBatchId === null
         ? undefined
         : repository.getBatch(this.#repositoryId, batch.parentBatchId);
+    const failedBatchId = confirmedQueueBatchId(batch, parent?.batch);
     if (gate.status === "passed") {
       if (pipeline?.kind === "dependent" && !pipeline.orderCurrent) return "stop";
       if (!(await verifySpeculation(baseSha, verifiedMembers, mode))) {
         if (mode === "canary") await this.#supersede(batchId, "member_withdrawn", cycle);
         return "stop";
+      }
+      if (failedBatchId !== null && batch.state === "testing") {
+        // The batch stays in `testing` until the verdict is recorded, so the identity keeps a
+        // repeated settlement from counting the same flake twice.
+        this.#events.append(
+          this.#events.event(
+            { kind: "batch_flake_confirmed", payload: { batchId, failedBatchId } },
+            `flake:${batchId}`,
+          ),
+        );
+        detail.speculativeFlake = { batchId, failedBatchId };
       }
       return verdict.passed(composition, cycle);
     }
@@ -377,8 +416,16 @@ export class QueueSpeculation {
     // Keep that result on AB and leave standalone B eligible for the normal policy.
     const standalone = batch.predecessor === undefined;
     const retry = standalone && gate.status === "infra_failure" && !retryUsed;
-    const bisect =
-      standalone && gate.status === "failed" && batch.state === "testing" && members.length > 1;
+    const failed = standalone && gate.status === "failed" && batch.state === "testing";
+    const bisect = failed && members.length > 1;
+    const [single] = members;
+    const singleton = failed && members.length === 1 ? single : undefined;
+    // Only a reported failure is confirmed. Missing checks and infrastructure failures never
+    // blame the member, so they keep their own bounded handling.
+    const confirm =
+      singleton !== undefined &&
+      failedBatchId === null &&
+      cycle.policy.speculation.confirmFailedSingleton;
     if (bisect) {
       this.record({ kind: "batch_checks_failed", payload });
       this.record({ kind: "batch_bisection_started", payload });
@@ -391,7 +438,16 @@ export class QueueSpeculation {
     } else {
       cancel(gate.reason);
     }
-    if (retry || bisect) {
+    if (singleton !== undefined && failedBatchId !== null) {
+      // Two independent candidates of the same head failed: the member leaves the queue until a
+      // new head or an explicit re-enqueue, whatever the base does meanwhile.
+      this.record({
+        kind: "item_evicted",
+        payload: { itemId: singleton.itemId, reason: "singleton_failure_confirmed" },
+      });
+      report("evicted", "singleton_failure_confirmed");
+    }
+    if (retry || bisect || confirm) {
       if (pipeline?.kind === "prefix") await this.sweep(detail);
       await this.publish(cycle, {
         batchId: randomUUID(),
@@ -399,9 +455,12 @@ export class QueueSpeculation {
         laneKey: batch.laneKey,
         members: bisect ? members.slice(0, Math.ceil(members.length / 2)) : members,
         parent: batch,
+        // A new batch identity yields a new commit of the same tree, so CI runs from scratch.
         attemptKind: retry
           ? speculativeQueueAttemptKinds.retry
-          : speculativeQueueAttemptKinds.initial,
+          : confirm
+            ? speculativeQueueAttemptKinds.confirm
+            : speculativeQueueAttemptKinds.initial,
       });
     }
     return "stop";
@@ -441,16 +500,22 @@ export class QueueSpeculation {
       return;
     }
 
-    const selection = this.#select(cycle, mode, snapshot, paths);
-    if (selection === undefined) return;
-    const published = await attemptRead("speculation", () =>
-      this.publish(cycle, { ...selection, mode }),
-    );
-    if (published === null || mode !== "canary") return;
-    const updated = repository.loadSnapshot(this.#repositoryId);
-    const prefix = updated.batches.get(selection.batchId);
-    if (prefix !== undefined && this.#canPrecede(prefix)) {
-      await this.#fillCanary(cycle, updated, paths, prefix);
+    let current = snapshot;
+    for (;;) {
+      const selection = this.#select(cycle, mode, current, paths);
+      if (selection === undefined) return;
+      const published = await attemptRead("speculation", () =>
+        this.publish(cycle, { ...selection, mode }),
+      );
+      if (published === null) return;
+      current = repository.loadSnapshot(this.#repositoryId);
+      if (published.kind === "conflicted" && selection.members.length > 1) continue;
+      if (mode !== "canary") return;
+      const prefix = current.batches.get(selection.batchId);
+      if (prefix !== undefined && this.#canPrecede(prefix)) {
+        await this.#fillCanary(cycle, current, paths, prefix);
+      }
+      return;
     }
   }
 
@@ -554,6 +619,16 @@ export class QueueSpeculation {
         batchId = digest({ compositionId, attempt: attempt + 1 });
       }
       if (attempt > speculativeAttempts || snapshot.batches.has(batchId)) {
+        const prior = snapshot.batches.get(batchId);
+        if (prior?.state === "conflicted" && members.length > 1) {
+          const conflictIndex = prior.members.findIndex((m) => m.stepOutcome === "conflict");
+          remaining = excludeConflictingMember(
+            remaining,
+            members,
+            conflictIndex === -1 ? members.length - 1 : conflictIndex,
+          );
+          continue;
+        }
         const tested = new Set(members.map(({ id }) => id));
         remaining = remaining.filter(({ id }) => !tested.has(id));
         continue;

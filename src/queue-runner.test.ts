@@ -175,7 +175,11 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     assert.equal(applied.paused, false);
     assert.deepEqual(Object.fromEntries(applied.settlements), {
       "delivery-early": { disposition: "ignored", reasonCode: "command_stale_head" },
-      "delivery-command": { disposition: "processed", reasonCode: "command_authorized" },
+      "delivery-command": {
+        disposition: "processed",
+        reasonCode: "command_authorized",
+        headSha: "2".repeat(40),
+      },
     });
     await runner.cycle(false, counts());
     assert.deepEqual(readiness(), { 1: "eligible", 2: "eligible" });
@@ -558,7 +562,11 @@ test("dormant applyCommands authorizes opt-out commands so labeled PRs stay opte
     );
     assert.deepEqual(Object.fromEntries(dormant.settlements), {
       "dormant-enqueue": { disposition: "ignored", reasonCode: "queue_disabled" },
-      "dormant-remove": { disposition: "processed", reasonCode: "command_authorized" },
+      "dormant-remove": {
+        disposition: "processed",
+        reasonCode: "command_authorized",
+        headSha: "1".repeat(40),
+      },
     });
     await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
     assert.equal(commands.facts(1).at(-1)?.command, "remove");
@@ -738,7 +746,11 @@ test("immediate /grom queue on PR open queues check run while CI is pending and 
       },
     ]);
     assert.deepEqual(Object.fromEntries(applied.settlements), {
-      "enqueue-immediate": { disposition: "processed", reasonCode: "command_authorized" },
+      "enqueue-immediate": {
+        disposition: "processed",
+        reasonCode: "command_authorized",
+        headSha: "1".repeat(40),
+      },
     });
 
     // Cycle 1: CI has not reported yet -> check run is published as queued:check_never_reported.

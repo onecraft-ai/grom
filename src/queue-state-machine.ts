@@ -85,6 +85,8 @@ export const queueBlockedReasons = [
   "not_opted_in",
   "linear_history_unsupported",
   "workflow_permission_required",
+  // A required check failed on two independently assembled singleton candidates of this head.
+  "singleton_failure_confirmed",
 ] as const;
 
 export const queueUnknownReasons = [
@@ -178,6 +180,7 @@ export const queueEventKinds = [
   "batch_receipt_pending",
   "batch_cancelled",
   "batch_superseded",
+  "batch_flake_confirmed",
 ] as const;
 export type QueueEventKind = (typeof queueEventKinds)[number];
 
@@ -267,6 +270,8 @@ export const speculativeQueueAttemptKinds = {
   retry: "speculative_retry",
   interaction: "speculative_interaction",
   dependent: "speculative_dependent",
+  // One fresh candidate for a singleton whose required check failed, before the member is blamed.
+  confirm: "speculative_confirm",
 } as const;
 
 export function isSpeculativeQueueBatch(batch: QueueBatchRecord): boolean {
@@ -274,6 +279,18 @@ export function isSpeculativeQueueBatch(batch: QueueBatchRecord): boolean {
     !batch.simulated &&
     Object.values<string>(speculativeQueueAttemptKinds).includes(batch.attemptKind)
   );
+}
+
+// The failed singleton a batch re-tests: as its confirmation, or as the infra retry of one.
+export function confirmedQueueBatchId(
+  batch: QueueBatchRecord,
+  parent: QueueBatchRecord | undefined,
+): string | null {
+  const { confirm, retry } = speculativeQueueAttemptKinds;
+  if (batch.attemptKind === confirm) return batch.parentBatchId;
+  return batch.attemptKind === retry && parent?.attemptKind === confirm
+    ? parent.parentBatchId
+    : null;
 }
 
 const assemblyStepOutcomes = ["clean", "conflict", "technical_error"] as const;
@@ -307,6 +324,13 @@ export interface BatchSignalPayload {
   readonly batchId: string;
 }
 
+// A fact about two batches, not a transition: the confirmation candidate `batchId` passed the
+// required checks that failed on `failedBatchId` for the same member and base.
+export interface BatchFlakeConfirmedPayload {
+  readonly batchId: string;
+  readonly failedBatchId: string;
+}
+
 export type BatchSignalKind =
   | "batch_testing_started"
   | "batch_checks_passed"
@@ -335,6 +359,7 @@ export type QueueEventBody =
       readonly kind: "batch_cancelled" | "batch_superseded";
       readonly payload: BatchCancelledPayload;
     }
+  | { readonly kind: "batch_flake_confirmed"; readonly payload: BatchFlakeConfirmedPayload }
   | {
       readonly kind: "batch_split";
       readonly payload: BatchSignalPayload & {
@@ -926,7 +951,12 @@ function planBatchAssemblyStarted(
 
 type BatchProgressKind = Exclude<
   QueueEventKind,
-  "pr_observed" | "pr_closed" | "base_advanced" | "item_evicted" | "batch_assembly_started"
+  | "pr_observed"
+  | "pr_closed"
+  | "base_advanced"
+  | "item_evicted"
+  | "batch_assembly_started"
+  | "batch_flake_confirmed"
 >;
 
 interface BatchProgressRule {
@@ -961,7 +991,8 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
     event.kind === "pr_closed" ||
     event.kind === "base_advanced" ||
     event.kind === "item_evicted" ||
-    event.kind === "batch_assembly_started"
+    event.kind === "batch_assembly_started" ||
+    event.kind === "batch_flake_confirmed"
   ) {
     throw new Error(`queue event ${event.kind} is not a batch progress event`);
   }
@@ -1018,6 +1049,16 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
   return step.plan(null);
 }
 
+function planBatchFlakeConfirmed(
+  step: QueueStep,
+  payload: BatchFlakeConfirmedPayload,
+): QueueStepPlan {
+  const known = [payload.batchId, payload.failedBatchId].every(
+    (id) => step.batch(id) !== undefined,
+  );
+  return known ? step.plan(null) : step.ignore("unknown_batch");
+}
+
 // Pure and deterministic: the same snapshot, event, and clock always yield the same plan, and the
 // snapshot is never mutated. The runner executes effects and records their outcomes as new events.
 export function planQueueStep(
@@ -1037,6 +1078,8 @@ export function planQueueStep(
       return planItemEvicted(step, event.payload);
     case "batch_assembly_started":
       return planBatchAssemblyStarted(step, event.payload);
+    case "batch_flake_confirmed":
+      return planBatchFlakeConfirmed(step, event.payload);
     default:
       return planBatchProgress(step);
   }
@@ -1502,6 +1545,16 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
       return {
         kind,
         payload: { batchId: reader.text("batchId"), reason: reader.bisectionReason() },
+      };
+    }
+    case "batch_flake_confirmed": {
+      const reader = new PayloadReader(kind, payload, ["batchId", "failedBatchId"]);
+      return {
+        kind,
+        payload: {
+          batchId: reader.text("batchId"),
+          failedBatchId: reader.text("failedBatchId"),
+        },
       };
     }
     default: {

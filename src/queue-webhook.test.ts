@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { digestJson } from "./engines/contract.js";
 import {
   InvalidQueueWebhookPayloadError,
   type QueueWebhookEventName,
@@ -14,6 +14,7 @@ const head = "a".repeat(40);
 
 function record(eventName: QueueWebhookEventName, payload: JsonObject): RecordQueueDeliveryInput {
   const rows: RecordQueueDeliveryInput[] = [];
+  const rawBody = Buffer.from(JSON.stringify(payload, null, 2));
   const result = recordQueueWebhookDelivery({
     repository: {
       recordDelivery(input) {
@@ -24,6 +25,7 @@ function record(eventName: QueueWebhookEventName, payload: JsonObject): RecordQu
     deliveryId: "github-id",
     eventName,
     payload,
+    rawBody,
     receivedAtMs: 1000,
     nextId: () => "queue-id",
   });
@@ -37,15 +39,13 @@ function record(eventName: QueueWebhookEventName, payload: JsonObject): RecordQu
       githubDeliveryId: row.githubDeliveryId,
       eventName: row.eventName,
       payloadDigest: row.payloadDigest,
-      payloadJson: row.payloadJson,
       receivedAtMs: row.receivedAtMs,
     },
     {
       id: "queue-id",
       githubDeliveryId: "github-id",
       eventName,
-      payloadDigest: digestJson(payload),
-      payloadJson: JSON.stringify(payload),
+      payloadDigest: `sha256:${createHash("sha256").update(rawBody).digest("hex")}`,
       receivedAtMs: 1000,
     },
   );
@@ -83,6 +83,10 @@ test("queue webhook extracts the identity, subject and SHA for each supported ev
     assert.equal(row.disposition, "pending");
     assert.equal(row.reasonCode, null);
     assert.equal(row.processedAtMs, null);
+    assert.deepEqual(
+      JSON.parse(row.payloadJson),
+      event === "issue_comment" ? { comment: { body: "/grom queue", user: {} } } : {},
+    );
   }
 });
 
@@ -141,12 +145,14 @@ test("queue webhook ignores plain issue comments and branch deletions", () => {
   assert.equal(comment.reasonCode, "not_pull_request");
   assert.equal(comment.subjectNumber, 42);
   assert.equal(comment.processedAtMs, 1000);
+  assert.equal(comment.payloadJson, "{}");
 
-  const deletion = record("push", { ...scope, after: "0".repeat(40) });
+  const deletion = record("push", { ...scope, after: "0".repeat(40), ref: "refs/heads/main" });
   assert.equal(deletion.disposition, "ignored");
   assert.equal(deletion.reasonCode, "branch_deleted");
   assert.equal(deletion.headSha, null);
   assert.equal(deletion.processedAtMs, 1000);
+  assert.equal(deletion.payloadJson, "{}");
 });
 
 test("queue webhook keeps only exact queue command comments", () => {
@@ -179,6 +185,7 @@ test("queue webhook keeps only exact queue command comments", () => {
     assert.equal(row.reasonCode, "not_queue_command", JSON.stringify(comment));
     assert.equal(row.subjectNumber, 42);
     assert.equal(row.processedAtMs, 1000);
+    assert.equal(row.payloadJson, "{}");
   }
 });
 
@@ -200,7 +207,7 @@ test("queue webhook ignores its own grom/queue check run", () => {
   assert.equal(ci.reasonCode, null);
 });
 
-test("a check associated with multiple pull requests retains its SHA and payload", () => {
+test("a check associated with multiple pull requests keeps its SHA as metadata", () => {
   const check = {
     head_sha: head,
     pull_requests: [{ number: 42 }, { number: 43 }],
@@ -209,6 +216,40 @@ test("a check associated with multiple pull requests retains its SHA and payload
   assert.equal(row.subjectNumber, null);
   assert.equal(row.headSha, head);
   assert.equal(row.disposition, "pending");
+  assert.equal(row.payloadJson, "{}");
+});
+
+test("queue webhook retains only typed command and push fields", () => {
+  const extra = "unneeded webhook data".repeat(1_000);
+  const push = record("push", { ...scope, ref: "refs/heads/main", after: head, extra });
+  assert.deepEqual(JSON.parse(push.payloadJson), { ref: "refs/heads/main" });
+  const command = record("issue_comment", {
+    ...scope,
+    action: "created",
+    issue: { number: 42, pull_request: {}, extra },
+    comment: {
+      id: 901,
+      body: "/grom dequeue\n",
+      created_at: "2026-01-01T00:00:00Z",
+      user: { id: "200", login: "maintainer", type: "User", extra },
+      extra,
+    },
+  });
+  assert.deepEqual(JSON.parse(command.payloadJson), {
+    comment: {
+      id: 901,
+      body: "/grom dequeue\n",
+      created_at: "2026-01-01T00:00:00Z",
+      user: { id: "200", login: "maintainer", type: "User" },
+    },
+  });
+  const invalid = record("issue_comment", {
+    ...scope,
+    action: "created",
+    issue: { number: 42, pull_request: {} },
+    comment: { body: "/grom queue", id: { extra }, created_at: [extra], user: { login: [extra] } },
+  });
+  assert.deepEqual(JSON.parse(invalid.payloadJson), { comment: { body: "/grom queue", user: {} } });
 });
 
 test("queue webhook rejects malformed identity and extracted fields before writing", () => {
@@ -232,6 +273,7 @@ test("queue webhook rejects malformed identity and extracted fields before writi
           deliveryId: "invalid",
           eventName: "pull_request",
           payload: { ...scope, ...fields },
+          rawBody: Buffer.from(JSON.stringify({ ...scope, ...fields })),
           receivedAtMs: 1000,
           nextId: () => assert.fail("allocated an ID for an invalid payload"),
         }),

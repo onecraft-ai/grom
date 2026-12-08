@@ -3,8 +3,8 @@ import { parseGromQueueCommand } from "./queue-authority.js";
 import { queueCheckRunName } from "./queue-check-run.js";
 import {
   type QueueDeliveryRecordResult,
-  queueDeliveryDispositions,
   type QueueRepository,
+  queueDeliveryDispositions,
 } from "./storage/queue-repository.js";
 import type { JsonObject } from "./storage/repository.js";
 
@@ -46,6 +46,7 @@ interface QueueWebhookDelivery {
   readonly deliveryId: string;
   readonly eventName: QueueWebhookEventName;
   readonly payload: JsonObject;
+  readonly rawBody: Buffer;
   readonly receivedAtMs: number;
   readonly nextId: () => string;
 }
@@ -96,7 +97,7 @@ function subject(
     case "check_suite": {
       const check = object(payload[eventName]);
       const pulls: unknown = check?.pull_requests;
-      // The SHA can cover multiple PRs. Preserve the full association list in the payload.
+      // The SHA can cover multiple PRs, so only bind an unambiguous association.
       const pr = Array.isArray(pulls) && pulls.length === 1 ? object(pulls[0]) : undefined;
       return { subjectNumber: subjectNumber(pr?.number), headSha: sha(check?.head_sha) };
     }
@@ -109,6 +110,48 @@ function subject(
 
 function isQueueCommandComment(body: unknown): boolean {
   return typeof body === "string" && parseGromQueueCommand(body) !== "unrecognized";
+}
+
+function string(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function commentId(value: unknown): number | string | undefined {
+  return typeof value === "number" ? value : string(value);
+}
+
+function commandPayload(payload: JsonObject) {
+  const comment = object(payload.comment);
+  const user = object(comment?.user);
+  return {
+    comment: {
+      id: commentId(comment?.id),
+      body: string(comment?.body),
+      created_at: string(comment?.created_at),
+      user: { id: commentId(user?.id), login: string(user?.login), type: string(user?.type) },
+    },
+  };
+}
+
+type StoredQueueWebhookPayload =
+  | ReturnType<typeof commandPayload>
+  | { readonly ref: string }
+  | Record<string, never>;
+
+function storedPayload(
+  eventName: QueueWebhookEventName,
+  payload: JsonObject,
+  pending: boolean,
+): StoredQueueWebhookPayload {
+  if (pending && eventName === "issue_comment") return commandPayload(payload);
+  if (pending && eventName === "push" && typeof payload.ref === "string") {
+    return { ref: payload.ref };
+  }
+  return {};
+}
+
+function digest(body: Buffer | string): string {
+  return `sha256:${createHash("sha256").update(body).digest("hex")}`;
 }
 
 export function isQueueCommandWebhook(eventName: string | undefined, payload: JsonObject): boolean {
@@ -125,6 +168,7 @@ export function recordQueueWebhookDelivery({
   deliveryId,
   eventName,
   payload,
+  rawBody,
   receivedAtMs,
   nextId,
 }: QueueWebhookDelivery): QueueDeliveryRecordResult {
@@ -165,21 +209,25 @@ export function recordQueueWebhookDelivery({
     reasonCode = "own_check_run";
   }
   const pending = reasonCode === null;
-  const payloadJson = JSON.stringify(payload);
-  return repository.recordDelivery({
-    id: nextId(),
-    githubDeliveryId: deliveryId,
-    installationId,
-    repositoryId,
-    eventName,
-    action,
-    subjectNumber: target.subjectNumber,
-    headSha: branchDeleted ? null : target.headSha,
-    payloadDigest: `sha256:${createHash("sha256").update(payloadJson).digest("hex")}`,
-    payloadJson,
-    disposition: pending ? queueDeliveryDispositions.pending : queueDeliveryDispositions.ignored,
-    reasonCode,
-    receivedAtMs,
-    processedAtMs: pending ? null : receivedAtMs,
-  });
+  const payloadDigest = digest(rawBody);
+  const payloadJson = JSON.stringify(storedPayload(eventName, payload, pending));
+  return repository.recordDelivery(
+    {
+      id: nextId(),
+      githubDeliveryId: deliveryId,
+      installationId,
+      repositoryId,
+      eventName,
+      action,
+      subjectNumber: target.subjectNumber,
+      headSha: branchDeleted ? null : target.headSha,
+      payloadDigest,
+      payloadJson,
+      disposition: pending ? queueDeliveryDispositions.pending : queueDeliveryDispositions.ignored,
+      reasonCode,
+      receivedAtMs,
+      processedAtMs: pending ? null : receivedAtMs,
+    },
+    () => digest(JSON.stringify(payload)),
+  );
 }
