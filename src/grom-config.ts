@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import Ajv2020Module, { type ErrorObject } from "ajv/dist/2020.js";
 import { parse } from "yaml";
+import {
+  type AnalysisContainerResources,
+  analysisContainerProcessFloorBytes,
+  defaultAnalysisContainerResources,
+} from "./analysis-container.js";
 import { digestJson } from "./engines/contract.js";
 import { parseConfiguredActor } from "./github-command-routing.js";
 
@@ -151,6 +156,7 @@ export interface GromConfig {
       readonly maxPages: number;
     };
   };
+  readonly sandbox: AnalysisContainerResources;
 }
 
 export interface AdmissionFilter {
@@ -298,6 +304,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     landing: Object.freeze({ fastPathAttempts: 3 }),
     poller: Object.freeze({ maxPages: 100 }),
   }),
+  sandbox: defaultAnalysisContainerResources,
 });
 
 function record(value: unknown): Record<string, unknown> {
@@ -387,6 +394,14 @@ function assertResolvedConfigInvariants(merged: GromConfig): void {
   if (merged.queue.batch.minSize > merged.queue.batch.maxSize) {
     throw new GromConfigError([
       `/queue/batch/minSize ${String(merged.queue.batch.minSize)} exceeds /queue/batch/maxSize ${String(merged.queue.batch.maxSize)}`,
+    ]);
+  }
+  if (
+    merged.sandbox.workspaceBytes + merged.sandbox.tmpBytes + analysisContainerProcessFloorBytes >
+    merged.sandbox.memoryBytes
+  ) {
+    throw new GromConfigError([
+      "/sandbox/workspaceBytes + /sandbox/tmpBytes + process floor exceeds /sandbox/memoryBytes",
     ]);
   }
 }
@@ -533,6 +548,51 @@ function resolveQueue(
       ),
     },
   };
+}
+
+function isDefaultSandbox(sandbox: GromConfig["sandbox"]): boolean {
+  return (
+    sandbox.memoryBytes === defaultGromConfig.sandbox.memoryBytes &&
+    sandbox.cpus === defaultGromConfig.sandbox.cpus &&
+    sandbox.pidsLimit === defaultGromConfig.sandbox.pidsLimit &&
+    sandbox.tmpBytes === defaultGromConfig.sandbox.tmpBytes &&
+    sandbox.workspaceBytes === defaultGromConfig.sandbox.workspaceBytes &&
+    sandbox.maxStdoutBufferBytes === defaultGromConfig.sandbox.maxStdoutBufferBytes
+  );
+}
+
+function resolveSandbox(
+  instanceRecord: Record<string, unknown>,
+  repositoryRecord: Record<string, unknown>,
+): GromConfig["sandbox"] {
+  const instanceSandbox = record(instanceRecord.sandbox);
+  const repositorySandbox = record(repositoryRecord.sandbox);
+  const defaults = defaultGromConfig.sandbox;
+  const resolved: GromConfig["sandbox"] = {
+    memoryBytes: Number(instanceSandbox.memoryBytes ?? defaults.memoryBytes),
+    cpus: Number(instanceSandbox.cpus ?? defaults.cpus),
+    pidsLimit: Number(instanceSandbox.pidsLimit ?? defaults.pidsLimit),
+    tmpBytes: Number(instanceSandbox.tmpBytes ?? defaults.tmpBytes),
+    workspaceBytes: Number(instanceSandbox.workspaceBytes ?? defaults.workspaceBytes),
+    maxStdoutBufferBytes: Number(
+      instanceSandbox.maxStdoutBufferBytes ?? defaults.maxStdoutBufferBytes,
+    ),
+  };
+  for (const key of [
+    "memoryBytes",
+    "cpus",
+    "pidsLimit",
+    "tmpBytes",
+    "workspaceBytes",
+    "maxStdoutBufferBytes",
+  ] as const) {
+    if (repositorySandbox[key] !== undefined && Number(repositorySandbox[key]) !== resolved[key]) {
+      throw new GromConfigError([
+        `/sandbox/${key} repository sandbox setting cannot override instance`,
+      ]);
+    }
+  }
+  return resolved;
 }
 
 function isDefaultQueue(queue: GromConfig["queue"]): boolean {
@@ -971,18 +1031,27 @@ export function resolveGromConfig(
       },
     },
     queue: resolveQueue(instanceRecord, repositoryRecord),
+    sandbox: resolveSandbox(instanceRecord, repositoryRecord),
   } as unknown as GromConfig;
   assertResolvedConfigInvariants(merged);
   const config = freeze(structuredClone(merged));
   // Settings that equal their defaults stay out of the digest so that adding them does not change
   // the digest of configurations written before they existed.
   const { runtime: _defaultRuntime, ...claudeWithoutRuntime } = config.engine.providers.claude;
-  const { queue: _defaultQueue, ...configWithoutQueue } = config;
-  const queueTarget = isDefaultQueue(config.queue) ? configWithoutQueue : config;
+  const {
+    queue: _defaultQueue,
+    sandbox: _defaultSandbox,
+    ...configWithoutOptionalDefaults
+  } = config;
+  const baseDigestTarget: Record<string, unknown> = {
+    ...configWithoutOptionalDefaults,
+    ...(isDefaultQueue(config.queue) ? {} : { queue: config.queue }),
+    ...(isDefaultSandbox(config.sandbox) ? {} : { sandbox: config.sandbox }),
+  };
   const digestTarget =
     config.engine.providers.claude.runtime === "agent_sdk"
       ? {
-          ...queueTarget,
+          ...baseDigestTarget,
           engine: {
             ...config.engine,
             providers: {
@@ -991,7 +1060,7 @@ export function resolveGromConfig(
             },
           },
         }
-      : queueTarget;
+      : baseDigestTarget;
   return { config, digest: digestJson(digestTarget) };
 }
 

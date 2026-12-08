@@ -701,9 +701,15 @@ test("agentic review prompt carries one self-contained review schema and evidenc
   assert.match(prompt.instruction, /focused runtime reproduction/u);
 });
 
-test("Codex rejects an oversized first prompt before starting the provider", async () => {
+test("Codex allows >1 MiB prompts by default and enforces operator-configured inputCharacterLimit", async () => {
   const nowMs = 1_000;
   let calls = 0;
+  const mockRunner = {
+    async run() {
+      calls += 1;
+      throw new EngineExecutionError("mocked after input check", "invalid_output");
+    },
+  };
   const adapter = new CodexSubscriptionEngine({
     image: `sha256:${"a".repeat(64)}`,
     codexHomePath: "/operator/codex-home",
@@ -711,17 +717,43 @@ test("Codex rejects an oversized first prompt before starting the provider", asy
     model: "gpt-6.2-sol",
     effort: "high",
     forbiddenCredentialValues: [],
-    runner: {
-      async run() {
-        calls += 1;
-        return completedResult([]);
+    agenticReviewRunner: mockRunner,
+    now: () => nowMs,
+  });
+  // By default, prompts larger than 1_048_576 chars are accepted without an arbitrary 1 MiB cap.
+  await assert.rejects(
+    executeEngine(
+      adapter,
+      {
+        ...request(nowMs),
+        prompt: { content: "x".repeat(1_048_576), digest: digestJson("large-default") },
       },
+      new AbortController().signal,
+      () => nowMs,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof EngineExecutionError);
+      assert.equal(error.code, "invalid_output");
+      return true;
     },
+  );
+  assert.equal(calls, 1);
+
+  // When an operator configures inputCharacterLimit, prompts exceeding it are rejected cleanly.
+  const boundedAdapter = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    codexHomePath: "/operator/codex-home",
+    credential: "subscription",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: [],
+    inputCharacterLimit: 1_048_576,
+    agenticReviewRunner: mockRunner,
     now: () => nowMs,
   });
   await assert.rejects(
     executeEngine(
-      adapter,
+      boundedAdapter,
       {
         ...request(nowMs),
         prompt: { content: "x".repeat(1_048_576), digest: digestJson("oversized") },
@@ -736,7 +768,7 @@ test("Codex rejects an oversized first prompt before starting the provider", asy
       return true;
     },
   );
-  assert.equal(calls, 0);
+  assert.equal(calls, 1);
 });
 
 test("Codex subscription adapter selects the triage contract and envelope", async () => {

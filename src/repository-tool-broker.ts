@@ -3,6 +3,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "no
 import { isAbsolute, join, relative } from "node:path";
 import {
   type AnalysisContainerRequest,
+  type AnalysisContainerResources,
   type AnalysisContainerResult,
   maxAnalysisWorkspaceBytes,
   runAnalysisContainer,
@@ -25,6 +26,7 @@ export interface RepositoryToolBrokerOptions {
   readonly commandTimeoutMs: number;
   readonly maxCommandOutputBytes: number;
   readonly maxWorkspaceBytes?: number;
+  readonly sandboxResources?: AnalysisContainerResources;
   readonly maxReadBytes?: number | "unlimited";
   readonly maxReadLines?: number | "unlimited";
   readonly maxSearchResults?: number;
@@ -551,7 +553,15 @@ export class RepositoryToolBroker {
       timeoutMs: this.#options.commandTimeoutMs,
       maxOutputBytes: this.#options.maxCommandOutputBytes,
       allowExecutableTemp: true,
-      writableWorkspace: { maxBytes: this.#options.maxWorkspaceBytes ?? maxAnalysisWorkspaceBytes },
+      writableWorkspace: {
+        maxBytes:
+          this.#options.maxWorkspaceBytes ??
+          this.#options.sandboxResources?.workspaceBytes ??
+          maxAnalysisWorkspaceBytes,
+      },
+      ...(this.#options.sandboxResources === undefined
+        ? {}
+        : { resources: this.#options.sandboxResources }),
       ...(signal === undefined ? {} : { signal }),
     });
     const output = visibleText(

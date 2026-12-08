@@ -2,6 +2,7 @@ import { rmSync } from "node:fs";
 import Ajv2020Module, { type ValidateFunction } from "ajv/dist/2020.js";
 import {
   AnalysisContainerNotStartedError,
+  type AnalysisContainerResources,
   type AnalysisContainerResult,
   type AnalysisContainerSession,
   type AnalysisContainerSessionRequest,
@@ -32,6 +33,7 @@ interface ClaudeAgentTurnOptions {
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
   readonly forbiddenCredentialValues: readonly string[];
+  readonly sandboxResources?: AnalysisContainerResources;
   readonly openSession?: typeof openAnalysisContainerSession;
   readonly now?: () => number;
 }
@@ -297,6 +299,9 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
       timeoutMs,
       maxOutputBytes: Math.max(4 * 1024 * 1024, input.budgets.maxOutputBytes * 4),
       maxInputBytes: 16 * 1024 * 1024,
+      ...(this.#options.sandboxResources === undefined
+        ? {}
+        : { resources: this.#options.sandboxResources }),
       signal: input.signal,
       providerControlPlane: this.#access.controlPlane,
     };

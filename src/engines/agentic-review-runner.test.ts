@@ -354,6 +354,56 @@ test("a direct terminal response without a completion handshake cannot produce a
   );
 });
 
+test("repo_shell derives commandTimeoutMs and maxCommandOutputBytes from budgets without silent 120s/128KiB clamps", async () => {
+  let captured: Record<string, unknown> | undefined;
+  const baseRequest = commonWorkflowRequest();
+  const largeSandbox = {
+    memoryBytes: 2 * 1024 * 1024 * 1024,
+    cpus: 2,
+    pidsLimit: 1024,
+    tmpBytes: 128 * 1024 * 1024,
+    workspaceBytes: 1024 * 1024 * 1024,
+    maxStdoutBufferBytes: 128 * 1024 * 1024,
+  };
+  await runAgenticReview({
+    request: {
+      ...baseRequest,
+      budgets: {
+        ...baseRequest.budgets,
+        deadlineAtMs: 1_000 + 600_000,
+        maxOutputBytes: 2 * 1024 * 1024,
+      },
+    },
+    prompt: "provider prompt",
+    signal: new AbortController().signal,
+    driver: {
+      cacheSemantics: "codex" as const,
+      async runTurn() {
+        return { rawOutput: null, toolTrace: [], usage: turnUsage };
+      },
+    },
+    tools: [],
+    baseInstructions: "controller owns policy",
+    outputSchema: { type: "object" },
+    computeImage: `sha256:${"6".repeat(64)}`,
+    forbiddenCredentialValues: [],
+    sandboxResources: largeSandbox,
+    brokerFactory: (options) => {
+      captured = options as unknown as Record<string, unknown>;
+      return {
+        async execute() {
+          return { content: "", success: true };
+        },
+      } as never;
+    },
+    now: () => 1_000,
+  });
+
+  assert.equal(captured?.commandTimeoutMs, 600_000);
+  assert.equal(captured?.maxCommandOutputBytes, 2 * 1024 * 1024);
+  assert.deepEqual(captured?.sandboxResources, largeSandbox);
+});
+
 test("zero findings require a separate residual challenge", async () => {
   const result = await runAgenticReview({
     request: request(),
@@ -1213,7 +1263,7 @@ test("the broker receives the compute image, secrets, and exact head of the requ
   assert.equal(captured?.headSha, "b".repeat(40));
   assert.equal(captured?.sourcePath, "/fixture/context-bundle");
   assert.equal(captured?.commandTimeoutMs, 10_000);
-  assert.equal(captured?.maxCommandOutputBytes, 128 * 1024);
+  assert.equal(captured?.maxCommandOutputBytes, 256 * 1024);
 });
 
 test("the broker receives the tool call under a scoped identifier", async () => {
@@ -1609,4 +1659,54 @@ test("the shared runner accounts for a terminal Claude failure using Claude usag
       return true;
     },
   );
+});
+
+test("repo_shell derives commandTimeoutMs and maxCommandOutputBytes from budgets without silent 120s/128KiB clamps", async () => {
+  let captured: Record<string, unknown> | undefined;
+  const baseRequest = commonWorkflowRequest();
+  const largeSandbox = {
+    memoryBytes: 2 * 1024 * 1024 * 1024,
+    cpus: 2,
+    pidsLimit: 1024,
+    tmpBytes: 128 * 1024 * 1024,
+    workspaceBytes: 1024 * 1024 * 1024,
+    maxStdoutBufferBytes: 128 * 1024 * 1024,
+  };
+  await runAgenticReview({
+    request: {
+      ...baseRequest,
+      budgets: {
+        ...baseRequest.budgets,
+        deadlineAtMs: 1_000 + 600_000,
+        maxOutputBytes: 2 * 1024 * 1024,
+      },
+    },
+    prompt: "provider prompt",
+    signal: new AbortController().signal,
+    driver: {
+      cacheSemantics: "codex" as const,
+      async runTurn() {
+        return { rawOutput: null, toolTrace: [], usage: turnUsage };
+      },
+    },
+    tools: [],
+    baseInstructions: "controller owns policy",
+    outputSchema: { type: "object" },
+    computeImage: `sha256:${"6".repeat(64)}`,
+    forbiddenCredentialValues: [],
+    sandboxResources: largeSandbox,
+    brokerFactory: (options) => {
+      captured = options as unknown as Record<string, unknown>;
+      return {
+        async execute() {
+          return { content: "", success: true };
+        },
+      } as never;
+    },
+    now: () => 1_000,
+  });
+
+  assert.equal(captured?.commandTimeoutMs, 600_000);
+  assert.equal(captured?.maxCommandOutputBytes, 2 * 1024 * 1024);
+  assert.deepEqual(captured?.sandboxResources, largeSandbox);
 });

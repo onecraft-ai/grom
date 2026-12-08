@@ -31,10 +31,78 @@ const ownerLabel = "dev.grom.analysis.owner";
 // Pages of both tmpfs mounts are charged to the same cgroup as the process, so the workspace only
 // gets the remainder: otherwise the container is OOM-killed before tmpfs reports ENOSPC.
 export const analysisContainerMemoryBytes = 512 * 1024 * 1024;
+export const analysisContainerCpus = 1;
+export const analysisContainerPidsLimit = 512;
 export const analysisContainerTmpBytes = 64 * 1024 * 1024;
 export const analysisContainerProcessFloorBytes = 128 * 1024 * 1024;
 export const maxAnalysisWorkspaceBytes =
   analysisContainerMemoryBytes - analysisContainerTmpBytes - analysisContainerProcessFloorBytes;
+export const analysisContainerMaxStdoutBufferBytes = 64 * 1024 * 1024;
+
+export interface AnalysisContainerResources {
+  readonly memoryBytes: number;
+  readonly cpus: number;
+  readonly pidsLimit: number;
+  readonly tmpBytes: number;
+  readonly workspaceBytes: number;
+  readonly maxStdoutBufferBytes: number;
+}
+
+export const defaultAnalysisContainerResources: AnalysisContainerResources = Object.freeze({
+  memoryBytes: analysisContainerMemoryBytes,
+  cpus: analysisContainerCpus,
+  pidsLimit: analysisContainerPidsLimit,
+  tmpBytes: analysisContainerTmpBytes,
+  workspaceBytes: maxAnalysisWorkspaceBytes,
+  maxStdoutBufferBytes: analysisContainerMaxStdoutBufferBytes,
+});
+
+export function resolveAnalysisContainerResources(
+  resources?: Partial<AnalysisContainerResources>,
+): AnalysisContainerResources {
+  const resolved: AnalysisContainerResources = {
+    memoryBytes: resources?.memoryBytes ?? defaultAnalysisContainerResources.memoryBytes,
+    cpus: resources?.cpus ?? defaultAnalysisContainerResources.cpus,
+    pidsLimit: resources?.pidsLimit ?? defaultAnalysisContainerResources.pidsLimit,
+    tmpBytes: resources?.tmpBytes ?? defaultAnalysisContainerResources.tmpBytes,
+    workspaceBytes: resources?.workspaceBytes ?? defaultAnalysisContainerResources.workspaceBytes,
+    maxStdoutBufferBytes:
+      resources?.maxStdoutBufferBytes ?? defaultAnalysisContainerResources.maxStdoutBufferBytes,
+  };
+  if (
+    !Number.isSafeInteger(resolved.memoryBytes) ||
+    resolved.memoryBytes < analysisContainerProcessFloorBytes
+  ) {
+    throw new AnalysisContainerNotStartedError("analysis container memory limit is invalid");
+  }
+  if (!Number.isFinite(resolved.cpus) || resolved.cpus <= 0) {
+    throw new AnalysisContainerNotStartedError("analysis container CPU limit is invalid");
+  }
+  if (!Number.isSafeInteger(resolved.pidsLimit) || resolved.pidsLimit < 1) {
+    throw new AnalysisContainerNotStartedError("analysis container PID limit is invalid");
+  }
+  if (!Number.isSafeInteger(resolved.tmpBytes) || resolved.tmpBytes < 1024 * 1024) {
+    throw new AnalysisContainerNotStartedError("analysis container tmpfs limit is invalid");
+  }
+  if (!Number.isSafeInteger(resolved.workspaceBytes) || resolved.workspaceBytes < 1024 * 1024) {
+    throw new AnalysisContainerNotStartedError("analysis container workspace limit is invalid");
+  }
+  if (
+    !Number.isSafeInteger(resolved.maxStdoutBufferBytes) ||
+    resolved.maxStdoutBufferBytes < 4096
+  ) {
+    throw new AnalysisContainerNotStartedError("analysis container stdout buffer limit is invalid");
+  }
+  if (
+    resolved.workspaceBytes + resolved.tmpBytes + analysisContainerProcessFloorBytes >
+    resolved.memoryBytes
+  ) {
+    throw new AnalysisContainerNotStartedError(
+      "analysis container tmpfs mounts and process floor exceed memory limit",
+    );
+  }
+  return resolved;
+}
 
 function controllerRuntimeUser(): string {
   const nestedAcceptance = process.env.GROM_SECURITY_CONTAINER_ACCEPTANCE === "1";
@@ -69,6 +137,7 @@ export type AnalysisContainerRequest = {
   readonly writableWorkspace?: {
     readonly maxBytes: number;
   };
+  readonly resources?: AnalysisContainerResources;
   readonly signal?: AbortSignal;
   readonly stdin?: string;
   readonly providerControlPlane?:
@@ -102,6 +171,7 @@ function assertRequest(request: AnalysisContainerRequest): {
   readonly snapshotPath: string;
   readonly credentialDirectory: string | null;
   readonly runtimeUser: string;
+  readonly resources: AnalysisContainerResources;
 } {
   if (!digestPinnedImage.test(request.image)) {
     throw new AnalysisContainerNotStartedError(
@@ -122,6 +192,7 @@ function assertRequest(request: AnalysisContainerRequest): {
   if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs < 100) {
     throw new AnalysisContainerNotStartedError("analysis container timeout is invalid");
   }
+  const resources = resolveAnalysisContainerResources(request.resources);
   if (!Number.isSafeInteger(request.maxOutputBytes) || request.maxOutputBytes < 1) {
     throw new AnalysisContainerNotStartedError("analysis container output limit is invalid");
   }
@@ -129,7 +200,7 @@ function assertRequest(request: AnalysisContainerRequest): {
     request.writableWorkspace !== undefined &&
     (!Number.isSafeInteger(request.writableWorkspace.maxBytes) ||
       request.writableWorkspace.maxBytes < 1024 * 1024 ||
-      request.writableWorkspace.maxBytes > maxAnalysisWorkspaceBytes)
+      request.writableWorkspace.maxBytes > resources.workspaceBytes)
   ) {
     throw new AnalysisContainerNotStartedError("analysis writable workspace limit is invalid");
   }
@@ -201,7 +272,7 @@ function assertRequest(request: AnalysisContainerRequest): {
       throw new AnalysisContainerNotStartedError("analysis gateway certificate is invalid");
     }
   }
-  return { snapshotPath, credentialDirectory, runtimeUser, caCertificatePath };
+  return { snapshotPath, credentialDirectory, runtimeUser, caCertificatePath, resources };
 }
 
 export function trustedDockerExecutable(): string {
@@ -428,7 +499,7 @@ export function analysisContainerCreateArguments(
   owner: string,
   interactive: boolean,
 ): readonly string[] {
-  const { snapshotPath, credentialDirectory, runtimeUser, caCertificatePath } =
+  const { snapshotPath, credentialDirectory, runtimeUser, caCertificatePath, resources } =
     assertRequest(request);
   const name = `grom-analysis-${owner}`;
   const crashDeadlineSeconds = Math.max(1, Math.ceil((request.timeoutMs + 1_000) / 1_000));
@@ -454,11 +525,11 @@ export function analysisContainerCreateArguments(
     "--security-opt",
     "no-new-privileges",
     "--pids-limit",
-    "512",
+    String(resources.pidsLimit),
     "--memory",
-    `${String(analysisContainerMemoryBytes)}b`,
+    `${String(resources.memoryBytes)}b`,
     "--cpus",
-    "1",
+    String(resources.cpus),
     "--user",
     runtimeUser,
     "--workdir",
@@ -472,7 +543,7 @@ export function analysisContainerCreateArguments(
           `/workspace:rw,exec,nosuid,nodev,size=${String(request.writableWorkspace.maxBytes)},mode=1777`,
         ]),
     "--tmpfs",
-    `/tmp:rw,${request.allowExecutableTemp === true ? "exec" : "noexec"},nosuid,nodev,size=${String(analysisContainerTmpBytes)}`,
+    `/tmp:rw,${request.allowExecutableTemp === true ? "exec" : "noexec"},nosuid,nodev,size=${String(resources.tmpBytes)}`,
     "--entrypoint",
     "/usr/bin/timeout",
   ];
@@ -780,28 +851,22 @@ class AnalysisLineQueue implements AsyncIterable<string> {
 export function openAnalysisContainerSession(
   request: AnalysisContainerSessionRequest,
 ): AnalysisContainerSession {
-  if (
-    !Number.isSafeInteger(request.maxInputBytes) ||
-    request.maxInputBytes < 1 ||
-    request.maxInputBytes > 16 * 1024 * 1024
-  ) {
+  if (!Number.isSafeInteger(request.maxInputBytes) || request.maxInputBytes < 1) {
     throw new AnalysisContainerNotStartedError("analysis container input limit is invalid");
   }
   if (request.signal?.aborted) {
     throw new AnalysisContainerNotStartedError("analysis container session was cancelled");
   }
+  const resources = resolveAnalysisContainerResources(request.resources);
   const { dockerExecutable, environment, owner, name, id } = createAnalysisContainer(request, true);
   const child = spawn(dockerExecutable, ["start", "--attach", "--interactive", id], {
     env: environment,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  const lines = new AnalysisLineQueue(
-    Math.min(64 * 1024 * 1024, request.maxOutputBytes * 16),
-    () => {
-      if (!settled) child.stdout?.resume();
-    },
-  );
+  const lines = new AnalysisLineQueue(resources.maxStdoutBufferBytes, () => {
+    if (!settled) child.stdout?.resume();
+  });
   let stdout: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   let pendingLine = "";
