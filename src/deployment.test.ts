@@ -207,6 +207,7 @@ interface WorkflowStep {
   readonly if?: string;
   readonly run?: string;
   readonly with: YamlMap;
+  readonly env: YamlMap;
 }
 
 const gromImage = "ghcr.io/onecraft-ai/grom";
@@ -252,6 +253,7 @@ function workflowSteps(workflow: YamlMap): WorkflowStep[] {
         ...(uses === undefined ? {} : { uses }),
         ...(condition === undefined ? {} : { if: condition }),
         ...(run === undefined ? {} : { run }),
+        env: step.env === undefined ? {} : yamlMap(step.env, `${label}.env`),
         with: step.with === undefined ? {} : yamlMap(step.with, `${label}.with`),
       };
     });
@@ -264,8 +266,11 @@ function stepsUsing(steps: readonly WorkflowStep[], action: string): WorkflowSte
 
 function assertPublishCondition(value: unknown, label: string): void {
   assert.equal(typeof value, "string", `${label} is an expression, not a literal`);
-  assert.ok(String(value).includes(publishEvent), `${label} requires a push event`);
-  assert.ok(String(value).includes(publishRef), `${label} requires a v* tag ref`);
+  assert.equal(
+    String(value).replace(/^\$\{\{\s*|\s*\}\}$/g, ""),
+    `${publishEvent} && ${publishRef}`,
+    label,
+  );
 }
 
 function assertYamlTrue(value: unknown, label: string): void {
@@ -312,170 +317,243 @@ test("release workflow publishes only on v* tag pushes with least-privilege jobs
 
   assert.deepEqual(workflow.permissions, { contents: "read" });
   const jobs = workflowJobs(workflow);
-  assert.deepEqual(Object.keys(jobs).sort(), ["build-and-push", "publish-release-digests"]);
+  assert.deepEqual(Object.keys(jobs).sort(), [
+    "build-and-push",
+    "merge-and-attest",
+    "preflight",
+    "publish-release-digests",
+  ]);
+  const preflight = yamlMap(jobs.preflight, "preflight");
   const build = yamlMap(jobs["build-and-push"], "build-and-push");
-  assert.deepEqual(build.permissions, {
+  const merge = yamlMap(jobs["merge-and-attest"], "merge-and-attest");
+  const publish = yamlMap(jobs["publish-release-digests"], "publish-release-digests");
+  assert.equal(preflight.permissions, undefined, "preflight inherits contents: read");
+  assert.equal(preflight["runs-on"], "ubuntu-24.04");
+  assert.equal(preflight["timeout-minutes"], 10);
+  assert.equal(build.needs, "preflight");
+  assert.equal(build["runs-on"], `\${{ matrix.runner }}`);
+  assert.equal(build["timeout-minutes"], 30);
+  assert.deepEqual(build.strategy, {
+    "fail-fast": false,
+    matrix: {
+      include: [
+        { platform: "linux/amd64", runner: "ubuntu-24.04", arch: "amd64" },
+        { platform: "linux/arm64", runner: "ubuntu-24.04-arm", arch: "arm64" },
+      ],
+    },
+  });
+  assert.deepEqual(build.permissions, { contents: "read", packages: "write" });
+  assert.equal(merge.needs, "build-and-push");
+  assert.equal(merge["runs-on"], "ubuntu-24.04");
+  assert.equal(merge["timeout-minutes"], 15);
+  assert.deepEqual(merge.permissions, {
     contents: "read",
     packages: "write",
     "id-token": "write",
     attestations: "write",
   });
-  for (const [name, definition] of Object.entries(jobs)) {
-    if (name !== "build-and-push") {
-      const permissions = yamlMap(definition, name).permissions;
-      assert.notEqual(yamlMap(permissions ?? {}, `${name}.permissions`).packages, "write");
-    }
-  }
-  const publish = yamlMap(jobs["publish-release-digests"], "publish-release-digests");
-  const needs = Array.isArray(publish.needs) ? publish.needs : [publish.needs];
-  assert.deepEqual(needs, ["build-and-push"]);
+  assertPublishCondition(merge.if, "merge-and-attest.if");
+  assert.equal(publish.needs, "merge-and-attest");
+  assert.equal(publish["runs-on"], "ubuntu-24.04");
   assert.deepEqual(publish.permissions, { contents: "write" });
   assertPublishCondition(publish.if, "publish-release-digests.if");
+
   const steps = workflowSteps(workflow);
-  assert.ok(
-    steps.some(
-      (step) =>
-        step.job === "publish-release-digests" &&
-        step.run?.includes("scripts/release-image-notes.mjs") === true,
-    ),
-    "release notes are rendered by scripts/release-image-notes.mjs",
+  const checkouts = stepsUsing(steps, "actions/checkout");
+  assert.deepEqual(checkouts.map((step) => step.job).sort(), Object.keys(jobs).sort());
+  for (const checkout of checkouts) {
+    assert.equal(checkout.with["persist-credentials"], false);
+  }
+  const logins = stepsUsing(steps, "docker/login-action");
+  assert.deepEqual(
+    logins.map((step) => step.job),
+    ["build-and-push", "merge-and-attest"],
   );
-  for (const login of stepsUsing(steps, "docker/login-action")) {
+  for (const login of logins) {
+    assert.equal(login.uses, "docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550");
+    assert.equal(login.with.registry, "ghcr.io");
     assertPublishCondition(login.if, "docker/login-action step if");
   }
 });
 
-test("release workflow builds, pushes, and attests exactly the three published images", () => {
+const releaseImages = [
+  { name: "grom", file: "Dockerfile", image: gromImage },
+  { name: "codex", file: "docker/codex.Dockerfile", image: codexImage },
+  {
+    name: "claude-messages",
+    file: "docker/claude-messages.Dockerfile",
+    image: claudeMessagesImage,
+  },
+];
+
+test("release workflow builds the three published images and runs GROM on each native runner", () => {
   const { workflow } = readWorkflow(releaseWorkflowPath);
   const steps = workflowSteps(workflow);
-
   const metadata = stepsUsing(steps, "docker/metadata-action");
-  const metadataImages = new Map<string, string>();
-  for (const step of metadata) {
-    const images = optionalString(step.with.images, "docker/metadata-action images");
-    assert.ok(images !== undefined && step.id !== undefined);
-    metadataImages.set(step.id, images.trim());
-  }
-  assert.deepEqual([...metadataImages.values()].sort(), [
-    gromImage,
-    claudeMessagesImage,
-    codexImage,
-  ]);
-
+  assert.equal(metadata.length, 6);
   const builds = stepsUsing(steps, "docker/build-push-action");
-  assert.equal(builds.length, 3);
-  const expectedBuilds = [
-    { id: "build-grom", file: "Dockerfile", image: gromImage },
-    { id: "build-codex", file: "docker/codex.Dockerfile", image: codexImage },
-    {
-      id: "build-claude-messages",
-      file: "docker/claude-messages.Dockerfile",
-      image: claudeMessagesImage,
-    },
-  ];
-  assert.deepEqual(builds.map((step) => step.id).sort(), [
-    "build-claude-messages",
-    "build-codex",
-    "build-grom",
-  ]);
-  for (const expected of expectedBuilds) {
-    const step = builds.find((candidate) => candidate.id === expected.id);
-    assert.ok(step);
+  assert.equal(builds.length, 4);
+  for (const step of builds) {
     assert.equal(step.job, "build-and-push");
     assert.equal(step.with.context, ".");
-    assert.equal(step.with.file, expected.file);
-    const platforms = String(step.with.platforms)
-      .split(/[\s,]+/)
-      .filter((platform) => platform !== "");
-    assert.deepEqual(platforms, ["linux/amd64", "linux/arm64"]);
-    // A bare `sbom: true` would pull the scanner by a mutable tag at release time.
-    assert.match(
-      String(step.with.sbom),
-      /^generator=[a-z0-9./-]+@sha256:[0-9a-f]{64}$/,
-      `${expected.id} sbom generator is pinned by digest`,
+    assert.equal(step.with.platforms, `\${{ matrix.platform }}`);
+  }
+  const load = builds.find((step) => step.with.load === true);
+  assert.ok(load);
+  assert.equal(load.if, undefined);
+  assert.equal(load.with.file, "Dockerfile");
+  assert.equal(load.with.push, false);
+  assert.equal(load.with.outputs, undefined);
+  assert.equal(load.with.sbom, false);
+  assert.equal(load.with.provenance, false);
+  assert.ok(
+    steps.indexOf(load) < steps.findIndex((step) => /^docker run .* --help/m.test(step.run ?? "")),
+  );
+  const smoke = steps.find((step) => step.run?.startsWith("docker run "));
+  assert.ok(smoke);
+  assert.equal(smoke.job, "build-and-push");
+  assert.equal(smoke.if, undefined);
+  assert.equal(smoke.run?.trim(), `docker run --rm --pull=never ${load.with.tags} --help`);
+
+  for (const { name, file, image } of releaseImages) {
+    for (const job of ["build-and-push", "merge-and-attest"]) {
+      const meta = metadata.find((step) => step.job === job && step.id === `meta-${name}`);
+      assert.ok(meta);
+      assert.equal(meta.uses, "docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302");
+      assert.equal(meta.with.images, image);
+      assert.equal(meta.with.tags, "type=semver,pattern={{version}}");
+      assert.equal(meta.with.flavor, "latest=false");
+    }
+    const build = builds.find((step) => step.id === `build-${name}`);
+    assert.ok(build);
+    assert.ok(steps.indexOf(smoke) < steps.indexOf(build));
+    assert.equal(build.with.file, file);
+    assert.equal(build.with.labels, `\${{ steps.meta-${name}.outputs.labels }}`);
+    assert.equal(build.with.tags, undefined, "platform builds only publish by digest");
+    assert.equal(
+      build.with.sbom,
+      "generator=docker.io/docker/buildkit-syft-scanner@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430",
     );
-    assert.equal(step.with.provenance, "mode=max");
-    assertPublishCondition(step.with.push, `${expected.id} push`);
-    const tags = optionalString(step.with.tags, `${expected.id} tags`) ?? "";
-    const referenced = [...tags.matchAll(/steps\.([A-Za-z0-9_-]+)\.outputs\./g)].map(
-      (match) => match[1] ?? "",
-    );
-    assert.ok(referenced.length > 0, `${expected.id} tags come from docker/metadata-action`);
-    for (const id of referenced) {
-      assert.equal(metadataImages.get(id), expected.image, `${expected.id} tags ${id}`);
+    assert.equal(build.with.provenance, "mode=max");
+    const exporter = `type=image,name=${image},push-by-digest=true,name-canonical=true,push=true`;
+    if (name === "grom") {
+      assertPublishCondition(build.if, "GROM digest build if");
+      assert.equal(build.with.outputs, exporter);
+      assert.equal(build.with.push, undefined);
+    } else {
+      assert.equal(build.if, undefined);
+      assert.equal(build.with.push, false);
+      assert.equal(
+        build.with.outputs,
+        `\${{ ${publishEvent} && ${publishRef} && '${exporter}' || '' }}`,
+      );
     }
   }
-
-  const attestations = stepsUsing(steps, "actions/attest-build-provenance");
-  assert.equal(attestations.length, 3);
-  for (const expected of expectedBuilds) {
-    const step = attestations.find(
-      (candidate) => candidate.with["subject-name"] === expected.image,
-    );
-    assert.ok(step, `attestation for ${expected.image}`);
-    assert.equal(step.job, "build-and-push");
-    assert.ok(
-      String(step.with["subject-digest"]).includes(`steps.${expected.id}.outputs.digest`),
-      `${expected.image} attestation digest comes from ${expected.id}`,
-    );
-    assertYamlTrue(step.with["push-to-registry"], `${expected.image} push-to-registry`);
-    assertPublishCondition(step.if, `${expected.image} attestation if`);
-  }
-
-  const outputs = yamlMap(
-    yamlMap(workflowJobs(workflow)["build-and-push"], "build-and-push").outputs,
-    "build-and-push.outputs",
-  );
-  assert.ok(String(outputs.grom_digest).includes("steps.build-grom.outputs.digest"));
-  assert.ok(String(outputs.codex_digest).includes("steps.build-codex.outputs.digest"));
-  assert.ok(
-    String(outputs.claude_messages_digest).includes("steps.build-claude-messages.outputs.digest"),
-  );
 });
 
-test("release workflow pins every action and builder image and never builds the Agent SDK image", () => {
+test("release workflow merges full indexes, verifies both platforms, and attests the merged digests", () => {
+  const { workflow } = readWorkflow(releaseWorkflowPath);
+  const steps = workflowSteps(workflow);
+  const record = steps.find((step) => step.run?.includes("mkdir -p digests"));
+  const [upload, ...otherUploads] = stepsUsing(steps, "actions/upload-artifact");
+  const [download, ...otherDownloads] = stepsUsing(steps, "actions/download-artifact");
+  assert.ok(record && upload && download);
+  assert.equal(otherUploads.length + otherDownloads.length, 0);
+  assert.equal(record.job, "build-and-push");
+  assert.equal(record.env.ARCH, `\${{ matrix.arch }}`);
+  assertPublishCondition(record.if, "digest recording if");
+  assert.equal(upload.job, "build-and-push");
+  assert.equal(upload.uses, "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9");
+  assertPublishCondition(upload.if, "artifact upload if");
+  assert.equal(upload.with.name, `release-digests-\${{ matrix.arch }}`);
+  assert.equal(upload.with.path, "digests/");
+  assert.ok(steps.indexOf(record) < steps.indexOf(upload));
+  assert.equal(download.job, "merge-and-attest");
+  assert.equal(download.uses, "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333");
+  assert.equal(download.with.pattern, "release-digests-*");
+  assert.equal(download.with.path, "digests/");
+  assertYamlTrue(download.with["merge-multiple"], "merge-multiple");
+
+  const merge = steps.find((step) => step.job === "merge-and-attest" && step.id === "merge");
+  assert.ok(merge?.run);
+  assert.ok(steps.indexOf(download) < steps.indexOf(merge));
+  assert.match(merge.run, /digests\/\$\{name\}-amd64/);
+  assert.match(merge.run, /digests\/\$\{name\}-arm64/);
+  assert.match(merge.run, /docker buildx imagetools create .*--metadata-file/);
+  assert.ok(merge.run.includes(`"\${image}@\${amd64}" "\${image}@\${arm64}"`));
+  assert.ok(merge.run.includes('"containerimage.descriptor".digest'));
+  assert.match(merge.run, /docker buildx imagetools inspect "\$\{image\}@\$\{digest\}" --raw/);
+  assert.match(merge.run, /select\(\.os == "linux"\)/);
+  assert.match(merge.run, /index\("amd64"\) != null and index\("arm64"\) != null/);
+  assert.match(merge.run, />> "\$\{GITHUB_OUTPUT\}"/);
+
+  const mergeJob = yamlMap(workflowJobs(workflow)["merge-and-attest"], "merge-and-attest");
+  const outputs = yamlMap(mergeJob.outputs, "merge-and-attest.outputs");
+  assert.equal(Object.keys(outputs).length, 3);
+  const attestations = stepsUsing(steps, "actions/attest-build-provenance");
+  assert.equal(attestations.length, 3);
+  for (const { name, image } of releaseImages) {
+    const key = name.replaceAll("-", "_");
+    const digest = `${key}_digest`;
+    const digestEnv = `${key.toUpperCase()}_DIGEST`;
+    const tagsEnv = `${key.toUpperCase()}_TAGS`;
+    assert.equal(record.env[digestEnv], `\${{ steps.build-${name}.outputs.digest }}`);
+    assert.ok(record.run?.includes(`"\${${digestEnv}}" > "digests/${name}-\${ARCH}"`));
+    assert.equal(merge.env[tagsEnv], `\${{ steps.meta-${name}.outputs.tags }}`);
+    assert.ok(merge.run.includes(`merge_image ${name} ${image} "\${${tagsEnv}}"`));
+    const subject = `\${{ steps.merge.outputs.${digest} }}`;
+    const step = attestations.find((candidate) => candidate.with["subject-name"] === image);
+    assert.ok(step);
+    assert.equal(step.job, "merge-and-attest");
+    assert.ok(steps.indexOf(merge) < steps.indexOf(step));
+    assert.equal(
+      step.uses,
+      "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8",
+    );
+    assert.equal(step.with["subject-digest"], subject);
+    assertYamlTrue(step.with["push-to-registry"], `${image} push-to-registry`);
+    assert.equal(step.with["create-storage-record"], false);
+    assert.equal(outputs[digest], subject);
+  }
+});
+
+test("release workflow pins every action and builder image and requires no emulation", () => {
   assertActionsPinnedToCommits(releaseWorkflowPath);
   assertActionsPinnedToCommits(".github/workflows/ci.yml");
   const { text, workflow } = readWorkflow(releaseWorkflowPath);
   const steps = workflowSteps(workflow);
-  const pinnedImage = /@sha256:[0-9a-f]{64}\b/;
-  const qemu = stepsUsing(steps, "docker/setup-qemu-action");
-  const buildx = stepsUsing(steps, "docker/setup-buildx-action");
-  assert.ok(qemu.length > 0 && buildx.length > 0);
-  for (const step of qemu) {
-    assert.match(String(step.with.image), pinnedImage);
+  const builders = stepsUsing(steps, "docker/setup-buildx-action");
+  assert.deepEqual(
+    builders.map((step) => step.job),
+    ["build-and-push", "merge-and-attest"],
+  );
+  for (const step of builders) {
+    assert.equal(step.uses, "docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069");
+    assert.equal(
+      step.with["driver-opts"],
+      "image=docker.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c",
+    );
   }
-  for (const step of buildx) {
-    assert.match(String(step.with["driver-opts"]), /image=\S+@sha256:[0-9a-f]{64}\b/);
-  }
-  // The agent_sdk Claude image bundles a proprietary SDK and must never be published; only the
-  // Messages API image is.
+  assert.doesNotMatch(text, /qemu|tonistiigi\/binfmt/i);
+  // The proprietary Agent SDK image is excluded from publication.
   assert.doesNotMatch(text, /grom-claude(?!-messages)|docker\/claude\.Dockerfile/i);
   for (const step of steps) {
-    assert.doesNotMatch(step.run ?? "", /\bdocker\s+(?:image\s+)?(?:build|buildx|push)\b/);
+    assert.doesNotMatch(
+      step.run ?? "",
+      /\bdocker\s+(?:image\s+)?(?:build|push)\b|\bdocker\s+buildx\s+build\b/,
+    );
   }
 });
 
-test("release workflow validates the tag with the notes renderer before any image step", () => {
+test("release preflight validates the tag with the notes renderer before image jobs", () => {
   const { workflow } = readWorkflow(releaseWorkflowPath);
-  const steps = workflowSteps(workflow).filter((step) => step.job === "build-and-push");
-  const checkIndex = steps.findIndex((step) => step.run?.includes("--check-tag") === true);
-  assert.notEqual(checkIndex, -1, "build-and-push validates the release tag");
-  const check = steps[checkIndex]?.run ?? "";
-  // The same script renders the Release notes after the push, so both agree on supported tags.
-  assert.ok(
-    check.includes(`node scripts/release-image-notes.mjs --check-tag "\${release_tag}"`),
-    "the tag is validated by scripts/release-image-notes.mjs",
-  );
+  const steps = workflowSteps(workflow).filter((step) => step.job === "preflight");
+  assert.equal(steps.length, 2);
+  assert.equal(steps[0]?.uses?.split("@")[0], "actions/checkout");
+  const check = steps[1]?.run ?? "";
+  assert.ok(check.includes(`node scripts/release-image-notes.mjs --check-tag "\${release_tag}"`));
   assert.match(check, /release_tag="\$\{GITHUB_REF_NAME\}"/);
   assert.match(check, /::error::release tag /);
-  const firstDockerStep = steps.findIndex((step) => step.uses?.startsWith("docker/") === true);
-  assert.notEqual(firstDockerStep, -1);
-  assert.ok(checkIndex < firstDockerStep, "the tag check precedes QEMU, Buildx, login, and builds");
-  // The script needs no dependencies, so nothing may be installed or built before it either.
-  for (const step of steps.slice(0, checkIndex)) {
-    assert.equal(step.uses?.split("@")[0], "actions/checkout");
-  }
 });
 
 test("release workflow proves anonymous pulls before it touches the GitHub Release", () => {
@@ -507,9 +585,18 @@ test("release workflow proves anonymous pulls before it touches the GitHub Relea
   assert.ok(verify.includes(`"${codexImage}@\${CODEX_DIGEST}"`));
   assert.ok(verify.includes(`"${claudeMessagesImage}@\${CLAUDE_MESSAGES_DIGEST}"`));
   assert.doesNotMatch(verify, /\bgh\b|GH_TOKEN|docker login/);
-  for (const login of stepsUsing(allSteps, "docker/login-action")) {
-    assert.equal(login.job, "build-and-push");
+  assert.equal(stepsUsing(steps, "docker/login-action").length, 0);
+  for (const step of [steps[verifyIndex], steps[releaseIndex]]) {
+    assert.ok(step);
+    for (const { name } of releaseImages) {
+      const key = name.replaceAll("-", "_");
+      assert.equal(
+        step.env[`${key.toUpperCase()}_DIGEST`],
+        `\${{ needs.merge-and-attest.outputs.${key}_digest }}`,
+      );
+    }
   }
+  assert.ok(steps[releaseIndex]?.run?.includes("scripts/release-image-notes.mjs"));
   const failure = /^\s*echo "(::error::\$\{reference\} cannot be pulled[^\n]*)"$/m.exec(
     verify,
   )?.[1];
