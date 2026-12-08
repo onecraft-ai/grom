@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-08
+
+### Added
+- **Operator sovereignty & explicit `"unlimited"` opt-out (#151, #153):** Removed opinionated `maximum` and `maxItems` ceilings from `schemas/grom-config.v1.schema.json` and added explicit `"unlimited"` support for `quota.unreadable.maxInvocationsPerInstance`, `quota.unreadable.maxInvocationsPerRepository`, `review.budgets.maxWeightedTokens`, and `triage.budgets.deep.maxWeightedTokens`.
+- **Configurable sandbox resources (#157):** Added instance-only `sandbox.*` settings (`memoryBytes`, `cpus`, `pidsLimit`, `tmpBytes`, `workspaceBytes`, `maxStdoutBufferBytes`), removed silent `repo_shell` clamps, and made Codex input/IPC limits configurable.
+- **Context & tool pagination (#158):** Removed 64 KiB caps on `.grom/*` files, replaced silent supplemental context drops with explicit `contextOmissions`, and added cursor pagination to `repo_search`.
+- **Configurable queue policies (#159):** Removed the runtime `16` batch cap in `src/queue-policy.ts` and exposed queue timing, attempt, poller, and default barrier settings in `grom-config.v1`.
+- **Registry scaling & operational limits (#155, #160):** Removed the 100-repository registry/discovery cap, switched to per-repository scoped installation tokens, raised default webhook payload limit to 25 MiB (`GROM_WEBHOOK_MAX_BODY_BYTES`), uncapped log rotation (shared with queue flight recorder), lifted the 90-day report window cap, and removed the 100-command sweep cap.
+
+### Fixed
+- **Instance vs repository quota & concurrency isolation (#152):** Separated instance-wide quota windows/limits and global concurrency gates from per-repository overrides.
+- **Review pass & retry backoff clamps (#156):** Removed hardcoded `maxReviewPasses = 4` and `1_000` ms publication retry backoff clamps.
+- **Paginated GitHub reads & draft preservation (#154):** Paginated labels, assignees, reactions, linked closing issues, and Projects v2 fields/items/values; measured GitHub comment limits in characters (`65_536`); and preserved full specification drafts before overflow failure.
+- **Documentation & upgrade notes (#161):** Documented the four-layer limit model and `0.23.0` upgrade notes in `docs/configuration.md`, `docs/self-hosting.md`, and `deploy/reference/grom.example.yaml`.
+
 ## [0.22.1] - 2026-12-08
 
 ### Changed
