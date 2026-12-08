@@ -805,3 +805,41 @@ test("a canary dependent binds the exact testing predecessor and settles in orde
   assert.equal(dependentPlan.ignoredReason, null);
   assert.equal(applyQueueStep(greenPrefix, dependentPlan).batches.get("suffix")?.finishedAtMs, 15);
 });
+
+test("batch_assembly_started increments bypassCount on matching non-terminal items and replays", () => {
+  const events: QueueEvent[] = [
+    prObserved(1, 1, "b"),
+    prObserved(2, 2, "c"),
+    prObserved(3, 3, "d"),
+    queueEvent(4, { kind: "item_evicted", payload: { itemId: item(3), reason: "draft" } }),
+    batchStarted(5, "batch-1", [item(1)], {
+      bypassedItemIds: [item(2), item(3), "missing-item"],
+    }),
+  ];
+  const batchEvent = events[4];
+  assert.ok(batchEvent);
+  const parsed = parseQueueEvent({
+    ...batchEvent,
+    payloadJson: canonicalQueuePayloadJson(batchEvent),
+  });
+  assert.deepEqual(parsed.payload, batchEvent.payload);
+
+  const { snapshot, plans } = fold(events);
+  assert.equal(snapshot.items.get(item(1))?.bypassCount, 0);
+  assert.equal(snapshot.items.get(item(2))?.bypassCount, 1);
+  assert.equal(snapshot.items.get(item(3))?.bypassCount, 0);
+
+  const storedEvents: StoredQueueEvent[] = events.map((event, index) => ({
+    seq: index + 1,
+    event,
+  }));
+  const storedTransitions: StoredQueueTransition[] = plans.flatMap((plan, index) =>
+    plan.transitions.map((transition) => storedQueueTransition(index + 1, transition)),
+  );
+  const report = verifyQueueReplay({
+    listEvents: () => storedEvents,
+    listTransitions: () => storedTransitions,
+    loadSnapshot: () => snapshot,
+  });
+  assert.deepEqual(report.mismatches, []);
+});

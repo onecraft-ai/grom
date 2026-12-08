@@ -128,6 +128,7 @@ export class QueueSpeculation {
       readonly mode: SpeculativeMode;
       readonly laneKey: string;
       readonly members: readonly BatchMember[];
+      readonly bypassedItemIds?: readonly string[];
       readonly parent?: QueueBatchRecord;
       readonly predecessor?: QueueBatchComposition;
       readonly attemptKind?: string;
@@ -150,6 +151,8 @@ export class QueueSpeculation {
         baseSha,
         authorDateMs,
         memberItemIds: members.map(({ itemId }) => itemId),
+        ...(input.bypassedItemIds &&
+          input.bypassedItemIds.length > 0 && { bypassedItemIds: input.bypassedItemIds }),
         scenarioId: mode,
         attemptKind: input.attemptKind ?? speculativeQueueAttemptKinds.initial,
         laneKey,
@@ -556,7 +559,14 @@ export class QueueSpeculation {
     paths: CandidatePaths,
     predecessor?: QueueBatchRecord,
     expected?: QueueBatchRecord,
-  ): { batchId: string; laneKey: string; members: BatchMember[] } | undefined {
+  ):
+    | {
+        batchId: string;
+        laneKey: string;
+        members: BatchMember[];
+        bypassedItemIds?: string[];
+      }
+    | undefined {
     const { baseSha, policy, startedAtMs } = cycle;
     const { targetRef } = this.options;
     const excluded = new Set(predecessor?.members.map(({ itemId }) => itemId));
@@ -575,7 +585,7 @@ export class QueueSpeculation {
     }
     let remaining = paths.filter(({ id }) => !excluded.has(id));
     while (remaining.length > 0) {
-      const { laneKey, members, waitUntilMs } = planSpeculativeQueueBatch(remaining, {
+      const { laneKey, members, bypassed, waitUntilMs } = planSpeculativeQueueBatch(remaining, {
         batch: policy.batch,
         lanes: policy.lanes,
         nowMs: startedAtMs,
@@ -643,7 +653,16 @@ export class QueueSpeculation {
         remaining = remaining.filter(({ id }) => !tested.has(id));
         continue;
       }
-      return { batchId, laneKey, members: selectedMembers };
+      const itemIdByPr = new Map(remaining.map(({ prNumber, id }) => [prNumber, id]));
+      const bypassedItemIds = bypassed
+        .map(({ prNumber }) => itemIdByPr.get(prNumber))
+        .filter((id): id is string => id !== undefined);
+      return {
+        batchId,
+        laneKey,
+        members: selectedMembers,
+        ...(bypassedItemIds.length > 0 && { bypassedItemIds }),
+      };
     }
   }
 }
