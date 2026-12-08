@@ -81,7 +81,7 @@ test("repository environment reads configuration and conventional instructions f
   assert.ok(paths.every((path) => path.includes(baseSha) || path.includes(`ref=${baseSha}`)));
 });
 
-test("optional source guide rejects symlinks and the existing 64 KiB prompt boundary", async () => {
+test("optional source guide rejects symlinks and loads files over 64 KiB cleanly", async () => {
   const baseSha = "a".repeat(40);
   const entry = {
     path: ".grom/sources.md",
@@ -101,18 +101,40 @@ test("optional source guide rejects symlinks and the existing 64 KiB prompt boun
     }),
     /regular exact-base file/u,
   );
-  await assert.rejects(
-    resolveRepositoryEnvironment({
-      snapshot: {
-        baseSha,
-        tree: [{ ...entry, mode: "100644" as const }],
-        async read() {
-          return { blobSha: entry.sha, content: "x".repeat(64 * 1024 + 1) };
-        },
+  const largeSources = "x".repeat(64 * 1024 + 512);
+  const largePrompt = "p".repeat(64 * 1024 + 512);
+  const largeTemplate = "t".repeat(64 * 1024 + 512);
+  const largeLockfile = "l".repeat(70 * 1024);
+  const environment = await resolveRepositoryEnvironment({
+    snapshot: {
+      baseSha,
+      tree: [
+        { ...entry, mode: "100644" as const },
+        { path: ".grom/prompts/review.md", type: "blob", sha: "c".repeat(40), mode: "100644" },
+        { path: ".grom/templates/review.md", type: "blob", sha: "d".repeat(40), mode: "100644" },
+        { path: "package-lock.json", type: "blob", sha: "e".repeat(40), mode: "100644" },
+      ],
+      async read(path) {
+        if (path === ".grom/sources.md") return { blobSha: entry.sha, content: largeSources };
+        if (path === ".grom/prompts/review.md") {
+          return { blobSha: "c".repeat(40), content: largePrompt };
+        }
+        if (path === ".grom/templates/review.md") {
+          return { blobSha: "d".repeat(40), content: largeTemplate };
+        }
+        return { blobSha: "e".repeat(40), content: largeLockfile };
       },
-    }),
-    /exceeds 64 KiB/u,
+    },
+    maxContextBytes: "unlimited",
+  });
+  assert.equal(environment.sourcesAdvisory, largeSources);
+  assert.equal(environment.promptOverrides.review, largePrompt);
+  assert.equal(environment.templateOverrides.review, largeTemplate);
+  assert.deepEqual(
+    environment.contextFiles.map(({ path }) => path),
+    ["package-lock.json"],
   );
+  assert.deepEqual(environment.contextOmissions, []);
 });
 
 test("truncated recursive trees are rebuilt from exact subtree SHAs", async () => {
