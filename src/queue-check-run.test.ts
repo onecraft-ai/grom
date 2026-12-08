@@ -87,8 +87,8 @@ function fakeGitHub(options: FakeGitHubOptions = {}) {
         runs.push(run);
         return run;
       }
-      const id = Number(/\/check-runs\/(\d+)$/u.exec(path)?.[1]);
-      const run = runs.find((candidate) => candidate.id === id);
+      const id = /\/check-runs\/(\d+)$/u.exec(path)?.[1];
+      const run = runs.find((candidate) => String(candidate.id) === id);
       assert.ok(run, `PATCH of unknown check run ${String(id)}`);
       Object.assign(run, body);
       return run;
@@ -480,4 +480,181 @@ test("opt-out eviction check runs conclude as neutral instead of failure", () =>
     reasonCode: "required_check_failed",
   });
   assert.equal(failed.conclusion, "failure");
+});
+
+test("reopening a completed check run to queued or testing creates a new check run via POST", async () => {
+  for (const state of ["queued", "testing"] as const) {
+    const completed = {
+      id: 10,
+      name: "grom/queue",
+      external_id: externalId,
+      app: ownApp,
+      status: "completed",
+      conclusion: "failure",
+      output: { title: "Removed from the merge queue", summary: "evicted" },
+    };
+    const github = fakeGitHub({ runs: [completed] });
+    const input = publishInput({ state });
+    assert.deepEqual(await publishQueueCheckRun(github.api, input), {
+      status: "created",
+      checkRunId: "9001",
+    });
+    assert.deepEqual(github.requests, [
+      `GET ${listPath}`,
+      "GET /repos/acme/grom",
+      "POST /repos/acme/grom/check-runs",
+    ]);
+    assert.deepEqual(github.bodies, [{ ...buildQueueCheckRun(input), head_sha: head }]);
+  }
+
+  // Transitioning between completed states still updates in place via PATCH.
+  const evicted = {
+    id: 11,
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "completed",
+    conclusion: "failure",
+    output: { title: "Removed from the merge queue", summary: "evicted" },
+  };
+  const github = fakeGitHub({ runs: [evicted] });
+  const landedInput = publishInput({ state: "landed" });
+  assert.deepEqual(await publishQueueCheckRun(github.api, landedInput), {
+    status: "updated",
+    checkRunId: "11",
+  });
+  assert.deepEqual(github.requests, [
+    `GET ${listPath}`,
+    "GET /repos/acme/grom",
+    "PATCH /repos/acme/grom/check-runs/11",
+  ]);
+});
+
+test("publication scans all pages and picks the owned check run with the highest numeric ID", async () => {
+  const filler = Array.from({ length: 99 }, (_, index) => ({
+    id: 100 + index,
+    name: "grom/queue",
+    external_id: `other:${String(index)}`,
+    app: ownApp,
+  }));
+  const olderOwned = {
+    id: "9",
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "completed",
+    conclusion: "failure",
+    output: { title: "old", summary: "old" },
+  };
+  const newerOwned = {
+    id: "10",
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "queued",
+    conclusion: null,
+    output: { title: "stale", summary: "stale" },
+  };
+  const foreignHigher = {
+    id: 999999,
+    name: "grom/queue",
+    external_id: externalId,
+    app: { id: 778, slug: "other-app" },
+    status: "completed",
+  };
+  // Put olderOwned on page 1, newerOwned and a higher-ID foreign run on page 2.
+  const github = fakeGitHub({ runs: [olderOwned, ...filler, newerOwned, foreignHigher] });
+  assert.deepEqual(
+    await publishQueueCheckRun(github.api, publishInput({ appSlug: "grom", state: "testing" })),
+    {
+      status: "updated",
+      checkRunId: "10",
+    },
+  );
+  assert.deepEqual(github.requests, [
+    `GET ${listPath}`,
+    `GET ${listPath}&page=2`,
+    "GET /repos/acme/grom",
+    "PATCH /repos/acme/grom/check-runs/10",
+  ]);
+
+  // Also verify BigInt ordering beyond Number.MAX_SAFE_INTEGER.
+  const bigLow = {
+    id: "9007199254740992",
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "completed",
+  };
+  const bigHigh = {
+    id: "9007199254740993",
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "queued",
+    output: { title: "stale", summary: "stale" },
+  };
+  const bigGithub = fakeGitHub({ runs: [bigHigh, ...filler, bigLow] });
+  assert.deepEqual(await publishQueueCheckRun(bigGithub.api, publishInput({ state: "testing" })), {
+    status: "updated",
+    checkRunId: "9007199254740993",
+  });
+});
+
+test("late-page listing error fails without creating or updating any check run", async () => {
+  const ownedOnPage1 = {
+    id: 5,
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "queued",
+  };
+  const filler = Array.from({ length: 99 }, (_, index) => ({
+    id: 100 + index,
+    name: "grom/queue",
+    external_id: `other:${String(index)}`,
+    app: ownApp,
+  }));
+  const requests: string[] = [];
+  const api: GitHubRestApi = {
+    async request(method, path) {
+      requests.push(`${method} ${path}`);
+      if (path === listPath) return { check_runs: [ownedOnPage1, ...filler] };
+      if (path === `${listPath}&page=2`) throw new Error("GitHub 502 Bad Gateway");
+      assert.fail(`unexpected write or repository check: ${method} ${path}`);
+    },
+  };
+  await assert.rejects(
+    publishQueueCheckRun(api, publishInput({ state: "testing" })),
+    /502 Bad Gateway/u,
+  );
+  assert.deepEqual(requests, [`GET ${listPath}`, `GET ${listPath}&page=2`]);
+});
+
+test("subsequent sync after reopening matches the newly created check run without duplicate POST", async () => {
+  const completed = {
+    id: 10,
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "completed",
+    conclusion: "failure",
+    output: { title: "Removed from the merge queue", summary: "evicted" },
+  };
+  const github = fakeGitHub({ runs: [completed] });
+
+  const first = await publishQueueCheckRun(github.api, publishInput({ state: "queued" }));
+  assert.deepEqual(first, { status: "created", checkRunId: "9001" });
+
+  const second = await publishQueueCheckRun(github.api, publishInput({ state: "queued" }));
+  assert.deepEqual(second, { status: "unchanged", checkRunId: "9001" });
+
+  const third = await publishQueueCheckRun(github.api, publishInput({ state: "testing" }));
+  assert.deepEqual(third, { status: "updated", checkRunId: "9001" });
+
+  const mutations = github.requests.filter((request) => !request.startsWith("GET "));
+  assert.deepEqual(mutations, [
+    "POST /repos/acme/grom/check-runs",
+    "PATCH /repos/acme/grom/check-runs/9001",
+  ]);
 });
