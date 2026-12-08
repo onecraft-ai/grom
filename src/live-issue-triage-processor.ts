@@ -112,8 +112,6 @@ const publicationRetryBackoffMs = 500;
 const publicationRetryLeaseReserveMs = 15_000;
 // Publishing the analysis before the specification bypasses the outbox, so its retry window is explicit.
 const publicationRetryWindowMs = 10_000;
-// The pause between outbox attempts matches the triage TrustedPublicationWorker.
-const publicationAttemptBackoffMs = 1_000;
 
 function requestWithResultIdentity<
   T extends TriageEngineRequest | IssueSpecificationEngineRequest,
@@ -1034,7 +1032,7 @@ export class LiveIssueTriageProcessor {
       throw error;
     }
     const atMs = this.#now();
-    const availableAtMs = atMs + Math.min(publicationAttemptBackoffMs, claim.maxRetryBackoffMs);
+    const availableAtMs = atMs + claim.maxRetryBackoffMs;
     this.#repository.retryPublicationOutbox({
       outboxId: claim.outboxId,
       leaseOwner: input.leaseOwner,
@@ -1116,7 +1114,6 @@ export class LiveIssueTriageProcessor {
     const worker = new TrustedPublicationWorker(this.#repository, publisher, publisher, {
       leaseOwner: "live-triage-recovery",
       leaseDurationMs: 60_000,
-      retryBackoffMs: 1_000,
       workflow: "issue_triage",
       now: this.#now,
     });
