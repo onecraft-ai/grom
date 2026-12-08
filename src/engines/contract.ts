@@ -215,7 +215,7 @@ export interface ReviewEngineRequest {
   readonly budgets: {
     readonly deadlineAtMs: number;
     readonly maxOutputBytes: number;
-    readonly maxWeightedTokens: number;
+    readonly maxWeightedTokens: number | "unlimited";
     readonly maxCostMicrounits: number;
   };
 }
@@ -1128,10 +1128,11 @@ export function assertEngineAdapterResult(
   }
   const incompleteReviewBudget =
     request.workflow === "pull_request_review" && result.analysisCondition === "budget_exhausted";
-  if (
-    (!incompleteReviewBudget && result.usage.weightedTokens > request.budgets.maxWeightedTokens) ||
-    result.usage.costMicrounits > request.budgets.maxCostMicrounits
-  ) {
+  const tokenBudgetExceeded =
+    request.budgets.maxWeightedTokens !== "unlimited" &&
+    !incompleteReviewBudget &&
+    result.usage.weightedTokens > request.budgets.maxWeightedTokens;
+  if (tokenBudgetExceeded || result.usage.costMicrounits > request.budgets.maxCostMicrounits) {
     throw new EngineExecutionError(
       "engine usage exceeds its hard budget",
       "budget_exhausted",
@@ -1222,6 +1223,15 @@ export async function executeEngine<R extends EngineRequest>(
     immutableRequest = deepFreeze(requestClone);
     assertDescriptorMatchesRequest(descriptor, immutableRequest);
     for (const [name, value] of Object.entries(immutableRequest.budgets)) {
+      if (value === "unlimited") {
+        if (name !== "maxWeightedTokens") {
+          throw new EngineExecutionError(
+            `budgets.${name} cannot be unlimited`,
+            "unsupported_contract",
+          );
+        }
+        continue;
+      }
       requireNonNegativeSafeInteger(value, `budgets.${name}`);
     }
   } catch (error) {

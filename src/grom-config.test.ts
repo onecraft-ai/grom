@@ -345,16 +345,14 @@ instructions:
 test("instance memory sets the supported concurrency ceiling", () => {
   const instance = parseGromConfig(`version: 1
 admission:
-  maxConcurrentRuns: 10
-  maxConcurrentRunsPerRepository: 10
+  maxConcurrentRuns: 25
+  maxConcurrentRunsPerRepository: 12
 `);
   const resolved = resolveGromConfig(instance, undefined).config;
-  assert.equal(resolved.admission.maxConcurrentRuns, 10);
-  assert.equal(resolved.admission.maxConcurrentRunsPerRepository, 10);
-  // Ten is the upper bound for this configuration shape. Beyond that point, container memory is the
-  // practical constraint.
+  assert.equal(resolved.admission.maxConcurrentRuns, 25);
+  assert.equal(resolved.admission.maxConcurrentRunsPerRepository, 12);
   assert.throws(
-    () => parseGromConfig("version: 1\nadmission:\n  maxConcurrentRuns: 11\n"),
+    () => parseGromConfig("version: 1\nadmission:\n  maxConcurrentRuns: 0\n"),
     /maxConcurrentRuns/u,
   );
 });
@@ -449,12 +447,12 @@ test("model attempt budget stays inside its product bounds", () => {
     () => parseGromConfig("version: 1\nadmission:\n  maxModelAttempts: 0\n"),
     /maxModelAttempts/,
   );
-  assert.throws(
-    () => parseGromConfig("version: 1\nadmission:\n  maxModelAttempts: 4\n"),
-    /maxModelAttempts/,
+  assert.equal(
+    parseGromConfig("version: 1\nadmission:\n  maxModelAttempts: 10\n").admission?.maxModelAttempts,
+    10,
   );
   assert.throws(
-    () => parseGromConfig("version: 1\nadmission:\n  maxRetryBackoffMs: 300001\n"),
+    () => parseGromConfig("version: 1\nadmission:\n  maxRetryBackoffMs: 2147483648\n"),
     /maxRetryBackoffMs/,
   );
 });
@@ -512,12 +510,12 @@ triage:
 test("closed schema rejects secrets, unknown keys, aliases, and larger bounds", () => {
   for (const source of [
     "version: 1\nsecret: nope\n",
-    "version: 1\nreview:\n  budgets:\n    timeoutMs: 1800001\n",
+    "version: 1\nreview:\n  budgets:\n    timeoutMs: 2147483648\n",
     "version: 1\nreview:\n  sections:\n    hidden: false\n",
     "version: 1\nreview:\n  feedback:\n    maxPriorFindings: 65\n",
     "version: 1\nreview:\n  conversation:\n    maxItems: 201\n",
-    "version: 1\ntriage:\n  budgets:\n    deep:\n      timeoutMs: 1800001\n",
-    "version: 1\ntriage:\n  budgets:\n    deep:\n      maxOutputBytes: 131073\n",
+    "version: 1\ntriage:\n  budgets:\n    deep:\n      timeoutMs: 2147483648\n",
+    "version: 1\ntriage:\n  budgets:\n    deep:\n      maxOutputBytes: 4095\n",
     "version: 1\nreview:\n  tools:\n    enabled: false\n",
     "version: 1\nreview:\n  tools:\n    maxToolCalls: 64\n",
     "version: 1\nreview:\n  context:\n    maxChangedFiles: 101\n",
@@ -829,7 +827,7 @@ test("the instance sets the pass count and the repository can only lower it", ()
     passes("version: 1\nreview:\n  passes: 2\n", "version: 1\nreview:\n  passes: 4\n"),
     2,
   );
-  assert.throws(() => parseGromConfig("version: 1\nreview:\n  passes: 5\n"), GromConfigError);
+  assert.equal(passes("version: 1\nreview:\n  passes: 8\n"), 8);
   assert.throws(() => parseGromConfig("version: 1\nreview:\n  passes: 0\n"), GromConfigError);
 });
 
@@ -893,7 +891,6 @@ test("queue configuration validates a closed schema", () => {
   }
   assert.equal(parseGromConfig("version: 1\nqueue:\n  mode: canary\n").queue?.mode, "canary");
   assert.deepEqual(valid.queue?.lanes.barrierGlobs, ["package-lock.json", "migrations/**"]);
-  const tooManyGlobs = Array.from({ length: 65 }, (_, index) => `g${String(index)}`).join(", ");
   for (const invalid of [
     "queue:\n  unknown: true\n",
     "queue:\n  enabled: maybe\n",
@@ -902,22 +899,17 @@ test("queue configuration validates a closed schema", () => {
     `queue:\n  optIn:\n    label: ${"x".repeat(101)}\n`,
     "queue:\n  optIn:\n    extra: 1\n",
     "queue:\n  batch:\n    minSize: 0\n",
-    "queue:\n  batch:\n    minSize: 17\n",
     "queue:\n  batch:\n    maxSize: 0\n",
-    "queue:\n  batch:\n    maxSize: 17\n",
     "queue:\n  batch:\n    maxSize: 1.5\n",
     "queue:\n  batch:\n    minWaitSeconds: -1\n",
     "queue:\n  batch:\n    minWaitSeconds: 1.5\n",
-    "queue:\n  batch:\n    minWaitSeconds: 86401\n",
     "queue:\n  batch:\n    minWaitSeconds: 10m\n",
     "queue:\n  batch:\n    minWaitSeconds: null\n",
     "queue:\n  batch:\n    extra: 1\n",
     "queue:\n  lanes:\n    depth: 0\n",
-    "queue:\n  lanes:\n    depth: 9\n",
     "queue:\n  lanes:\n    barrierGlobs: [a, a]\n",
     "queue:\n  lanes:\n    barrierGlobs: ['']\n",
     `queue:\n  lanes:\n    barrierGlobs: [${"y".repeat(201)}]\n`,
-    `queue:\n  lanes:\n    barrierGlobs: [${tooManyGlobs}]\n`,
     "queue:\n  lanes:\n    extra: 1\n",
     "queue:\n  checkRun:\n    enabled: 1\n",
     "queue:\n  checkRun:\n    extra: true\n",
@@ -1059,7 +1051,11 @@ test("queue merge fails closed across instance and repository", () => {
     barrierGlobs: ["a/**"],
   });
   assert.deepEqual(queue(undefined, "  lanes:\n    depth: 6\n").lanes, {
-    depth: 6,
+    depth: 2,
+    barrierGlobs: [],
+  });
+  assert.deepEqual(queue(lanes(4, []), lanes(6, [])).lanes, {
+    depth: 4,
     barrierGlobs: [],
   });
 });
@@ -1108,4 +1104,219 @@ test("queue configuration is documented in the configuration reference", () => {
   ]) {
     assert.ok(docs.includes(key), key);
   }
+});
+
+test("operator sovereignty removes arbitrary ceilings while keeping minimums and timer bounds", () => {
+  const roots = Array.from({ length: 40 }, (_, i) => `docs/policy-${String(i)}.md`);
+  const actors = Array.from({ length: 12 }, (_, i) => `bot-${String(i)}[bot]#${String(i + 1)}`);
+  const globs = Array.from({ length: 80 }, (_, i) => `packages/pkg-${String(i)}/**`);
+  const filters = Array.from({ length: 120 }, (_, i) => ({
+    id: `filter-${String(i)}`,
+    reason: `skip ${String(i)}`,
+    titles: [`WIP ${String(i)}*`],
+  }));
+
+  const parsed = parseGromConfig(
+    JSON.stringify({
+      version: 1,
+      review: {
+        passes: 12,
+        budgets: {
+          timeoutMs: 2147483647,
+          maxWeightedTokens: 50_000_000,
+          maxOutputBytes: 16_777_216,
+        },
+      },
+      triage: {
+        budgets: {
+          deep: {
+            timeoutMs: 2147483647,
+            maxWeightedTokens: 50_000_000,
+            maxOutputBytes: 16_777_216,
+          },
+        },
+      },
+      instructions: { roots },
+      admission: {
+        debounceMs: 2147483647,
+        reviewDebounceMs: 2147483647,
+        triageDebounceMs: 2147483647,
+        maxDebounceMs: 2147483647,
+        manualSettleMs: 2147483647,
+        maxConcurrentRuns: 64,
+        maxConcurrentRunsPerRepository: 32,
+        maxModelAttempts: 12,
+        maxRetryBackoffMs: 2147483647,
+        commandActors: actors,
+        filters,
+      },
+      quota: {
+        unreadable: {
+          windowMs: 31_536_000_000,
+          maxInvocationsPerRepository: 5000,
+          maxInvocationsPerInstance: 10000,
+        },
+      },
+      queue: {
+        batch: {
+          minSize: 32,
+          maxSize: 64,
+          minWaitSeconds: 604_800,
+        },
+        lanes: {
+          depth: 16,
+          barrierGlobs: globs,
+        },
+      },
+    }),
+  );
+
+  const resolved = resolveGromConfig(parsed, undefined).config;
+  assert.equal(resolved.review.passes, 12);
+  assert.equal(resolved.review.budgets.maxWeightedTokens, 50_000_000);
+  assert.equal(resolved.review.budgets.maxOutputBytes, 16_777_216);
+  assert.equal(resolved.triage.budgets.deep.maxOutputBytes, 16_777_216);
+  assert.equal(resolved.instructions.roots.length, 40);
+  assert.equal(resolved.admission.commandActors.length, 12);
+  assert.equal(resolved.admission.filters.length, 120);
+  assert.equal(resolved.quota.unreadable.windowMs, 31_536_000_000);
+  assert.equal(resolved.queue.batch.maxSize, 64);
+  assert.equal(resolved.queue.lanes.depth, 16);
+  assert.equal(resolved.queue.lanes.barrierGlobs.length, 80);
+
+  // JS 32-bit timer ceiling (2147483647) is still enforced on timer fields.
+  for (const field of [
+    "admission:\n  debounceMs: 2147483648\n",
+    "admission:\n  reviewDebounceMs: 2147483648\n",
+    "admission:\n  triageDebounceMs: 2147483648\n",
+    "admission:\n  maxDebounceMs: 2147483648\n",
+    "admission:\n  manualSettleMs: 2147483648\n",
+    "admission:\n  maxRetryBackoffMs: 2147483648\n",
+    "review:\n  budgets:\n    timeoutMs: 2147483648\n",
+    "triage:\n  budgets:\n    deep:\n      timeoutMs: 2147483648\n",
+  ]) {
+    assert.throws(() => parseGromConfig(`version: 1\n${field}`), GromConfigError, field);
+  }
+});
+
+test("unlimited token and quota limits can be set by instance and narrowed by repository, never widened", () => {
+  const unlimitedInstance = parseGromConfig(`version: 1
+review:
+  budgets:
+    maxWeightedTokens: unlimited
+triage:
+  budgets:
+    deep:
+      maxWeightedTokens: unlimited
+quota:
+  unreadable:
+    maxInvocationsPerRepository: unlimited
+    maxInvocationsPerInstance: unlimited
+`);
+
+  const resolvedUnlimited = resolveGromConfig(unlimitedInstance, undefined).config;
+  assert.equal(resolvedUnlimited.review.budgets.maxWeightedTokens, "unlimited");
+  assert.equal(resolvedUnlimited.triage.budgets.deep.maxWeightedTokens, "unlimited");
+  assert.equal(resolvedUnlimited.quota.unreadable.maxInvocationsPerRepository, "unlimited");
+  assert.equal(resolvedUnlimited.quota.unreadable.maxInvocationsPerInstance, "unlimited");
+
+  const narrowedRepo = parseGromConfig(`version: 1
+review:
+  budgets:
+    maxWeightedTokens: 250000
+triage:
+  budgets:
+    deep:
+      maxWeightedTokens: 120000
+quota:
+  unreadable:
+    maxInvocationsPerRepository: 50
+    maxInvocationsPerInstance: 100
+`);
+
+  const resolvedNarrowed = resolveGromConfig(unlimitedInstance, narrowedRepo).config;
+  assert.equal(resolvedNarrowed.review.budgets.maxWeightedTokens, 250_000);
+  assert.equal(resolvedNarrowed.triage.budgets.deep.maxWeightedTokens, 120_000);
+  assert.equal(resolvedNarrowed.quota.unreadable.maxInvocationsPerRepository, 50);
+  assert.equal(resolvedNarrowed.quota.unreadable.maxInvocationsPerInstance, 100);
+
+  const boundedInstance = parseGromConfig(`version: 1
+review:
+  budgets:
+    maxWeightedTokens: 500000
+triage:
+  budgets:
+    deep:
+      maxWeightedTokens: 250000
+quota:
+  unreadable:
+    maxInvocationsPerRepository: 20
+    maxInvocationsPerInstance: 40
+`);
+
+  for (const wideningRepoYaml of [
+    "version: 1\nreview:\n  budgets:\n    maxWeightedTokens: unlimited\n",
+    "version: 1\ntriage:\n  budgets:\n    deep:\n      maxWeightedTokens: unlimited\n",
+    "version: 1\nquota:\n  unreadable:\n    maxInvocationsPerRepository: unlimited\n",
+    "version: 1\nquota:\n  unreadable:\n    maxInvocationsPerInstance: unlimited\n",
+  ]) {
+    const wideningRepo = parseGromConfig(wideningRepoYaml);
+    assert.throws(
+      () => resolveGromConfig(boundedInstance, wideningRepo),
+      GromConfigError,
+      wideningRepoYaml,
+    );
+    // Also fails against default finite instance limits when instance omits them.
+    assert.throws(
+      () => resolveGromConfig(undefined, wideningRepo),
+      GromConfigError,
+      `default instance vs ${wideningRepoYaml}`,
+    );
+  }
+});
+
+test("union lists merge beyond former maxItems ceilings across instance and repository", () => {
+  const instance = parseGromConfig(
+    JSON.stringify({
+      version: 1,
+      instructions: {
+        roots: Array.from({ length: 25 }, (_, i) => `inst-${String(i)}.md`),
+      },
+      admission: {
+        filters: Array.from({ length: 60 }, (_, i) => ({
+          id: `inst-${String(i)}`,
+          reason: "instance",
+        })),
+      },
+      queue: {
+        lanes: {
+          barrierGlobs: Array.from({ length: 40 }, (_, i) => `inst/${String(i)}/**`),
+        },
+      },
+    }),
+  );
+  const repository = parseGromConfig(
+    JSON.stringify({
+      version: 1,
+      instructions: {
+        roots: Array.from({ length: 25 }, (_, i) => `repo-${String(i)}.md`),
+      },
+      admission: {
+        filters: Array.from({ length: 60 }, (_, i) => ({
+          id: `repo-${String(i)}`,
+          reason: "repository",
+        })),
+      },
+      queue: {
+        lanes: {
+          barrierGlobs: Array.from({ length: 40 }, (_, i) => `repo/${String(i)}/**`),
+        },
+      },
+    }),
+  );
+
+  const merged = resolveGromConfig(instance, repository).config;
+  assert.equal(merged.instructions.roots.length, 50);
+  assert.equal(merged.admission.filters.length, 120);
+  assert.equal(merged.queue.lanes.barrierGlobs.length, 80);
 });
