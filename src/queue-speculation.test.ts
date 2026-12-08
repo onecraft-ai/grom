@@ -944,3 +944,202 @@ test("active mode fills 2-deep pipeline, blocks dependent on receipt_pending, an
   assert.deepEqual(passedBatches, [dependent.id]);
   assert.deepEqual(verifyStoredQueueReplay(dbPath, "100").mismatches, []);
 });
+
+test("speculation retries after mergeability_pending, approvals_unreadable, and batch_assembly_failed up to speculativeAttempts", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-retry-transient-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "commit.gpgsign",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const runGit = async (directory: string, ...args: string[]) =>
+    (await execFileAsync("git", ["-C", directory, ...args], { env })).stdout.trim();
+
+  await execFileAsync("git", ["init", "--bare", "--initial-branch=main", remote], { env });
+  await execFileAsync("git", ["clone", remote, work], { env });
+  await writeFile(join(work, "base.txt"), "base\n", "utf8");
+  await runGit(work, "add", "base.txt");
+  await runGit(work, "commit", "-m", "base");
+  const baseSha = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "main");
+
+  await runGit(work, "checkout", "-b", "pr1");
+  await writeFile(join(work, "a.txt"), "one\n", "utf8");
+  await runGit(work, "add", "a.txt");
+  await runGit(work, "commit", "-m", "pr 1");
+  const head1 = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "HEAD:refs/pull/1/head");
+
+  const mirror = await QueueGitMirror.open(root, 100, join(root, "mirror"));
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: baseSha },
+    pulls: [{ prNumber: 1, sha: head1 }],
+  });
+
+  const dbPath = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(dbPath);
+  t.after(() => repository.close());
+  const flight = {
+    record() {},
+    async close() {},
+  } as unknown as QueueFlightRecorder;
+  let now = 1_700_000_000_000;
+  const recorder = new QueueEventRecorder(
+    { repository, flight, repositoryId: 100, now: () => (now += 100) },
+    false,
+  );
+  recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: baseSha } });
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 1,
+      headSha: head1,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "fifo",
+      priority: 0,
+    },
+  });
+
+  const speculation = new QueueSpeculation({
+    repository,
+    flight,
+    repositoryId: 100,
+    owner: "fixture",
+    name: "sample",
+    targetRef: "main",
+    api: {} as never,
+    mirror,
+    refPublisher: { async create() {}, async delete() {} },
+    now: () => (now += 100),
+  });
+
+  const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
+    ...item,
+    changedPaths: ["a.txt"],
+    barrier: false,
+    cohortLane: "/",
+  }));
+  const cycle = {
+    requiredChecks: [{ name: "ci", appId: 1 }],
+    baseSha,
+    policy: {
+      ...defaultGromConfig.queue,
+      enabled: true,
+      mode: "active" as const,
+      speculation: {
+        ...defaultGromConfig.queue.speculation,
+        speculativeAttempts: 4,
+      },
+    },
+    startedAtMs: now,
+    localHeads: new Set([head1]),
+    observedMembers: new Set([1]),
+    detail: {},
+    attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
+    requestWake: () => {},
+    verifySpeculation: async () => true,
+    mirrorTransport: async () => ({ remote }),
+    prepareCandidates: async () => ({ paths: items, candidates: items }),
+  };
+
+  // Attempt 1: cancelled by transient mergeability_pending.
+  await speculation.advance(cycle as never, "active");
+  let batches = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(batches.length, 1);
+  const firstBatch = batches.find((b) => b.state === "testing");
+  assert.ok(firstBatch);
+  recorder.record({
+    kind: "batch_cancelled",
+    payload: { batchId: firstBatch.id, reason: "mergeability_pending" },
+  });
+
+  // Attempt 2: re-assembled, then cancelled by transient approvals_unreadable.
+  await speculation.advance(cycle as never, "active");
+  batches = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(batches.length, 2);
+  const secondBatch = batches.find((b) => b.state === "testing");
+  assert.ok(secondBatch);
+  recorder.record({
+    kind: "batch_cancelled",
+    payload: { batchId: secondBatch.id, reason: "approvals_unreadable" },
+  });
+
+  // Attempt 3: re-assembled, then cancelled by queue_reordered.
+  await speculation.advance(cycle as never, "active");
+  batches = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(batches.length, 3);
+  const thirdBatch = batches.find((b) => b.state === "testing");
+  assert.ok(thirdBatch);
+  recorder.record({
+    kind: "batch_cancelled",
+    payload: { batchId: thirdBatch.id, reason: "queue_reordered" },
+  });
+
+  await speculation.advance(cycle as never, "active");
+  batches = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(batches.length, 4);
+
+  // Attempt 4 exhausted speculativeAttempts (4); advancing again does not create a 5th attempt.
+  const fourthBatch = batches.find((b) => b.state === "testing");
+  assert.ok(fourthBatch);
+  recorder.record({
+    kind: "batch_cancelled",
+    payload: { batchId: fourthBatch.id, reason: "mergeability_pending" },
+  });
+  await speculation.advance(cycle as never, "active");
+  assert.equal(repository.loadSnapshot("100").batches.size, 4);
+
+  // Also verify technical_error (from batch_assembly_failed) is retryable on the same base.
+  await runGit(work, "checkout", "main");
+  await writeFile(join(work, "base2.txt"), "base2\n", "utf8");
+  await runGit(work, "add", "base2.txt");
+  await runGit(work, "commit", "-m", "base2");
+  const base2 = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "main");
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: base2 },
+    pulls: [{ prNumber: 1, sha: head1 }],
+  });
+  recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: base2 } });
+
+  const originalAssemble = mirror.assembleBatch.bind(mirror);
+  let failOnce = true;
+  mirror.assembleBatch = async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      return {
+        kind: "batch_assembly_failed",
+        payload: { batchId: args[0], ortDurationMs: 5, steps: [] },
+      };
+    }
+    return originalAssemble(...args);
+  };
+  await speculation.advance({ ...cycle, baseSha: base2 } as never, "active");
+  const base2First = [...repository.loadSnapshot("100").batches.values()].filter(
+    (b) => b.baseSha === base2,
+  );
+  assert.equal(base2First.length, 1);
+  assert.equal(base2First[0]?.state, "technical_error");
+
+  // Next cycle retries on base2 and succeeds.
+  await speculation.advance({ ...cycle, baseSha: base2 } as never, "active");
+  const base2Batches = [...repository.loadSnapshot("100").batches.values()].filter(
+    (b) => b.baseSha === base2,
+  );
+  assert.equal(base2Batches.length, 2);
+  assert.ok(base2Batches.some((b) => b.state === "technical_error"));
+  assert.ok(base2Batches.some((b) => b.state === "testing"));
+});

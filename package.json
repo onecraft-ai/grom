@@ -1,6 +1,6 @@
 {
   "name": "grom",
-  "version": "0.24.0",
+  "version": "0.24.1",
   "description": "GROM (GitHub Review & Operations Manager) — self-hosted GitHub App for issue triage, specification drafting, pull request review, and speculative merge queues.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/onecraft-ai/grom",

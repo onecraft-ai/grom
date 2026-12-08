@@ -471,4 +471,60 @@ test("poller respects custom maxPages and treats 0 as unbounded", async () => {
       }),
     RangeError,
   );
+
+  // setMaxPages updates the page limit dynamically and rejects invalid values.
+  const dynamic = makePoller(1);
+  assert.equal(
+    (await dynamic.pages("/repos/acme/a/pulls", (body) => body as { number: number }[])).complete,
+    false,
+  );
+  dynamic.setMaxPages(0);
+  assert.equal(
+    (await dynamic.pages("/repos/acme/a/pulls", (body) => body as { number: number }[])).complete,
+    true,
+  );
+  assert.throws(() => dynamic.setMaxPages(-1), RangeError);
+});
+
+test("poller reports endpoint and error code to onResponse and onNetworkError", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = 1_700_000_000_000;
+  const responses: Array<{ status: number; endpoint: string }> = [];
+  const networkErrors: Array<{ endpoint: string; code: string }> = [];
+  let mode: "http422" | "econnreset" = "http422";
+  const poller = new QueueGitHubPoller({
+    appId: "3",
+    installationId: "17",
+    privateKey,
+    now: () => now,
+    onResponse: (status, endpoint) => responses.push({ status, endpoint }),
+    onNetworkError: (endpoint, code) => networkErrors.push({ endpoint, code }),
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname === tokenPath) {
+        return Response.json({
+          token: "fixture-token",
+          expires_at: new Date(now + 3_600_000).toISOString(),
+          permissions: readPermissions,
+        });
+      }
+      if (mode === "econnreset") {
+        const error = new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+        throw error;
+      }
+      return new Response("unprocessable", { status: 422 });
+    },
+  });
+  poller.scopeToRepository(1);
+
+  const first = await poller.get("/repos/acme/a/pulls/12?per_page=100");
+  assert.equal(first.status, 422);
+  assert.deepEqual(
+    responses.filter((r) => r.endpoint !== tokenPath),
+    [{ status: 422, endpoint: "/repos/acme/a/pulls/12" }],
+  );
+
+  mode = "econnreset";
+  await assert.rejects(poller.get("/repos/acme/a/pulls/13"), TypeError);
+  assert.deepEqual(networkErrors, [{ endpoint: "/repos/acme/a/pulls/13", code: "ECONNRESET" }]);
 });

@@ -42,6 +42,7 @@ import {
   type QueuePrHeadObservation,
   type QueuePrSnapshotRecord,
   type QueueRepository,
+  type QueueStorageMaintenanceResult,
   queueDeliveryDispositions,
   queueOutboxKinds,
   queueOutboxStatuses,
@@ -1220,6 +1221,34 @@ export class SqliteQueueRepository implements QueueRepository {
     return result.changes === 1;
   }
 
+  maintain(options?: { readonly incrementalVacuumPages?: number }): QueueStorageMaintenanceResult {
+    this.#assertWritable();
+    const pages = options?.incrementalVacuumPages ?? 2000;
+    if (!Number.isSafeInteger(pages) || pages <= 0) {
+      throw new RangeError("incrementalVacuumPages must be a positive integer");
+    }
+    const autoVacuumMode = Number(this.#database.pragma("auto_vacuum", { simple: true }));
+    const freelistBefore = Number(this.#database.pragma("freelist_count", { simple: true }));
+    if (autoVacuumMode === 2 && freelistBefore > 0) {
+      this.#database.pragma(`incremental_vacuum(${String(pages)})`);
+    }
+    const freelistAfter = Number(this.#database.pragma("freelist_count", { simple: true }));
+    const checkpointRows = this.#database.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+      readonly busy: number;
+      readonly log: number;
+      readonly checkpointed: number;
+    }>;
+    const wal = checkpointRows[0];
+    return {
+      autoVacuumMode,
+      freelistBefore,
+      freelistAfter,
+      walBusy: (wal?.busy ?? 0) !== 0,
+      walLogPages: wal?.log ?? 0,
+      walCheckpointedPages: wal?.checkpointed ?? 0,
+    };
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -1232,6 +1261,11 @@ export class SqliteQueueRepository implements QueueRepository {
         this.#database
           .prepare("DELETE FROM queue_ownership WHERE singleton_id = 1 AND owner_token = ?")
           .run(this.#writerLock.ownerToken);
+        try {
+          this.#database.pragma("wal_checkpoint(TRUNCATE)");
+        } catch {
+          // Best-effort checkpoint on shutdown.
+        }
       } finally {
         this.#database.close();
       }
@@ -1280,6 +1314,9 @@ export async function openQueueRepository(databasePath: string): Promise<SqliteQ
     assertSingleLink(writerPath);
     database.pragma("foreign_keys = ON");
     database.pragma("busy_timeout = 5000");
+    if (database.pragma("page_count", { simple: true }) === 0) {
+      database.pragma("auto_vacuum = INCREMENTAL");
+    }
     applyMigrations(database, loadMigrationStream(migrationStreamDirectory(queueMigrationStream)));
     const journalMode = database.pragma("journal_mode = WAL", { simple: true });
     if (journalMode !== "wal") throw new Error(`SQLite WAL mode is required, got ${journalMode}`);

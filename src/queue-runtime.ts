@@ -163,6 +163,14 @@ interface DeliverySignal {
   pollRequested: boolean;
 }
 
+const storageMaintenanceIntervalMs = 60 * 60_000;
+
+interface QueuePollHttpError {
+  readonly endpoint: string;
+  readonly status: number | null;
+  readonly code?: string;
+}
+
 function requestDeliveryPoll(delivery: DeliverySignal): void {
   delivery.pollRequested = true;
   delivery.signal.notify();
@@ -331,7 +339,32 @@ async function runQueueHost(
       await delivery.signal.wait(deadline === null ? 2_147_483_647 : deadline - Date.now(), signal);
     }
   };
-  const tasks = [...runners, dispatch()];
+  const maintainStorage = async () => {
+    while (!signal.aborted) {
+      try {
+        await sleep(storageMaintenanceIntervalMs, undefined, { signal });
+      } catch {
+        return;
+      }
+      if (signal.aborted) return;
+      try {
+        const result = repository.maintain?.();
+        if (
+          result !== undefined &&
+          (result.freelistBefore > result.freelistAfter || result.walCheckpointedPages > 0)
+        ) {
+          logger.info("queue.storage_maintained", {
+            status: `autoVacuum=${String(result.autoVacuumMode)} freelist=${String(result.freelistBefore)}->${String(result.freelistAfter)} wal=${String(result.walCheckpointedPages)}/${String(result.walLogPages)} busy=${String(result.walBusy)}`,
+          });
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          logger.warn("queue.storage_maintenance_failed", { error });
+        }
+      }
+    }
+  };
+  const tasks = [...runners, dispatch(), maintainStorage()];
   try {
     await Promise.all(tasks);
   } catch (error) {
@@ -393,7 +426,12 @@ async function startRepositoryQueue(
 ): Promise<void> {
   const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
   const { commandActors } = resolvedInstance.admission;
-  let counts = { http200: 0, http304: 0, httpErr: 0 };
+  let counts: {
+    http200: number;
+    http304: number;
+    httpErr: number;
+    httpErrors: QueuePollHttpError[];
+  } = { http200: 0, http304: 0, httpErr: 0, httpErrors: [] };
   const api = new QueueGitHubPoller({
     initialRepositoryLookup: config.repositoryId,
     appId: config.appId,
@@ -402,13 +440,17 @@ async function startRepositoryQueue(
     signal,
     installationGate,
     maxPages: resolvedInstance.queue.poller.maxPages,
-    onNetworkError: () => {
+    onNetworkError: (endpoint, code) => {
       counts.httpErr++;
+      counts.httpErrors.push({ endpoint, status: null, code });
     },
-    onResponse: (status) => {
+    onResponse: (status, endpoint) => {
       if (status === 200) counts.http200++;
       else if (status === 304) counts.http304++;
-      else if (status >= 300) counts.httpErr++;
+      else if (status >= 300) {
+        counts.httpErr++;
+        counts.httpErrors.push({ endpoint, status });
+      }
     },
   });
   const root = `/repos/${config.owner}/${config.name}`;
@@ -664,7 +706,7 @@ async function startRepositoryQueue(
         const settlements = new Map<string, QueueDeliverySettlement>();
         const deferred = new Set(commands.map(({ deliveryId }) => deliveryId));
         let paused = false;
-        counts = { http200: 0, http304: 0, httpErr: 0 };
+        counts = { http200: 0, http304: 0, httpErr: 0, httpErrors: [] };
         api.resetPollInterval();
         await runner.cycle(
           reconcile,

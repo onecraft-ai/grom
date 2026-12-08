@@ -2150,3 +2150,111 @@ test("QueueRunner accepts #178 same-actor synchronize in same or separate wake w
     await repository.close();
   }
 });
+
+test("QueueRunner propagates repository poller.maxPages and records grouped httpErrors in poll_cycles", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "grom-runner-diag-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const repository = await openQueueRepository(join(dir, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(dir, "logs"),
+    maxFileBytes: 1024 * 1024,
+    maxFiles: 2,
+    maxTotalBytes: 2 * 1024 * 1024,
+  });
+  const clock = { now: 1_700_000_000_000 };
+  const recordedMaxPages: number[] = [];
+  const recordedCycles: Array<{
+    detail: Readonly<Record<string, unknown>> | null;
+    httpErr: number;
+  }> = [];
+  const originalRecordPollCycle = repository.recordPollCycle.bind(repository);
+  repository.recordPollCycle = (cycle) => {
+    recordedCycles.push({ detail: cycle.detail, httpErr: cycle.httpErr });
+    return originalRecordPollCycle(cycle);
+  };
+
+  try {
+    const api = {
+      pauseUntilMs: 0,
+      pollIntervalMs: 0,
+      pruneCache() {},
+      setMaxPages(maxPages: number) {
+        recordedMaxPages.push(maxPages);
+      },
+      async get(path: string) {
+        if (path.endsWith("/branches/main")) {
+          return {
+            status: 200,
+            headers: new Headers(),
+            body: { commit: { sha: "a".repeat(40) } },
+          };
+        }
+        return { status: 404, headers: new Headers(), body: null };
+      },
+      async pages() {
+        return { items: [], complete: true };
+      },
+    };
+    const mirror = {
+      async fetch() {
+        return { status: "fetched" };
+      },
+      async sweepPullPins() {},
+    };
+    const runner = new QueueRunner({
+      repositoryId: 20002,
+      owner: "acme",
+      name: "grom",
+      targetRef: "main",
+      repository,
+      flight,
+      api: api as never,
+      mirror: mirror as never,
+      mirrorTransport: async () => ({ remote: "https://example.invalid/repo.git" }),
+      recentClosedMs: 60_000,
+      now: () => clock.now,
+      modes: {
+        shadow: new ShadowQueueRunner({
+          repositoryId: 20002,
+          targetRef: "main",
+          repository,
+          flight,
+          mirror: mirror as never,
+          now: () => clock.now,
+        }),
+      },
+      queuePolicy: {
+        async resolve() {
+          return {
+            ...defaultGromConfig.queue,
+            enabled: true,
+            mode: "shadow",
+            poller: { maxPages: 7 },
+          };
+        },
+      },
+    });
+
+    const counts = {
+      http200: 1,
+      http304: 0,
+      httpErr: 3,
+      httpErrors: [
+        { endpoint: "/repos/acme/grom/branches/main", status: 502 },
+        { endpoint: "/repos/acme/grom/branches/main", status: 502 },
+        { endpoint: "/repos/acme/grom/pulls/9", status: null, code: "timeout" },
+      ],
+    };
+    await runner.cycle(false, counts);
+    assert.deepEqual(recordedMaxPages, [7]);
+    assert.equal(recordedCycles.length, 1);
+    assert.equal(recordedCycles[0]?.httpErr, 3);
+    assert.deepEqual(recordedCycles[0]?.detail?.httpErrors, [
+      { endpoint: "/repos/acme/grom/branches/main", status: 502, count: 2 },
+      { endpoint: "/repos/acme/grom/pulls/9", status: null, code: "timeout", count: 1 },
+    ]);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});

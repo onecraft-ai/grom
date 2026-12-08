@@ -1513,3 +1513,59 @@ test("the queue schema checks structure, never a closed copy of a runtime vocabu
   const tables = [...sql.matchAll(/^CREATE TABLE /gmu)].length;
   assert.equal([...sql.matchAll(/^\) STRICT;$/gmu)].length, tables);
 });
+
+test("new queue databases use incremental auto_vacuum and maintain() reclaims freelist and WAL", async () => {
+  await withRepository((repository, path) => {
+    // Seed and prune a large batch of deliveries so freelist pages and WAL frames accumulate.
+    for (let i = 0; i < 64; i += 1) {
+      const payloadJson = JSON.stringify({ ref: "refs/heads/main", extra: "x".repeat(4096) });
+      repository.recordDelivery({
+        id: `new-maint-${i}`,
+        githubDeliveryId: `maint-${i}`,
+        installationId: "1",
+        repositoryId,
+        eventName: "push",
+        payloadDigest: `sha256:${"0".repeat(64)}`,
+        payloadJson,
+        disposition: queueDeliveryDispositions.pending,
+        receivedAtMs: 1_000 + i,
+      });
+      repository.markDeliveryProcessed(
+        `new-maint-${i}`,
+        queueDeliveryDispositions.processed,
+        1_000 + i,
+      );
+    }
+    withRawDatabase(path, (database) => {
+      assert.equal(database.pragma("auto_vacuum", { simple: true }), 2);
+      database.prepare("DELETE FROM queue_deliveries").run();
+    });
+
+    const result = repository.maintain({ incrementalVacuumPages: 10_000 });
+    assert.equal(result.autoVacuumMode, 2);
+    assert.ok(result.freelistBefore > 0);
+    assert.equal(result.freelistAfter, 0);
+    assert.equal(result.walBusy, false);
+    assert.equal(statSync(`${path}-wal`).size, 0);
+  });
+
+  // Legacy auto_vacuum = 0 database still checkpoints WAL safely during maintain().
+  const directory = mkdtempSync(join(tmpdir(), "grom-queue-legacy-av-"));
+  const legacyPath = join(directory, "legacy.sqlite");
+  try {
+    const raw = new Database(legacyPath);
+    raw.pragma("auto_vacuum = NONE");
+    raw.exec("CREATE TABLE seed (id INTEGER PRIMARY KEY); INSERT INTO seed VALUES (1);");
+    raw.close();
+    const legacyRepo = await openQueueRepository(legacyPath);
+    try {
+      const result = legacyRepo.maintain();
+      assert.equal(result.autoVacuumMode, 0);
+      assert.equal(result.walBusy, false);
+    } finally {
+      await legacyRepo.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

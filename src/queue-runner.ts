@@ -651,7 +651,16 @@ export class QueueRunner {
 
   async cycle(
     reconcile: boolean,
-    counts: { http200: number; http304: number; httpErr: number },
+    counts: {
+      http200: number;
+      http304: number;
+      httpErr: number;
+      httpErrors?: readonly {
+        readonly endpoint: string;
+        readonly status: number | null;
+        readonly code?: string;
+      }[];
+    },
     applyCommands?: (policy: QueuePolicy) => Promise<boolean>,
     wake?: QueueCycleWakeTarget,
   ) {
@@ -696,6 +705,7 @@ export class QueueRunner {
         coverageGaps.add("queue_config");
         return;
       }
+      if (typeof api.setMaxPages === "function") api.setMaxPages(policy.poller.maxPages);
 
       if (!policy.enabled) {
         this.#needsReconcile = true;
@@ -975,7 +985,15 @@ export class QueueRunner {
       if (checkRuns !== undefined && queueCheckRunsAllowed(policy)) {
         syncCheckRuns = async () => {
           const snapshot = repository.loadSnapshot(this.#repositoryId);
-          const testing = new Map<string, boolean>();
+          const testing = new Map<
+            string,
+            {
+              readonly batchId: string;
+              readonly confirming: boolean;
+              readonly startedAtMs: number;
+              readonly dependent: boolean;
+            }
+          >();
           for (const batch of snapshot.batches.values()) {
             if (
               batch.state !== "testing" ||
@@ -986,7 +1004,17 @@ export class QueueRunner {
             )
               continue;
             const confirming = this.#confirmedBatchId(batch, snapshot) !== null;
-            for (const { itemId } of batch.members) testing.set(itemId, confirming);
+            const dependent = batch.predecessor !== undefined;
+            for (const { itemId } of batch.members) {
+              const existing = testing.get(itemId);
+              if (existing !== undefined && (!existing.dependent || dependent)) continue;
+              testing.set(itemId, {
+                batchId: batch.id,
+                confirming,
+                startedAtMs: batch.createdAtMs,
+                dependent,
+              });
+            }
           }
           const items = [...snapshot.items.values()];
           const published: Record<string, number> = {};
@@ -999,6 +1027,7 @@ export class QueueRunner {
                 item.headSha === pull.headSha &&
                 testing.has(item.id),
             );
+            const testedInfo = tested === undefined ? undefined : testing.get(tested.id);
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1011,8 +1040,16 @@ export class QueueRunner {
                   optIn?.eligible === true && stillEvicted(pull, items)
                     ? confirmedFailure
                     : readiness,
-                testing: tested !== undefined,
-                confirming: tested !== undefined && testing.get(tested.id) === true,
+                testing: testedInfo !== undefined,
+                confirming: testedInfo?.confirming === true,
+                ...(testedInfo === undefined
+                  ? {}
+                  : {
+                      batchId: testedInfo.batchId,
+                      startedAt: new Date(testedInfo.startedAtMs)
+                        .toISOString()
+                        .replace(/\.\d{3}Z$/u, "Z"),
+                    }),
                 verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
               }),
             );
@@ -1098,11 +1135,31 @@ export class QueueRunner {
         }
         const partial = coverageGaps.size > 0;
         if (partial) detail.coverageGaps = [...coverageGaps];
+        if (counts.httpErrors !== undefined && counts.httpErrors.length > 0) {
+          const grouped = new Map<
+            string,
+            {
+              readonly endpoint: string;
+              readonly status: number | null;
+              readonly code?: string;
+              count: number;
+            }
+          >();
+          for (const entry of counts.httpErrors) {
+            const key = `${entry.endpoint}\0${String(entry.status)}\0${entry.code ?? ""}`;
+            const existing = grouped.get(key);
+            if (existing !== undefined) existing.count += 1;
+            else grouped.set(key, { ...entry, count: 1 });
+          }
+          detail.httpErrors = [...grouped.values()];
+        }
         if (partial && outcome === "ok")
           outcome = api.pauseUntilMs > this.#now() ? "paused" : "partial";
         if (partial) this.options.onIncomplete?.(outcome);
         repository.recordPollCycle({
-          ...counts,
+          http200: counts.http200,
+          http304: counts.http304,
+          httpErr: counts.httpErr,
           id: cycleId,
           repositoryId: this.#repositoryId,
           targetRef,
