@@ -725,13 +725,6 @@ function selectRepositories(
         "repositories; grant repository access in the installation settings",
     );
   }
-  if (selected.length > 100) {
-    throw new Error(
-      `installation ${installation.id} (${installation.account}) can access ` +
-        `${selected.length} repositories, but the registry accepts 1 to 100; narrow the ` +
-        "selection with repeated --repo owner/name",
-    );
-  }
   return selected;
 }
 

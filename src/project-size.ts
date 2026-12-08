@@ -141,6 +141,7 @@ export async function loadProjectSizeBinding(input: {
           } }
         }`,
         { organization: project.organization, number: project.number, fieldsAfter },
+        { owner: input.owner, name: input.repository },
       ),
     );
     const currentProjectNode = record(record(record(dictionary?.data)?.organization)?.projectV2);
@@ -227,13 +228,14 @@ async function observeProjectItem(
           } }
         }`,
         { owner, repository, issue: issueNumber, itemsAfter },
+        { owner, name: repository },
       ),
     );
     const itemsConnection = record(
       record(record(record(value?.data)?.repository)?.issue)?.projectItems,
     );
     for (const item of nodes(itemsConnection)) {
-      allItems.push(await hydrateFieldValues(api, item));
+      allItems.push(await hydrateFieldValues(api, owner, repository, item));
     }
     const pageInfo = record(itemsConnection?.pageInfo);
     if (pageInfo?.hasNextPage !== true) break;
@@ -247,6 +249,8 @@ async function observeProjectItem(
 
 async function hydrateFieldValues(
   api: GitHubReviewContextApi,
+  owner: string,
+  repository: string,
   item: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const fieldValuesConnection = record(item.fieldValues);
@@ -273,6 +277,7 @@ async function hydrateFieldValues(
           } }
         }`,
         { itemId: item.id, valuesAfter },
+        { owner, name: repository },
       ),
     );
     const nextConnection = record(record(record(response?.data)?.node)?.fieldValues);
@@ -326,6 +331,7 @@ export async function applyProjectSize(input: {
         field: input.binding.fieldId,
         option: option.id,
       },
+      { owner: input.owner, name: input.repository },
     ),
   );
   if (Array.isArray(mutation?.errors) && mutation.errors.length > 0) {

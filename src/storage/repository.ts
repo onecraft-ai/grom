@@ -369,6 +369,7 @@ export interface ReserveModelInvocation {
   };
   readonly quotaVisibility: "readable" | "unreadable" | "not_applicable";
   readonly windowMs: number;
+  readonly instanceWindowMs?: number;
   readonly repositoryLimit: number;
   readonly instanceLimit: number;
   readonly executionStartedAtMs?: number | null;

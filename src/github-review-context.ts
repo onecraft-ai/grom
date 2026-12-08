@@ -636,6 +636,7 @@ export async function resolveClosedFindingThreads(
           resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
         }`,
           { threadId },
+          { owner: input.owner, name: input.name },
         ),
       );
     } catch (error) {
@@ -724,6 +725,7 @@ async function formalPullRequestContext(
           }
         }`,
         { ...input, after },
+        { owner: input.owner, name: input.name },
       ),
     );
     if (Array.isArray(response.errors) && response.errors.length > 0) {

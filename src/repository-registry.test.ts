@@ -65,3 +65,20 @@ test("repository registry accepts one installation without product-specific asse
   assert.equal(registry.repositories[0]?.owner, "maintainer");
   assert.equal(registry.repositories[0]?.name, "grom");
 });
+
+test("repository registry accepts more than 500 repositories and requires at least 1", () => {
+  assert.throws(
+    () => parseRepositoryRegistry(JSON.stringify({ version: 1, repositories: [] })),
+    /at least 1 repository/,
+  );
+
+  const repositories = Array.from({ length: 550 }, (_, index) => ({
+    installationId: "10",
+    repositoryId: String(index + 1),
+    owner: "acme",
+    name: `repo-${String(index).padStart(3, "0")}`,
+  }));
+  const registry = parseRepositoryRegistry(JSON.stringify({ version: 1, repositories }));
+  assert.equal(registry.repositories.length, 550);
+  assert.equal(registry.repositories[549]?.repositoryId, "550");
+});
