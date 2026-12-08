@@ -204,6 +204,15 @@ export interface QueuePendingRef {
   readonly batchSha: string;
 }
 
+export interface QueueStorageMaintenanceResult {
+  readonly autoVacuumMode: number;
+  readonly freelistBefore: number;
+  readonly freelistAfter: number;
+  readonly walBusy: boolean;
+  readonly walLogPages: number;
+  readonly walCheckpointedPages: number;
+}
+
 // The GROM Queue ledger. Events are the source of truth; item and batch rows are their
 // materialization and must always equal a replay of the events (`verifyQueueReplay`).
 export interface QueueRepository {
@@ -248,6 +257,7 @@ export interface QueueRepository {
   getOutboxIntent(repositoryId: string, id: string): QueueOutboxRecord | undefined;
   getBatch(repositoryId: string, id: string): QueueBatchComposition | undefined;
   getPendingRef(repositoryId: string, batchId: string): QueuePendingRef | undefined;
+  maintain?(options?: { readonly incrementalVacuumPages?: number }): QueueStorageMaintenanceResult;
   listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[];
   clearPendingRef(repositoryId: string, batchId: string): void;
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[];

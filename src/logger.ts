@@ -43,6 +43,8 @@ type LogEvent =
   | "queue.landing_degraded"
   | "queue.command_rejected"
   | "queue.command_rejection_notify_failed"
+  | "queue.storage_maintained"
+  | "queue.storage_maintenance_failed"
   | "queue.command_rejection_fallback_published"
   | "queue.command_rejection_fallback_skipped"
   | "queue.command_rejection_fallback_failed"

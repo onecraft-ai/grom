@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-08
+
+### Fixed
+- **Fresh `started_at` on `grom/queue` across batch restarts:** Included `batchId` and `startedAt` in `QueueCheckRunSync` / `buildQueueCheckRun()` for `testing` state and matched `started_at` in `publishQueueCheckRun()`, so restarting a batch on a new `main` updates `started_at` and the batch summary instead of retaining the previous batch's timestamp.
+- **Retryable transient pre-landing veto and interrupted assembly outcomes:** Added `mergeability_pending`, `approvals_unreadable`, and `technical_error` (from `batch_assembly_failed`) to retryable batch outcomes in `QueueSpeculation.#select()`, bounded by `speculativeAttempts`.
+- **Repository `queue.poller.maxPages` propagation and `partial` cycle diagnostics:** Propagated resolved repository `policy.poller.maxPages` into `QueueGitHubPoller.setMaxPages()`, and recorded compact grouped `detail.httpErrors` (`endpoint`, `status`, `code`, `count`) in `poll_cycles.detail_json` when `httpErr > 0`.
+- **Incremental SQLite `auto_vacuum` and periodic storage maintenance:** Enabled `PRAGMA auto_vacuum = INCREMENTAL` on newly created queue ledgers, added `QueueRepository.maintain()` (`incremental_vacuum` + `wal_checkpoint(TRUNCATE)`) on a 60-minute schedule in `runQueueHost()` and best-effort checkpoint on `close()`, and documented the one-time offline `VACUUM` transition for pre-0.24.1 ledgers.
+
 ## [0.24.0] - 2026-12-08
 
 ### Added

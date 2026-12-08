@@ -517,6 +517,8 @@ export class QueueCheckRunSync {
     readonly testing?: boolean;
     /** The batch under test is the confirmation of a failed singleton. */
     readonly confirming?: boolean;
+    readonly batchId?: string;
+    readonly startedAt?: string;
     /**
      * Re-reads live GitHub state immediately before a write and confirms it still matches the
      * decision. Internal state never overrides fresher GitHub state.
@@ -543,8 +545,9 @@ export class QueueCheckRunSync {
       view.state === "evicted" &&
       view.reasonCode === "singleton_failure_confirmed" &&
       input.policy.optIn.commands;
+    const batchTag = view.state === "testing" ? (input.batchId ?? "") : "";
     const rejectionNote = this.#rejectionNotes.get(key);
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${rejectionNote ?? ""}`;
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -554,6 +557,12 @@ export class QueueCheckRunSync {
       headSha: input.headSha,
       state: view.state,
       ...(view.reasonCode === undefined ? {} : { reasonCode: view.reasonCode }),
+      ...(view.state === "testing" && input.batchId !== undefined
+        ? { batchId: input.batchId }
+        : {}),
+      ...(view.state === "testing" && input.startedAt !== undefined
+        ? { startedAt: input.startedAt }
+        : {}),
       enableRequeueAction: input.policy.optIn.commands,
       ...(rejectionNote === undefined ? {} : { rejectionNote }),
       createIfMissing: optedIn,

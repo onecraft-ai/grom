@@ -1105,3 +1105,87 @@ test("QueueCheckRunSync preserves recorded rejectionNote across syncs until head
 
   assert.deepEqual(seenNotes, [undefined, note, note, undefined, undefined]);
 });
+
+test("QueueCheckRunSync republishes testing when batchId changes directly or via queued", async () => {
+  const seen: Array<{ state: string; batchId?: string; startedAt?: string }> = [];
+  const sync = new QueueCheckRunSync(async (content) => {
+    seen.push({
+      state: content.state,
+      ...(content.batchId === undefined ? {} : { batchId: content.batchId }),
+      ...(content.startedAt === undefined ? {} : { startedAt: content.startedAt }),
+    });
+    return { status: "updated", checkRunId: "9001" };
+  });
+  const verify = async () => true;
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const eligible = { status: "eligible" } as const;
+
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    testing: true,
+    batchId: "batch-1",
+    startedAt: "2026-12-08T17:44:00Z",
+    verify,
+  });
+  // Duplicate sync for batch-1 is skipped.
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    testing: true,
+    batchId: "batch-1",
+    startedAt: "2026-12-08T17:44:00Z",
+    verify,
+  });
+  // Direct transition to batch-2 republishes with fresh startedAt.
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    testing: true,
+    batchId: "batch-2",
+    startedAt: "2026-12-08T18:06:00Z",
+    verify,
+  });
+  // Transition through queued and into batch-3 republishes again.
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    testing: false,
+    verify,
+  });
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    testing: true,
+    batchId: "batch-3",
+    startedAt: "2026-12-08T18:20:00Z",
+    verify,
+  });
+
+  assert.deepEqual(seen, [
+    { state: "testing", batchId: "batch-1", startedAt: "2026-12-08T17:44:00Z" },
+    { state: "testing", batchId: "batch-2", startedAt: "2026-12-08T18:06:00Z" },
+    { state: "queued" },
+    { state: "testing", batchId: "batch-3", startedAt: "2026-12-08T18:20:00Z" },
+  ]);
+});

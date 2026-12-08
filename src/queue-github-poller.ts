@@ -62,6 +62,36 @@ function seconds(value: string | null): number | undefined {
   return Number.isSafeInteger(ms) ? ms : undefined;
 }
 
+function endpointPath(url: RequestInfo | URL): string {
+  if (url instanceof URL) return url.pathname;
+  if (typeof url === "string") {
+    try {
+      return new URL(url, origin).pathname;
+    } catch {
+      return url.split("?")[0] ?? url;
+    }
+  }
+  try {
+    return new URL(url.url, origin).pathname;
+  } catch {
+    return url.url.split("?")[0] ?? url.url;
+  }
+}
+
+function networkErrorCode(error: unknown, timedOut: boolean): string {
+  if (timedOut) return "timeout";
+  if (error !== null && typeof error === "object") {
+    const code = Reflect.get(error, "code");
+    if (typeof code === "string" && code.length > 0) return code;
+    const cause = Reflect.get(error, "cause");
+    if (cause !== null && typeof cause === "object") {
+      const causeCode = Reflect.get(cause, "code");
+      if (typeof causeCode === "string" && causeCode.length > 0) return causeCode;
+    }
+  }
+  return "network_error";
+}
+
 /** Queue pollers for one installation share a single request slot and pause deadline. */
 export class QueueGitHubInstallationGate {
   #tail: Promise<unknown> = Promise.resolve();
@@ -101,6 +131,7 @@ export class QueueGitHubPoller {
   readonly #cache = new Map<string, CachedPage>();
   readonly #now: () => number;
   readonly #gate: QueueGitHubInstallationGate;
+  #maxPages: number;
   #pollIntervalMs = 0;
 
   constructor(
@@ -114,8 +145,8 @@ export class QueueGitHubPoller {
       readonly signal?: AbortSignal;
       readonly installationGate?: QueueGitHubInstallationGate;
       readonly maxPages?: number;
-      readonly onResponse?: (status: number) => void;
-      readonly onNetworkError?: () => void;
+      readonly onResponse?: (status: number, endpoint: string) => void;
+      readonly onNetworkError?: (endpoint: string, code: string) => void;
     },
   ) {
     if (
@@ -124,6 +155,7 @@ export class QueueGitHubPoller {
     ) {
       throw new RangeError("Invalid Queue GitHub maxPages");
     }
+    this.#maxPages = options.maxPages ?? defaultMaxPages;
     this.#now = options.now ?? Date.now;
     this.#gate =
       options.installationGate ?? new QueueGitHubInstallationGate(options.installationId);
@@ -131,6 +163,13 @@ export class QueueGitHubPoller {
       throw new Error("Queue request gate belongs to another installation");
     }
     this.#provider = this.#createProvider();
+  }
+
+  setMaxPages(maxPages: number): void {
+    if (!Number.isSafeInteger(maxPages) || maxPages < 0) {
+      throw new RangeError("Invalid Queue GitHub maxPages");
+    }
+    this.#maxPages = maxPages;
   }
 
   scopeToRepository(repositoryId: number): void {
@@ -185,15 +224,18 @@ export class QueueGitHubPoller {
     if (this.#now() < this.pauseUntilMs) throw new QueueGitHubPaused();
     const timeout = AbortSignal.timeout(30_000);
     const signal = this.options.signal ? AbortSignal.any([timeout, this.options.signal]) : timeout;
+    const endpoint = endpointPath(url);
     const response = await (this.options.fetch ?? globalThis.fetch)(url, {
       ...init,
       signal,
       redirect: "error",
     }).catch((error: unknown) => {
-      if (!this.options.signal?.aborted) this.options.onNetworkError?.();
+      if (!this.options.signal?.aborted) {
+        this.options.onNetworkError?.(endpoint, networkErrorCode(error, timeout.aborted));
+      }
       throw error;
     });
-    this.options.onResponse?.(response.status);
+    this.options.onResponse?.(response.status, endpoint);
     const interval = seconds(response.headers.get("x-poll-interval"));
     if (interval !== undefined) this.#pollIntervalMs = Math.max(this.#pollIntervalMs, interval);
     const now = this.#now();
@@ -320,7 +362,7 @@ export class QueueGitHubPoller {
     const seenNumbers = new Set<number>();
     let lastUpdatedAtMs = Infinity;
     let totalCount: number | undefined;
-    const maxPages = this.options.maxPages ?? defaultMaxPages;
+    const maxPages = this.#maxPages;
     while (url !== null) {
       if ((maxPages > 0 && visited.size >= maxPages) || visited.has(url.href)) {
         return { items, complete: false };

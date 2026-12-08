@@ -27,6 +27,7 @@ export interface QueueCheckRunPayload {
   readonly external_id: string;
   readonly status: CheckRunStatus;
   readonly conclusion?: CheckRunConclusion;
+  readonly started_at?: string;
   readonly output: { readonly title: string; readonly summary: string };
   readonly actions?: readonly QueueCheckRunAction[];
 }
@@ -41,6 +42,8 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly state: QueueCheckRunState;
   /** A machine reason code such as a barrier or eviction reason. */
   readonly reasonCode?: string;
+  readonly batchId?: string;
+  readonly startedAt?: string;
   readonly enableRequeueAction?: boolean;
   readonly rejectionNote?: string;
 }
@@ -125,9 +128,21 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
   if (input.reasonCode !== undefined && !/^[a-z0-9_]{1,64}$/u.test(input.reasonCode)) {
     throw new Error("queue check run reason code is invalid");
   }
+  if (input.batchId !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/u.test(input.batchId)) {
+    throw new Error("queue check run batch ID is invalid");
+  }
+  if (
+    input.startedAt !== undefined &&
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(input.startedAt)
+  ) {
+    throw new Error("queue check run startedAt is invalid");
+  }
   const hint = input.reasonCode === undefined ? undefined : reasonHints.get(input.reasonCode);
   const summary = [
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
+    ...(input.state === "testing" && input.batchId !== undefined
+      ? [`Batch: \`${input.batchId.slice(0, 12)}\`.`]
+      : []),
     ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
     ...(hint === undefined ? [] : [hint]),
     ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
@@ -150,6 +165,9 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     external_id: queueCheckRunExternalId(input),
     status: view.status,
     ...(conclusion === undefined ? {} : { conclusion }),
+    ...(input.state === "testing" && input.startedAt !== undefined
+      ? { started_at: input.startedAt }
+      : {}),
     output: { title: view.title, summary },
     ...(actions === undefined ? {} : { actions }),
   };
@@ -216,6 +234,7 @@ function matches(existing: Record<string, unknown>, desired: QueueCheckRunPayloa
   return (
     existing.status === desired.status &&
     (existing.conclusion ?? undefined) === desired.conclusion &&
+    (desired.started_at === undefined || existing.started_at === desired.started_at) &&
     output?.title === desired.output.title &&
     output?.summary === desired.output.summary
   );

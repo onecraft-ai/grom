@@ -42,6 +42,14 @@ type PipelineRole =
 const defaultMissingCheckWaitMs = 10 * 60_000;
 const defaultSiblingTransitionGraceMs = 2 * 60_000;
 const defaultSpeculativeAttempts = 3;
+const retryableFailureReasons: ReadonlySet<QueueReason> = new Set([
+  "ref_publish_failed",
+  "queue_mode_changed",
+  "queue_reordered",
+  "landing_refused",
+  "mergeability_pending",
+  "approvals_unreadable",
+]);
 
 function digest(value: object): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -653,15 +661,12 @@ export class QueueSpeculation {
       for (; attempt <= maxAttempts; attempt++) {
         const prior = snapshot.batches.get(batchId);
         if (prior === undefined) break;
-        if (
-          prior.finishedAtMs === null ||
-          (prior.state !== "checks_missing" &&
-            prior.failureReason !== "ref_publish_failed" &&
-            prior.failureReason !== "queue_mode_changed" &&
-            prior.failureReason !== "queue_reordered" &&
-            prior.failureReason !== "landing_refused")
-        )
-          break;
+        const retryable =
+          prior.finishedAtMs !== null &&
+          (prior.state === "checks_missing" ||
+            prior.state === "technical_error" ||
+            (prior.failureReason !== null && retryableFailureReasons.has(prior.failureReason)));
+        if (!retryable) break;
         // Each attempt needs its own ledger identity and ephemeral ref.
         batchId = digest({ compositionId, attempt: attempt + 1 });
       }

@@ -965,3 +965,95 @@ test("publishQueueCheckRunRejectionNote updates existing owned run in place with
     checkRunId: "9002",
   });
 });
+
+test("buildQueueCheckRun validates and includes batchId and startedAt for testing", () => {
+  const payload = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "testing",
+    batchId: "batch-abcdef1234567890",
+    startedAt: "2026-12-08T18:06:00Z",
+  });
+  assert.equal(payload.started_at, "2026-12-08T18:06:00Z");
+  assert.match(payload.output.summary, /Batch: `batch-abcdef`\./u);
+
+  // Non-testing states do not emit started_at or batch line.
+  const queued = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "queued",
+    batchId: "batch-abcdef1234567890",
+    startedAt: "2026-12-08T18:06:00Z",
+  });
+  assert.equal(queued.started_at, undefined);
+  assert.doesNotMatch(queued.output.summary, /Batch:/u);
+
+  assert.throws(
+    () =>
+      buildQueueCheckRun({
+        repositoryId: "20002",
+        prNumber: 42,
+        headSha: head,
+        state: "testing",
+        batchId: "bad batch!",
+      }),
+    /batch ID is invalid/u,
+  );
+  assert.throws(
+    () =>
+      buildQueueCheckRun({
+        repositoryId: "20002",
+        prNumber: 42,
+        headSha: head,
+        state: "testing",
+        startedAt: "not-a-timestamp",
+      }),
+    /startedAt is invalid/u,
+  );
+});
+
+test("publishQueueCheckRun updates started_at and summary on PATCH when a new batch starts testing", async () => {
+  const existing = {
+    id: 9001,
+    name: "grom/queue",
+    external_id: externalId,
+    app: ownApp,
+    status: "in_progress",
+    started_at: "2026-12-08T17:44:00Z",
+    output: {
+      title: "Testing the merge batch",
+      summary: `Pull request #42 at \`${head}\` is being tested as part of a merge batch.\n\nBatch: \`batch-111111\`.`,
+    },
+  };
+  const github = fakeGitHub({ runs: [existing] });
+
+  // Matching batchId and startedAt is unchanged.
+  assert.deepEqual(
+    await publishQueueCheckRun(
+      github.api,
+      publishInput({
+        state: "testing",
+        batchId: "batch-1111110000",
+        startedAt: "2026-12-08T17:44:00Z",
+      }),
+    ),
+    { status: "unchanged", checkRunId: "9001" },
+  );
+
+  // Transitioning to a new batch sends PATCH with fresh started_at and new Batch summary.
+  assert.deepEqual(
+    await publishQueueCheckRun(
+      github.api,
+      publishInput({
+        state: "testing",
+        batchId: "batch-2222220000",
+        startedAt: "2026-12-08T18:06:00Z",
+      }),
+    ),
+    { status: "updated", checkRunId: "9001" },
+  );
+  assert.equal(github.bodies.length, 1);
+  assert.equal((github.bodies[0] as { started_at?: string }).started_at, "2026-12-08T18:06:00Z");
+});
