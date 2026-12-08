@@ -128,6 +128,7 @@ test("speculation obeys batch configuration, lane boundaries and global barrier 
     speculativeMember(4),
     speculativeMember(5),
     speculativeMember(6),
+    speculativeMember(7),
   ];
   const plan = (maxSize: number, extra: typeof members = []) =>
     planSpeculativeQueueBatch([...extra, ...members], {
@@ -138,20 +139,39 @@ test("speculation obeys batch configuration, lane boundaries and global barrier 
   const prs = (result: ReturnType<typeof plan>) => result.members.map(({ prNumber }) => prNumber);
 
   assert.deepEqual(prs(plan(3)), [1, 4, 5]);
-  assert.deepEqual(plan(3).bypassed, [{ prNumber: 6, bypassCount: 1 }]);
+  assert.deepEqual(plan(3).bypassed, [
+    { prNumber: 6, bypassCount: 1 },
+    { prNumber: 7, bypassCount: 1 },
+  ]);
   assert.deepEqual(prs(plan(2)), [1, 4]);
+  assert.deepEqual(prs(plan(8)), [1, 4, 5, 6, 7]);
+  assert.deepEqual(plan(8).bypassed, []);
 
   const barrier = {
     ...speculativeMember(2),
     changedPaths: [".github/workflows/test.yml"],
     priority: 1,
   };
-  assert.deepEqual(prs(plan(3, [barrier])), [2]);
-  assert.deepEqual(plan(3, [barrier]).bypassed, []);
+  assert.deepEqual(prs(plan(8, [barrier])), [2]);
+  assert.deepEqual(plan(8, [barrier]).bypassed, []);
 
   // A barrier between ranked items prevents the batch from reaching later members of its lane.
   const afterHead = { ...barrier, priority: 0 };
-  assert.deepEqual(prs(plan(3, [afterHead])), [1]);
+  assert.deepEqual(prs(plan(8, [afterHead])), [1]);
+});
+
+test("speculation accepts up to sixteen members and rejects a larger policy", () => {
+  const items = Array.from({ length: 17 }, (_, index) => speculativeMember(index + 1));
+  const plan = (maxSize: number) =>
+    planSpeculativeQueueBatch(items, {
+      nowMs: 0,
+      agingStepMs: 1,
+      batch: { minSize: 16, maxSize },
+    });
+
+  assert.deepEqual(plan(16).members, items.slice(0, 16));
+  assert.deepEqual(plan(16).bypassed, [{ prNumber: 17, bypassCount: 1 }]);
+  assert.throws(() => plan(17), RangeError);
 });
 
 test("a skipped item is pinned at the head once it hits the bypass limit", () => {
