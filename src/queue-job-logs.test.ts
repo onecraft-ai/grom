@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import {
+  createQueueJobLogFetcher,
   detectRunnerShutdownInLog,
   fetchQueueJobLog,
   isAllowedGitHubLogHost,
@@ -169,6 +171,25 @@ test("fetchQueueJobLog streams body and cancels immediately when exceeding maxBy
       }),
   });
   assert.equal(timedOut.status, "timeout");
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const fetcher = createQueueJobLogFetcher({
+    appId: "1",
+    installationId: "2",
+    privateKey,
+    repositoryId: "3",
+    owner: "fixture",
+    name: "sample",
+    timeoutMs: 30,
+    fetch: (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }),
+  });
+  const wrapperTimeout = await fetcher(107, 30);
+  assert.equal(wrapperTimeout.status, "timeout");
 });
 
 test("detectRunnerShutdownInLog requires ##[error] prefix and matches full GitHub Actions runner message", () => {

@@ -265,16 +265,25 @@ export function createQueueJobLogFetcher(options: QueueJobLogFetcherOptions): Qu
     const deadlineSignal = AbortSignal.timeout(budgetMs);
     activeDeadlineSignal = deadlineSignal;
     try {
-      return await fetchQueueJobLog({
+      const result = await fetchQueueJobLog({
         owner: options.owner,
         name: options.name,
         jobId,
         getToken: async () => (await provider.getToken()).token,
         fetch: baseFetch,
-        signal: options.signal ? AbortSignal.any([options.signal, deadlineSignal]) : deadlineSignal,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
         timeoutMs: budgetMs,
         ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
       });
+      if (result.status === "network_error" && deadlineSignal.aborted && !options.signal?.aborted) {
+        return { status: "timeout" };
+      }
+      return result;
+    } catch (error) {
+      if (deadlineSignal.aborted && !options.signal?.aborted) {
+        return { status: "timeout" };
+      }
+      throw error;
     } finally {
       if (activeDeadlineSignal === deadlineSignal) activeDeadlineSignal = undefined;
     }
