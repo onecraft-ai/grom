@@ -42,6 +42,23 @@ function speculativeRef(batch: Pick<QueueBatchRecord, "id" | "laneKey">): string
   return queueEphemeralRef(batch.laneKey, batch.id.replaceAll("-", "").slice(0, 20));
 }
 
+export type SpeculationPublishOutcome =
+  | { readonly kind: "done" }
+  | { readonly kind: "conflicted"; readonly conflictIndex: number };
+
+function excludeConflictingMember<T extends { readonly id: string }>(
+  remaining: readonly T[],
+  members: readonly { readonly id: string }[],
+  conflictIndex: number,
+): T[] {
+  if (members.length <= 1) {
+    const tested = new Set(members.map(({ id }) => id));
+    return remaining.filter(({ id }) => !tested.has(id));
+  }
+  const culprit = members[conflictIndex] ?? members.at(-1);
+  return culprit === undefined ? [...remaining] : remaining.filter(({ id }) => id !== culprit.id);
+}
+
 export class QueueSpeculation {
   readonly #repositoryId: string;
   readonly #root: string;
@@ -105,11 +122,11 @@ export class QueueSpeculation {
       readonly parent?: QueueBatchRecord;
       readonly attemptKind?: string;
     },
-  ): Promise<void> {
+  ): Promise<SpeculationPublishOutcome> {
     const { batchId, mode, laneKey, members, parent } = input;
     const { baseSha, detail, verifySpeculation } = cycle;
     const { mirror, repository, targetRef, refPublisher } = this.options;
-    if (!(await verifySpeculation(baseSha, members, mode))) return;
+    if (!(await verifySpeculation(baseSha, members, mode))) return { kind: "done" };
     const authorDateMs = this.#now();
     this.record({
       kind: "batch_assembly_started",
@@ -135,14 +152,22 @@ export class QueueSpeculation {
         this.options.signal,
       );
       this.record(result);
-      if (result.kind !== "batch_built") return;
+      if (result.kind === "batch_conflicted") {
+        const conflictIndex =
+          result.payload.steps?.findIndex((step) => step.outcome === "conflict") ?? -1;
+        return {
+          kind: "conflicted",
+          conflictIndex: conflictIndex === -1 ? members.length - 1 : conflictIndex,
+        };
+      }
+      if (result.kind !== "batch_built") return { kind: "done" };
       const candidateSha = result.payload.batchSha;
       if (!(await verifySpeculation(baseSha, members, mode))) {
         this.record({
           kind: "batch_superseded",
           payload: { batchId, reason: "member_withdrawn" },
         });
-        return;
+        return { kind: "done" };
       }
       const composition = repository.getBatch(this.#repositoryId, batchId);
       if (composition?.batch.state !== "built") throw new Error("Missing built queue batch");
@@ -160,6 +185,7 @@ export class QueueSpeculation {
         });
         detail.speculation = { batchId, status: "ref_publish_failed" };
       }
+      return { kind: "done" };
     } finally {
       await mirror.releaseBatch(batchId);
     }
@@ -380,11 +406,21 @@ export class QueueSpeculation {
         batchId = digest({ compositionId, attempt: attempt + 1 });
       }
       if (attempt > speculativeAttempts || snapshot.batches.has(batchId)) {
+        const prior = snapshot.batches.get(batchId);
+        if (prior?.state === "conflicted" && members.length > 1) {
+          const conflictIndex = prior.members.findIndex((m) => m.stepOutcome === "conflict");
+          remaining = excludeConflictingMember(
+            remaining,
+            members,
+            conflictIndex === -1 ? members.length - 1 : conflictIndex,
+          );
+          continue;
+        }
         const tested = new Set(members.map(({ id }) => id));
         remaining = remaining.filter(({ id }) => !tested.has(id));
         continue;
       }
-      await attemptRead("speculation", () =>
+      const outcome = await attemptRead("speculation", () =>
         this.publish(cycle, {
           batchId,
           mode,
@@ -396,6 +432,10 @@ export class QueueSpeculation {
           })),
         }),
       );
+      if (outcome?.kind === "conflicted" && members.length > 1) {
+        remaining = excludeConflictingMember(remaining, members, outcome.conflictIndex);
+        continue;
+      }
       break;
     }
   }
