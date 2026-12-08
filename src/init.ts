@@ -93,6 +93,7 @@ triage:
 #   batch:
 #     minSize: 1
 #     maxSize: 3
+#     minWaitSeconds: 0
 #   lanes:
 #     depth: 2
 #     barrierGlobs: []

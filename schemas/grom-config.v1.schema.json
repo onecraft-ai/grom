@@ -398,6 +398,12 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 3
+            },
+            "minWaitSeconds": {
+              "description": "Ceiling in seconds on how long a speculative batch below minSize waits for more pull requests, counted from when its leading pull request became eligible. 0 or an omission waits without a ceiling. The longer of the instance and repository values wins.",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400
             }
           }
         },

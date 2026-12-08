@@ -871,6 +871,7 @@ test("queue configuration validates a closed schema", () => {
       "  batch:",
       "    minSize: 2",
       "    maxSize: 3",
+      "    minWaitSeconds: 600",
       "  lanes:",
       "    depth: 8",
       "    barrierGlobs: [package-lock.json, migrations/**]",
@@ -883,6 +884,11 @@ test("queue configuration validates a closed schema", () => {
   );
   assert.equal(valid.queue?.mode, "active");
   assert.equal(valid.queue?.speculation.confirmFailedSingleton, true);
+  assert.equal(valid.queue?.batch.minWaitSeconds, 600);
+  for (const seconds of [0, 86_400]) {
+    const text = `version: 1\nqueue:\n  batch:\n    minWaitSeconds: ${String(seconds)}\n`;
+    assert.equal(parseGromConfig(text).queue?.batch.minWaitSeconds, seconds);
+  }
   assert.equal(parseGromConfig("version: 1\nqueue:\n  mode: canary\n").queue?.mode, "canary");
   assert.deepEqual(valid.queue?.lanes.barrierGlobs, ["package-lock.json", "migrations/**"]);
   const tooManyGlobs = Array.from({ length: 65 }, (_, index) => `g${String(index)}`).join(", ");
@@ -897,6 +903,11 @@ test("queue configuration validates a closed schema", () => {
     "queue:\n  batch:\n    minSize: 4\n",
     "queue:\n  batch:\n    maxSize: 4\n",
     "queue:\n  batch:\n    maxSize: 1.5\n",
+    "queue:\n  batch:\n    minWaitSeconds: -1\n",
+    "queue:\n  batch:\n    minWaitSeconds: 1.5\n",
+    "queue:\n  batch:\n    minWaitSeconds: 86401\n",
+    "queue:\n  batch:\n    minWaitSeconds: 10m\n",
+    "queue:\n  batch:\n    minWaitSeconds: null\n",
     "queue:\n  batch:\n    extra: 1\n",
     "queue:\n  lanes:\n    depth: 0\n",
     "queue:\n  lanes:\n    depth: 9\n",
@@ -919,7 +930,7 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     enabled: false,
     mode: "shadow",
     optIn: { commands: true, label: "queue" },
-    batch: { minSize: 1, maxSize: 3 },
+    batch: { minSize: 1, maxSize: 3, minWaitSeconds: 0 },
     lanes: { depth: 2, barrierGlobs: [] },
     checkRun: { enabled: false },
     speculation: { confirmFailedSingleton: false },
@@ -929,7 +940,7 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
   assert.deepEqual(defaults.config.queue, expected);
   const explicit = resolveGromConfig(
     parseGromConfig("version: 1\nqueue:\n  enabled: false\n  mode: shadow\n"),
-    parseGromConfig("version: 1\nqueue:\n  batch:\n    maxSize: 3\n"),
+    parseGromConfig("version: 1\nqueue:\n  batch:\n    maxSize: 3\n    minWaitSeconds: 0\n"),
   );
   assert.deepEqual(explicit.config, defaults.config);
   assert.equal(explicit.digest, defaults.digest);
@@ -1001,16 +1012,34 @@ test("queue merge fails closed across instance and repository", () => {
 
   const batch = (minSize: number, maxSize: number) =>
     `  batch:\n    minSize: ${String(minSize)}\n    maxSize: ${String(maxSize)}\n`;
-  assert.deepEqual(queue(batch(2, 3), batch(1, 2)).batch, { minSize: 2, maxSize: 2 });
-  assert.deepEqual(queue(batch(1, 3), batch(3, 3)).batch, { minSize: 3, maxSize: 3 });
-  assert.deepEqual(queue(undefined, "  batch:\n    maxSize: 2\n").batch, {
-    minSize: 1,
-    maxSize: 2,
-  });
-  assert.deepEqual(queue(undefined, "  batch:\n    minSize: 2\n").batch, {
-    minSize: 2,
-    maxSize: 3,
-  });
+  const sizes = (instance: string | undefined, repository: string | undefined) => {
+    const { minSize, maxSize } = queue(instance, repository).batch;
+    return { minSize, maxSize };
+  };
+  assert.deepEqual(sizes(batch(2, 3), batch(1, 2)), { minSize: 2, maxSize: 2 });
+  assert.deepEqual(sizes(batch(1, 3), batch(3, 3)), { minSize: 3, maxSize: 3 });
+  assert.deepEqual(sizes(undefined, "  batch:\n    maxSize: 2\n"), { minSize: 1, maxSize: 2 });
+  assert.deepEqual(sizes(undefined, "  batch:\n    minSize: 2\n"), { minSize: 2, maxSize: 3 });
+
+  // The longer ceiling wins; zero or an omission on one side leaves the other side's ceiling.
+  const wait = (seconds: number | undefined) =>
+    seconds === undefined ? undefined : `  batch:\n    minWaitSeconds: ${String(seconds)}\n`;
+  for (const [instance, repository, expected] of [
+    [undefined, undefined, 0],
+    [0, 0, 0],
+    [300, undefined, 300],
+    [undefined, 300, 300],
+    [300, 0, 300],
+    [0, 300, 300],
+    [300, 900, 900],
+    [900, 300, 900],
+  ] as const) {
+    assert.equal(
+      queue(wait(instance), wait(repository)).batch.minWaitSeconds,
+      expected,
+      `${String(instance)} instance, ${String(repository)} repository`,
+    );
+  }
 
   const lanes = (depth: number, globs: readonly string[]) =>
     `  lanes:\n    depth: ${String(depth)}\n    barrierGlobs: [${globs.join(", ")}]\n`;
@@ -1054,6 +1083,7 @@ test("queue configuration is documented in the configuration reference", () => {
     "queue.optIn.commands",
     "queue.optIn.label",
     "queue.batch.minSize",
+    "queue.batch.minWaitSeconds",
     "queue.lanes.depth",
     "queue.lanes.barrierGlobs",
     "queue.checkRun.enabled",

@@ -64,6 +64,8 @@ export interface QueueCandidate {
   readonly prNumber: number;
   readonly priority: number;
   readonly enqueuedAtMs: number;
+  // When the candidate first became eligible on this head. It never moves afterwards.
+  readonly eligibleAtMs?: number | null;
   readonly bypassCount: number;
   readonly barrier?: boolean;
 }
@@ -128,17 +130,27 @@ export function planQueueBatch<T extends QueueCandidate>(
 
 // Plan the next batch for one target ref. Global order decides which lane can run first
 // and where a barrier cuts off selection. Only skips within the selected lane accrue bypasses.
+//
+// A selection below `minSize` waits for more candidates. With `minWaitSeconds` above zero the
+// wait ends at the leading candidate's `eligibleAtMs` plus that ceiling, and the undersized
+// selection starts as it stands. The anchor is a ledger fact, so the deadline is the same on
+// every call: restarts and unrelated cycles neither reset nor extend it. While waiting,
+// `waitUntilMs` reports the deadline so the caller can schedule the next planning pass.
 export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneItem>(
   items: readonly T[],
   options: {
-    readonly batch: { readonly minSize: number; readonly maxSize: number };
+    readonly batch: {
+      readonly minSize: number;
+      readonly maxSize: number;
+      readonly minWaitSeconds?: number;
+    };
     readonly lanes?: Parameters<typeof partitionQueueLanes>[1];
     readonly nowMs: number;
     readonly agingStepMs: number;
     readonly maxBypass?: number;
   },
 ) {
-  const { minSize, maxSize } = options.batch;
+  const { minSize, maxSize, minWaitSeconds = 0 } = options.batch;
   if (
     !Number.isSafeInteger(minSize) ||
     !Number.isSafeInteger(maxSize) ||
@@ -148,6 +160,15 @@ export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneIt
   ) {
     throw new RangeError("Invalid speculative batch size");
   }
+  if (!Number.isSafeInteger(minWaitSeconds) || minWaitSeconds < 0) {
+    throw new RangeError("Invalid speculative batch wait");
+  }
+  const waiting = (waitUntilMs: number | null) => ({
+    laneKey: null,
+    members: [],
+    bypassed: [],
+    waitUntilMs,
+  });
 
   const candidates = partitionQueueLanes(items, options.lanes).flatMap((lane) =>
     lane.items.map((item) => ({ ...item, item, laneKey: lane.key, barrier: lane.barrier })),
@@ -157,12 +178,18 @@ export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneIt
     size: Math.max(1, candidates.length),
   });
   const head = beforeBarrier[0];
-  if (!head) return { laneKey: null, members: [], bypassed: [] };
+  if (!head) return waiting(null);
 
   const members = beforeBarrier.filter(({ laneKey }) => laneKey === head.laneKey).slice(0, maxSize);
-  if (members.length < minSize) return { laneKey: null, members: [], bypassed: [] };
+  if (members.length < minSize) {
+    const eligibleAtMs = head.eligibleAtMs ?? null;
+    if (minWaitSeconds === 0 || eligibleAtMs === null) return waiting(null);
+    const waitUntilMs = eligibleAtMs + minWaitSeconds * 1_000;
+    if (options.nowMs < waitUntilMs) return waiting(waitUntilMs);
+  }
   const selected = new Set(members);
   return {
+    waitUntilMs: null,
     laneKey: head.laneKey,
     members: members.map(({ item }) => item),
     bypassed: candidates

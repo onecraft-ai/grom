@@ -124,6 +124,8 @@ export interface GromConfig {
     readonly batch: {
       readonly minSize: number;
       readonly maxSize: number;
+      /** Ceiling on how long a batch below `minSize` waits; `0` waits without one. */
+      readonly minWaitSeconds: number;
     };
     readonly lanes: {
       readonly depth: number;
@@ -260,7 +262,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     enabled: false,
     mode: "shadow",
     optIn: Object.freeze({ commands: true, label: "queue" }),
-    batch: Object.freeze({ minSize: 1, maxSize: 3 }),
+    batch: Object.freeze({ minSize: 1, maxSize: 3, minWaitSeconds: 0 }),
     lanes: Object.freeze({ depth: 2, barrierGlobs: Object.freeze([]) }),
     checkRun: Object.freeze({ enabled: false }),
     speculation: Object.freeze({ confirmFailedSingleton: false }),
@@ -350,6 +352,12 @@ function resolveQueue(
       `/queue/batch/minSize ${String(minSize)} exceeds /queue/batch/maxSize ${String(maxSize)}`,
     ]);
   }
+  // Zero or an omission places no ceiling from that side. When both sides set one, the longer
+  // wait applies, in line with `minSize`: the side asking for fuller batches wins.
+  const minWaitSeconds = Math.max(
+    Number(instanceBatch.minWaitSeconds ?? defaults.batch.minWaitSeconds),
+    Number(repositoryBatch.minWaitSeconds ?? 0),
+  );
   const instanceMode = queueModeOrShadow(instanceQueue.mode);
   const repositoryMode = queueModeOrShadow(repositoryQueue.mode);
   const mode =
@@ -361,7 +369,7 @@ function resolveQueue(
       commands: instanceOptIn.commands !== false && repositoryOptIn.commands !== false,
       label: String(repositoryOptIn.label ?? instanceOptIn.label ?? defaults.optIn.label),
     },
-    batch: { minSize, maxSize },
+    batch: { minSize, maxSize, minWaitSeconds },
     lanes: {
       depth: Number(repositoryLanes.depth ?? instanceLanes.depth ?? defaults.lanes.depth),
       barrierGlobs: [

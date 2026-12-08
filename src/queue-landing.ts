@@ -20,6 +20,7 @@ import {
   object,
   observeApprovals,
   observeBranchPolicy,
+  observeLinearHistory,
   observeQueueCommitChecks,
   observeWriteApprovalOnHead,
   parsePull,
@@ -451,8 +452,9 @@ export class QueueEphemeralRefPublisher implements QueueRefPublisher {
 export interface QueueLandingTargetState {
   readonly tipSha: string | null;
   readonly unsupportedRule: string | null;
-  // True when history must stay linear or merge commits are disallowed; null when unreadable.
+  // Null when the branch's history policy is unreadable.
   readonly linearHistoryRequired: boolean | null;
+  readonly mergeMethods: { readonly merge: boolean; readonly rebase: boolean };
   readonly requiredChecks: QueueReadinessInput["requiredChecks"];
 }
 
@@ -476,22 +478,8 @@ export interface QueueLandingObserver {
   checks(oid: string): Promise<QueueCiObservation>;
   // Whether `ancestor` is reachable from `descendant`; null when GitHub cannot tell.
   contains(descendant: string, ancestor: string): Promise<boolean | null>;
-}
-
-export function linearHistoryRequirement(input: {
-  // Active ruleset rule types; null when the rules could not be read completely.
-  readonly ruleTypes: readonly string[] | null;
-  // Whether classic branch protection is enabled; null when the branch policy is unreadable.
-  readonly legacyProtection: boolean | null;
-  readonly allowMergeCommit: boolean | null;
-}): boolean | null {
-  const { ruleTypes, legacyProtection, allowMergeCommit } = input;
-  if (ruleTypes?.includes("required_linear_history") || allowMergeCommit === false) return true;
-  // Classic protection hides its linear-history flag from non-admin tokens. GitHub omits
-  // `allow_merge_commit` for tokens without `administration: read`, so only an explicit `false`
-  // blocks merge commits when branch rulesets are readable.
-  if (ruleTypes === null || legacyProtection !== false) return null;
-  return false;
+  // Whether base..head is a verified linear chain; null when the evidence is incomplete.
+  linearHistory(base: string, head: string): Promise<boolean | null>;
 }
 
 export function createGitHubQueueLandingObserver(
@@ -509,18 +497,27 @@ export function createGitHubQueueLandingObserver(
         sha(object(object(body).commit).sha),
       );
       const policy = await policyOf(branch);
-      const allowMergeCommit = await read(api, root, (body) => {
-        const value = object(body).allow_merge_commit;
-        return typeof value === "boolean" ? value : null;
+      const repositoryMethods = await read(api, root, (body) => {
+        const { allow_merge_commit: merge, allow_rebase_merge: rebase } = object(body);
+        // GitHub may omit repository merge settings without administration access.
+        if (
+          (merge !== undefined && typeof merge !== "boolean") ||
+          (rebase !== undefined && typeof rebase !== "boolean")
+        ) {
+          throw new Error("Invalid Queue GitHub merge methods");
+        }
+        return { merge: merge !== false, rebase: rebase !== false };
       });
       return {
         tipSha,
         unsupportedRule: policy?.unsupportedRule ?? null,
-        linearHistoryRequired: linearHistoryRequirement({
-          ruleTypes: policy?.ruleTypes ?? null,
-          legacyProtection: policy === null ? null : policy.legacyProtection,
-          allowMergeCommit,
-        }),
+        // Classic protection hides its linear-history flag from the queue's read token.
+        linearHistoryRequired:
+          policy === null || policy.legacyProtection ? null : policy.linearHistoryRequired,
+        mergeMethods: {
+          merge: repositoryMethods.merge && policy?.mergeMethods.merge === true,
+          rebase: repositoryMethods.rebase && policy?.mergeMethods.rebase === true,
+        },
         requiredChecks: policy?.requiredChecks ?? null,
       };
     },
@@ -552,6 +549,7 @@ export function createGitHubQueueLandingObserver(
       if (status === "behind" || status === "diverged") return false;
       return null;
     },
+    linearHistory: (base, head) => observeLinearHistory(api, root, base, head),
   };
 }
 
@@ -588,7 +586,11 @@ export type QueueLandingOutcome =
   | { readonly status: "not_applied"; readonly intentId: string }
   | {
       readonly status: "blocked";
-      readonly reason: "linear_history" | "missing_approval" | "workflow_permission_required";
+      readonly reason:
+        | "linear_history"
+        | "merge_method"
+        | "missing_approval"
+        | "workflow_permission_required";
     }
   | {
       readonly status: "blocked";
@@ -912,12 +914,18 @@ export class QueueLander {
         ruleType: target.unsupportedRule,
       };
     }
-    // Batch commits are merges, and the fast path replays the branch's own commits; neither is
-    // allowed where history must stay linear or merge commits are disabled.
     if (target.linearHistoryRequired === null) {
       return { status: "not_ready", reason: "merge_policy_unreadable" };
     }
-    if (target.linearHistoryRequired) return { status: "blocked", reason: "linear_history" };
+    const speculative = request.mode === queueLandingModes.speculative;
+    if (speculative && target.linearHistoryRequired) {
+      return { status: "blocked", reason: "linear_history" };
+    }
+    // A speculative batch adds a merge commit. The fast path preserves every tested PR commit,
+    // which is compatible with merge or rebase policy, but cannot satisfy a squash-only policy.
+    if (!target.mergeMethods.merge && (speculative || !target.mergeMethods.rebase)) {
+      return { status: "blocked", reason: "merge_method" };
+    }
     if (target.tipSha !== request.baseSha) {
       return { status: "preempted_by_external_merge", intentId: null, observedSha: target.tipSha };
     }
@@ -940,6 +948,11 @@ export class QueueLander {
     const fastForward = await this.#contains(request.candidateSha, request.baseSha);
     if (fastForward === null) return { status: "not_ready", reason: "ancestry_unreadable" };
     if (!fastForward) return { status: "not_ready", reason: "candidate_not_fast_forward" };
+    if (!speculative) {
+      const linear = await this.#observer.linearHistory(request.baseSha, request.candidateSha);
+      if (linear === null) return { status: "not_ready", reason: "ancestry_unreadable" };
+      if (!linear) return { status: "blocked", reason: "linear_history" };
+    }
     const gate = await this.#gate(request.candidateSha, target.requiredChecks);
     return gate.status === "passed" ? null : { status: "checks_unsatisfied", gate };
   }

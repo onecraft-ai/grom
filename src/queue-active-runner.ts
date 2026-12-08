@@ -30,7 +30,8 @@ const fastPathAttempts = 3;
 function candidateRefusal(outcome: QueueLandingOutcome): string | null {
   switch (outcome.status) {
     case "blocked":
-      return outcome.reason === "missing_approval" ||
+      return outcome.reason === "linear_history" ||
+        outcome.reason === "missing_approval" ||
         outcome.reason === "workflow_permission_required"
         ? `blocked:${outcome.reason}`
         : null;

@@ -43,6 +43,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.optIn.commands` | `true` | Either side setting `false` disables `/grom queue` command opt-in |
 | `queue.optIn.label` | `queue` | Repository value replaces the instance value (1–100 characters) |
 | `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–3) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
+| `queue.batch.minWaitSeconds` | `0` (range 0–86400) | `max(instance, repository)`; `0` or an omission places no ceiling from that side |
 | `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
 | `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
 | `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `canary` or `active` mode |
@@ -108,6 +109,7 @@ queue:
   batch:
     minSize: 1
     maxSize: 3
+    minWaitSeconds: 0 # With minSize above 1, start a smaller batch after this many seconds
   lanes:
     depth: 2
     barrierGlobs: ["package-lock.json", "migrations/**"]
@@ -119,7 +121,7 @@ queue:
 
 With the instance queue enabled, a registered repository whose exact-base policy leaves the queue disabled stays dormant. Regular polling checks the default-branch head conditionally. On `304 Not Modified`, GROM reuses the cached head and its `.grom/grom.yaml` policy. A push to the default branch wakes the runner to resolve policy at the live head. The runner skips PR and CI polling while dormant.
 
-`shadow` observes the base, PRs, and CI and assembles local `B=1` and `B=3` scenarios. Dormant and shadow queues perform zero GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches and reports the result. `active` can also land verified candidates. New speculative batches wait until the leading lane has at least `minSize` eligible PRs before the next global barrier and select at most `maxSize`. A global barrier can only form a singleton, so a minimum above one prevents a speculative batch while the barrier leads. The active single-PR fast path and diagnostic CI probes can run below the minimum. The fixed shadow scenarios use their own sizes.
+`shadow` observes the base, PRs, and CI and assembles local `B=1` and `B=3` scenarios. Dormant and shadow queues perform zero GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches and reports the result. `active` can also land verified candidates. New speculative batches wait until the leading lane has at least `minSize` eligible PRs before the next global barrier and select at most `maxSize`. A global barrier can only form a singleton, so a minimum above one prevents a speculative batch while the barrier leads. `queue.batch.minWaitSeconds` bounds that wait: once the leading PR has been eligible on its current head for that many seconds, the available smaller batch starts, including a barrier singleton. A batch that reaches `minSize` starts at once. The deadline derives from the eligibility time recorded in the queue ledger, so a restart or unrelated webhook activity neither resets nor extends it, and the runner wakes at the deadline instead of waiting for the next poll. The default `0` keeps the wait unbounded. The active single-PR fast path and diagnostic CI probes can run below the minimum. The fixed shadow scenarios use their own sizes.
 
 The repository must run its required checks on the ephemeral branches. Each required check must complete successfully on the exact candidate SHA with the name and GitHub App ID pinned by the target branch ruleset. A required check that never reports ends the attempt without bisection.
 

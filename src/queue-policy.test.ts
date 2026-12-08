@@ -176,9 +176,123 @@ test("speculation waits for the minimum in the leading lane without counting byp
     laneKey: null,
     members: [],
     bypassed: [],
+    waitUntilMs: null,
   });
   assert.deepEqual(planSpeculativeQueueBatch([head, otherLane, peer], options).members, [
     head,
     peer,
   ]);
+});
+
+const eligibleAtMs = 1_000_000;
+const waitDeadlineMs = eligibleAtMs + 300_000;
+const waitingMember = (prNumber: number, directory = "src/api") => ({
+  ...speculativeMember(prNumber, directory),
+  enqueuedAtMs: eligibleAtMs - 50_000,
+  eligibleAtMs: (eligibleAtMs + (prNumber - 1) * 10_000) as number | null,
+});
+const planWithWait = (
+  items: readonly ReturnType<typeof waitingMember>[],
+  nowMs: number,
+  batch: { minSize: number; maxSize: number; minWaitSeconds?: number } = {
+    minSize: 3,
+    maxSize: 3,
+    minWaitSeconds: 300,
+  },
+) => planSpeculativeQueueBatch(items, { nowMs, agingStepMs: 60_000, batch });
+
+test("an undersized batch starts once the leading candidate's wait deadline elapses", () => {
+  const head = waitingMember(1);
+  const peer = waitingMember(2);
+  const otherLane = waitingMember(3, "src/ui");
+  const items = [head, peer, otherLane];
+  const idle = { laneKey: null, members: [], bypassed: [], waitUntilMs: waitDeadlineMs };
+
+  assert.deepEqual(planWithWait(items, eligibleAtMs), idle);
+  assert.deepEqual(planWithWait(items, waitDeadlineMs - 1), idle);
+
+  const started = planWithWait(items, waitDeadlineMs);
+  assert.deepEqual(started.members, [head, peer]);
+  assert.equal(started.waitUntilMs, null);
+  assert.notEqual(started.laneKey, null);
+  // The other lane was never part of this selection, so starting short costs it no bypass.
+  assert.deepEqual(started.bypassed, []);
+
+  // Silence long past the deadline changes nothing about the composition.
+  assert.deepEqual(planWithWait(items, waitDeadlineMs + 86_400_000).members, [head, peer]);
+});
+
+test("a full batch starts immediately and never reports a wait", () => {
+  const items = [waitingMember(1), waitingMember(2), waitingMember(3)];
+  const full = planWithWait(items, eligibleAtMs);
+  assert.deepEqual(full.members, items);
+  assert.equal(full.waitUntilMs, null);
+
+  // More candidates than the maximum still start at once and bypass the rest.
+  const extra = waitingMember(4);
+  const capped = planWithWait([...items, extra], eligibleAtMs);
+  assert.deepEqual(capped.members, items);
+  assert.deepEqual(capped.bypassed, [{ prNumber: 4, bypassCount: 1 }]);
+});
+
+test("the wait deadline starts a singleton that a leading global barrier cuts off", () => {
+  const barrier = { ...waitingMember(1), changedPaths: ["package-lock.json"] };
+  const items = [barrier, waitingMember(2), waitingMember(3), waitingMember(4)];
+  assert.deepEqual(planWithWait(items, waitDeadlineMs - 1), {
+    laneKey: null,
+    members: [],
+    bypassed: [],
+    waitUntilMs: waitDeadlineMs,
+  });
+  const started = planWithWait(items, waitDeadlineMs);
+  assert.deepEqual(started.members, [barrier]);
+  assert.deepEqual(started.bypassed, []);
+
+  // A barrier behind the head truncates the selection to the head alone.
+  const blocked = { ...waitingMember(2), changedPaths: ["package-lock.json"] };
+  const behind = [waitingMember(1), blocked, waitingMember(3)];
+  assert.equal(planWithWait(behind, waitDeadlineMs - 1).waitUntilMs, waitDeadlineMs);
+  assert.deepEqual(planWithWait(behind, waitDeadlineMs).members, [behind[0]]);
+});
+
+test("the wait deadline is anchored to the leading candidate and later arrivals cannot move it", () => {
+  const head = waitingMember(1);
+  // A candidate that became eligible later, in the lane or outside it, leaves the deadline alone.
+  const late = { ...waitingMember(2), eligibleAtMs: waitDeadlineMs - 1 };
+  const elsewhere = { ...waitingMember(3, "src/ui"), eligibleAtMs: waitDeadlineMs - 1 };
+  for (const items of [[head], [head, late], [head, elsewhere], [elsewhere, late, head]]) {
+    for (const nowMs of [eligibleAtMs, eligibleAtMs + 150_000, waitDeadlineMs - 1]) {
+      assert.equal(planWithWait(items, nowMs).waitUntilMs, waitDeadlineMs);
+    }
+  }
+  assert.deepEqual(planWithWait([head, late], waitDeadlineMs).members, [head, late]);
+});
+
+test("without a wait ceiling an undersized batch keeps waiting indefinitely", () => {
+  const items = [waitingMember(1), waitingMember(2)];
+  const idle = { laneKey: null, members: [], bypassed: [], waitUntilMs: null };
+  const farFuture = waitDeadlineMs + 365 * 86_400_000;
+  assert.deepEqual(planWithWait(items, farFuture, { minSize: 3, maxSize: 3 }), idle);
+  assert.deepEqual(
+    planWithWait(items, farFuture, { minSize: 3, maxSize: 3, minWaitSeconds: 0 }),
+    idle,
+  );
+  // A candidate without a recorded eligibility time has no anchor and therefore no deadline.
+  const unanchored = [{ ...waitingMember(1), eligibleAtMs: null }];
+  assert.deepEqual(planWithWait(unanchored, farFuture), idle);
+  // With a minimum of one there is nothing to wait for.
+  const single = planWithWait([waitingMember(1)], eligibleAtMs, {
+    minSize: 1,
+    maxSize: 3,
+    minWaitSeconds: 300,
+  });
+  assert.equal(single.members.length, 1);
+  assert.equal(single.waitUntilMs, null);
+
+  for (const minWaitSeconds of [-1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => planWithWait(items, eligibleAtMs, { minSize: 2, maxSize: 3, minWaitSeconds }),
+      RangeError,
+    );
+  }
 });
