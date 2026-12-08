@@ -453,6 +453,37 @@
           }
         }
       }
+    },
+    "sandbox": {
+      "description": "Instance-only operator resource limits for analysis containers.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memoryBytes": {
+          "type": "integer",
+          "minimum": 134217728
+        },
+        "cpus": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pidsLimit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tmpBytes": {
+          "type": "integer",
+          "minimum": 1048576
+        },
+        "workspaceBytes": {
+          "type": "integer",
+          "minimum": 1048576
+        },
+        "maxStdoutBufferBytes": {
+          "type": "integer",
+          "minimum": 4096
+        }
+      }
     }
   },
   "$defs": {

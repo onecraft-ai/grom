@@ -734,9 +734,13 @@ test("Claude runtime defaults to agent_sdk and only instance configuration can c
   assert.equal(explicitAgentSdk.digest, defaults.digest);
   const { runtime: _omittedRuntime, ...claudeWithoutRuntime } =
     defaults.config.engine.providers.claude;
-  const { queue: _omittedQueue, ...configWithoutQueue } = defaults.config;
+  const {
+    queue: _omittedQueue,
+    sandbox: _omittedSandbox,
+    ...configWithoutDefaults
+  } = defaults.config;
   const legacyDigestInput = {
-    ...configWithoutQueue,
+    ...configWithoutDefaults,
     engine: {
       ...defaults.config.engine,
       providers: {
@@ -1319,4 +1323,74 @@ test("union lists merge beyond former maxItems ceilings across instance and repo
   assert.equal(merged.instructions.roots.length, 50);
   assert.equal(merged.admission.filters.length, 120);
   assert.equal(merged.queue.lanes.barrierGlobs.length, 80);
+});
+
+test("sandbox defaults match legacy container limits and can be raised by instance only", () => {
+  const baseline = resolveGromConfig(parseGromConfig("version: 1\n"), undefined);
+  assert.deepEqual(baseline.config.sandbox, {
+    memoryBytes: 512 * 1024 * 1024,
+    cpus: 1,
+    pidsLimit: 512,
+    tmpBytes: 64 * 1024 * 1024,
+    workspaceBytes: 320 * 1024 * 1024,
+    maxStdoutBufferBytes: 64 * 1024 * 1024,
+  });
+
+  const largerInstance = parseGromConfig(`version: 1
+sandbox:
+  memoryBytes: 2147483648
+  cpus: 2.5
+  pidsLimit: 1024
+  tmpBytes: 134217728
+  workspaceBytes: 1073741824
+  maxStdoutBufferBytes: 134217728
+`);
+  const resolved = resolveGromConfig(largerInstance, undefined);
+  assert.deepEqual(resolved.config.sandbox, {
+    memoryBytes: 2147483648,
+    cpus: 2.5,
+    pidsLimit: 1024,
+    tmpBytes: 134217728,
+    workspaceBytes: 1073741824,
+    maxStdoutBufferBytes: 134217728,
+  });
+  assert.notEqual(resolved.digest, baseline.digest);
+
+  // Explicit defaults produce the same digest as omitting sandbox.
+  const explicitDefaults = parseGromConfig(`version: 1
+sandbox:
+  memoryBytes: ${512 * 1024 * 1024}
+  cpus: 1
+  pidsLimit: 512
+  tmpBytes: ${64 * 1024 * 1024}
+  workspaceBytes: ${320 * 1024 * 1024}
+  maxStdoutBufferBytes: ${64 * 1024 * 1024}
+`);
+  assert.equal(resolveGromConfig(explicitDefaults, undefined).digest, baseline.digest);
+});
+
+test("repository cannot override or widen instance sandbox resources and cgroup sum is checked", () => {
+  const instance = parseGromConfig("version: 1\n");
+  for (const repoYaml of [
+    "version: 1\nsandbox:\n  memoryBytes: 1073741824\n",
+    "version: 1\nsandbox:\n  cpus: 4\n",
+    "version: 1\nsandbox:\n  pidsLimit: 1024\n",
+    "version: 1\nsandbox:\n  tmpBytes: 134217728\n",
+    "version: 1\nsandbox:\n  workspaceBytes: 536870912\n",
+    "version: 1\nsandbox:\n  maxStdoutBufferBytes: 134217728\n",
+  ]) {
+    assert.throws(
+      () => resolveGromConfig(instance, parseGromConfig(repoYaml)),
+      GromConfigError,
+      repoYaml,
+    );
+  }
+
+  const invalidCgroup = parseGromConfig(`version: 1
+sandbox:
+  memoryBytes: 536870912
+  tmpBytes: 134217728
+  workspaceBytes: 402653184
+`);
+  assert.throws(() => resolveGromConfig(invalidCgroup, undefined), GromConfigError);
 });

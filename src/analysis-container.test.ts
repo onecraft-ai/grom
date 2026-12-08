@@ -268,3 +268,72 @@ test("an unknown provider control plane kind is refused before start", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("larger operator-configured container resources flow into Docker create arguments", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-large-resources-"));
+  try {
+    const largeResources = {
+      memoryBytes: 4 * 1024 * 1024 * 1024,
+      cpus: 4,
+      pidsLimit: 2048,
+      tmpBytes: 256 * 1024 * 1024,
+      workspaceBytes: 2 * 1024 * 1024 * 1024,
+      maxStdoutBufferBytes: 128 * 1024 * 1024,
+    };
+    const args = analysisContainerCreateArguments(
+      {
+        ...request(2 * 1024 * 1024 * 1024, directory),
+        resources: largeResources,
+      },
+      "owner",
+      false,
+    );
+    assert.equal(valueAfter(args, "--memory"), `${String(largeResources.memoryBytes)}b`);
+    assert.equal(valueAfter(args, "--cpus"), "4");
+    assert.equal(valueAfter(args, "--pids-limit"), "2048");
+    const tmpfsMounts = args.flatMap((argument, index) =>
+      args[index - 1] === "--tmpfs" ? [argument] : [],
+    );
+    assert.equal(
+      tmpfsMounts.some(
+        (mount) => mount.startsWith("/workspace:") && mount.includes("size=2147483648"),
+      ),
+      true,
+    );
+    assert.equal(
+      tmpfsMounts.some((mount) => mount.startsWith("/tmp:") && mount.includes("size=268435456")),
+      true,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("container resources whose tmpfs mounts and process floor exceed memory are refused before start", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-invalid-cgroup-"));
+  try {
+    assert.throws(
+      () =>
+        analysisContainerCreateArguments(
+          {
+            ...request(1024 * 1024, directory),
+            resources: {
+              memoryBytes: 512 * 1024 * 1024,
+              cpus: 1,
+              pidsLimit: 512,
+              tmpBytes: 128 * 1024 * 1024,
+              workspaceBytes: 384 * 1024 * 1024,
+              maxStdoutBufferBytes: 64 * 1024 * 1024,
+            },
+          },
+          "owner",
+          false,
+        ),
+      (error: unknown) =>
+        error instanceof AnalysisContainerNotStartedError &&
+        error.message === "analysis container tmpfs mounts and process floor exceed memory limit",
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

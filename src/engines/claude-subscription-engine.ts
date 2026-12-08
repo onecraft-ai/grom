@@ -1,4 +1,4 @@
-import { runAnalysisContainer } from "../analysis-container.js";
+import { type AnalysisContainerResources, runAnalysisContainer } from "../analysis-container.js";
 import {
   type RepositoryToolBroker,
   type RepositoryToolBrokerOptions,
@@ -51,6 +51,7 @@ interface ClaudeSubscriptionEngineOptions {
   readonly effort: "medium" | "high" | "xhigh";
   readonly forbiddenCredentialValues: readonly string[];
   readonly computeForbiddenCredentialValues?: readonly string[];
+  readonly sandboxResources?: AnalysisContainerResources;
   readonly runner?: AnalysisContainerRunner;
   readonly turnDriver?: AgenticTurnDriver;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
@@ -177,6 +178,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
             model: options.model,
             effort: options.effort,
             forbiddenCredentialValues: options.forbiddenCredentialValues,
+            ...(options.sandboxResources === undefined
+              ? {}
+              : { sandboxResources: options.sandboxResources }),
             ...(options.now === undefined ? {} : { now: options.now }),
           }),
         tools: repositoryDynamicTools,
@@ -197,6 +201,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
         // arguments must reject them along with the controller secrets.
         forbiddenCredentialValues:
           options.computeForbiddenCredentialValues ?? options.forbiddenCredentialValues,
+        ...(options.sandboxResources === undefined
+          ? {}
+          : { sandboxResources: options.sandboxResources }),
         ...(options.brokerFactory === undefined ? {} : { brokerFactory: options.brokerFactory }),
         ...(options.now === undefined ? {} : { now: options.now }),
         ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),

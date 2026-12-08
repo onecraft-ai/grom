@@ -54,10 +54,10 @@ class Lines implements AsyncIterable<string> {
 
 // A 256 KiB artifact budget used to limit the session line to 1 MiB. A single larger app-server
 // JSONL event could discard completed stages.
-test("the session line budget keeps headroom over the artifact budget", () => {
+test("the session line budget keeps headroom over the artifact budget without a 16 MiB cap", () => {
   assert.equal(sessionOutputLimit(256 * 1024), 4 * 1024 * 1024);
   assert.equal(sessionOutputLimit(1024 * 1024), 4 * 1024 * 1024);
-  assert.equal(sessionOutputLimit(8 * 1024 * 1024), 16 * 1024 * 1024);
+  assert.equal(sessionOutputLimit(8 * 1024 * 1024), 32 * 1024 * 1024);
 });
 
 test("Codex turn driver preserves invalid_output and measured usage", async () => {
