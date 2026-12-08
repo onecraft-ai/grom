@@ -44,6 +44,7 @@ test("QueueAdvisor runs non-blocking diagnosis, caches by failing runs, and resp
       repositoryId: "100",
       prNumber: 7,
       headSha: head1,
+      batchId: "batch-1",
       targetRef: "main",
       model: "claude-haiku-4-5",
       timeoutMs: 30_000,
@@ -54,7 +55,7 @@ test("QueueAdvisor runs non-blocking diagnosis, caches by failing runs, and resp
 
     assert.equal(diagnoseCalls, 1);
     assert.equal(readyCalls, 1);
-    assert.equal(advisor.getDiagnosis("100", 7, head1)?.category, "test_failure");
+    assert.equal(advisor.getDiagnosis("100", 7, head1, "batch-1")?.category, "test_failure");
 
     // Same failing jobs are cached; different head hits maxPerDay=1.
     advisor.scheduleDiagnosis({
@@ -62,6 +63,7 @@ test("QueueAdvisor runs non-blocking diagnosis, caches by failing runs, and resp
       repositoryId: "100",
       prNumber: 7,
       headSha: head1,
+      batchId: "batch-1",
       targetRef: "main",
       model: "claude-haiku-4-5",
       timeoutMs: 30_000,
@@ -73,6 +75,7 @@ test("QueueAdvisor runs non-blocking diagnosis, caches by failing runs, and resp
       repositoryId: "100",
       prNumber: 8,
       headSha: "b".repeat(40),
+      batchId: "batch-2",
       targetRef: "main",
       model: "claude-haiku-4-5",
       timeoutMs: 30_000,

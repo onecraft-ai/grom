@@ -39,6 +39,7 @@ export interface QueueAdvisorScheduleInput {
   readonly repositoryId: string;
   readonly prNumber: number;
   readonly headSha: string;
+  readonly batchId: string;
   readonly candidateShas?: readonly string[];
   readonly targetRef: string;
   readonly model: string;
@@ -61,6 +62,7 @@ export interface QueueAdvisorOptions {
 const dayMs = 24 * 60 * 60 * 1000;
 const maxJobsPerDiagnosis = 5;
 const logFetchTimeoutMs = 10_000;
+const maxNegativeCacheEntries = 512;
 
 export class QueueAdvisor {
   readonly #storage: SqliteQueueAdvisorStorage;
@@ -73,6 +75,7 @@ export class QueueAdvisor {
   readonly #sharedInFlight: { count: number };
   readonly #activeTasks = new Set<Promise<void>>();
   readonly #inFlightKeys = new Set<string>();
+  readonly #negativeBatchCache = new Set<string>();
   readonly #closeController = new AbortController();
   #closed = false;
 
@@ -93,38 +96,55 @@ export class QueueAdvisor {
     repositoryId: string,
     prNumber: number,
     headSha: string,
+    batchId: string = headSha,
   ): QueueDiagnosisStructuredOutput | undefined {
     if (this.#closed) return undefined;
-    return this.#storage.getLatestCompletedForHead(repositoryId, prNumber, headSha)?.diagnosis;
+    return this.#storage.getLatestCompletedForBatch(repositoryId, prNumber, headSha, batchId)
+      ?.diagnosis;
+  }
+
+  #rememberNegative(batchKey: string): void {
+    if (this.#negativeBatchCache.size >= maxNegativeCacheEntries) {
+      this.#negativeBatchCache.clear();
+    }
+    this.#negativeBatchCache.add(batchKey);
   }
 
   scheduleDiagnosis(input: QueueAdvisorScheduleInput): void {
     if (this.#closed) return;
     if (this.#sharedInFlight.count >= input.maxConcurrent) return;
-    const headKey = `${input.repositoryId}:${String(input.prNumber)}:${input.headSha}`;
-    if (this.#inFlightKeys.has(headKey)) return;
+    const batchKey = `${input.repositoryId}:${String(input.prNumber)}:${input.headSha}:${input.batchId}`;
+    if (this.#inFlightKeys.has(batchKey) || this.#negativeBatchCache.has(batchKey)) return;
     if (
-      this.#storage.getLatestCompletedForHead(input.repositoryId, input.prNumber, input.headSha) !==
-      undefined
+      this.#storage.hasTerminalForBatch(
+        input.repositoryId,
+        input.prNumber,
+        input.headSha,
+        input.batchId,
+      )
     ) {
       return;
     }
     const nowMs = this.#now();
     if (this.#storage.countSince(nowMs - dayMs) >= input.maxPerDay) return;
 
-    this.#inFlightKeys.add(headKey);
+    this.#inFlightKeys.add(batchKey);
     this.#sharedInFlight.count += 1;
-    const task = this.#runDiagnosis(input, nowMs)
+    const task = this.#runDiagnosis(input, batchKey, nowMs)
       .catch(() => undefined)
       .finally(() => {
         this.#sharedInFlight.count = Math.max(0, this.#sharedInFlight.count - 1);
-        this.#inFlightKeys.delete(headKey);
+        this.#inFlightKeys.delete(batchKey);
         this.#activeTasks.delete(task);
       });
     this.#activeTasks.add(task);
   }
 
-  async #runDiagnosis(input: QueueAdvisorScheduleInput, startedAtMs: number): Promise<void> {
+  async #runDiagnosis(
+    input: QueueAdvisorScheduleInput,
+    batchKey: string,
+    startedAtMs: number,
+  ): Promise<void> {
     if (this.#closed || this.#closeController.signal.aborted) return;
     const candidateShas =
       input.candidateShas !== undefined && input.candidateShas.length > 0
@@ -145,41 +165,30 @@ export class QueueAdvisor {
     } catch {
       return;
     }
-    if (failingJobs.length === 0 || this.#closed) return;
+    if (failingJobs.length === 0) {
+      this.#rememberNegative(batchKey);
+      return;
+    }
+    if (this.#closed || this.#closeController.signal.aborted) return;
 
     const failingRunIds = failingJobs.map((job) => job.id);
     const cacheKey = diagnosisCacheKey(
       input.repositoryId,
       input.prNumber,
       input.headSha,
+      input.batchId,
       failingRunIds,
     );
-    const existing = this.#storage.getByCacheKey(cacheKey);
-    if (
-      existing !== undefined &&
-      existing.status !== "failed" &&
-      existing.errorCode !== "interrupted" &&
-      existing.errorCode !== "logs_unavailable"
-    ) {
+    if (this.#storage.getByCacheKey(cacheKey) !== undefined) {
+      this.#rememberNegative(batchKey);
       return;
     }
     if (this.#storage.countSince(this.#now() - dayMs) >= input.maxPerDay) return;
 
-    const started = this.#storage.tryStart({
-      repositoryId: input.repositoryId,
-      prNumber: input.prNumber,
-      headSha: input.headSha,
-      failingRunIds,
-      model: input.model,
-      nowMs: startedAtMs,
-    });
-    if (!started.started) return;
-
+    const logs: { readonly runId: number; readonly jobName: string; readonly text: string }[] = [];
     try {
-      const logs: { readonly runId: number; readonly jobName: string; readonly text: string }[] =
-        [];
       for (const job of failingJobs) {
-        if (this.#closed || this.#closeController.signal.aborted) break;
+        if (this.#closed || this.#closeController.signal.aborted) return;
         const fetched = await this.#fetchJobLog(
           job.id,
           Math.min(logFetchTimeoutMs, input.timeoutMs),
@@ -188,26 +197,36 @@ export class QueueAdvisor {
           logs.push({ runId: job.id, jobName: job.name, text: fetched.text });
         }
       }
-      if (this.#closed || this.#closeController.signal.aborted) {
-        this.#storage.recordFailed({
-          id: started.id,
-          status: "failed",
-          errorCode: "interrupted",
-          durationMs: Math.max(0, this.#now() - startedAtMs),
-          completedAtMs: this.#now(),
-        });
-        return;
-      }
-      if (logs.length === 0) {
-        this.#storage.recordFailed({
-          id: started.id,
-          status: "failed",
-          errorCode: "logs_unavailable",
-          durationMs: Math.max(0, this.#now() - startedAtMs),
-          completedAtMs: this.#now(),
-        });
-        return;
-      }
+    } catch {
+      // Pre-inference abort/network error leaves no durable row so shutdown never burns daily quota.
+      return;
+    }
+    if (this.#closed || this.#closeController.signal.aborted) return;
+
+    const started = this.#storage.tryStart({
+      repositoryId: input.repositoryId,
+      prNumber: input.prNumber,
+      headSha: input.headSha,
+      batchId: input.batchId,
+      failingRunIds,
+      model: input.model,
+      nowMs: startedAtMs,
+    });
+    if (!started.started) return;
+
+    if (logs.length === 0) {
+      this.#storage.recordFailed({
+        id: started.id,
+        status: "failed",
+        errorCode: "logs_unavailable",
+        durationMs: Math.max(0, this.#now() - startedAtMs),
+        completedAtMs: this.#now(),
+      });
+      this.#rememberNegative(batchKey);
+      return;
+    }
+
+    try {
       const result = await this.#diagnose({
         repository: input.repository,
         prNumber: input.prNumber,

@@ -1124,11 +1124,13 @@ export class QueueRunner {
                 pull.prNumber,
                 pull.headSha,
               );
+              const candidateBatchId = failedContext?.batchId ?? pull.headSha;
               this.options.advisor?.scheduleDiagnosis({
                 repository: `${this.options.owner}/${this.options.name}`,
                 repositoryId: this.#repositoryId,
                 prNumber: pull.prNumber,
                 headSha: pull.headSha,
+                batchId: candidateBatchId,
                 ...(failedContext === undefined
                   ? {}
                   : { candidateShas: failedContext.candidateShas }),
@@ -1143,6 +1145,7 @@ export class QueueRunner {
                   this.#repositoryId,
                   pull.prNumber,
                   pull.headSha,
+                  candidateBatchId,
                 );
               }
             }

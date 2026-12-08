@@ -19,6 +19,7 @@ CREATE TABLE queue_diagnoses (
   repository_id TEXT NOT NULL CHECK (length(repository_id) > 0),
   pr_number INTEGER NOT NULL CHECK (pr_number > 0),
   head_sha TEXT NOT NULL CHECK (length(head_sha) = 40 AND head_sha NOT GLOB '*[^0-9a-f]*'),
+  batch_id TEXT NOT NULL DEFAULT '',
   cache_key TEXT NOT NULL UNIQUE CHECK (length(cache_key) > 0),
   failing_run_ids_json TEXT NOT NULL CHECK (json_valid(failing_run_ids_json)),
   status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed', 'budget_exhausted')),

@@ -749,238 +749,235 @@ async function startRepositoryQueue(
   let nextPoll = 0;
   let nextFullPoll = 0;
   let lastStartMs = Number.NEGATIVE_INFINITY;
-  try {
-    while (!signal.aborted) {
-      const pause = api.pauseUntilMs - Date.now();
-      if (pause > 0) {
-        await wait(pause);
-        continue;
-      }
-      const start = Date.now();
-      const pollDue = start >= nextPoll || start >= nextFullPoll;
-      if (pollDue) {
-        // Claim due deliveries synchronously before starting a scheduled cycle; otherwise a cycle
-        // slower than pollIntervalMs starves dispatch() and leaves pending deliveries undrained.
-        wakes.readyAt = lastStartMs + api.pollIntervalMs;
-        delivery.pollRequested = true;
-        dispatchDue();
-      }
-      const due = wakes.pending.splice(0);
-      if (pollDue || due.length > 0) {
-        wakes.readyAt = Infinity;
-        const reconcile = start >= nextReconcile || due.some((item) => item.reconcile);
-        const fullPoll = pollDue;
-        const subjectNumbers = [...new Set(due.flatMap((item) => item.subjectNumbers))];
-        const hasAmbiguousEvent = due.some((item) => item.hasAmbiguousEvent);
-        for (const item of due) {
-          if (item.trigger === "webhook_gap") {
-            logger.warn("queue.webhook_gap", {
-              repository: `${config.owner}/${config.name}`,
-              reasonCode: "webhook_gap",
-            });
-          }
+  signal.addEventListener("abort", () => void advisor?.close(), { once: true });
+  while (!signal.aborted) {
+    const pause = api.pauseUntilMs - Date.now();
+    if (pause > 0) {
+      await wait(pause);
+      continue;
+    }
+    const start = Date.now();
+    const pollDue = start >= nextPoll || start >= nextFullPoll;
+    if (pollDue) {
+      // Claim due deliveries synchronously before starting a scheduled cycle; otherwise a cycle
+      // slower than pollIntervalMs starves dispatch() and leaves pending deliveries undrained.
+      wakes.readyAt = lastStartMs + api.pollIntervalMs;
+      delivery.pollRequested = true;
+      dispatchDue();
+    }
+    const due = wakes.pending.splice(0);
+    if (pollDue || due.length > 0) {
+      wakes.readyAt = Infinity;
+      const reconcile = start >= nextReconcile || due.some((item) => item.reconcile);
+      const fullPoll = pollDue;
+      const subjectNumbers = [...new Set(due.flatMap((item) => item.subjectNumbers))];
+      const hasAmbiguousEvent = due.some((item) => item.hasAmbiguousEvent);
+      for (const item of due) {
+        if (item.trigger === "webhook_gap") {
+          logger.warn("queue.webhook_gap", {
+            repository: `${config.owner}/${config.name}`,
+            reasonCode: "webhook_gap",
+          });
         }
-        try {
-          const commands = due.flatMap((item) => item.commands);
-          const settlements = new Map<string, QueueDeliverySettlement>();
-          const deferred = new Set(commands.map(({ deliveryId }) => deliveryId));
-          let paused = false;
-          counts = { http200: 0, http304: 0, httpErr: 0, httpErrors: [] };
-          api.resetPollInterval();
-          await runner.cycle(
-            reconcile,
-            counts,
-            async (policy) => {
-              currentPolicy = policy;
-              if (policy.enabled) delete wakes.dormantTargetRef;
-              else wakes.dormantTargetRef = identity.targetRef;
-              if (commands.length === 0) return true;
-              const applied = await runner.applyCommands(
-                commands,
-                policy.enabled,
-                policy.optIn.commands,
-              );
-              for (const [deliveryId, settlement] of applied.settlements) {
-                settlements.set(deliveryId, settlement);
-                deferred.delete(deliveryId);
+      }
+      try {
+        const commands = due.flatMap((item) => item.commands);
+        const settlements = new Map<string, QueueDeliverySettlement>();
+        const deferred = new Set(commands.map(({ deliveryId }) => deliveryId));
+        let paused = false;
+        counts = { http200: 0, http304: 0, httpErr: 0, httpErrors: [] };
+        api.resetPollInterval();
+        await runner.cycle(
+          reconcile,
+          counts,
+          async (policy) => {
+            currentPolicy = policy;
+            if (policy.enabled) delete wakes.dormantTargetRef;
+            else wakes.dormantTargetRef = identity.targetRef;
+            if (commands.length === 0) return true;
+            const applied = await runner.applyCommands(
+              commands,
+              policy.enabled,
+              policy.optIn.commands,
+            );
+            for (const [deliveryId, settlement] of applied.settlements) {
+              settlements.set(deliveryId, settlement);
+              deferred.delete(deliveryId);
+            }
+            // Commit command decisions before they can authorize a landing.
+            consumer.settleSome(settlements);
+            for (const command of commands) {
+              const settlement = applied.settlements.get(command.deliveryId);
+              if (settlement?.disposition === queueDeliveryDispositions.processed) {
+                checkRuns.clearRejectionNote(command.prNumber, settlement.headSha);
+                continue;
               }
-              // Commit command decisions before they can authorize a landing.
-              consumer.settleSome(settlements);
-              for (const command of commands) {
-                const settlement = applied.settlements.get(command.deliveryId);
-                if (settlement?.disposition === queueDeliveryDispositions.processed) {
-                  checkRuns.clearRejectionNote(command.prNumber, settlement.headSha);
-                  continue;
+              if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
+                continue;
+              }
+              const repositoryName = `${config.owner}/${config.name}`;
+              const subject = `pull_request#${command.prNumber}`;
+              logger.info("queue.command_rejected", {
+                repository: repositoryName,
+                subject,
+                deliveryId: command.deliveryId,
+                reasonCode: settlement.reasonCode,
+              });
+              if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
+              const notifyErrors: unknown[] = [];
+              if (command.commentId !== undefined) {
+                try {
+                  await issueWriteApi.request(
+                    "POST",
+                    `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
+                    { content: "confused" },
+                  );
+                } catch (error) {
+                  if (!signal.aborted) notifyErrors.push(error);
                 }
-                if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
-                  continue;
+              }
+              if (!signal.aborted) {
+                try {
+                  await issueWriteApi.request(
+                    "POST",
+                    `${root}/issues/${command.prNumber}/comments`,
+                    {
+                      body: formatQueueCommandRejectionComment(
+                        command.command,
+                        settlement.reasonCode,
+                      ),
+                    },
+                  );
+                } catch (error) {
+                  if (!signal.aborted) notifyErrors.push(error);
                 }
-                const repositoryName = `${config.owner}/${config.name}`;
-                const subject = `pull_request#${command.prNumber}`;
-                logger.info("queue.command_rejected", {
+              }
+              if (notifyErrors.length > 0 && !signal.aborted) {
+                const firstError = notifyErrors[0];
+                logger.warn("queue.command_rejection_notify_failed", {
                   repository: repositoryName,
                   subject,
                   deliveryId: command.deliveryId,
-                  reasonCode: settlement.reasonCode,
+                  reasonCode: "command_rejection_notify_failed",
+                  ...(firstError instanceof GitHubRestError
+                    ? { status: String(firstError.status) }
+                    : {}),
+                  error: firstError,
                 });
-                if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
-                const notifyErrors: unknown[] = [];
-                if (command.commentId !== undefined) {
+                const rejectionNote = formatQueueCommandRejectionComment(
+                  command.command,
+                  settlement.reasonCode,
+                );
+                let headSha: string | undefined =
+                  command.source === "check_run"
+                    ? command.checkRunHeadSha
+                    : (repository.listPrHeadObservations(repositoryId, command.prNumber).at(-1)
+                        ?.headSha ??
+                      command.headBeforeCommand ??
+                      undefined);
+                if (headSha === undefined) {
                   try {
-                    await issueWriteApi.request(
-                      "POST",
-                      `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
-                      { content: "confused" },
+                    const prResponse = await api.get(`${root}/pulls/${command.prNumber}`, (body) =>
+                      string(object(object(body).head).sha),
                     );
-                  } catch (error) {
-                    if (!signal.aborted) notifyErrors.push(error);
+                    if (
+                      prResponse.status === 200 ||
+                      (prResponse.status === 304 && prResponse.body !== null)
+                    ) {
+                      headSha = string(object(object(prResponse.body).head).sha);
+                    }
+                  } catch {
+                    headSha = undefined;
                   }
                 }
-                if (!signal.aborted) {
-                  try {
-                    await issueWriteApi.request(
-                      "POST",
-                      `${root}/issues/${command.prNumber}/comments`,
-                      {
-                        body: formatQueueCommandRejectionComment(
-                          command.command,
-                          settlement.reasonCode,
-                        ),
-                      },
-                    );
-                  } catch (error) {
-                    if (!signal.aborted) notifyErrors.push(error);
-                  }
-                }
-                if (notifyErrors.length > 0 && !signal.aborted) {
-                  const firstError = notifyErrors[0];
-                  logger.warn("queue.command_rejection_notify_failed", {
+                if (headSha === undefined) {
+                  logger.warn("queue.command_rejection_fallback_skipped", {
                     repository: repositoryName,
                     subject,
                     deliveryId: command.deliveryId,
-                    reasonCode: "command_rejection_notify_failed",
-                    ...(firstError instanceof GitHubRestError
-                      ? { status: String(firstError.status) }
-                      : {}),
-                    error: firstError,
+                    reasonCode: "check_run_head_unavailable",
                   });
-                  const rejectionNote = formatQueueCommandRejectionComment(
-                    command.command,
-                    settlement.reasonCode,
-                  );
-                  let headSha: string | undefined =
-                    command.source === "check_run"
-                      ? command.checkRunHeadSha
-                      : (repository.listPrHeadObservations(repositoryId, command.prNumber).at(-1)
-                          ?.headSha ??
-                        command.headBeforeCommand ??
-                        undefined);
-                  if (headSha === undefined) {
-                    try {
-                      const prResponse = await api.get(
-                        `${root}/pulls/${command.prNumber}`,
-                        (body) => string(object(object(body).head).sha),
-                      );
-                      if (
-                        prResponse.status === 200 ||
-                        (prResponse.status === 304 && prResponse.body !== null)
-                      ) {
-                        headSha = string(object(object(prResponse.body).head).sha);
-                      }
-                    } catch {
-                      headSha = undefined;
-                    }
+                } else {
+                  if (policy.checkRun.enabled) {
+                    checkRuns.recordRejectionNote(command.prNumber, headSha, rejectionNote);
                   }
-                  if (headSha === undefined) {
-                    logger.warn("queue.command_rejection_fallback_skipped", {
-                      repository: repositoryName,
-                      subject,
-                      deliveryId: command.deliveryId,
-                      reasonCode: "check_run_head_unavailable",
+                  try {
+                    const fallbackResult = await publishQueueCheckRunRejectionNote(checkRunApi, {
+                      config: { queue: policy },
+                      repository: { owner: config.owner, name: config.name },
+                      repositoryId,
+                      prNumber: command.prNumber,
+                      headSha,
+                      appId: Number(config.appId),
+                      rejectionNote,
                     });
-                  } else {
-                    if (policy.checkRun.enabled) {
-                      checkRuns.recordRejectionNote(command.prNumber, headSha, rejectionNote);
-                    }
-                    try {
-                      const fallbackResult = await publishQueueCheckRunRejectionNote(checkRunApi, {
-                        config: { queue: policy },
-                        repository: { owner: config.owner, name: config.name },
-                        repositoryId,
-                        prNumber: command.prNumber,
-                        headSha,
-                        appId: Number(config.appId),
-                        rejectionNote,
+                    if (fallbackResult.status === "skipped") {
+                      logger.warn("queue.command_rejection_fallback_skipped", {
+                        repository: repositoryName,
+                        subject,
+                        deliveryId: command.deliveryId,
+                        reasonCode: fallbackResult.reason,
                       });
-                      if (fallbackResult.status === "skipped") {
-                        logger.warn("queue.command_rejection_fallback_skipped", {
-                          repository: repositoryName,
-                          subject,
-                          deliveryId: command.deliveryId,
-                          reasonCode: fallbackResult.reason,
-                        });
-                      } else {
-                        logger.info("queue.command_rejection_fallback_published", {
-                          repository: repositoryName,
-                          subject,
-                          deliveryId: command.deliveryId,
-                          status: fallbackResult.status,
-                        });
-                      }
-                    } catch (error) {
-                      if (!signal.aborted) {
-                        logger.warn("queue.command_rejection_fallback_failed", {
-                          repository: repositoryName,
-                          subject,
-                          deliveryId: command.deliveryId,
-                          reasonCode: "command_rejection_fallback_failed",
-                          ...(error instanceof GitHubRestError
-                            ? { status: String(error.status) }
-                            : {}),
-                          error,
-                        });
-                      }
+                    } else {
+                      logger.info("queue.command_rejection_fallback_published", {
+                        repository: repositoryName,
+                        subject,
+                        deliveryId: command.deliveryId,
+                        status: fallbackResult.status,
+                      });
+                    }
+                  } catch (error) {
+                    if (!signal.aborted) {
+                      logger.warn("queue.command_rejection_fallback_failed", {
+                        repository: repositoryName,
+                        subject,
+                        deliveryId: command.deliveryId,
+                        reasonCode: "command_rejection_fallback_failed",
+                        ...(error instanceof GitHubRestError
+                          ? { status: String(error.status) }
+                          : {}),
+                        error,
+                      });
                     }
                   }
                 }
               }
-              paused = applied.paused;
-              return !paused;
-            },
-            { subjectNumbers, hasAmbiguousEvent, fullPoll },
-          );
-          if (paused) {
-            for (const item of due) consumer.release(item);
-            wakes.readyAt = lastStartMs + api.pollIntervalMs;
-            requestDeliveryPoll(delivery);
-            continue;
-          }
-          for (const item of due) consumer.settle(item, settlements, deferred);
-        } catch (error) {
+            }
+            paused = applied.paused;
+            return !paused;
+          },
+          { subjectNumbers, hasAmbiguousEvent, fullPoll },
+        );
+        if (paused) {
           for (const item of due) consumer.release(item);
-          throw error;
-        } finally {
-          currentPolicy = undefined;
+          wakes.readyAt = lastStartMs + api.pollIntervalMs;
+          requestDeliveryPoll(delivery);
+          continue;
         }
-        lastStartMs = start;
-        if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
-        const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
-        const scheduledMs = start + interval + pollJitterMs(interval);
-        if (fullPoll || reconcile || hasAmbiguousEvent) nextFullPoll = scheduledMs;
-        // Space cycle starts even when GitHub gives many identical installations the same interval.
-        nextPoll = nextQueuePollMs({
-          startMs: start,
-          scheduledMs,
-          wakeAtMs: runner.wakeAtMs,
-          minSpacingMs: api.pollIntervalMs,
-        });
+        for (const item of due) consumer.settle(item, settlements, deferred);
+      } catch (error) {
+        for (const item of due) consumer.release(item);
+        throw error;
+      } finally {
+        currentPolicy = undefined;
       }
-      // Webhooks bring the next read forward within GitHub's X-Poll-Interval spacing.
-      wakes.readyAt = lastStartMs + api.pollIntervalMs;
-      delivery.signal.notify();
-      await wakes.signal.wait(Math.min(nextPoll, nextFullPoll) - Date.now(), signal);
+      lastStartMs = start;
+      if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
+      const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
+      const scheduledMs = start + interval + pollJitterMs(interval);
+      if (fullPoll || reconcile || hasAmbiguousEvent) nextFullPoll = scheduledMs;
+      // Space cycle starts even when GitHub gives many identical installations the same interval.
+      nextPoll = nextQueuePollMs({
+        startMs: start,
+        scheduledMs,
+        wakeAtMs: runner.wakeAtMs,
+        minSpacingMs: api.pollIntervalMs,
+      });
     }
-  } finally {
-    await advisor?.close();
+    // Webhooks bring the next read forward within GitHub's X-Poll-Interval spacing.
+    wakes.readyAt = lastStartMs + api.pollIntervalMs;
+    delivery.signal.notify();
+    await wakes.signal.wait(Math.min(nextPoll, nextFullPoll) - Date.now(), signal);
   }
+  await advisor?.close();
 }

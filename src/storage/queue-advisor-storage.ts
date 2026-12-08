@@ -33,6 +33,7 @@ export interface QueueDiagnosisRecord {
   readonly repositoryId: string;
   readonly prNumber: number;
   readonly headSha: string;
+  readonly batchId: string;
   readonly cacheKey: string;
   readonly failingRunIds: readonly number[];
   readonly status: "pending" | "completed" | "failed" | "budget_exhausted";
@@ -60,11 +61,12 @@ export function diagnosisCacheKey(
   repositoryId: string,
   prNumber: number,
   headSha: string,
+  batchId: string,
   failingRunIds: readonly number[],
 ): string {
   const sortedIds = [...new Set(failingRunIds)].sort((a, b) => a - b);
   return createHash("sha256")
-    .update(JSON.stringify({ repositoryId, prNumber, headSha, failingRunIds: sortedIds }))
+    .update(JSON.stringify({ repositoryId, prNumber, headSha, batchId, failingRunIds: sortedIds }))
     .digest("hex");
 }
 
@@ -73,6 +75,7 @@ interface DiagnosisRow {
   readonly repositoryId: string;
   readonly prNumber: number;
   readonly headSha: string;
+  readonly batchId: string;
   readonly cacheKey: string;
   readonly failingRunIdsJson: string;
   readonly status: "pending" | "completed" | "failed" | "budget_exhausted";
@@ -91,7 +94,7 @@ interface DiagnosisRow {
 }
 
 const diagnosisColumns = `id, repository_id AS repositoryId, pr_number AS prNumber,
-  head_sha AS headSha, cache_key AS cacheKey, failing_run_ids_json AS failingRunIdsJson,
+  head_sha AS headSha, batch_id AS batchId, cache_key AS cacheKey, failing_run_ids_json AS failingRunIdsJson,
   status, category, summary, evidence_json AS evidenceJson,
   suggested_action AS suggestedAction, confidence, error_code AS errorCode, model,
   input_tokens AS inputTokens, output_tokens AS outputTokens, duration_ms AS durationMs,
@@ -119,6 +122,7 @@ function rowToRecord(row: DiagnosisRow): QueueDiagnosisRecord {
     repositoryId: row.repositoryId,
     prNumber: row.prNumber,
     headSha: row.headSha,
+    batchId: row.batchId,
     cacheKey: row.cacheKey,
     failingRunIds,
     status: row.status,
@@ -166,19 +170,36 @@ export class SqliteQueueAdvisorStorage {
     return row === undefined ? undefined : rowToRecord(row);
   }
 
-  getLatestCompletedForHead(
+  getLatestCompletedForBatch(
     repositoryId: string,
     prNumber: number,
     headSha: string,
+    batchId: string,
   ): QueueDiagnosisRecord | undefined {
     const row = this.#database
       .prepare(
         `SELECT ${diagnosisColumns} FROM queue_diagnoses
-        WHERE repository_id = ? AND pr_number = ? AND head_sha = ? AND status = 'completed'
+        WHERE repository_id = ? AND pr_number = ? AND head_sha = ? AND batch_id = ? AND status = 'completed'
         ORDER BY created_at_ms DESC LIMIT 1`,
       )
-      .get(repositoryId, prNumber, headSha) as DiagnosisRow | undefined;
+      .get(repositoryId, prNumber, headSha, batchId) as DiagnosisRow | undefined;
     return row === undefined ? undefined : rowToRecord(row);
+  }
+
+  hasTerminalForBatch(
+    repositoryId: string,
+    prNumber: number,
+    headSha: string,
+    batchId: string,
+  ): boolean {
+    const row = this.#database
+      .prepare(
+        `SELECT 1 FROM queue_diagnoses
+        WHERE repository_id = ? AND pr_number = ? AND head_sha = ? AND batch_id = ?
+        LIMIT 1`,
+      )
+      .get(repositoryId, prNumber, headSha, batchId);
+    return row !== undefined;
   }
 
   countSince(sinceMs: number): number {
@@ -195,6 +216,7 @@ export class SqliteQueueAdvisorStorage {
     readonly repositoryId: string;
     readonly prNumber: number;
     readonly headSha: string;
+    readonly batchId: string;
     readonly failingRunIds: readonly number[];
     readonly model: string;
     readonly nowMs: number;
@@ -203,28 +225,24 @@ export class SqliteQueueAdvisorStorage {
       input.repositoryId,
       input.prNumber,
       input.headSha,
+      input.batchId,
       input.failingRunIds,
     );
-    this.#database
-      .prepare(
-        `DELETE FROM queue_diagnoses
-        WHERE cache_key = ? AND status = 'failed' AND error_code IN ('interrupted', 'logs_unavailable')`,
-      )
-      .run(cacheKey);
     const id = `diag-${randomUUID()}`;
     const sortedIds = [...new Set(input.failingRunIds)].sort((a, b) => a - b);
     const result = this.#database
       .prepare(
         `INSERT OR IGNORE INTO queue_diagnoses (
-          id, repository_id, pr_number, head_sha, cache_key, failing_run_ids_json,
+          id, repository_id, pr_number, head_sha, batch_id, cache_key, failing_run_ids_json,
           status, model, created_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
       .run(
         id,
         input.repositoryId,
         input.prNumber,
         input.headSha,
+        input.batchId,
         cacheKey,
         JSON.stringify(sortedIds),
         input.model,

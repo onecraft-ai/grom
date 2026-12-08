@@ -15,17 +15,19 @@ test("SqliteQueueAdvisorStorage stores, deduplicates, and summarizes diagnoses",
       repositoryId: "100",
       prNumber: 12,
       headSha: head,
+      batchId: "batch-1",
       failingRunIds: [20, 10],
       model: "claude-haiku-4-5",
       nowMs: 1_000,
     });
     assert.equal(start1.started, true);
-    assert.equal(start1.cacheKey, diagnosisCacheKey("100", 12, head, [10, 20]));
+    assert.equal(start1.cacheKey, diagnosisCacheKey("100", 12, head, "batch-1", [10, 20]));
 
     const duplicate = storage.tryStart({
       repositoryId: "100",
       prNumber: 12,
       headSha: head,
+      batchId: "batch-1",
       failingRunIds: [10, 20],
       model: "claude-haiku-4-5",
       nowMs: 1_050,
@@ -48,7 +50,7 @@ test("SqliteQueueAdvisorStorage stores, deduplicates, and summarizes diagnoses",
       completedAtMs: 3_500,
     });
 
-    const latest = storage.getLatestCompletedForHead("100", 12, head);
+    const latest = storage.getLatestCompletedForBatch("100", 12, head, "batch-1");
     assert.equal(latest?.status, "completed");
     assert.equal(latest?.diagnosis?.category, "test_failure");
 
@@ -56,6 +58,7 @@ test("SqliteQueueAdvisorStorage stores, deduplicates, and summarizes diagnoses",
       repositoryId: "100",
       prNumber: 13,
       headSha: "b".repeat(40),
+      batchId: "batch-2",
       failingRunIds: [30],
       model: "claude-haiku-4-5",
       nowMs: 4_000,
