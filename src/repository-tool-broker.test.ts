@@ -508,8 +508,101 @@ test("repo_search still names oversized files when they sit inside the requested
       tool: "repo_search",
       arguments: { query: "throw new Error", path: "src" },
     });
-    const content = String((JSON.parse(result.content) as Record<string, unknown>).content);
-    assert.match(content, /^\[repo_search skipped 1 file over 1048576 bytes/mu);
+    const parsed = JSON.parse(result.content) as Record<string, unknown>;
+    const content = String(parsed.content);
+    assert.match(content, /^\[repo_search skipped 1 file over 1048576 bytes \(src\/huge\.ts\)/mu);
+    assert.deepEqual(parsed.omissions, [
+      { path: "src/huge.ts", reason: "exceeds_max_read_bytes", max_read_bytes: 1024 * 1024 },
+    ]);
+  } finally {
+    repository.cleanup();
+  }
+});
+
+test("repo_search supports cursor pagination past 100 matches and queries over 200 chars", async () => {
+  const repository = fixture();
+  try {
+    const longPrefix = "q".repeat(250);
+    writeFileSync(
+      join(repository.path, "src", "many.ts"),
+      Array.from(
+        { length: 150 },
+        (_, index) => `export const ${longPrefix}_${String(index)} = 1;`,
+      ).join("\n"),
+    );
+    const page1 = await broker(repository.path).execute({
+      callId: "search-page-1",
+      tool: "repo_search",
+      arguments: { query: longPrefix, path: "src" },
+    });
+    const parsed1 = JSON.parse(page1.content) as Record<string, unknown>;
+    assert.equal(parsed1.cursor, 0);
+    assert.equal(parsed1.nextCursor, 100);
+    assert.equal(parsed1.next_cursor, 100);
+    const lines1 = String(parsed1.content)
+      .split("\n")
+      .filter((line) => line.includes(longPrefix));
+    assert.equal(lines1.length, 100);
+
+    const page2 = await broker(repository.path).execute({
+      callId: "search-page-2",
+      tool: "repo_search",
+      arguments: { query: longPrefix, path: "src", cursor: 100 },
+    });
+    const parsed2 = JSON.parse(page2.content) as Record<string, unknown>;
+    assert.equal(parsed2.cursor, 100);
+    assert.equal(parsed2.nextCursor, null);
+    assert.equal(parsed2.next_cursor, null);
+    assert.doesNotMatch(String(parsed2.content), /^\[repo_search truncated/mu);
+    const lines2 = String(parsed2.content)
+      .split("\n")
+      .filter((line) => line.includes(longPrefix));
+    assert.equal(lines2.length, 50);
+  } finally {
+    repository.cleanup();
+  }
+});
+
+test("repo_read and repo_search handle >1 MiB files and >1M lines when configured", async () => {
+  const repository = fixture();
+  try {
+    const largeContent = `const needle = 1;\n${"x".repeat(1024 * 1024 + 100)}\n`;
+    writeFileSync(join(repository.path, "src", "huge.ts"), largeContent);
+    const unlimitedBroker = new RepositoryToolBroker({
+      runId: "run-1",
+      headSha,
+      sourcePath: repository.path,
+      image: "grom-analysis:latest",
+      knownSecrets: [],
+      commandTimeoutMs: 5_000,
+      maxCommandOutputBytes: 4_096,
+      maxReadBytes: "unlimited",
+      maxReadLines: 2_000,
+    });
+    const searchResult = await unlimitedBroker.execute({
+      callId: "search-huge",
+      tool: "repo_search",
+      arguments: { query: "needle", path: "src" },
+    });
+    const parsedSearch = JSON.parse(searchResult.content) as Record<string, unknown>;
+    assert.doesNotMatch(String(parsedSearch.content), /^\[repo_search skipped/mu);
+    assert.match(String(parsedSearch.content), /src\/huge\.ts:1:const needle = 1;/u);
+
+    const readResult = await unlimitedBroker.execute({
+      callId: "read-huge",
+      tool: "repo_read",
+      arguments: { path: "src/huge.ts", startLine: 1, endLine: 2 },
+    });
+    const parsedRead = JSON.parse(readResult.content) as Record<string, unknown>;
+    assert.match(String(parsedRead.content), /^1:const needle = 1;/u);
+    assert.equal(parsedRead.next_start_line, 3);
+
+    const highLineResult = await unlimitedBroker.execute({
+      callId: "read-high-line",
+      tool: "repo_read",
+      arguments: { path: "src/consumer.ts", startLine: 1_000_005, endLine: 1_000_010 },
+    });
+    assert.equal(highLineResult.success, true);
   } finally {
     repository.cleanup();
   }

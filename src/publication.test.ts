@@ -43,7 +43,12 @@ function createDatabasePath(): { readonly path: string; close(): void } {
   };
 }
 
-function insertValidatingRun(path: string, reviewCase: TestReviewCase, maxAttempts = 3): void {
+function insertValidatingRun(
+  path: string,
+  reviewCase: TestReviewCase,
+  maxAttempts = 3,
+  maxRetryBackoffMs = 1_000,
+): void {
   const review = reviewCase.validatedReview.review;
   const database = new Database(path);
   database.pragma("foreign_keys = ON");
@@ -76,7 +81,7 @@ function insertValidatingRun(path: string, reviewCase: TestReviewCase, maxAttemp
         context_manifest_digest, result_digest, available_at_ms,
         created_at_ms, updated_at_ms
       ) VALUES (?, ?, 'pull_request_review', ?, ?, 'pull_request', ?, 'validating', 3,
-        ?, 1000, ?, ?, ?, ?, ?, ?, '{}', ?, ?, 1, 1, 1)`,
+        ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, 1, 1, 1)`,
     )
     .run(
       review.run_id,
@@ -85,6 +90,7 @@ function insertValidatingRun(path: string, reviewCase: TestReviewCase, maxAttemp
       review.repository.id,
       review.pull_request.number,
       maxAttempts,
+      maxRetryBackoffMs,
       review.base_sha,
       review.head_sha,
       review.merge_base_sha,
@@ -2982,6 +2988,42 @@ test("prior seen points include the quarantined and the policy-suppressed findin
       )
       .sort(),
     ["src/policy.ts", "src/publisher.ts", "src/quota.ts"],
+  );
+  await repository.close();
+  fixture.close();
+});
+
+test("TrustedPublicationWorker honors claim maxRetryBackoffMs when retryBackoffMs is omitted", async () => {
+  const fixture = createDatabasePath();
+  const reviewCase = blockingCase("run-backoff-15s");
+  insertValidatingRun(fixture.path, reviewCase, 3, 15_000);
+  const repository = await openCoordinatorRepository(fixture.path);
+  commitPlan(repository, reviewCase, 10);
+  const failingTransport = new FakeGitHubPublicationTransport();
+  failingTransport.execute = async () => {
+    throw new PublicationTransportError("github_http_502", true);
+  };
+  const publisher = new TrustedPublicationWorker(
+    repository,
+    new FixtureAuthority(),
+    failingTransport,
+    {
+      leaseOwner: "publisher-1",
+      leaseDurationMs: 60_000,
+      workflow: "pull_request_review",
+      runId: "run-backoff-15s",
+      now: () => 100,
+    },
+  );
+  assert.equal(await publisher.publishNext(100), true);
+  assert.equal(publisher.lastStopReason, "publication_retry_scheduled");
+  assert.equal(
+    repository.getNextPublicationOutboxWakeAt({
+      workflow: "pull_request_review",
+      afterMs: 100,
+      runId: "run-backoff-15s",
+    }),
+    15_100,
   );
   await repository.close();
   fixture.close();

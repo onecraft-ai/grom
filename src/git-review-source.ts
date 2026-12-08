@@ -291,7 +291,6 @@ function readLocalSourcesAdvisory(root: string): string | undefined {
     if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new Error(".grom/sources.md must be a regular exact-base file");
     }
-    if (stat.size > 64 * 1024) throw new Error(".grom/sources.md exceeds 64 KiB");
     return readFileSync(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;

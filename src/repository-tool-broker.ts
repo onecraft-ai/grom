@@ -27,7 +27,8 @@ export interface RepositoryToolBrokerOptions {
   readonly maxCommandOutputBytes: number;
   readonly maxWorkspaceBytes?: number;
   readonly sandboxResources?: AnalysisContainerResources;
-  readonly maxReadBytes?: number;
+  readonly maxReadBytes?: number | "unlimited";
+  readonly maxReadLines?: number | "unlimited";
   readonly maxSearchResults?: number;
   readonly now?: () => number;
   readonly runContainer?: (request: AnalysisContainerRequest) => Promise<AnalysisContainerResult>;
@@ -57,22 +58,23 @@ export const repositoryDynamicTools: readonly CodexDynamicToolSpec[] = Object.fr
       required: ["path"],
       properties: {
         path: { type: "string", minLength: 1, maxLength: 4096 },
-        startLine: { type: "integer", minimum: 1, maximum: 1_000_000 },
-        endLine: { type: "integer", minimum: 1, maximum: 1_000_000 },
+        startLine: { type: "integer", minimum: 1 },
+        endLine: { type: "integer", minimum: 1 },
       },
     },
   },
   {
     name: "repo_search",
     description:
-      "Search exact-head text files for a literal string. Read matching files before citing them. A leading [repo_search ...] notice means the result is incomplete: a truncated or size-skipped search never proves that no other occurrence exists.",
+      "Search exact-head text files for a literal string. Read matching files before citing them. A leading [repo_search ...] notice means the result is incomplete: continue with cursor or narrow query/path; a truncated or size-skipped search never proves that no other occurrence exists.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["query"],
       properties: {
-        query: { type: "string", minLength: 1, maxLength: 200 },
+        query: { type: "string", minLength: 1 },
         path: { type: "string", minLength: 1, maxLength: 4096 },
+        cursor: { type: "integer", minimum: 0 },
       },
     },
   },
@@ -126,8 +128,12 @@ function exactKeys(
   }
 }
 
-function text(value: JsonValue | undefined, name: string, maxLength: number): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > maxLength) {
+function text(value: JsonValue | undefined, name: string, maxLength?: number): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    (maxLength !== undefined && value.length > maxLength)
+  ) {
     throw new Error(`${name} must be a bounded non-empty string`);
   }
   return value;
@@ -135,8 +141,16 @@ function text(value: JsonValue | undefined, name: string, maxLength: number): st
 
 function optionalLine(value: JsonValue | undefined, name: string): number | undefined {
   if (value === undefined) return undefined;
-  if (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > 1_000_000) {
+  if (!Number.isSafeInteger(value) || Number(value) < 1) {
     throw new Error(`${name} must be a positive line number`);
+  }
+  return Number(value);
+}
+
+function optionalCursor(value: JsonValue | undefined, name: string): number {
+  if (value === undefined) return 0;
+  if (!Number.isSafeInteger(value) || Number(value) < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
   }
   return Number(value);
 }
@@ -160,7 +174,7 @@ function pathInside(root: string, path: string): boolean {
   return fromRoot !== ".." && !fromRoot.startsWith("../") && !isAbsolute(fromRoot);
 }
 
-function safeFile(root: string, path: string, maxBytes: number): Buffer {
+function safeFile(root: string, path: string, maxBytes: number | "unlimited"): Buffer {
   const parts = pathParts(path);
   let current = root;
   for (const part of parts) {
@@ -175,7 +189,10 @@ function safeFile(root: string, path: string, maxBytes: number): Buffer {
     throw new Error("repository path is outside exact head");
   }
   const content = readFileSync(resolved);
-  if (content.byteLength > maxBytes || content.subarray(0, 8_192).includes(0)) {
+  if (
+    (maxBytes !== "unlimited" && content.byteLength > maxBytes) ||
+    content.subarray(0, 8_192).includes(0)
+  ) {
     throw new Error("repository file is not bounded text");
   }
   return content;
@@ -228,7 +245,7 @@ function deliveredDiffContent(value: string): string {
 function walk(
   root: string,
   current: string,
-  maxBytes: number,
+  maxBytes: number | "unlimited",
 ): { readonly files: readonly string[]; readonly skippedLargePaths: readonly string[] } {
   const files: string[] = [];
   const skippedLargePaths: string[] = [];
@@ -241,17 +258,20 @@ function walk(
       files.push(...nested.files);
       skippedLargePaths.push(...nested.skippedLargePaths);
     } else if (entry.isFile()) {
-      if (statSync(absolute).size <= maxBytes) files.push(path);
+      if (maxBytes === "unlimited" || statSync(absolute).size <= maxBytes) files.push(path);
       else skippedLargePaths.push(path);
     }
   }
+  files.sort();
+  skippedLargePaths.sort();
   return { files, skippedLargePaths };
 }
 
 export class RepositoryToolBroker {
   readonly #options: RepositoryToolBrokerOptions;
   readonly #sourcePath: string;
-  readonly #maxReadBytes: number;
+  readonly #maxReadBytes: number | "unlimited";
+  readonly #maxReadLines: number | "unlimited";
   readonly #maxSearchResults: number;
   readonly #now: () => number;
   readonly #runContainer: NonNullable<RepositoryToolBrokerOptions["runContainer"]>;
@@ -260,6 +280,7 @@ export class RepositoryToolBroker {
     this.#options = options;
     this.#sourcePath = realpathSync(options.sourcePath);
     this.#maxReadBytes = options.maxReadBytes ?? 1024 * 1024;
+    this.#maxReadLines = options.maxReadLines ?? 1_000;
     this.#maxSearchResults = options.maxSearchResults ?? 100;
     this.#now = options.now ?? Date.now;
     this.#runContainer = options.runContainer ?? runAnalysisContainer;
@@ -313,6 +334,7 @@ export class RepositoryToolBroker {
     content: string,
     success = true,
     completionEvidenceIdentity?: string,
+    extraFields?: Readonly<Record<string, JsonValue>>,
   ): CodexDynamicToolResult {
     return Object.freeze({
       content: JSON.stringify({
@@ -322,6 +344,7 @@ export class RepositoryToolBroker {
         content_digest: observation.contentDigest,
         ...(observation.exitStatus === undefined ? {} : { exit_status: observation.exitStatus }),
         support: observation.support,
+        ...(extraFields ?? {}),
         content,
       }),
       success,
@@ -335,12 +358,19 @@ export class RepositoryToolBroker {
     exactKeys(argumentsRecord, ["path", "startLine", "endLine"], "repo_read arguments");
     const path = text(argumentsRecord.path, "repo_read path", 4_096);
     const startLine = optionalLine(argumentsRecord.startLine, "repo_read startLine") ?? 1;
-    const endLine = optionalLine(argumentsRecord.endLine, "repo_read endLine") ?? startLine + 399;
-    if (endLine < startLine || endLine - startLine >= 400) {
-      throw new Error("repo_read line range is invalid");
-    }
     const raw = safeFile(this.#sourcePath, path, this.#maxReadBytes);
     const lines = raw.toString("utf8").split("\n");
+    const defaultEndLine =
+      this.#maxReadLines === "unlimited"
+        ? Math.max(startLine, lines.length)
+        : startLine + this.#maxReadLines - 1;
+    const endLine = optionalLine(argumentsRecord.endLine, "repo_read endLine") ?? defaultEndLine;
+    if (
+      endLine < startLine ||
+      (this.#maxReadLines !== "unlimited" && endLine - startLine >= this.#maxReadLines)
+    ) {
+      throw new Error("repo_read line range is invalid");
+    }
     const excerpt = lines
       .slice(startLine - 1, endLine)
       .map((line, index) => `${String(startLine + index)}:${line}`)
@@ -362,56 +392,81 @@ export class RepositoryToolBroker {
       delivered,
       true,
       completionContentIdentity(deliveredContent),
+      {
+        start_line: startLine,
+        end_line: Math.min(endLine, lines.length),
+        total_lines: lines.length,
+        next_start_line: endLine < lines.length ? endLine + 1 : null,
+      },
     );
   }
 
   #search(callId: string, argumentsValue: JsonValue): CodexDynamicToolResult {
     const argumentsRecord = object(argumentsValue, "repo_search arguments");
-    exactKeys(argumentsRecord, ["query", "path"], "repo_search arguments");
-    const query = text(argumentsRecord.query, "repo_search query", 200);
+    exactKeys(argumentsRecord, ["query", "path", "cursor"], "repo_search arguments");
+    const query = text(argumentsRecord.query, "repo_search query");
     const prefix =
       argumentsRecord.path === undefined
         ? ""
         : text(argumentsRecord.path, "repo_search path", 4_096);
     if (prefix !== "") pathParts(prefix);
+    const cursor = optionalCursor(argumentsRecord.cursor, "repo_search cursor");
     const matches: string[] = [];
+    const collectLimit = cursor + this.#maxSearchResults + 1;
     const indexed = walk(this.#sourcePath, this.#sourcePath, this.#maxReadBytes);
     const inScope = (path: string): boolean =>
       prefix === "" || path === prefix || path.startsWith(`${prefix}/`);
     const files = indexed.files.filter(inScope);
-    const skippedLargeFiles = indexed.skippedLargePaths.filter(inScope).length;
+    const skippedLargePaths = indexed.skippedLargePaths.filter(inScope);
+    const skippedLargeFiles = skippedLargePaths.length;
     for (const path of files) {
       const raw = readFileSync(join(this.#sourcePath, path));
       if (raw.subarray(0, 8_192).includes(0)) continue;
       for (const [index, line] of raw.toString("utf8").split("\n").entries()) {
         if (!line.includes(query)) continue;
         matches.push(`${path}:${String(index + 1)}:${line}`);
-        if (matches.length >= this.#maxSearchResults) break;
+        if (matches.length >= collectLimit) break;
       }
-      if (matches.length >= this.#maxSearchResults) break;
+      if (matches.length >= collectLimit) break;
     }
+    const pageMatches = matches.slice(cursor, cursor + this.#maxSearchResults);
+    const nextCursor =
+      matches.length > cursor + this.#maxSearchResults ? cursor + this.#maxSearchResults : null;
     // A silently truncated search is indistinguishable from proven absence: under invariant 19 a class
     // is exhausted precisely by searching, so incompleteness is stated explicitly, not implied.
     const notices: string[] = [];
-    if (matches.length >= this.#maxSearchResults) {
+    if (nextCursor !== null) {
       notices.push(
-        `[repo_search truncated at ${String(this.#maxSearchResults)} matches: results are incomplete and prove no absence; narrow query or path and search again]`,
+        `[repo_search truncated at ${String(this.#maxSearchResults)} matches (cursor=${String(cursor)}, nextCursor=${String(nextCursor)}): results are incomplete and prove no absence; call again with cursor=${String(nextCursor)} or narrow query or path]`,
       );
     }
     if (skippedLargeFiles > 0) {
       notices.push(
-        `[repo_search skipped ${String(skippedLargeFiles)} file${skippedLargeFiles === 1 ? "" : "s"} over ${String(this.#maxReadBytes)} bytes: ${skippedLargeFiles === 1 ? "its" : "their"} contents were not searched]`,
+        `[repo_search skipped ${String(skippedLargeFiles)} file${skippedLargeFiles === 1 ? "" : "s"} over ${String(this.#maxReadBytes)} bytes (${skippedLargePaths.join(", ")}): ${skippedLargeFiles === 1 ? "its" : "their"} contents were not searched]`,
       );
     }
-    const result = visibleText([...notices, ...matches].join("\n"), this.#options.knownSecrets);
+    const result = visibleText([...notices, ...pageMatches].join("\n"), this.#options.knownSecrets);
     const observation = this.#observation({
       callId,
       provenanceClass: "repository_observation",
-      source: `repo_search:${digest(JSON.stringify({ query, prefix }))}`,
+      source: `repo_search:${digest(JSON.stringify({ query, prefix, ...(cursor === 0 ? {} : { cursor }) }))}`,
       contentDigest: digest(result),
       support: "supports",
     });
-    return this.#response(observation, result);
+    return this.#response(observation, result, true, undefined, {
+      cursor,
+      next_cursor: nextCursor,
+      nextCursor,
+      ...(skippedLargeFiles === 0
+        ? {}
+        : {
+            omissions: skippedLargePaths.map((filePath) => ({
+              path: filePath,
+              reason: "exceeds_max_read_bytes",
+              max_read_bytes: this.#maxReadBytes,
+            })),
+          }),
+    });
   }
 
   #changes(callId: string, argumentsValue: JsonValue): CodexDynamicToolResult {
