@@ -153,12 +153,25 @@ test("queue webhook ignores plain issue comments and branch deletions", () => {
   assert.equal(deletion.headSha, null);
   assert.equal(deletion.processedAtMs, 1000);
   assert.equal(deletion.payloadJson, "{}");
+
+  const sync = record("pull_request", {
+    ...scope,
+    action: "synchronize",
+    number: 42,
+    pull_request: { number: 42, head: { sha: "a".repeat(40) } },
+    sender: { id: 30003 },
+  });
+  assert.equal(sync.disposition, "pending");
+  assert.deepEqual(JSON.parse(sync.payloadJson), { sender: { id: 30003 } });
 });
 
 test("queue webhook keeps only exact queue command comments", () => {
   const issue = { number: 42, pull_request: {} };
+  const validSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
   for (const body of [
     "/grom queue",
+    `/grom queue ${validSha}`,
+    `/grom queue ${validSha.toUpperCase()}`,
     "/grom queue remove\n",
     " /grom queue cancel",
     "/grom queue status",
@@ -170,6 +183,10 @@ test("queue webhook keeps only exact queue command comments", () => {
   for (const comment of [
     { body: "/grom review" },
     { body: "please /grom queue" },
+    { body: `/grom queue ${"a".repeat(7)}` },
+    { body: `/grom queue ${"a".repeat(39)}` },
+    { body: `/grom queue ${"a".repeat(41)}` },
+    { body: `/grom queue ${"g".repeat(40)}` },
     { body: "/grom queue\nthanks" },
     { body: 42 },
     {},

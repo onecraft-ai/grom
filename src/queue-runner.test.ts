@@ -8,6 +8,7 @@ import Database from "better-sqlite3";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { defaultGromConfig } from "./grom-config.js";
 import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
+import { QueueDeliveryConsumer } from "./queue-delivery-consumer.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
@@ -16,6 +17,7 @@ import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-te
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
 import { planRecordedQueueStep } from "./queue-state-machine.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
+import { recordQueueWebhookDelivery } from "./queue-webhook.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 test("exact-base queue policy gates opt-in and controls check run publication", async (t) => {
@@ -1899,6 +1901,250 @@ test("targeted webhook wake re-reads only touched PR and active batch members wh
       requests.some((req) => req.includes("/pulls?state=open")),
       "policy change must force a full open-PR crawl",
     );
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+
+test("QueueRunner accepts #178 same-actor synchronize in same or separate wake windows and explicit SHA", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-178-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const repositoryId = 53;
+  const head = "a".repeat(40);
+  const head2 = "b".repeat(40);
+  const head3 = "c".repeat(40);
+  const commentCreatedAt = "2026-12-08T16:01:28Z";
+  const commentAtMs = Date.parse(commentCreatedAt);
+  const syncAtMs = Date.parse("2026-12-08T16:01:31Z");
+  const now = commentAtMs;
+  const prHeads = new Map([
+    [1, head],
+    [2, head2],
+    [3, head3],
+  ]);
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "inst-tok",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${repositoryId}`) {
+        return Response.json(
+          { id: repositoryId, owner: { login: "fixture" }, name: "sample" },
+          { status: 200 },
+        );
+      }
+      const prMatch = url.pathname.match(/\/repos\/fixture\/sample\/pulls\/(\d+)$/);
+      if (prMatch) {
+        const prNumber = Number(prMatch[1]);
+        const headSha = prHeads.get(prNumber);
+        return Response.json(
+          {
+            number: prNumber,
+            state: "open",
+            draft: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            head: { sha: headSha },
+            base: { ref: "main", sha: "0".repeat(40), repo: { id: repositoryId } },
+            merged_at: null,
+            merge_commit_sha: null,
+            labels: [],
+          },
+          { status: 200 },
+        );
+      }
+      if (url.pathname.endsWith("/collaborators/maintainer/permission")) {
+        return new Response(
+          JSON.stringify({ permission: "write", user: { id: 30003, login: "maintainer" } }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.db"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+    now: () => new Date(now),
+  });
+  const ledger = new QueueCommandLedger();
+  const runner = makeTestQueueRunner({
+    owner: "fixture",
+    name: "sample",
+    repositoryId,
+    targetRef: "main",
+    api,
+    repository,
+    mirror: await QueueGitMirror.open(root, repositoryId),
+    flight,
+    mirrorTransport: async () => {
+      throw new Error("the mirror is not part of this test");
+    },
+    recentClosedMs: 600_000,
+    now: () => now,
+    queuePolicy: { resolve: async () => ({ ...defaultGromConfig.queue, enabled: true }) },
+    commands: ledger,
+  });
+
+  try {
+    let seq = 0;
+    const nextId = () => `d-${++seq}`;
+    const clock = { now: commentAtMs };
+    const consumer = new QueueDeliveryConsumer({
+      repository,
+      repositoryIds: [String(repositoryId)],
+      debounceMs: 1_000,
+      maxDebounceMs: 10_000,
+      webhookGapMs: 60_000,
+      now: () => clock.now,
+    });
+    const recordWebhook = (
+      eventName: "issue_comment" | "pull_request",
+      payload: Record<string, unknown>,
+      receivedAtMs: number,
+    ) => {
+      const body = JSON.stringify({
+        installation: { id: 10 },
+        repository: { id: repositoryId },
+        ...payload,
+      });
+      return recordQueueWebhookDelivery({
+        repository,
+        deliveryId: `gh-${seq + 1}`,
+        eventName,
+        payload: JSON.parse(body),
+        rawBody: Buffer.from(body),
+        receivedAtMs,
+        nextId,
+      });
+    };
+
+    // Case A: PR 1 — same wake window: comment at 16:01:28Z, same-actor synchronize at 16:01:31Z.
+    recordWebhook(
+      "issue_comment",
+      {
+        action: "created",
+        issue: { number: 1, pull_request: {} },
+        comment: {
+          id: 501,
+          body: "/grom queue",
+          created_at: commentCreatedAt,
+          user: { id: 30003, login: "maintainer", type: "User" },
+        },
+      },
+      commentAtMs,
+    );
+    consumer.poll();
+    clock.now = syncAtMs;
+    recordWebhook(
+      "pull_request",
+      {
+        action: "synchronize",
+        number: 1,
+        pull_request: { number: 1, head: { sha: head } },
+        sender: { id: 30003 },
+      },
+      syncAtMs,
+    );
+    consumer.poll();
+    clock.now = syncAtMs + 1_000;
+    const [wake1] = consumer.takeDue();
+    assert.ok(wake1);
+    const res1 = await runner.applyCommands(wake1.commands);
+    assert.deepEqual(res1.settlements.get(wake1.commands[0]?.deliveryId ?? ""), {
+      disposition: "processed",
+      reasonCode: "command_authorized",
+      headSha: head,
+    });
+    consumer.settle(wake1, res1.settlements, res1.deferred);
+
+    // Case B: PR 2 — separate wake windows: synchronize arrives first, then comment.
+    clock.now = syncAtMs;
+    recordWebhook(
+      "pull_request",
+      {
+        action: "synchronize",
+        number: 2,
+        pull_request: { number: 2, head: { sha: head2 } },
+        sender: { id: 30003 },
+      },
+      syncAtMs,
+    );
+    consumer.poll();
+    clock.now = syncAtMs + 1_000;
+    const [syncWake] = consumer.takeDue();
+    assert.ok(syncWake);
+    consumer.settle(syncWake);
+
+    recordWebhook(
+      "issue_comment",
+      {
+        action: "created",
+        issue: { number: 2, pull_request: {} },
+        comment: {
+          id: 502,
+          body: "/grom queue",
+          created_at: commentCreatedAt,
+          user: { id: 30003, login: "maintainer", type: "User" },
+        },
+      },
+      syncAtMs + 2_000,
+    );
+    consumer.poll();
+    clock.now = syncAtMs + 3_000;
+    const [wake2] = consumer.takeDue();
+    assert.ok(wake2);
+    const res2 = await runner.applyCommands(wake2.commands);
+    assert.deepEqual(res2.settlements.get(wake2.commands[0]?.deliveryId ?? ""), {
+      disposition: "processed",
+      reasonCode: "command_authorized",
+      headSha: head2,
+    });
+    consumer.settle(wake2, res2.settlements, res2.deferred);
+
+    // Case C: PR 3 — explicit `/grom queue <sha>` with empty head history.
+    recordWebhook(
+      "issue_comment",
+      {
+        action: "created",
+        issue: { number: 3, pull_request: {} },
+        comment: {
+          id: 503,
+          body: `/grom queue ${head3}`,
+          created_at: commentCreatedAt,
+          user: { id: 30003, login: "maintainer", type: "User" },
+        },
+      },
+      syncAtMs + 4_000,
+    );
+    consumer.poll();
+    clock.now = syncAtMs + 5_000;
+    const [wake3] = consumer.takeDue();
+    assert.ok(wake3);
+    const res3 = await runner.applyCommands(wake3.commands);
+    assert.deepEqual(res3.settlements.get(wake3.commands[0]?.deliveryId ?? ""), {
+      disposition: "processed",
+      reasonCode: "command_authorized",
+      headSha: head3,
+    });
+    consumer.settle(wake3, res3.settlements, res3.deferred);
   } finally {
     flight.close();
     await repository.close();

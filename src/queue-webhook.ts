@@ -185,6 +185,7 @@ type StoredQueueWebhookPayload =
   | ReturnType<typeof commandPayload>
   | ReturnType<typeof checkRunCommandPayload>
   | { readonly ref: string }
+  | { readonly sender: { readonly id: number | string } }
   | Record<string, never>;
 
 function storedPayload(
@@ -198,6 +199,10 @@ function storedPayload(
   }
   if (pending && eventName === "push" && typeof payload.ref === "string") {
     return { ref: payload.ref };
+  }
+  if (pending && eventName === "pull_request" && payload.action === "synchronize") {
+    const senderId = commentId(object(payload.sender)?.id);
+    if (senderId !== undefined) return { sender: { id: senderId } };
   }
   return {};
 }

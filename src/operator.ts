@@ -263,8 +263,30 @@ export async function runDoctor(
   };
   for (const [permission, level] of Object.entries(requiredPermissions)) {
     const observed = token.permissions[permission];
-    if (observed !== level && !(level === "read" && observed === "write"))
-      throw new Error(`GitHub App permission ${permission}:${level} is required`);
+    if (observed !== level && !(level === "read" && observed === "write")) {
+      throw new Error(
+        permission === "issues"
+          ? `GitHub App permission ${permission}:${level} is required for installation ${configuration.githubInstallationId}`
+          : `GitHub App permission ${permission}:${level} is required`,
+      );
+    }
+  }
+  const additionalQueueInstallations = new Set(
+    queueConfigs
+      .map(({ installationId }) => installationId)
+      .filter((installationId) => installationId !== configuration.githubInstallationId),
+  );
+  for (const installationId of additionalQueueInstallations) {
+    const queueToken = await new GitHubInstallationTokenProvider({
+      appId: configuration.githubAppId,
+      installationId,
+      privateKey,
+    }).getToken();
+    if (queueToken.permissions.issues !== "write") {
+      throw new Error(
+        `GitHub App permission issues:write is required for queue installation ${installationId}`,
+      );
+    }
   }
   const api = new InstallationGitHubRestApi(provider);
   const repositoryResults: Array<{

@@ -42,6 +42,7 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   /** A machine reason code such as a barrier or eviction reason. */
   readonly reasonCode?: string;
   readonly enableRequeueAction?: boolean;
+  readonly rejectionNote?: string;
 }
 
 const presentation: Readonly<
@@ -129,6 +130,9 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
     ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
     ...(hint === undefined ? [] : [hint]),
+    ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
+      ? []
+      : [input.rejectionNote]),
   ].join("\n\n");
   const conclusion =
     input.state === "evicted" &&
@@ -328,4 +332,66 @@ export async function publishQueueCheckRun(
   }
   const payload = buildQueueCheckRun(input);
   return serialized(payload.external_id, () => publishSerialized(api, input, payload));
+}
+
+export interface PublishQueueCheckRunRejectionNoteInput extends QueueCheckRunTarget {
+  readonly config: Pick<GromConfig, "queue">;
+  readonly repository: { readonly owner: string; readonly name: string };
+  readonly appId: number;
+  readonly appSlug?: string;
+  readonly rejectionNote: string;
+}
+
+export type PublishQueueCheckRunRejectionNoteResult =
+  | { readonly status: "skipped"; readonly reason: QueueCheckRunSkipReason | "check_run_landed" }
+  | { readonly status: "updated" | "unchanged"; readonly checkRunId: string };
+
+/**
+ * Updates an existing owned non-landed `grom/queue` check run in place with a command rejection
+ * note when issue-comment notification fails. Never creates a new run and never alters status or
+ * conclusion.
+ */
+export async function publishQueueCheckRunRejectionNote(
+  api: GitHubRestApi,
+  input: PublishQueueCheckRunRejectionNoteInput,
+): Promise<PublishQueueCheckRunRejectionNoteResult> {
+  const { queue } = input.config;
+  if (!queue.enabled) return { status: "skipped", reason: "queue_disabled" };
+  if (queue.mode === "shadow") return { status: "skipped", reason: "not_active" };
+  if (!queue.checkRun.enabled) return { status: "skipped", reason: "check_run_disabled" };
+  if (!Number.isSafeInteger(input.appId) || input.appId <= 0) {
+    throw new Error("queue check run App ID is invalid");
+  }
+  if (input.rejectionNote.length === 0) {
+    throw new Error("queue check run rejection note is empty");
+  }
+  const externalId = queueCheckRunExternalId(input);
+  return serialized(externalId, async () => {
+    const root = repositoryRoot(input.repository);
+    const owned = await findOwnedQueueCheckRun(api, input);
+    if (owned === undefined) return { status: "skipped", reason: "check_run_absent" };
+    const id = checkRunId(owned);
+    if (owned.status === "completed" && owned.conclusion === "success") {
+      return { status: "skipped", reason: "check_run_landed" };
+    }
+    const existingOutput = record(owned.output);
+    const existingTitle =
+      typeof existingOutput?.title === "string" && existingOutput.title.length > 0
+        ? existingOutput.title
+        : queueCheckRunName;
+    const existingSummary =
+      typeof existingOutput?.summary === "string" ? existingOutput.summary : "";
+    if (existingSummary.includes(input.rejectionNote)) {
+      return { status: "unchanged", checkRunId: id };
+    }
+    const updatedSummary =
+      existingSummary.length > 0
+        ? `${existingSummary}\n\n${input.rejectionNote}`
+        : input.rejectionNote;
+    await assertRepositoryIdentity(api, root, input.repositoryId);
+    await api.request("PATCH", `${root}/check-runs/${encodeURIComponent(id)}`, {
+      output: { title: existingTitle, summary: updatedSummary },
+    });
+    return { status: "updated", checkRunId: id };
+  });
 }

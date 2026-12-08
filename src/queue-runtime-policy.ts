@@ -98,23 +98,41 @@ export function commandSawHead(
   history: readonly QueuePrHeadObservation[],
   commentCreatedAtMs: number,
   headSha: string,
+  actorId?: string,
 ): boolean {
   const cutoffMs = commentCreatedAtMs - queueCommandClockMarginMs;
-  const before = history.filter(({ atMs, opened }) => !opened && atMs < cutoffMs);
-  if (before.length > 0) {
-    // The latest head reported before the comment is the code its author could have seen.
-    const seen = before.reduce((latest, item) => (item.atMs >= latest.atMs ? item : latest));
-    if (seen.headSha !== headSha) return false;
-  } else {
-    // A pull_request.opened webhook is causally prior to any comment on that PR, even if
-    // its webhook receipt arrived a few seconds after comment.created_at.
-    const opened = history.filter((item) => item.opened === true);
-    if (opened.length === 0 || !opened.every((item) => item.headSha === headSha)) return false;
+  const syncWindowEndMs = commentCreatedAtMs + queueCommandClockMarginMs;
+  const isAllowedSameActorSync = (item: QueuePrHeadObservation): boolean =>
+    item.synchronize &&
+    actorId !== undefined &&
+    item.senderId === actorId &&
+    item.headSha === headSha &&
+    item.atMs <= syncWindowEndMs;
+  const recent = history.filter(({ atMs }) => atMs >= cutoffMs);
+  // Every observation at or after the clock-margin cutoff must report `headSha`, and any
+  // `synchronize` in that window is only allowed when the same actor pushed `headSha` within
+  // +/-5s of the comment.
+  if (
+    !recent.every(
+      (item) => item.headSha === headSha && (!item.synchronize || isAllowedSameActorSync(item)),
+    )
+  ) {
+    return false;
   }
-  // Any push at or after the comment means the current head may postdate it.
-  return history
-    .filter(({ atMs }) => atMs >= cutoffMs)
-    .every((item) => !item.synchronize && item.headSha === headSha);
+  if (!recent.some(isAllowedSameActorSync)) {
+    const before = history.filter(({ atMs, opened }) => !opened && atMs < cutoffMs);
+    if (before.length > 0) {
+      // The latest head reported before the comment is the code its author could have seen.
+      const seen = before.reduce((latest, item) => (item.atMs >= latest.atMs ? item : latest));
+      if (seen.headSha !== headSha) return false;
+    } else {
+      // A pull_request.opened webhook is causally prior to any comment on that PR, even if
+      // its webhook receipt arrived a few seconds after comment.created_at.
+      const opened = history.filter((item) => item.opened === true);
+      if (opened.length === 0 || !opened.every((item) => item.headSha === headSha)) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -256,15 +274,31 @@ export class QueueCommandLedger {
           return ignored(queueDeliveryReasonCodes.commandStaleHead);
         }
       }
-    } else if (
-      // Opting in authorizes exact code, so it binds only to a head the author provably saw. Opting
-      // out only narrows the queue, so it binds to the current head whatever the author saw.
-      command.command === "enqueue" &&
-      (command.headChangedAfterCommand ||
+    } else if (command.command === "enqueue") {
+      // Opting in authorizes exact code. A later head observation in the same wake window that
+      // differs from `currentHeadSha` invalidates both bare and explicit-SHA commands.
+      if (command.headsAfterCommand?.some((sha) => sha !== currentHeadSha)) {
+        return ignored(queueDeliveryReasonCodes.commandStaleHead);
+      }
+      const explicitHeadSha = command.explicitHeadSha ?? null;
+      if (explicitHeadSha !== null) {
+        // An explicit `/grom queue <sha>` names the exact commit the author intends to enqueue,
+        // bypassing prior head history and the 5s clock margin.
+        if (explicitHeadSha !== currentHeadSha) {
+          return ignored(queueDeliveryReasonCodes.commandStaleHead);
+        }
+      } else if (
+        command.headChangedAfterCommand ||
         (command.headBeforeCommand !== null && command.headBeforeCommand !== currentHeadSha) ||
-        !commandSawHead(input.headHistory, command.commentCreatedAtMs, currentHeadSha))
-    ) {
-      return ignored(queueDeliveryReasonCodes.commandStaleHead);
+        !commandSawHead(
+          input.headHistory,
+          command.commentCreatedAtMs,
+          currentHeadSha,
+          command.actorId,
+        )
+      ) {
+        return ignored(queueDeliveryReasonCodes.commandStaleHead);
+      }
     }
     const authorization = await authorizeQueueCommand(input.api, {
       repositoryId: command.repositoryId,
@@ -377,7 +411,7 @@ export function formatQueueCommandRejectionComment(
     case queueDeliveryReasonCodes.commandUnauthorized:
       return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): only repository collaborators with write, maintain, or admin permission or configured command actors can run queue commands.`;
     case queueDeliveryReasonCodes.commandStaleHead:
-      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): the pull request head could not be confirmed as seen before the command (a push happened around the same time, or the head was not yet observed). Re-post \`${commandLabel}\` once the current head is settled.`;
+      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): the pull request head could not be confirmed as seen before the command (a push happened around the same time, or the head was not yet observed). Re-post \`${commandLabel}\` once the current head is settled, or specify the commit SHA with \`/grom queue <sha>\`.`;
     case queueDeliveryReasonCodes.commandSubjectUnavailable:
       return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): the pull request is closed, unavailable, or does not target the queue's default branch.`;
     case queueDeliveryReasonCodes.queueDisabled:
@@ -419,9 +453,32 @@ export class QueueCheckRunSync {
   readonly #publish: QueueCheckRunPublisher;
   /** The last state settled on GitHub per pull request head, including "no check run". */
   readonly #published = new Map<string, string>();
+  /** Command rejection fallback notes preserved across syncs per pull request head. */
+  readonly #rejectionNotes = new Map<string, string>();
 
   constructor(publish: QueueCheckRunPublisher) {
     this.#publish = publish;
+  }
+
+  /** Records a rejection note for `(prNumber, headSha)` so subsequent syncs preserve it. */
+  recordRejectionNote(prNumber: number, headSha: string, note: string): void {
+    const prefix = `${String(prNumber)}:`;
+    for (const key of this.#rejectionNotes.keys()) {
+      if (key.startsWith(prefix)) this.#rejectionNotes.delete(key);
+    }
+    this.#rejectionNotes.set(`${prefix}${headSha}`, note);
+  }
+
+  /** Clears the rejection note for `(prNumber, headSha)` (or all heads of `prNumber`). */
+  clearRejectionNote(prNumber: number, headSha?: string): void {
+    const prefix = `${String(prNumber)}:`;
+    if (headSha !== undefined) {
+      this.#rejectionNotes.delete(`${prefix}${headSha}`);
+      return;
+    }
+    for (const key of this.#rejectionNotes.keys()) {
+      if (key.startsWith(prefix)) this.#rejectionNotes.delete(key);
+    }
   }
 
   /** Forgets what was settled for a pull request, so the next sync checks GitHub again. */
@@ -445,6 +502,7 @@ export class QueueCheckRunSync {
     const { verify: _verify, ...target } = input;
     const result = await this.#publish({ ...target, state: "landed", createIfMissing: true });
     if (result.status === "skipped") return false;
+    this.#rejectionNotes.delete(key);
     this.#published.set(key, "landed:");
     return true;
   }
@@ -485,7 +543,8 @@ export class QueueCheckRunSync {
       view.state === "evicted" &&
       view.reasonCode === "singleton_failure_confirmed" &&
       input.policy.optIn.commands;
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}`;
+    const rejectionNote = this.#rejectionNotes.get(key);
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${rejectionNote ?? ""}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -496,6 +555,7 @@ export class QueueCheckRunSync {
       state: view.state,
       ...(view.reasonCode === undefined ? {} : { reasonCode: view.reasonCode }),
       enableRequeueAction: input.policy.optIn.commands,
+      ...(rejectionNote === undefined ? {} : { rejectionNote }),
       createIfMissing: optedIn,
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {

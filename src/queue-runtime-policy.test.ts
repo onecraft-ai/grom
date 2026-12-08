@@ -308,6 +308,197 @@ test("a command binds only to a head recorded before the comment and unchanged s
   assert.equal(commandSawHead([openedAt(head, 1), at(newerHead, 2)], commentAt, newerHead), true);
 });
 
+test("commandSawHead accepts same-actor synchronize within 5s of comment and rejects all other syncs", () => {
+  const comment178 = Date.parse("2026-12-08T16:01:28Z");
+  const sync178 = Date.parse("2026-12-08T16:01:31Z");
+  const sync = (
+    headSha: string,
+    atMs: number,
+    senderId: string | null,
+  ): QueuePrHeadObservation => ({
+    headSha,
+    atMs,
+    synchronize: true,
+    senderId,
+  });
+
+  // Same-actor synchronize at 16:01:31Z for comment at 16:01:28Z is accepted.
+  assert.equal(commandSawHead([sync(head, sync178, "30003")], comment178, head, "30003"), true);
+  // Also accepted when prior history had an older head before the push.
+  assert.equal(
+    commandSawHead(
+      [
+        { headSha: newerHead, atMs: comment178 - 60_000, synchronize: false },
+        sync(head, sync178, "30003"),
+      ],
+      comment178,
+      head,
+      "30003",
+    ),
+    true,
+  );
+  // Also accepted within [comment - 5s, comment + 5s] boundaries.
+  assert.equal(
+    commandSawHead([sync(head, comment178 - 5_000, "30003")], comment178, head, "30003"),
+    true,
+  );
+  assert.equal(
+    commandSawHead([sync(head, comment178 + 5_000, "30003")], comment178, head, "30003"),
+    true,
+  );
+
+  // Cross-actor, null senderId (legacy), different SHA, or > commentCreatedAtMs + 5s are rejected.
+  assert.equal(commandSawHead([sync(head, sync178, "99999")], comment178, head, "30003"), false);
+  assert.equal(commandSawHead([sync(head, sync178, null)], comment178, head, "30003"), false);
+  assert.equal(
+    commandSawHead([sync(newerHead, sync178, "30003")], comment178, head, "30003"),
+    false,
+  );
+  assert.equal(
+    commandSawHead([sync(head, comment178 + 5_001, "30003")], comment178, head, "30003"),
+    false,
+  );
+  // Another observation >= cutoffMs with a different SHA rejects even with a same-actor sync.
+  assert.equal(
+    commandSawHead(
+      [
+        { headSha: newerHead, atMs: comment178 - 2_000, synchronize: false },
+        sync(head, sync178, "30003"),
+      ],
+      comment178,
+      head,
+      "30003",
+    ),
+    false,
+  );
+});
+
+test("QueueCommandLedger.apply accepts same-actor #178 sync and explicit-SHA commands with strict guards", async () => {
+  const comment178 = Date.parse("2026-12-08T16:01:28Z");
+  const sync178 = Date.parse("2026-12-08T16:01:31Z");
+  const ledger = new QueueCommandLedger();
+  const allowed = permissionApi("write").api;
+  const denied = permissionApi("read").api;
+  const unreachable: GitHubRestApi = {
+    async request() {
+      assert.fail("rejected command must not reach GitHub");
+    },
+  };
+
+  // Same-actor sync in #178 timeline: accepted.
+  assert.deepEqual(
+    await ledger.apply({
+      api: allowed,
+      commandActors: [],
+      command: command({
+        deliveryId: "d-same-actor",
+        commentCreatedAtMs: comment178,
+        headsAfterCommand: [head],
+      }),
+      currentHeadSha: head,
+      headHistory: [{ headSha: head, atMs: sync178, synchronize: true, senderId: "30003" }],
+    }),
+    { disposition: "processed", reasonCode: "command_authorized", headSha: head },
+  );
+
+  // Cross-actor / legacy null sender / > +5s sync: rejected as command_stale_head.
+  for (const [label, obs] of [
+    ["cross-actor", { headSha: head, atMs: sync178, synchronize: true, senderId: "99999" }],
+    ["legacy-null", { headSha: head, atMs: sync178, synchronize: true, senderId: null }],
+    ["different-sha", { headSha: newerHead, atMs: sync178, synchronize: true, senderId: "30003" }],
+    ["after-5s", { headSha: head, atMs: comment178 + 5_001, synchronize: true, senderId: "30003" }],
+  ] as const) {
+    assert.deepEqual(
+      await ledger.apply({
+        api: unreachable,
+        commandActors: [],
+        command: command({ deliveryId: `d-${label}`, commentCreatedAtMs: comment178 }),
+        currentHeadSha: head,
+        headHistory: [obs],
+      }),
+      { disposition: "ignored", reasonCode: "command_stale_head" },
+      label,
+    );
+  }
+
+  // Explicit SHA matches currentHeadSha even with empty history, stale headBeforeCommand, and 5s bypass.
+  assert.deepEqual(
+    await ledger.apply({
+      api: allowed,
+      commandActors: [],
+      command: command({
+        deliveryId: "d-explicit-ok",
+        explicitHeadSha: head,
+        headBeforeCommand: newerHead,
+        headChangedAfterCommand: true,
+        headsAfterCommand: [head],
+        commentCreatedAtMs: comment178,
+      }),
+      currentHeadSha: head,
+      headHistory: [],
+    }),
+    { disposition: "processed", reasonCode: "command_authorized", headSha: head },
+  );
+
+  // Explicit SHA mismatch with currentHeadSha -> command_stale_head.
+  assert.deepEqual(
+    await ledger.apply({
+      api: unreachable,
+      commandActors: [],
+      command: command({
+        deliveryId: "d-explicit-mismatch",
+        explicitHeadSha: newerHead,
+        headsAfterCommand: [],
+      }),
+      currentHeadSha: head,
+      headHistory: sawHead,
+    }),
+    { disposition: "ignored", reasonCode: "command_stale_head" },
+  );
+
+  // Explicit SHA with later headsAfterCommand containing a different SHA -> command_stale_head.
+  assert.deepEqual(
+    await ledger.apply({
+      api: unreachable,
+      commandActors: [],
+      command: command({
+        deliveryId: "d-explicit-moved",
+        explicitHeadSha: head,
+        headsAfterCommand: [newerHead],
+      }),
+      currentHeadSha: head,
+      headHistory: sawHead,
+    }),
+    { disposition: "ignored", reasonCode: "command_stale_head" },
+  );
+
+  // Explicit SHA still enforces authorizeQueueCommand().
+  assert.deepEqual(
+    await ledger.apply({
+      api: denied,
+      commandActors: [],
+      command: command({
+        deliveryId: "d-explicit-denied",
+        explicitHeadSha: head,
+        headsAfterCommand: [],
+      }),
+      currentHeadSha: head,
+      headHistory: [],
+    }),
+    { disposition: "ignored", reasonCode: "command_unauthorized" },
+  );
+});
+
+test("QueueCommandLedger.restore preserves both explicit-SHA and bare enqueue commands", () => {
+  const restored = new QueueCommandLedger();
+  restored.restore([
+    commandDelivery("bare-1", "/grom queue", 7, commentAt, head),
+    commandDelivery("explicit-1", `/grom queue ${newerHead}`, 8, commentAt + 1_000, newerHead),
+  ]);
+  assert.deepEqual(restored.facts(7), [{ command: "enqueue", boundHeadSha: head }]);
+  assert.deepEqual(restored.facts(8), [{ command: "enqueue", boundHeadSha: newerHead }]);
+});
+
 test("queueCheckRunStateFor keeps opted-in PRs queued while waiting for CI or mergeability", () => {
   assert.deepEqual(queueCheckRunStateFor({ status: "eligible" }), { state: "queued" });
   assert.deepEqual(queueCheckRunStateFor({ status: "blocked", reason: "required_check_pending" }), {
@@ -841,4 +1032,76 @@ test("QueueCheckRunSync updates evicted check run when optIn.commands toggles", 
     verify,
   });
   assert.deepEqual(seenActions, [false, true]);
+});
+
+test("QueueCheckRunSync preserves recorded rejectionNote across syncs until head changes or cleared", async () => {
+  const seenNotes: Array<string | undefined> = [];
+  const sync = new QueueCheckRunSync(async (content) => {
+    seenNotes.push(content.rejectionNote);
+    return { status: "updated", checkRunId: "9001" };
+  });
+  const verify = async () => true;
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const eligible = { status: "eligible" } as const;
+  const blocked = { status: "blocked", reason: "required_check_failed" } as const;
+  const note = "`/grom queue` was rejected (`command_unauthorized`).";
+
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    verify,
+  });
+  sync.recordRejectionNote(7, head, note);
+
+  // Next sync on a new readiness state preserves the rejection note.
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    verify,
+  });
+  // Invalidate + re-sync on same head still preserves the rejection note.
+  sync.invalidate(7);
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    verify,
+  });
+
+  // Clearing on accepted command removes the rejection note on next sync.
+  sync.clearRejectionNote(7, head);
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    verify,
+  });
+
+  // Re-recording for old head does not leak onto a new head.
+  sync.recordRejectionNote(7, head, note);
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: newerHead,
+    optIn: { eligible: true, via: "label", headSha: newerHead },
+    readiness: eligible,
+    verify,
+  });
+
+  assert.deepEqual(seenNotes, [undefined, note, note, undefined, undefined]);
 });
