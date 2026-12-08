@@ -15,7 +15,7 @@ Usage:
   grom validate
   grom explain-config
   grom doctor
-  grom report [--since <1h..90d>] [--format markdown|json] [--refresh-feedback]
+  grom report [--since <Nh|Nd>] [--format markdown|json] [--refresh-feedback]
   grom support-bundle --run <id>
   grom backup --output <file>
   grom restore --input <file> --database <new-path>
@@ -211,7 +211,7 @@ if (isHelp) {
   const parsed = parseReportArguments(args.slice(1));
   if (parsed === null) {
     process.stderr.write(
-      "Usage: grom report [--since <1h..90d>] [--format markdown|json] [--refresh-feedback]\n",
+      "Usage: grom report [--since <Nh|Nd>] [--format markdown|json] [--refresh-feedback]\n",
     );
     process.exitCode = 2;
   } else {

@@ -12,7 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { composeLogSinks, createRotatingFileSink, loadLogFileOptions } from "./log-sink.js";
+import {
+  composeLogSinks,
+  createRotatingFileSink,
+  loadLogFileOptions,
+  loadLogRotationOptions,
+} from "./log-sink.js";
 
 function withDirectory(run: (directory: string) => void): void {
   const directory = mkdtempSync(join(tmpdir(), "grom-log-"));
@@ -365,5 +370,36 @@ test("same-millisecond rotations keep the newest archives when pruning", () => {
     assert.equal(archives.length, 2);
     assert.ok(contents.includes('{"q":3}') && contents.includes('{"q":4}'));
     assert.ok(!contents.includes('{"q":0}'));
+  });
+});
+
+test("log rotation settings allow operator values above legacy clamps while keeping structural floors", () => {
+  withDirectory((state) => {
+    assert.deepEqual(
+      loadLogFileOptions({
+        GROM_HOST_STATE_PATH: state,
+        GROM_LOG_MAX_FILE_MIB: "512",
+        GROM_LOG_MAX_FILES: "128",
+        GROM_LOG_MAX_TOTAL_MIB: "16384",
+      }),
+      {
+        directory: join(state, "logs"),
+        maxFileBytes: 512 * 1024 * 1024,
+        maxFiles: 128,
+        maxTotalBytes: 16384 * 1024 * 1024,
+      },
+    );
+    assert.deepEqual(
+      loadLogRotationOptions({
+        GROM_LOG_MAX_FILE_MIB: "1024",
+        GROM_LOG_MAX_FILES: "200",
+        GROM_LOG_MAX_TOTAL_MIB: "32768",
+      }),
+      {
+        maxFileBytes: 1024 * 1024 * 1024,
+        maxFiles: 200,
+        maxTotalBytes: 32768 * 1024 * 1024,
+      },
+    );
   });
 });

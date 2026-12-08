@@ -11,8 +11,6 @@ import type { CoordinatorRepository, PendingCommandDelivery } from "./storage/re
 // from GROM; a false positive is fixed by repeating the command.
 export const pendingCommandDeadlineMs = 3 * 60 * 60_000;
 
-const maxCommandSelection = 100;
-
 export class LiveReviewCommandProcessor {
   readonly #repository: CoordinatorRepository;
   readonly #api: GitHubRestApi;
@@ -81,9 +79,7 @@ export class LiveReviewCommandProcessor {
     // again and again, and the deliveries behind it would never be processed.
     const attempted = new Set<string>();
     while (true) {
-      const pending = this.#repository.listPendingCommandDeliveries(
-        Math.min(attempted.size + 1, maxCommandSelection),
-      );
+      const pending = this.#repository.listPendingCommandDeliveries(attempted.size + 1);
       // A delivery that left the queue is proven progress: the others were waiting on it, so they
       // get their attempt back. Each reset is paid for by a departed delivery, so the loop terminates.
       if ([...attempted].some((id) => !pending.some((candidate) => candidate.id === id))) {
