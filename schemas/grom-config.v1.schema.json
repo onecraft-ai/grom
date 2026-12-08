@@ -432,6 +432,16 @@
               "type": "boolean"
             }
           }
+        },
+        "speculation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "confirmFailedSingleton": {
+              "description": "When a single-member speculative batch fails a required check, test one freshly assembled commit of the same tree before removing the pull request. Applies only when both the instance and the repository set true.",
+              "type": "boolean"
+            }
+          }
         }
       }
     }

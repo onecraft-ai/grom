@@ -99,6 +99,8 @@ triage:
 #     barrierGlobs: []
 #   checkRun:
 #     enabled: false
+#   speculation:
+#     confirmFailedSingleton: false
 `;
 
 function environmentExample(hostStatePath: string): string {

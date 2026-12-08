@@ -47,6 +47,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
 | `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
 | `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `canary` or `active` mode |
+| `queue.speculation.confirmFailedSingleton` | `false` | `true` only when **both** instance and repository set `true`; a failed single-PR batch is tested once more on a fresh commit before the PR is removed |
 
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 
@@ -116,6 +117,8 @@ queue:
     barrierGlobs: ["package-lock.json", "migrations/**"]
   checkRun:
     enabled: true # Needs the instance to agree and canary or active mode
+  speculation:
+    confirmFailedSingleton: true # Needs the instance to agree; spends one extra CI run per failure
 ```
 
 With the instance queue enabled, a registered repository whose exact-base policy leaves the queue disabled stays dormant. Regular polling checks the default-branch head conditionally. On `304 Not Modified`, GROM reuses the cached head and its `.grom/grom.yaml` policy. A push to the default branch wakes the runner to resolve policy at the live head. The runner skips PR and CI polling while dormant.
@@ -150,6 +153,13 @@ A pull request joins the queue when it carries the `queue.optIn.label` label or 
 | `/grom queue status` | Request a fresh `grom/queue` Check Run sync when publication is enabled in canary or active mode. Normal publication rules still apply. The command leaves membership unchanged and posts no reply. |
 
 A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands. In `canary` and `active` modes, rejected `/grom queue*` commands receive a `confused` reaction on the command comment and an explanatory PR comment; `dormant` and `shadow` queues perform zero GitHub writes.
+
+With `queue.speculation.confirmFailedSingleton` enabled, a single-PR speculative batch whose required check reports a failure is not blamed at once. GROM assembles one fresh commit of the same tree on a new ephemeral branch, so CI runs from scratch on a new candidate SHA; it never calls the GitHub Actions rerun API. The outcome is final either way:
+
+- **Passes:** the first failure is recorded as a flake (`batch_flake_confirmed` in the ledger, `flake_confirmed` on the `grom/queue` check run, and `ci.speculative_flakes` in `grom queue report`). In `active` mode the confirmed commit itself lands.
+- **Fails again:** the pull request is evicted with `singleton_failure_confirmed` and counted in `ci.speculative_confirmed_failures`. The eviction belongs to the head SHA, so a base advance does not re-admit it. It re-enters on a new head SHA or, with `queue.optIn.commands` enabled, on a new `/grom queue` comment written after the eviction.
+
+Only a reported failure is confirmed. A required check that never reports and an infrastructure conclusion (`cancelled`, `timed_out`, `startup_failure`, `stale`) keep their own bounded handling and never evict. Batches of two or three PRs are bisected as before; the confirmation applies to the singletons that bisection isolates.
 
 The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `testing`, `landed`, `evicted`, or `blocked`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 

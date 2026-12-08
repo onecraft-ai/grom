@@ -28,6 +28,9 @@ const batchEntityType: QueueEntityType = "batch";
 const prObservedKind: QueueEventKind = "pr_observed";
 const prClosedKind: QueueEventKind = "pr_closed";
 const behindBaseReason: QueueReason = "behind_base";
+const flakeConfirmedKind: QueueEventKind = "batch_flake_confirmed";
+const evictedItemState: QueueItemState = "evicted";
+const confirmedFailureReason: QueueReason = "singleton_failure_confirmed";
 const cleanOrtState: QueueBatchState = "built";
 const conflictOrtState: QueueBatchState = "conflicted";
 const technicalErrorOrtState: QueueBatchState = "technical_error";
@@ -130,6 +133,9 @@ export interface QueueReport {
       readonly attempt_duration_ms: QueueReportDistribution;
       readonly individual_failure_rate: QueueReportRatio;
       readonly speculative_ci_failure_rate: QueueReportRatio;
+      // Singleton failures re-tested on a fresh candidate: green is a flake, red an eviction.
+      readonly speculative_flakes: number;
+      readonly speculative_confirmed_failures: number;
     };
     readonly latency: {
       readonly cohort_size: number;
@@ -241,9 +247,13 @@ interface QueueReportFacts {
   readonly itemTransitions: readonly ItemTransitionRow[];
   readonly batches: readonly BatchRow[];
   readonly ciObservations: readonly CiObservationRow[];
+  readonly speculativeFlakes: number;
+  readonly confirmedFailures: number;
 }
 
 const emptyFacts: QueueReportFacts = {
+  speculativeFlakes: 0,
+  confirmedFailures: 0,
   pollCycles: [],
   lastFullReconcileAtMs: null,
   prObservations: [],
@@ -370,6 +380,27 @@ function readFacts(
         FROM ci_observations WHERE repository_id = ? AND observed_at_ms < ?
         ORDER BY observed_at_ms, id`)
       .all(repositoryId, untilMs) as CiObservationRow[],
+    speculativeFlakes: database
+      .prepare(`SELECT COUNT(*) FROM queue_events
+        WHERE repository_id = ? AND kind = ?
+          AND observed_at_ms >= ? AND observed_at_ms < ?`)
+      .pluck()
+      .get(repositoryId, flakeConfirmedKind, sinceMs, untilMs) as number,
+    confirmedFailures: database
+      .prepare(`SELECT COUNT(*) FROM queue_transitions AS transition
+        JOIN queue_items AS item ON item.id = transition.entity_id
+        WHERE item.repository_id = ? AND transition.entity_type = ?
+          AND transition.to_state = ? AND transition.reason = ?
+          AND transition.at_ms >= ? AND transition.at_ms < ?`)
+      .pluck()
+      .get(
+        repositoryId,
+        itemEntityType,
+        evictedItemState,
+        confirmedFailureReason,
+        sinceMs,
+        untilMs,
+      ) as number,
   };
 }
 
@@ -985,6 +1016,8 @@ function summarizeQueueReport(
           speculativeVerdicts.filter(({ ciVerdict }) => ciVerdict === "failed").length,
           speculativeVerdicts.length,
         ),
+        speculative_flakes: facts.speculativeFlakes,
+        speculative_confirmed_failures: facts.confirmedFailures,
       },
       latency: {
         cohort_size: cohort.length,
@@ -1136,6 +1169,7 @@ export function formatQueueReportText(report: QueueReport): string {
     `    Attempt duration: ${shownDistribution(ci.attempt_duration_ms)}`,
     `    Individual failure rate: ${shownRatio(ci.individual_failure_rate)}`,
     `    Speculative CI failure rate: ${shownRatio(ci.speculative_ci_failure_rate)}`,
+    `    Singleton confirmations: ${String(ci.speculative_flakes)} flakes, ${String(ci.speculative_confirmed_failures)} confirmed failures`,
     "  Eligible-to-landed latency",
     `    Cohort: ${String(latency.cohort_size)} (${String(latency.landed)} landed, ${String(latency.exited_without_landing)} exited, ${String(latency.right_censored)} right-censored)`,
     `    Latency: ${shownDistribution(latency.eligible_to_landed_ms)}`,

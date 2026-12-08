@@ -21,6 +21,7 @@ import {
 } from "./queue-delivery-consumer.js";
 import type { QueueGitHubResponse } from "./queue-github-poller.js";
 import type { evaluateQueueEligibility } from "./queue-policy.js";
+import type { QueueItemRecord } from "./queue-state-machine.js";
 import {
   type QueueDeliveryRecord,
   type QueuePrHeadObservation,
@@ -115,8 +116,8 @@ export function commandSawHead(
 }
 
 /**
- * A restored opt-in keeps its position in the command sequence but no head binding, because the
- * ledger does not keep one. No pull request head equals it, so it never authorizes code.
+ * Legacy restored opt-ins without a persisted `head_sha` keep their position in the command
+ * sequence but no head binding. No pull request head equals it, so they never authorize code.
  */
 const unboundHeadSha = "";
 
@@ -132,8 +133,8 @@ export function compareQueueCommands(a: CommandOrder, b: CommandOrder): number {
 /**
  * Authorized `/grom queue` facts per pull request, in comment order. A restart
  * restores the sequence from the delivery ledger: forgetting an opt-out would let the label
- * re-admit a pull request its author withdrew. Restored opt-ins are unbound, so after a restart
- * the author repeats the command or relies on the opt-in label.
+ * re-admit a pull request its author withdrew, and persisted `head_sha` preserves exact-head
+ * authorization across restarts. Legacy rows with `head_sha = null` stay unbound.
  */
 export class QueueCommandLedger {
   readonly #facts = new Map<number, Map<string, QueueCommandFact & CommandOrder>>();
@@ -160,6 +161,24 @@ export class QueueCommandLedger {
   }
 
   /**
+   * When the latest authorized `/grom queue` that can concern `headSha` was written, or null. A
+   * restored opt-in has no head binding but keeps its time, so a re-enqueue survives a restart.
+   */
+  latestEnqueueAtMs(prNumber: number, headSha: string): number | null {
+    let latest: number | null = null;
+    for (const fact of this.#facts.get(prNumber)?.values() ?? []) {
+      if (
+        fact.command === "enqueue" &&
+        (fact.boundHeadSha === headSha || fact.boundHeadSha === unboundHeadSha) &&
+        (latest === null || fact.commentCreatedAtMs > latest)
+      ) {
+        latest = fact.commentCreatedAtMs;
+      }
+    }
+    return latest;
+  }
+
+  /**
    * Restores the ordered authorized commands recorded before a restart. Keeping every opt-in and
    * opt-out in order lets `evaluateQueueOptIn` apply the same `optIn.commands` filter as before:
    * with command opt-in disabled, an opt-in after an opt-out is skipped and the opt-out stands.
@@ -168,7 +187,7 @@ export class QueueCommandLedger {
     for (const delivery of authorized) {
       const command = parseQueueCommandDelivery(delivery);
       if (command === null || command.command === "status") continue;
-      this.#record(command, unboundHeadSha);
+      this.#record(command, delivery.headSha ?? unboundHeadSha);
     }
   }
 
@@ -219,6 +238,7 @@ export class QueueCommandLedger {
     return {
       disposition: queueDeliveryDispositions.processed,
       reasonCode: queueDeliveryReasonCodes.commandAuthorized,
+      headSha: currentHeadSha,
     };
   }
 }
@@ -262,6 +282,41 @@ export function gateQueueReadiness(input: {
     : { readiness: { status: "blocked", reason: "not_opted_in" }, optIn };
 }
 
+type HeldItem = Pick<
+  QueueItemRecord,
+  "prNumber" | "headSha" | "baseRef" | "state" | "terminalReason" | "terminalAtMs"
+>;
+
+/**
+ * Whether this exact head is still out of the queue after a confirmed singleton failure. The
+ * eviction belongs to the head, so a base advance never lifts it; a new head is a different
+ * item, and an explicit `/grom queue` written after the eviction lifts it once.
+ */
+export function confirmedFailureStands(input: {
+  readonly items: Iterable<HeldItem>;
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly baseRef: string;
+  readonly requeuedAtMs: number | null;
+}): boolean {
+  let evictedAtMs: number | null = null;
+  for (const item of input.items) {
+    if (
+      item.prNumber === input.prNumber &&
+      item.headSha === input.headSha &&
+      item.baseRef === input.baseRef &&
+      item.state === "evicted" &&
+      item.terminalReason === "singleton_failure_confirmed" &&
+      item.terminalAtMs !== null &&
+      (evictedAtMs === null || item.terminalAtMs > evictedAtMs)
+    ) {
+      evictedAtMs = item.terminalAtMs;
+    }
+  }
+  if (evictedAtMs === null) return false;
+  return input.requeuedAtMs === null || input.requeuedAtMs <= evictedAtMs;
+}
+
 const queueCommandLabels: Readonly<Record<QueueCommandDelivery["command"], string>> = {
   enqueue: "/grom queue",
   remove: "/grom queue remove",
@@ -300,6 +355,9 @@ export function queueCheckRunStateFor(
     if (readiness.reason === "required_check_pending") {
       return { state: "queued", reasonCode: readiness.reason };
     }
+    if (readiness.reason === "singleton_failure_confirmed") {
+      return { state: "evicted", reasonCode: readiness.reason };
+    }
     return { state: "blocked", reasonCode: readiness.reason };
   }
   if (readiness.reason === "check_never_reported" || readiness.reason === "mergeability_pending") {
@@ -336,7 +394,7 @@ export class QueueCheckRunSync {
   }
 
   async landed(
-    input: Pick<QueueCheckRunContent, "repositoryId" | "prNumber" | "headSha"> & {
+    input: Pick<QueueCheckRunContent, "repositoryId" | "prNumber" | "headSha" | "reasonCode"> & {
       readonly policy: QueuePolicy;
       readonly verify: () => Promise<boolean>;
     },
@@ -359,6 +417,8 @@ export class QueueCheckRunSync {
     readonly optIn: QueueOptInDecision | null;
     readonly readiness: QueueReadiness;
     readonly testing?: boolean;
+    /** The batch under test is the confirmation of a failed singleton. */
+    readonly confirming?: boolean;
     /**
      * Re-reads live GitHub state immediately before a write and confirms it still matches the
      * decision. Internal state never overrides fresher GitHub state.
@@ -374,7 +434,10 @@ export class QueueCheckRunSync {
     // is created.
     const view = optedIn
       ? input.testing
-        ? { state: "testing" as const, reasonCode: undefined }
+        ? {
+            state: "testing" as const,
+            reasonCode: input.confirming ? "confirming_failure" : undefined,
+          }
         : queueCheckRunStateFor(input.readiness)
       : { state: "evicted" as const, reasonCode: "not_opted_in" };
     if (view === null) return null;

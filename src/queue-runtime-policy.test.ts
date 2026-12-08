@@ -6,6 +6,7 @@ import type { PublishQueueCheckRunResult } from "./queue-check-run.js";
 import type { QueueCommandDelivery } from "./queue-delivery-consumer.js";
 import {
   commandSawHead,
+  confirmedFailureStands,
   formatQueueCommandRejectionComment,
   gateQueueReadiness,
   parseQueueLabels,
@@ -163,6 +164,7 @@ test("authorized commands bind to the current head and feed the opt-in decision"
   assert.deepEqual(await apply(command()), {
     disposition: "processed",
     reasonCode: "command_authorized",
+    headSha: head,
   });
   assert.deepEqual(paths, [
     "/repositories/20002",
@@ -241,6 +243,7 @@ test("commands fail closed on moved heads, missing subjects, and missing permiss
   assert.deepEqual(await apply(allowed.api, remove, head), {
     disposition: "processed",
     reasonCode: "command_authorized",
+    headSha: head,
   });
   assert.deepEqual(ledger.facts(7), [{ command: "remove", boundHeadSha: head }]);
 });
@@ -343,6 +346,7 @@ function commandDelivery(
   body: string,
   prNumber = 7,
   createdAt = commentAt,
+  headSha: string | null = null,
 ): QueueDeliveryRecord {
   return {
     id,
@@ -352,7 +356,7 @@ function commandDelivery(
     eventName: "issue_comment",
     action: "created",
     subjectNumber: prNumber,
-    headSha: null,
+    headSha,
     payloadDigest: `sha256:${"0".repeat(64)}`,
     payloadJson: JSON.stringify({
       comment: {
@@ -399,9 +403,54 @@ test("a restart restores the ordered commands, and restored opt-ins authorize no
   assert.deepEqual(decide(8, ["queue"], false), { eligible: false, reason: "opted_out" });
   // With command opt-in enabled, the later opt-in lifts the opt-out, so only the label decides.
   assert.deepEqual(decide(8, ["queue"]), { eligible: true, via: "label", headSha: head });
-  // A restored opt-in has no bound head, so on its own it never admits code.
+  // A restored opt-in without a persisted head still never admits code on its own.
   assert.deepEqual(decide(9, []), { eligible: false, reason: "stale_head_sha" });
   assert.deepEqual(decide(9, ["queue"]), { eligible: true, via: "label", headSha: head });
+});
+
+test("a restart preserves persisted head_sha bindings and rejects moved heads", async () => {
+  const live = new QueueCommandLedger();
+  const { api } = permissionApi("write");
+  const settlement = await live.apply({
+    api,
+    commandActors: [],
+    command: command(),
+    currentHeadSha: head,
+    headHistory: sawHead,
+  });
+  assert.deepEqual(settlement, {
+    disposition: "processed",
+    reasonCode: "command_authorized",
+    headSha: head,
+  });
+
+  const restarted = new QueueCommandLedger();
+  restarted.restore([
+    commandDelivery("1", "/grom queue", 7, commentAt, settlement.headSha ?? null),
+  ]);
+  assert.deepEqual(restarted.facts(7), [{ command: "enqueue", boundHeadSha: head }]);
+  assert.deepEqual(
+    gateQueueReadiness({
+      policy: policy({ optIn: { commands: true, label: "queue" } }),
+      open: true,
+      headSha: head,
+      labels: [],
+      commands: restarted.facts(7),
+      readiness: { status: "eligible" },
+    }).optIn,
+    { eligible: true, via: "command", headSha: head },
+  );
+  assert.deepEqual(
+    gateQueueReadiness({
+      policy: policy({ optIn: { commands: true, label: "queue" } }),
+      open: true,
+      headSha: "d".repeat(40),
+      labels: [],
+      commands: restarted.facts(7),
+      readiness: { status: "eligible" },
+    }).optIn,
+    { eligible: false, reason: "stale_head_sha" },
+  );
 });
 
 test("a retried earlier enqueue cannot supersede a later opt-out live or after restart", async () => {
@@ -464,6 +513,100 @@ function recordingPublisher() {
   };
   return { calls, publish };
 }
+
+test("a confirmed singleton failure holds its head until a new head or a re-enqueue", () => {
+  const evictedAt = commentAt;
+  const evicted = {
+    prNumber: 7,
+    headSha: head,
+    baseRef: "main",
+    state: "evicted",
+    terminalReason: "singleton_failure_confirmed",
+    terminalAtMs: evictedAt,
+  } as const;
+  type Held = Parameters<typeof confirmedFailureStands>[0];
+  const stands = (overrides: Partial<Held> = {}): boolean =>
+    confirmedFailureStands({
+      items: [evicted],
+      prNumber: 7,
+      headSha: head,
+      baseRef: "main",
+      requeuedAtMs: null,
+      ...overrides,
+    });
+  // Nothing about the base is consulted, so a base advance cannot lift the eviction.
+  assert.equal(stands(), true);
+  assert.equal(stands({ headSha: newerHead }), false);
+  assert.equal(stands({ prNumber: 8 }), false);
+  assert.equal(stands({ baseRef: "release" }), false);
+  // Only a command written after the eviction is an explicit re-enqueue.
+  assert.equal(stands({ requeuedAtMs: evictedAt - 1 }), true);
+  assert.equal(stands({ requeuedAtMs: evictedAt }), true);
+  assert.equal(stands({ requeuedAtMs: evictedAt + 1 }), false);
+  // A second confirmed failure after that re-enqueue holds again.
+  const again = { ...evicted, terminalAtMs: evictedAt + 10 };
+  assert.equal(stands({ items: [evicted, again], requeuedAtMs: evictedAt + 1 }), true);
+  // Other ways of leaving the queue never hold a head.
+  for (const other of [
+    { ...evicted, terminalReason: "max_bypass_invalid" },
+    { ...evicted, state: "withdrawn", terminalReason: "not_opted_in" },
+    { ...evicted, state: "queued", terminalReason: null, terminalAtMs: null },
+  ] as const) {
+    assert.equal(stands({ items: [other] }), false);
+  }
+  assert.deepEqual(
+    queueCheckRunStateFor({ status: "blocked", reason: "singleton_failure_confirmed" }),
+    { state: "evicted", reasonCode: "singleton_failure_confirmed" },
+  );
+});
+
+test("the latest enqueue time covers the bound head and survives a restart", async () => {
+  const live = new QueueCommandLedger();
+  assert.equal(live.latestEnqueueAtMs(7, head), null);
+  const { api } = permissionApi("write");
+  for (const [deliveryId, kind, at] of [
+    ["1", "enqueue", commentAt],
+    ["2", "remove", commentAt + 5_000],
+  ] as const) {
+    await live.apply({
+      api,
+      commandActors: [],
+      command: command({ deliveryId, command: kind, commentCreatedAtMs: at }),
+      currentHeadSha: head,
+      headHistory: sawHead,
+    });
+  }
+  // An opt-out is not a re-enqueue, and a command bound to another head says nothing here.
+  assert.equal(live.latestEnqueueAtMs(7, head), commentAt);
+  assert.equal(live.latestEnqueueAtMs(7, newerHead), null);
+  assert.equal(live.latestEnqueueAtMs(8, head), null);
+
+  const restarted = new QueueCommandLedger();
+  restarted.restore([
+    commandDelivery("1", "/grom queue", 7, commentAt),
+    commandDelivery("2", "/grom queue", 7, commentAt + 60_000),
+    commandDelivery("3", "/grom queue status", 7, commentAt + 120_000),
+  ]);
+  assert.equal(restarted.latestEnqueueAtMs(7, head), commentAt + 60_000);
+});
+
+test("check runs show a confirmation in progress and a landing after a flake", async () => {
+  const { calls, publish } = recordingPublisher();
+  const sync = new QueueCheckRunSync(publish);
+  const verify = async () => true;
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const target = { repositoryId: "20002", prNumber: 7, headSha: head, policy: active, verify };
+  const readiness = { status: "eligible" } as const;
+  await sync.sync({ ...target, optIn, readiness, testing: true });
+  await sync.sync({ ...target, optIn, readiness, testing: true, confirming: true });
+  await sync.sync({ ...target, optIn, readiness, testing: true, confirming: true });
+  assert.equal(await sync.landed({ ...target, reasonCode: "flake_confirmed" }), true);
+  assert.deepEqual(calls, [
+    "head:testing:",
+    "head:testing:confirming_failure",
+    "head:landed:flake_confirmed",
+  ]);
+});
 
 test("check runs are never published in shadow mode or after a failed live re-check", async () => {
   const { calls, publish } = recordingPublisher();
