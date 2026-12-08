@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GromConfig } from "./grom-config.js";
 import { evaluateQueueOptIn } from "./queue-authority.js";
-import type { QueueCommandDelivery, QueueDeliverySettlement } from "./queue-delivery-consumer.js";
+import {
+  type QueueCommandDelivery,
+  type QueueDeliverySettlement,
+  queueDeliveryReasonCodes,
+} from "./queue-delivery-consumer.js";
 import { QueueEventRecorder, type QueueEventResources } from "./queue-flight-recorder.js";
 import type { QueueGitMirror } from "./queue-git-mirror.js";
 import {
@@ -46,6 +50,7 @@ import {
 } from "./queue-state-machine.js";
 import {
   type QueueBatchComposition,
+  queueDeliveryDispositions,
   queueLandingIntentId,
   queueOutboxStatuses,
   queuePollScopes,
@@ -129,6 +134,7 @@ export class QueueRunner {
   readonly #landingCheckRunSinceMs: number;
   #policy: BranchPolicy = null;
   #reconcileFromMs: number | null;
+  #needsReconcile = false;
 
   constructor(
     private readonly options: QueueEventResources & {
@@ -170,7 +176,7 @@ export class QueueRunner {
       return;
     }
     // Base and pull observations can finish a batch as a side effect of the recorded event.
-    const snapshot = this.options.repository.loadSnapshot();
+    const snapshot = this.options.repository.loadSnapshot(this.#repositoryId);
     const plan = planRecordedQueueStep(snapshot, event);
     for (const transition of plan.transitions) {
       if (transition.entityType !== "batch" || transition.next.finishedAtMs === null) continue;
@@ -234,13 +240,8 @@ export class QueueRunner {
   }
   async finishInterruptedAttempts(): Promise<void> {
     const { repository, mirror, targetRef } = this.options;
-    for (const batch of repository.loadSnapshot().batches.values()) {
-      if (
-        batch.repositoryId !== this.#repositoryId ||
-        batch.targetRef !== targetRef ||
-        batch.state !== "assembling"
-      )
-        continue;
+    for (const batch of repository.loadSnapshot(this.#repositoryId).batches.values()) {
+      if (batch.targetRef !== targetRef || batch.state !== "assembling") continue;
       const events =
         batch.attemptKind === shadowQueueAttemptKind
           ? this.#observations
@@ -263,11 +264,8 @@ export class QueueRunner {
   ): Promise<boolean> {
     const { repository, targetRef, landingReconciler, speculation, modes } = this.options;
     const selected = policy.enabled ? policy.mode : "disabled";
-    const batches = [...repository.loadSnapshot().batches.values()].filter(
-      (batch) =>
-        batch.repositoryId === this.#repositoryId &&
-        batch.targetRef === targetRef &&
-        batch.finishedAtMs === null,
+    const batches = [...repository.loadSnapshot(this.#repositoryId).batches.values()].filter(
+      (batch) => batch.targetRef === targetRef && batch.finishedAtMs === null,
     );
     const landing = batches.filter((batch) => landingBatchStates.has(batch.state));
     const hasUnresolvedLanding = repository
@@ -288,7 +286,10 @@ export class QueueRunner {
     if (writable) await speculation?.sweep(detail);
 
     for (const batch of landing) {
-      const intent = repository.getOutboxIntent(queueLandingIntentId(this.#repositoryId, batch.id));
+      const intent = repository.getOutboxIntent(
+        this.#repositoryId,
+        queueLandingIntentId(this.#repositoryId, batch.id),
+      );
       if (
         intent?.resolvedAtMs === null ||
         (intent === undefined &&
@@ -451,7 +452,10 @@ export class QueueRunner {
    * GitHub failure decides nothing: that command is deferred and its delivery stays pending. A
    * rate-limit pause stops early, leaving every undecided command pending until it ends.
    */
-  async applyCommands(commands: readonly QueueCommandDelivery[]): Promise<{
+  async applyCommands(
+    commands: readonly QueueCommandDelivery[],
+    enabled = true,
+  ): Promise<{
     readonly settlements: Map<string, QueueDeliverySettlement>;
     readonly deferred: Set<string>;
     readonly paused: boolean;
@@ -462,6 +466,13 @@ export class QueueRunner {
     for (const command of [...commands].sort(compareQueueCommands)) {
       signal?.throwIfAborted();
       if (command.repositoryId !== this.#repositoryId) continue;
+      if (!enabled && command.command !== "remove" && command.command !== "cancel") {
+        settlements.set(command.deliveryId, {
+          disposition: queueDeliveryDispositions.ignored,
+          reasonCode: queueDeliveryReasonCodes.queueDisabled,
+        });
+        continue;
+      }
       try {
         const settlement = await this.#applyCommand(command);
         if (settlement !== null) settlements.set(command.deliveryId, settlement);
@@ -549,17 +560,18 @@ export class QueueRunner {
 
   async #sweepPullPins(): Promise<void> {
     const retained = new Set(
-      [...this.options.repository.loadSnapshot().items.values()]
-        .filter(
-          (item) =>
-            item.repositoryId === this.#repositoryId && !terminalQueueItemStates.has(item.state),
-        )
+      [...this.options.repository.loadSnapshot(this.#repositoryId).items.values()]
+        .filter((item) => !terminalQueueItemStates.has(item.state))
         .map(({ prNumber }) => prNumber),
     );
     await this.options.mirror.sweepPullPins(retained);
   }
 
-  async cycle(reconcile: boolean, counts: { http200: number; http304: number; httpErr: number }) {
+  async cycle(
+    reconcile: boolean,
+    counts: { http200: number; http304: number; httpErr: number },
+    applyCommands?: (policy: QueuePolicy) => Promise<boolean>,
+  ) {
     const { api, repository, targetRef, signal } = this.options;
     const cycleId = randomUUID();
     const startedAtMs = this.#now();
@@ -568,6 +580,7 @@ export class QueueRunner {
     api.pruneCache();
     const coverageGaps = new Set<string>();
     let closedPrsComplete = false;
+    let enabled = false;
     let syncCheckRuns: (() => Promise<void>) | undefined;
     let outcome = "ok";
     const attemptRead = async <T>(gap: string, operation: () => Promise<T>): Promise<T | null> => {
@@ -594,20 +607,34 @@ export class QueueRunner {
           ? null
           : await attemptRead("queue_config", () => this.options.queuePolicy.resolve(base));
       detail.queuePolicy =
-        policy === null ? "unavailable" : policy.enabled ? policy.mode : "disabled";
+        policy === null ? "unavailable" : policy.enabled ? policy.mode : "dormant";
       if (base === null || policy === null) {
         coverageGaps.add("queue_config");
         return;
       }
 
+      if (!policy.enabled) {
+        this.#needsReconcile = true;
+        this.#policy = null;
+        reconcile = false;
+      }
+      if (applyCommands !== undefined && !(await applyCommands(policy))) {
+        coverageGaps.add("queue_commands");
+        return;
+      }
+      enabled = policy.enabled;
+      reconcile ||= enabled && this.#needsReconcile;
       const { modes, speculation } = this.options;
-      const selected = policy.enabled ? modes[policy.mode] : undefined;
-      const runner = selected ?? (policy.enabled ? modes.shadow : undefined);
-      const mode = runner?.mode;
-      if (policy.enabled && selected === undefined) detail.queueModeDegraded = "runner_unavailable";
+      const selected = modes[policy.mode];
+      const runner = selected ?? modes.shadow;
+      const mode = runner.mode;
+      if (enabled && selected === undefined) detail.queueModeDegraded = "runner_unavailable";
       const cleanupDetail =
-        speculation !== undefined && (mode === "canary" || mode === "active") ? detail : undefined;
+        enabled && speculation !== undefined && (mode === "canary" || mode === "active")
+          ? detail
+          : undefined;
 
+      // An already-issued landing may still need a receipt after the queue is disabled.
       if (!(await this.#reconcileBatches(policy, detail, attemptRead))) return;
       if (base !== this.#lastBase) {
         await this.#appendWithCleanup(
@@ -616,6 +643,7 @@ export class QueueRunner {
         );
         this.#lastBase = base;
       }
+      if (!enabled) return;
       if (reconcile || this.#policy === null) {
         const result = await attemptRead("branch_policy", () =>
           observeBranchPolicy(api, this.#root, targetRef),
@@ -645,9 +673,8 @@ export class QueueRunner {
         closed.items.filter((pull) => pull.updatedAtMs >= cutoff).map((pull) => pull.number),
       );
       const numbers = new Set([...open.items.map((pull) => pull.number), ...closedPending]);
-      for (const item of repository.loadSnapshot().items.values()) {
-        if (item.repositoryId === this.#repositoryId && !terminalQueueItemStates.has(item.state))
-          numbers.add(item.prNumber);
+      for (const item of repository.loadSnapshot(this.#repositoryId).items.values()) {
+        if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
       }
 
       const ci = new Map<string, Ci | null>();
@@ -766,20 +793,20 @@ export class QueueRunner {
       const { checkRuns } = this.options;
       if (checkRuns !== undefined && queueCheckRunsAllowed(policy)) {
         syncCheckRuns = async () => {
+          const snapshot = repository.loadSnapshot(this.#repositoryId);
           const testing = new Set(
-            [...repository.loadSnapshot().batches.values()]
+            [...snapshot.batches.values()]
               .filter(
                 (batch) =>
                   batch.state === "testing" &&
                   isSpeculativeQueueBatch(batch) &&
-                  batch.repositoryId === this.#repositoryId &&
                   batch.targetRef === targetRef &&
                   batch.baseSha === base &&
                   batch.scenarioId === mode,
               )
               .flatMap(({ members }) => members.map(({ itemId }) => itemId)),
           );
-          const items = [...repository.loadSnapshot().items.values()];
+          const items = [...snapshot.items.values()];
           const published: Record<string, number> = {};
           for (const [pull, readiness] of observations) {
             if (!pull.open || pull.baseRef !== targetRef) continue;
@@ -794,7 +821,6 @@ export class QueueRunner {
                 readiness,
                 testing: items.some(
                   (item) =>
-                    item.repositoryId === this.#repositoryId &&
                     item.prNumber === pull.prNumber &&
                     item.headSha === pull.headSha &&
                     testing.has(item.id),
@@ -808,7 +834,6 @@ export class QueueRunner {
         };
       }
       closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
-      if (runner === undefined) return;
       // A pull response can carry an older base SHA. Assembly uses the observed branch tip.
       const baseShaMismatches = [...observations.keys()]
         .filter((pull) => pull.open && pull.baseSha !== base)
@@ -843,7 +868,7 @@ export class QueueRunner {
       throw error;
     } finally {
       try {
-        if (outcome === "ok") {
+        if (enabled && outcome === "ok") {
           await this.#publishLandings(attemptRead);
           await syncCheckRuns?.();
           await attemptRead("mirror", () => this.#sweepPullPins());
@@ -870,8 +895,10 @@ export class QueueRunner {
           partial,
           detail,
         });
-        if (closedPrsComplete)
+        if (closedPrsComplete) {
           this.#reconcileFromMs = Math.max(this.#reconcileFromMs ?? 0, startedAtMs);
+          this.#needsReconcile = false;
+        }
       }
     }
   }
@@ -890,10 +917,9 @@ export class QueueRunner {
         .filter(([, readiness]) => readiness.status === "eligible")
         .map(([pull]) => pull.prNumber),
     );
-    const queued = [...repository.loadSnapshot().items.values()].filter(
+    const queued = [...repository.loadSnapshot(this.#repositoryId).items.values()].filter(
       (item) =>
         item.simulated &&
-        item.repositoryId === this.#repositoryId &&
         item.state === "queued" &&
         item.baseRef === targetRef &&
         eligible.has(item.prNumber),

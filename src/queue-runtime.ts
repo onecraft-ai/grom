@@ -3,13 +3,18 @@ import { mkdir, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
-import { InstallationGitHubRestApi } from "./github-publication.js";
-import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
+import { GitHubRestError, InstallationGitHubRestApi } from "./github-publication.js";
+import { type GromConfig, resolveGromConfig } from "./grom-config.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
 import { publishQueueCheckRun, queueCheckRunPermissions } from "./queue-check-run.js";
-import { loadQueueConfig, type QueueConfig } from "./queue-config.js";
+import {
+  hasLegacyQueueFilter,
+  type HostedQueueConfig,
+  loadHostedQueueConfigs,
+  type QueueConfig,
+} from "./queue-config.js";
 import {
   QueueDeliveryConsumer,
   type QueueDeliverySettlement,
@@ -22,9 +27,13 @@ import {
   type QueueFlightRecorder,
   queueFlightLogDirectory,
 } from "./queue-flight-recorder.js";
-import { QueueGitMirror } from "./queue-git-mirror.js";
+import { queueGitCredentialDirectory, QueueGitMirror } from "./queue-git-mirror.js";
 import { id, object, read, string } from "./queue-github-observations.js";
-import { QueueGitHubFatal, QueueGitHubPoller } from "./queue-github-poller.js";
+import {
+  QueueGitHubFatal,
+  QueueGitHubInstallationGate,
+  QueueGitHubPoller,
+} from "./queue-github-poller.js";
 import {
   createGitHubQueueLandingObserver,
   createGitHubQueueRefReader,
@@ -43,6 +52,7 @@ import {
 } from "./queue-runtime-policy.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { QueueSpeculation } from "./queue-speculation.js";
+import type { RepositoryRegistration } from "./repository-registry.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
 import type { QueueRepository } from "./storage/queue-repository.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
@@ -58,10 +68,10 @@ async function prepareQueueDatabase(config: Pick<QueueConfig, "statePath">): Pro
 
 /** A queue runtime hosted by `grom serve`, which owns the ledger and feeds it webhooks. */
 export interface HostedQueueRuntime {
-  readonly target: string;
+  readonly servedRepositoryIds: ReadonlySet<string>;
   readonly repository: QueueRepository;
   /** Called by the webhook receiver after it records a pending queue delivery. */
-  notify(): void;
+  notify(repositoryId: string): void;
   start(onStopped: (error: unknown) => void): void;
   close(): Promise<void>;
 }
@@ -71,37 +81,57 @@ export interface QueueHostApp {
   readonly appId: string;
   readonly installationId: string;
   readonly privateKeyPath: string;
+  readonly repositories: readonly RepositoryRegistration[];
+  readonly instanceConfig: Partial<GromConfig>;
+  readonly logger?: ReturnType<typeof createLogger>;
 }
 
 /**
- * Opens the queue ledger for `grom serve` when either repository variable is set.
+ * Opens the queue ledger for `grom serve` when the instance enables queues and has registered targets.
  * A hosted queue shares serve's GitHub App, which is also the recipient of its webhooks.
  */
 export async function openHostedQueueRuntime(
   app: QueueHostApp,
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<HostedQueueRuntime | undefined> {
-  if (
-    environment.GROM_QUEUE_REPO_OWNER === undefined &&
-    environment.GROM_QUEUE_REPO_NAME === undefined
-  )
-    return undefined;
-  const config = loadQueueConfig({
-    ...environment,
-    GROM_GITHUB_APP_ID: app.appId,
-    GROM_GITHUB_INSTALLATION_ID: app.installationId,
-    GROM_GITHUB_APP_PRIVATE_KEY_PATH: app.privateKeyPath,
-  });
+  if (app.instanceConfig.queue?.enabled !== true) return undefined;
+  const logger = app.logger ?? createLogger();
+  if (hasLegacyQueueFilter(environment)) {
+    logger.warn("queue.config_deprecated", { reasonCode: "legacy_repository_filter" });
+  }
+  const configs = loadHostedQueueConfigs(
+    {
+      ...environment,
+      GROM_GITHUB_APP_ID: app.appId,
+      GROM_GITHUB_INSTALLATION_ID: app.installationId,
+      GROM_GITHUB_APP_PRIVATE_KEY_PATH: app.privateKeyPath,
+    },
+    app.repositories,
+  );
+  const [config] = configs;
+  if (config === undefined) return undefined;
   const repository = await openQueueRepository(await prepareQueueDatabase(config));
-  const wake = new QueueWakeSignal();
+  const servedRepositoryIds = new Set(configs.map(({ repositoryId }) => repositoryId));
+  const delivery: DeliverySignal = { signal: new QueueWakeSignal(), pollRequested: true };
   const controller = new AbortController();
   let running: Promise<void> | undefined;
   return {
-    target: `${config.owner}/${config.name}`,
+    servedRepositoryIds,
     repository,
-    notify: () => wake.notify(),
+    notify(repositoryId) {
+      if (servedRepositoryIds.has(repositoryId)) requestDeliveryPoll(delivery);
+    },
     start(onStopped) {
-      running ??= runHostedQueue(config, controller.signal, repository, wake).catch(onStopped);
+      if (controller.signal.aborted) return;
+      running ??= runQueueHost(
+        config,
+        configs,
+        controller,
+        repository,
+        delivery,
+        app.instanceConfig,
+        logger,
+      ).catch(onStopped);
     },
     async close() {
       controller.abort();
@@ -114,15 +144,33 @@ export async function openHostedQueueRuntime(
   };
 }
 
-async function runHostedQueue(
-  config: QueueConfig,
-  signal: AbortSignal,
+interface RepositoryWakes {
+  readonly signal: QueueWakeSignal;
+  readonly pending: QueueWake[];
+  dormantTargetRef?: string;
+  readyAt: number;
+}
+
+interface DeliverySignal {
+  readonly signal: QueueWakeSignal;
+  pollRequested: boolean;
+}
+
+function requestDeliveryPoll(delivery: DeliverySignal): void {
+  delivery.pollRequested = true;
+  delivery.signal.notify();
+}
+
+async function runQueueHost(
+  config: HostedQueueConfig,
+  configs: readonly HostedQueueConfig[],
+  controller: AbortController,
   repository: QueueRepository,
-  wake: QueueWakeSignal,
+  delivery: DeliverySignal,
+  instanceConfig: Partial<GromConfig>,
+  logger: ReturnType<typeof createLogger>,
 ): Promise<void> {
-  const logger = createLogger();
-  const instanceConfig = loadInstanceConfig();
-  const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
+  const { signal } = controller;
   let privateKey: ReturnType<typeof createPrivateKey>;
   {
     await using keyFile = await open(config.privateKeyPath, "r");
@@ -143,265 +191,486 @@ async function runHostedQueue(
     "Queue mirror directory",
     "outside-snapshots",
   );
-  let flight: QueueFlightRecorder | undefined;
-  try {
-    let counts = { http200: 0, http304: 0, httpErr: 0 };
-    const api = new QueueGitHubPoller({
-      initialRepositoryLookup: true,
-      appId: config.appId,
-      installationId: config.installationId,
-      privateKey,
-      signal,
-      pauseUntilMs: repository.loadGitHubPause(config.installationId),
-      onPause: (untilMs) => repository.recordGitHubPause(config.installationId, untilMs),
-      onNetworkError: () => {
-        counts.httpErr++;
-      },
-      onResponse: (status) => {
-        if (status === 200) counts.http200++;
-        else if (status === 304) counts.http304++;
-        else if (status >= 300) counts.httpErr++;
-      },
-    });
-    const root = `/repos/${config.owner}/${config.name}`;
-    const wait = (ms: number) => sleep(Math.min(ms, 2_147_483_647), undefined, { signal });
-    let identity:
-      | { repositoryId: number; targetRef: string; repositoryNodeId: string | null }
-      | undefined;
-    while (!identity) {
+  const targets = new Map(
+    configs.map((target) => {
+      const wakes: RepositoryWakes = {
+        signal: new QueueWakeSignal(),
+        pending: [],
+        readyAt: Infinity,
+      };
+      return [target.repositoryId, { target, wakes }] as const;
+    }),
+  );
+  const consumer = new QueueDeliveryConsumer({
+    repository,
+    repositoryIds: [...targets.keys()],
+    debounceMs: config.webhookDebounceMs,
+    maxDebounceMs: config.webhookMaxDebounceMs,
+    webhookGapMs: config.webhookGapMs,
+    isUrgent: ({ repositoryId, eventName, payloadJson }) => {
+      if (eventName !== "push") return false;
+      const targetRef = targets.get(repositoryId)?.wakes.dormantTargetRef;
+      if (targetRef === undefined) return false;
+      const payload: unknown = JSON.parse(payloadJson);
+      return (
+        payload !== null &&
+        typeof payload === "object" &&
+        "ref" in payload &&
+        payload.ref === `refs/heads/${targetRef}`
+      );
+    },
+  });
+  const gates = new Map<string, QueueGitHubInstallationGate>();
+  const gateFor = (installationId: string): QueueGitHubInstallationGate => {
+    let gate = gates.get(installationId);
+    if (gate === undefined) {
+      gate = new QueueGitHubInstallationGate(installationId, repository);
+      gates.set(installationId, gate);
+    }
+    return gate;
+  };
+  const stopped = (
+    { target, wakes }: { target: HostedQueueConfig; wakes: RepositoryWakes },
+    reasonCode: string,
+    error: unknown,
+  ): void => {
+    wakes.readyAt = Infinity;
+    for (const wake of wakes.pending.splice(0)) consumer.release(wake);
+    consumer.suspendRepository(target.repositoryId);
+    delivery.signal.notify();
+    if (!signal.aborted) {
+      logger.error("queue.repository_stopped", {
+        repository: `${target.owner}/${target.name}`,
+        reasonCode,
+        error,
+      });
+    }
+  };
+  // Sweep before any runner can create fetch or push scratch credentials under this writer lock.
+  const registrations = [...targets.values()];
+  const swept = await Promise.all(
+    registrations.map(async (route) => {
       try {
-        identity = await read(api, root, (body) => {
-          const value = object(body);
-          if (
-            string(value.full_name).toLowerCase() !== `${config.owner}/${config.name}`.toLowerCase()
-          ) {
-            throw new Error("Queue repository identity mismatch");
-          }
-          return {
-            repositoryId: id(value.id),
-            targetRef: string(value.default_branch),
-            repositoryNodeId: typeof value.node_id === "string" ? value.node_id : null,
-          };
+        const { repositoryId } = route.target;
+        const numericId = Number(repositoryId);
+        if (String(numericId) !== repositoryId) throw new Error("Invalid Queue repository ID");
+        const credentials = queueGitCredentialDirectory(config.statePath, numericId);
+        assertHostVisiblePath(credentials, statePath, "Queue Git credentials");
+        await QueueGitMirror.sweepCredentials(credentials);
+        return route;
+      } catch (error) {
+        stopped(route, "queue_credential_sweep_failed", error);
+        return null;
+      }
+    }),
+  );
+  if (signal.aborted) return;
+  const flight = createQueueFlightRecorder({
+    directory,
+    maxFileBytes: 32 * 1024 ** 2,
+    maxFiles: 16,
+    maxTotalBytes: 512 * 1024 ** 2,
+    onFailure: () => logger.warn("queue.flight_recorder_failed"),
+  });
+  const readyAt = (repositoryId: string): number => {
+    const route = targets.get(repositoryId);
+    return route === undefined
+      ? Infinity
+      : Math.max(route.wakes.readyAt, gates.get(route.target.installationId)?.pauseUntilMs ?? 0);
+  };
+  const dispatchDue = (): void => {
+    if (delivery.pollRequested) {
+      delivery.pollRequested = false;
+      consumer.poll();
+    }
+    for (const due of consumer.takeDue(readyAt)) {
+      const route = targets.get(due.repositoryId);
+      if (route === undefined) throw new Error("Queue wake is outside the configured repositories");
+      route.wakes.readyAt = Infinity;
+      route.wakes.pending.push(due);
+      route.wakes.signal.notify();
+    }
+  };
+  const runners = swept
+    .filter((route) => route !== null)
+    .map(async (route) => {
+      const { target, wakes } = route;
+      try {
+        // Stagger the first poll, including its initial GitHub identity lookup.
+        if (registrations.length > 1) {
+          await wakes.signal.wait(pollJitterMs(target.pollIntervalMs), signal);
+          signal.throwIfAborted();
+        }
+        await startRepositoryQueue(target, {
+          repository,
+          flight,
+          signal,
+          consumer,
+          installationGate: gateFor(target.installationId),
+          privateKey,
+          instanceConfig,
+          logger,
+          wakes,
+          delivery,
+          dispatchDue,
         });
       } catch (error) {
-        const delay = api.pauseUntilMs - Date.now();
-        if (error instanceof QueueGitHubFatal || delay <= 0) throw error;
-        await wait(delay);
+        stopped(route, "queue_repository_failed", error);
       }
-    }
-    api.scopeToRepository(identity.repositoryId);
-    const mirror = await QueueGitMirror.open(
-      config.statePath,
-      identity.repositoryId,
-      config.mirrorDirectory,
-    );
-    assertHostVisiblePath(mirror.credentialDirectory, statePath, "Queue Git credentials");
-    await mirror.sweepCredentials();
-    flight = createQueueFlightRecorder({
-      directory,
-      maxFileBytes: 32 * 1024 ** 2,
-      maxFiles: 16,
-      maxTotalBytes: 512 * 1024 ** 2,
-      onFailure: () => logger.warn("queue.flight_recorder_failed"),
     });
-    const repositoryId = String(identity.repositoryId);
-    // The check-run client mints its write token only when policy permits publication.
-    const checkRunApi = new InstallationGitHubRestApi(
-      new GitHubInstallationTokenProvider({
-        appId: config.appId,
-        installationId: config.installationId,
-        privateKey,
-        repositoryIds: [repositoryId],
-        permissions: queueCheckRunPermissions,
-      }),
-    );
-    const checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
-      publishQueueCheckRun(checkRunApi, {
-        ...content,
-        config: { queue: policy },
-        repository: { owner: config.owner, name: config.name },
-        appId: Number(config.appId),
-      }),
-    );
-    const resources = {
-      owner: config.owner,
-      name: config.name,
-      repositoryId: identity.repositoryId,
-      targetRef: identity.targetRef,
-      repository,
-      mirror,
-      flight,
-      api,
-      signal,
-    };
-    const modes: {
-      shadow: ShadowQueueRunner;
-      canary?: CanaryQueueRunner;
-      active?: ActiveQueueRunner;
-    } = { shadow: new ShadowQueueRunner(resources) };
-    const logLanding = (status: string) =>
-      logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
-    let runner: QueueRunner;
-    let lander: QueueLander | undefined;
-    let speculation: QueueSpeculation | undefined;
-    if (!identity.repositoryNodeId) {
-      logger.warn("queue.landing_degraded", { reasonCode: "repository_node_id_missing" });
-    } else {
-      const tokens = new QueueLandingTokenProvider({
-        appId: config.appId,
-        installationId: config.installationId,
-        privateKey,
-        repositoryId,
-      });
-      const transport = new GitHubQueueRefTransport({
-        tokens,
-        reader: createGitHubQueueRefReader(api, root),
-        owner: config.owner,
-        name: config.name,
-        repositoryNodeId: identity.repositoryNodeId,
-      });
-      lander = new QueueLander({
-        repositoryId,
-        ledger: repository,
-        transport,
-        observer: createGitHubQueueLandingObserver(api, root),
-        verifyAuthority: (request) => runner.verifyLandingAuthority(request),
-      });
-      const refPublisher = new QueueEphemeralRefPublisher(transport, {
-        push: createGitQueueRefPush({
-          repositoryPath: mirror.path,
-          credentialDirectory: mirror.credentialDirectory,
-          owner: config.owner,
-          name: config.name,
-          tokens,
-        }),
-      });
-      speculation = new QueueSpeculation({ ...resources, refPublisher });
-      modes.canary = new CanaryQueueRunner(speculation, repository);
-      modes.active = new ActiveQueueRunner({
-        ...resources,
-        lander,
-        speculation,
-        onLanding: ({ status }) => logLanding(status),
-      });
-    }
-    const commands = new QueueCommandLedger();
-    const { commandAuthorized } = queueDeliveryReasonCodes;
-    commands.restore(repository.listDeliveriesWithReason(repositoryId, commandAuthorized));
-    runner = new QueueRunner({
-      ...resources,
-      modes,
-      ...(speculation === undefined ? {} : { speculation }),
-      ...(lander === undefined
-        ? {}
-        : {
-            landingReconciler: lander,
-            onLandingReconciled: (outcomes: readonly unknown[]) => {
-              for (const outcome of outcomes) {
-                if (
-                  typeof outcome === "object" &&
-                  outcome !== null &&
-                  "status" in outcome &&
-                  typeof outcome.status === "string"
-                ) {
-                  logLanding(outcome.status);
-                }
-              }
-            },
-          }),
-      queuePolicy: new QueueExactBasePolicy({
-        api: queueReadOnlyApi(api),
-        owner: config.owner,
-        name: config.name,
-        instanceConfig,
-      }),
-      commands,
-      commandActors,
-      checkRuns,
-      recentClosedMs: config.reconcileIntervalMs,
-      onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
-      reconciledFromMs: repository.lastCompleteReconcile(
-        String(identity.repositoryId),
-        identity.targetRef,
-      ),
-      mirrorTransport: async () => ({
-        remote: `https://github.com/${config.owner}/${config.name}.git`,
-        credentials: { owner: config.owner, name: config.name, token: await api.tokenForMirror() },
-      }),
-    });
-    await runner.finishInterruptedAttempts();
-    const consumer = new QueueDeliveryConsumer({
-      repository,
-      repositoryIds: [repositoryId],
-      debounceMs: config.webhookDebounceMs,
-      maxDebounceMs: config.webhookMaxDebounceMs,
-      webhookGapMs: config.webhookGapMs,
-    });
-    let nextReconcile = 0;
-    let nextPoll = 0;
-    let lastStartMs = Number.NEGATIVE_INFINITY;
+  const dispatch = async () => {
     while (!signal.aborted) {
-      const pause = api.pauseUntilMs - Date.now();
-      if (pause > 0) {
-        await wait(pause);
-        continue;
-      }
-      consumer.poll();
-      const start = Date.now();
-      // Webhooks only bring the next read forward; X-Poll-Interval still spaces cycle starts.
-      const spaced = start >= lastStartMs + api.pollIntervalMs;
-      const wakes: QueueWake[] = spaced ? consumer.takeDue() : [];
-      if (start >= nextPoll || wakes.length > 0) {
-        const reconcile = start >= nextReconcile || wakes.some((item) => item.reconcile);
-        for (const item of wakes) {
-          if (item.trigger === "webhook_gap") {
-            logger.warn("queue.webhook_gap", {
-              repository: `${config.owner}/${config.name}`,
-              reasonCode: "webhook_gap",
-            });
-          }
-        }
-        try {
-          const settlements = new Map<string, QueueDeliverySettlement>();
-          const deferred = new Set<string>();
-          let paused = false;
-          for (const item of wakes) {
-            const applied = await runner.applyCommands(item.commands);
-            for (const [deliveryId, settlement] of applied.settlements) {
-              settlements.set(deliveryId, settlement);
-            }
-            for (const deliveryId of applied.deferred) deferred.add(deliveryId);
-            paused = applied.paused;
-            if (paused) break;
-          }
-          // Commit command decisions before they can authorize a landing.
-          consumer.settleSome(settlements);
-          if (paused) {
-            for (const item of wakes) consumer.release(item);
-            continue;
-          }
-          counts = { http200: 0, http304: 0, httpErr: 0 };
-          api.resetPollInterval();
-          await runner.cycle(reconcile, counts);
-          for (const item of wakes) consumer.settle(item, settlements, deferred);
-        } catch (error) {
-          for (const item of wakes) consumer.release(item);
-          throw error;
-        }
-        lastStartMs = start;
-        if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
-        const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
-        // Space cycle starts even when GitHub gives many identical installations the same interval.
-        nextPoll = start + interval + Math.floor(Math.random() * interval * 0.1);
-      }
-      const due = consumer.nextDeadlineMs();
-      let wakeAt = nextPoll;
-      if (due !== null) wakeAt = Math.min(wakeAt, Math.max(due, lastStartMs + api.pollIntervalMs));
-      await wake.wait(Math.max(0, wakeAt - Date.now()), signal);
+      dispatchDue();
+      const deadline = consumer.nextDeadlineMs(readyAt);
+      await delivery.signal.wait(deadline === null ? 2_147_483_647 : deadline - Date.now(), signal);
     }
+  };
+  const tasks = [...runners, dispatch()];
+  try {
+    await Promise.all(tasks);
   } catch (error) {
     if (!signal.aborted) throw error;
   } finally {
-    flight?.close();
+    controller.abort();
+    await Promise.allSettled(tasks);
+    flight.close();
+  }
+}
+
+function pollJitterMs(intervalMs: number): number {
+  return Math.floor(Math.random() * intervalMs * 0.1);
+}
+
+async function startRepositoryQueue(
+  config: HostedQueueConfig,
+  {
+    repository,
+    flight,
+    signal,
+    consumer,
+    installationGate,
+    privateKey,
+    instanceConfig,
+    logger,
+    wakes,
+    delivery,
+    dispatchDue,
+  }: {
+    readonly repository: QueueRepository;
+    readonly flight: QueueFlightRecorder;
+    readonly signal: AbortSignal;
+    readonly consumer: QueueDeliveryConsumer;
+    readonly installationGate: QueueGitHubInstallationGate;
+    readonly privateKey: ReturnType<typeof createPrivateKey>;
+    readonly instanceConfig: Partial<GromConfig>;
+    readonly logger: ReturnType<typeof createLogger>;
+    readonly wakes: RepositoryWakes;
+    readonly delivery: DeliverySignal;
+    readonly dispatchDue: () => void;
+  },
+): Promise<void> {
+  const { commandActors } = resolveGromConfig(instanceConfig, undefined).config.admission;
+  let counts = { http200: 0, http304: 0, httpErr: 0 };
+  const api = new QueueGitHubPoller({
+    initialRepositoryLookup: config.repositoryId,
+    appId: config.appId,
+    installationId: config.installationId,
+    privateKey,
+    signal,
+    installationGate,
+    onNetworkError: () => {
+      counts.httpErr++;
+    },
+    onResponse: (status) => {
+      if (status === 200) counts.http200++;
+      else if (status === 304) counts.http304++;
+      else if (status >= 300) counts.httpErr++;
+    },
+  });
+  const root = `/repos/${config.owner}/${config.name}`;
+  const wait = (ms: number) => sleep(Math.min(ms, 2_147_483_647), undefined, { signal });
+  let identity:
+    | { repositoryId: number; targetRef: string; repositoryNodeId: string | null }
+    | undefined;
+  while (!identity) {
+    try {
+      identity = await read(api, root, (body) => {
+        const value = object(body);
+        const repositoryId = id(value.id);
+        if (
+          String(repositoryId) !== config.repositoryId ||
+          string(value.full_name).toLowerCase() !== `${config.owner}/${config.name}`.toLowerCase()
+        ) {
+          throw new Error("Queue repository identity mismatch");
+        }
+        return {
+          repositoryId,
+          targetRef: string(value.default_branch),
+          repositoryNodeId: typeof value.node_id === "string" ? value.node_id : null,
+        };
+      });
+    } catch (error) {
+      const delay = api.pauseUntilMs - Date.now();
+      if (error instanceof QueueGitHubFatal || delay <= 0) throw error;
+      await wait(delay);
+    }
+  }
+  api.scopeToRepository(identity.repositoryId);
+  const mirror = await QueueGitMirror.open(
+    config.statePath,
+    identity.repositoryId,
+    config.mirrorDirectory,
+  );
+  const repositoryId = String(identity.repositoryId);
+  // The check-run client mints its write token only when policy permits publication.
+  const checkRunApi = new InstallationGitHubRestApi(
+    new GitHubInstallationTokenProvider({
+      appId: config.appId,
+      installationId: config.installationId,
+      privateKey,
+      repositoryIds: [repositoryId],
+      permissions: queueCheckRunPermissions,
+    }),
+  );
+  // Bounded timeout + abort signal so a hung reaction write never stalls the queue cycle or shutdown.
+  const boundedReactionFetch: typeof globalThis.fetch = (input, init) => {
+    const timeout = AbortSignal.timeout(10_000);
+    const requestSignal = init?.signal
+      ? AbortSignal.any([signal, timeout, init.signal])
+      : AbortSignal.any([signal, timeout]);
+    return globalThis.fetch(input, { ...init, signal: requestSignal });
+  };
+  // The reaction client mints its write token lazily only when canary/active rejects a command.
+  const reactionApi = new InstallationGitHubRestApi(
+    new GitHubInstallationTokenProvider({
+      appId: config.appId,
+      installationId: config.installationId,
+      privateKey,
+      repositoryIds: [repositoryId],
+      permissions: { issues: "write" },
+      fetch: boundedReactionFetch,
+    }),
+    boundedReactionFetch,
+  );
+  const checkRuns = new QueueCheckRunSync(({ policy, ...content }) =>
+    publishQueueCheckRun(checkRunApi, {
+      ...content,
+      config: { queue: policy },
+      repository: { owner: config.owner, name: config.name },
+      appId: Number(config.appId),
+    }),
+  );
+  const resources = {
+    owner: config.owner,
+    name: config.name,
+    repositoryId: identity.repositoryId,
+    targetRef: identity.targetRef,
+    repository,
+    mirror,
+    flight,
+    api,
+    signal,
+  };
+  const modes: {
+    shadow: ShadowQueueRunner;
+    canary?: CanaryQueueRunner;
+    active?: ActiveQueueRunner;
+  } = { shadow: new ShadowQueueRunner(resources) };
+  const logLanding = (status: string) =>
+    logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
+  let runner: QueueRunner;
+  let lander: QueueLander | undefined;
+  let speculation: QueueSpeculation | undefined;
+  if (!identity.repositoryNodeId) {
+    logger.warn("queue.landing_degraded", { reasonCode: "repository_node_id_missing" });
+  } else {
+    const tokens = new QueueLandingTokenProvider({
+      appId: config.appId,
+      installationId: config.installationId,
+      privateKey,
+      repositoryId,
+    });
+    const transport = new GitHubQueueRefTransport({
+      tokens,
+      reader: createGitHubQueueRefReader(api, root),
+      owner: config.owner,
+      name: config.name,
+      repositoryNodeId: identity.repositoryNodeId,
+    });
+    lander = new QueueLander({
+      repositoryId,
+      ledger: repository,
+      transport,
+      observer: createGitHubQueueLandingObserver(api, root),
+      verifyAuthority: (request) => runner.verifyLandingAuthority(request),
+    });
+    const refPublisher = new QueueEphemeralRefPublisher(transport, {
+      push: createGitQueueRefPush({
+        repositoryPath: mirror.path,
+        credentialDirectory: mirror.credentialDirectory,
+        owner: config.owner,
+        name: config.name,
+        tokens,
+      }),
+    });
+    speculation = new QueueSpeculation({ ...resources, refPublisher });
+    modes.canary = new CanaryQueueRunner(speculation, repository);
+    modes.active = new ActiveQueueRunner({
+      ...resources,
+      lander,
+      speculation,
+      onLanding: ({ status }) => logLanding(status),
+    });
+  }
+  const commands = new QueueCommandLedger();
+  const { commandAuthorized } = queueDeliveryReasonCodes;
+  commands.restore(repository.listDeliveriesWithReason(repositoryId, commandAuthorized));
+  runner = new QueueRunner({
+    ...resources,
+    modes,
+    ...(speculation === undefined ? {} : { speculation }),
+    ...(lander === undefined
+      ? {}
+      : {
+          landingReconciler: lander,
+          onLandingReconciled: (outcomes: readonly unknown[]) => {
+            for (const outcome of outcomes) {
+              if (
+                typeof outcome === "object" &&
+                outcome !== null &&
+                "status" in outcome &&
+                typeof outcome.status === "string"
+              ) {
+                logLanding(outcome.status);
+              }
+            }
+          },
+        }),
+    queuePolicy: new QueueExactBasePolicy({
+      api: queueReadOnlyApi(api),
+      owner: config.owner,
+      name: config.name,
+      instanceConfig,
+    }),
+    commands,
+    commandActors,
+    checkRuns,
+    recentClosedMs: config.reconcileIntervalMs,
+    onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
+    reconciledFromMs: repository.lastCompleteReconcile(
+      String(identity.repositoryId),
+      identity.targetRef,
+    ),
+    mirrorTransport: async () => ({
+      remote: `https://github.com/${config.owner}/${config.name}.git`,
+      credentials: { owner: config.owner, name: config.name, token: await api.tokenForMirror() },
+    }),
+  });
+  await runner.finishInterruptedAttempts();
+  let nextReconcile = 0;
+  let nextPoll = 0;
+  let lastStartMs = Number.NEGATIVE_INFINITY;
+  while (!signal.aborted) {
+    const pause = api.pauseUntilMs - Date.now();
+    if (pause > 0) {
+      await wait(pause);
+      continue;
+    }
+    const start = Date.now();
+    if (start >= nextPoll) {
+      // Claim due deliveries synchronously before starting a scheduled cycle; otherwise a cycle
+      // slower than pollIntervalMs starves dispatch() and leaves pending deliveries undrained.
+      wakes.readyAt = lastStartMs + api.pollIntervalMs;
+      delivery.pollRequested = true;
+      dispatchDue();
+    }
+    const due = wakes.pending.splice(0);
+    if (start >= nextPoll || due.length > 0) {
+      wakes.readyAt = Infinity;
+      const reconcile = start >= nextReconcile || due.some((item) => item.reconcile);
+      for (const item of due) {
+        if (item.trigger === "webhook_gap") {
+          logger.warn("queue.webhook_gap", {
+            repository: `${config.owner}/${config.name}`,
+            reasonCode: "webhook_gap",
+          });
+        }
+      }
+      try {
+        const commands = due.flatMap((item) => item.commands);
+        const settlements = new Map<string, QueueDeliverySettlement>();
+        const deferred = new Set(commands.map(({ deliveryId }) => deliveryId));
+        let paused = false;
+        counts = { http200: 0, http304: 0, httpErr: 0 };
+        api.resetPollInterval();
+        await runner.cycle(reconcile, counts, async (policy) => {
+          if (policy.enabled) delete wakes.dormantTargetRef;
+          else wakes.dormantTargetRef = identity.targetRef;
+          if (commands.length === 0) return true;
+          const applied = await runner.applyCommands(commands, policy.enabled);
+          for (const [deliveryId, settlement] of applied.settlements) {
+            settlements.set(deliveryId, settlement);
+            deferred.delete(deliveryId);
+          }
+          // Commit command decisions before they can authorize a landing.
+          consumer.settleSome(settlements);
+          for (const command of commands) {
+            if (
+              applied.settlements.get(command.deliveryId)?.reasonCode !==
+              queueDeliveryReasonCodes.commandUnauthorized
+            ) {
+              continue;
+            }
+            const repositoryName = `${config.owner}/${config.name}`;
+            const subject = `pull_request#${command.prNumber}`;
+            logger.info("queue.command_rejected", {
+              repository: repositoryName,
+              subject,
+              deliveryId: command.deliveryId,
+              reasonCode: queueDeliveryReasonCodes.commandUnauthorized,
+            });
+            if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
+            try {
+              await reactionApi.request(
+                "POST",
+                `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
+                { content: "confused" },
+              );
+            } catch (error) {
+              if (signal.aborted) continue;
+              logger.warn("queue.command_rejection_notify_failed", {
+                repository: repositoryName,
+                subject,
+                deliveryId: command.deliveryId,
+                reasonCode: "command_rejection_notify_failed",
+                ...(error instanceof GitHubRestError ? { status: String(error.status) } : {}),
+                error,
+              });
+            }
+          }
+          paused = applied.paused;
+          return !paused;
+        });
+        if (paused) {
+          for (const item of due) consumer.release(item);
+          wakes.readyAt = lastStartMs + api.pollIntervalMs;
+          requestDeliveryPoll(delivery);
+          continue;
+        }
+        for (const item of due) consumer.settle(item, settlements, deferred);
+      } catch (error) {
+        for (const item of due) consumer.release(item);
+        throw error;
+      }
+      lastStartMs = start;
+      if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
+      const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
+      // Space cycle starts even when GitHub gives many identical installations the same interval.
+      nextPoll = start + interval + pollJitterMs(interval);
+    }
+    // Webhooks bring the next read forward within GitHub's X-Poll-Interval spacing.
+    wakes.readyAt = lastStartMs + api.pollIntervalMs;
+    delivery.signal.notify();
+    await wakes.signal.wait(nextPoll - Date.now(), signal);
   }
 }

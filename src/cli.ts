@@ -19,8 +19,8 @@ Usage:
   grom support-bundle --run <id>
   grom backup --output <file>
   grom restore --input <file> --database <new-path>
-  grom queue report --since <duration> [--json]
-  grom queue replay --verify
+  grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
+  grom queue replay --verify [--repo <owner/name|id>]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
   grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
       [--credential api_key|subscription|gateway] [--model <id>]

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-07
+
+### Added
+- **Multi-repository GROM Queue (#75-#81):** One `grom serve` instance with `queue.enabled: true` in `config/grom.yaml` now hosts GROM Queue across every repository in `config/repositories.json` whose exact-base `.grom/grom.yaml` sets `queue.enabled: true`, sharing a single `grom-queue.sqlite` ledger (zero schema migration from `v0.19.0`/`v0.20.x`) with `repository_id`-scoped snapshot reads and mutation guards.
+- **Process host, isolated runners, and dormant mode:** Split the queue runtime into a shared process host (single writer lock, single `QueueDeliveryConsumer`, single `QueueFlightRecorder`, one-time startup `sweepCredentials()`, shared per-installation GitHub rate-limit pause gate) and isolated per-repository runners with startup jitter. Repositories with `queue.enabled: false` or no `.grom/grom.yaml` stay in low-cost dormant mode (conditional `304` default-branch head/config check only, waking live on default-branch `push`, while still authorizing `remove`/`cancel` opt-outs).
+- **Multi-repository CLI & operator tooling:** Added repository-aware `grom validate`, `grom doctor` (`queue.repositories[]` + single Git >= 2.38 + read-only ledger quick check), `grom queue report --since <duration> [--json] [--repo <owner/name|id>]`, and `grom queue replay --verify [--repo <owner/name|id>]`.
+
+### Changed & Deprecated
+- **Deprecated `GROM_QUEUE_REPO_OWNER` / `GROM_QUEUE_REPO_NAME`:** Removed single-repo queue variables from `grom init` and `deploy/reference/` templates and updated guides with the multi-repo migration checklist. When set, `GROM_QUEUE_REPO_*` acts as an optional transition allow-list filter and logs `queue.config_deprecated`.
+
+## [0.20.1] - 2026-12-07
+
+### Fixed
+- **Claude OAuth `system/init` regression (`unsafe_init`):** Fixed `unsafeInitReason()` in `src/engines/claude-review-runner.ts` so Claude reviews using `CLAUDE_CODE_OAUTH_TOKEN` (where `@anthropic-ai/claude-agent-sdk@0.3.337` omits `WebFetch` from `system/init.tools` while keeping `WebSearch`) pass initialization and emit explicit secret-free `diagnostic` details on real `unsafe_init` rejections.
+- **Container acceptance coverage:** Added a `CI/security-container` regression test in `src/security-acceptance.test.ts` that builds `docker/claude.Dockerfile` and verifies `claude-review-entry.js` initialization under `CLAUDE_CODE_OAUTH_TOKEN` in an offline container.
+
+## [0.20.0] - 2026-12-07
+
+### Changed
+- **Node 26 LTS & container runtime upgrade:** Upgraded the coordinator and provider images to `node:26-trixie-slim` (OpenSSL 3.5.9 with native hybrid PQC `X25519MLKEM768` support) and `docker:29.10.1-cli`, updated `engines.node` to `>=26 <27`, and refreshed direct and dev dependencies (`better-sqlite3` `13.2.0`, `yaml` `2.9.1`, `zod` `4.6.7`, `@biomejs/biome` `2.6.10`, `@types/node` `26.6.11`).
+- **Provider SDK & CLI upgrades:** Updated `@anthropic-ai/claude-agent-sdk` to `0.3.337` and `@openai/codex` to `0.174.0`.
+
+### Security & Documentation
+- **GitHub App RSA key validation & report scope:** Added `doctor` validation for GitHub App RSA private key modulus length (`>= 2048` bits) and fixed report window scoping.
+- **Anthropic HTTPS & credential header scrubbing:** Restricted `ANTHROPIC_BASE_URL` handling and expanded `credential_headers` log scrubbing coverage.
+- **Committed key material guardrails:** Extended `.gitignore` and `src/architecture.test.ts` to block accidental commits of PEM/key/auth material.
+- **PQC / TLS baseline & secret rotation runbook:** Documented Caddy `v2.11.4` / Go `X25519MLKEM768` proxy posture, measured Node 26 container TLS baselines, and zero-downtime key/secret rotation procedures in `docs/self-hosting.md`.
+
 ## [0.19.0] - 2026-12-07
 
 ### Added

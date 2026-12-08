@@ -154,7 +154,7 @@ test("a fast-path candidate that is refused or out of attempts never stalls the 
         createdAtMs: now,
       });
       const status = attempt === 2 ? "not_applied" : "rejected";
-      assert.ok(repository.resolveOutbox(id, status, now, base));
+      assert.ok(repository.resolveOutbox(String(repositoryId), id, status, now, base));
     }
   };
   try {

@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version: 26
       - run: npm run agent:check
 
   smoke:
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     container:
-      image: node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446
+      image: node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: apt-get update && apt-get install -y --no-install-recommends git
@@ -60,7 +60,7 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" \
             -e npm_config_cache=/tmp/npm-cache \
             -v "$PWD:$PWD" -w "$PWD" \
-            node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446 \
+            node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 \
             sh -lc 'npm ci --no-audit --no-fund && npm run build'
       - name: Prove the analysis-container boundary
         run: node scripts/security-container-acceptance.mjs

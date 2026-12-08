@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -16,6 +16,7 @@ import {
 import type { QueueReport } from "./queue-report-storage.js";
 import {
   buildQueueReport,
+  buildQueueReports,
   formatQueueReportJson,
   formatQueueReportText,
 } from "./queue-report-storage.js";
@@ -62,7 +63,7 @@ function hourReport(path: string): QueueReport {
 }
 
 function commit(repository: SqliteQueueRepository, event: QueueEvent): void {
-  const plan = planRecordedQueueStep(repository.loadSnapshot(), event);
+  const plan = planRecordedQueueStep(repository.loadSnapshot(event.repositoryId), event);
   assert.equal(plan.ignoredReason, null, event.eventId);
   assert.equal(repository.appendEvent(event, plan).status, "appended", event.eventId);
 }
@@ -913,12 +914,71 @@ test("a rerun counts as rebase-triggered only when it follows a head seen behind
   assert.deepEqual(report.observed.coverage.ci_attempts, { attributable: 4, unattributed: 0 });
 });
 
+test("scoped reports match standalone ledgers including carry-in and calibration facts", async (t) => {
+  const first = "30003";
+  const second = "40004";
+  const populate = (repository: SqliteQueueRepository, id: string, offset: number) => {
+    repository.recordPollCycle({
+      ...pollCycle(`reconcile-${id}`, "reconcile", at(-15 + offset), at(-14 + offset), "ok"),
+      repositoryId: id,
+    });
+    repository.recordPollCycle({
+      ...pollCycle(`tick-${id}`, "tick", at(15 + offset), at(16 + offset), "ok"),
+      repositoryId: id,
+    });
+    commit(repository, prObserved(id, at(-40), 1));
+    commit(repository, batchStarted(id, at(-39), `prior-batch-${id}`, "b1", [1]));
+    commit(repository, batchBuilt(id, at(-38), `prior-batch-${id}`, 100));
+    repository.recordCiObservation(
+      ciObservation(id, `prior-ci-${id}`, {
+        checkRunId: 1,
+        workflowRunId: 1,
+        runAttempt: 1,
+        head: "1",
+        startedAtMs: at(-37),
+        completedAtMs: at(-30 + offset),
+        conclusion: "success",
+        observedAtMs: at(-20),
+      }),
+    );
+    const snapshot = prSnapshot(id, `closed-${id}`, 3, "3", at(12), false);
+    repository.recordPrSnapshot({ ...snapshot, mergedAtMs: at(11), mergeCommitSha: sha("f") });
+    repository.recordPrSnapshot(prSnapshot(id, `head-${id}`, 2, "2", at(-1), false));
+    commit(repository, prObserved(id, at(1), 2));
+    commit(repository, batchStarted(id, at(2), `batch-${id}`, "b1", [2]));
+    commit(repository, batchBuilt(id, at(3), `batch-${id}`, 100 + offset));
+    commit(repository, prClosed(id, at(8 + offset), 2, true));
+  };
+  const firstPath = await ledger(t, (repository) => populate(repository, first, 0));
+  const secondPath = await ledger(t, (repository) => populate(repository, second, 3));
+  const databasePath = await ledger(t, (repository) => {
+    populate(repository, first, 0);
+    populate(repository, second, 3);
+  });
+  const firstReport = hourReport(firstPath);
+  const secondReport = hourReport(secondPath);
+  assert.equal(firstReport.observed.pull_requests.carry_in, 1);
+  assert.notEqual(
+    firstReport.scenario.ci_minutes_per_run,
+    secondReport.scenario.ci_minutes_per_run,
+  );
+  assert.deepEqual(buildQueueReports({ databasePath, since: "1h", asOfMs }, [first, second]), [
+    { repositoryId: first, report: firstReport },
+    { repositoryId: second, report: secondReport },
+  ]);
+});
+
 test("grom queue report reads the ledger under the state path and validates its arguments", async (t) => {
   const state = join(temporaryDirectory(t), "state");
+  const registry = join(state, "repositories.json");
   const run = (...args: string[]) => {
     const result = spawnSync(process.execPath, [cli, "queue", "report", ...args], {
       encoding: "utf8",
-      env: { ...process.env, GROM_HOST_STATE_PATH: state },
+      env: {
+        ...process.env,
+        GROM_HOST_STATE_PATH: state,
+        GROM_GITHUB_REPOSITORIES_PATH: registry,
+      },
     });
     assert.ifError(result.error);
     return result;
@@ -940,6 +1000,8 @@ test("grom queue report reads the ledger under the state path and validates its 
   assert.equal(run("--json").status, 2);
   assert.equal(run("--since", "1h", "--json", "--json").status, 2);
   assert.equal(run("--since", "1h", "--since", "2h").status, 2);
+  assert.equal(run("--since", "1h", "--repo").status, 2);
+  assert.equal(run("--since", "1h", "--repo", "0").status, 2);
   const invalid = run("--since", "30m");
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /report duration must use/u);
@@ -959,6 +1021,75 @@ test("grom queue report reads the ledger under the state path and validates its 
   const report = JSON.parse(populated.stdout) as QueueReport;
   assert.equal(report.window.duration_ms, 12 * 60 * minute);
   assert.equal(report.observed.coverage.poll_cycles.total, 1);
+
+  writeFileSync(
+    registry,
+    JSON.stringify({
+      version: 1,
+      repositories: [
+        { owner: "octocat", name: "current", repositoryId: "30003", installationId: "9" },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  const current = run("--json", "--since", "12h", "--repo", "Octocat/Current");
+  assert.equal(current.status, 0, current.stderr);
+  assert.deepEqual(
+    (JSON.parse(current.stdout) as QueueReport).observed.coverage.poll_cycles,
+    report.observed.coverage.poll_cycles,
+  );
+
+  const writer = await openQueueRepository(join(state, "queue", "grom-queue.sqlite"));
+  try {
+    writer.recordPollCycle({
+      ...pollCycle("historical", "reconcile", startedAtMs - 24 * 60 * minute, startedAtMs, "ok"),
+      repositoryId: "40004",
+    });
+    const ambiguous = run("--json", "--since", "12h");
+    assert.equal(ambiguous.status, 1);
+    assert.match(ambiguous.stderr, /use --repo \(IDs: 30003, 40004\)/u);
+    const absent = run("--since", "12h", "--repo", "octocat/historical");
+    assert.equal(absent.status, 1);
+    assert.match(absent.stderr, /use its numeric ID/u);
+    const grouped = run(
+      "--json",
+      "--since",
+      "12h",
+      "--repo",
+      "octocat/current",
+      "--repo",
+      "40004",
+      "--repo",
+      "30003",
+    );
+    assert.equal(grouped.status, 0, grouped.stderr);
+    const groups = (
+      JSON.parse(grouped.stdout) as {
+        repositories: { repositoryId: string; report: QueueReport }[];
+      }
+    ).repositories;
+    assert.deepEqual(
+      groups.map(({ repositoryId }) => repositoryId),
+      ["30003", "40004"],
+    );
+    assert.deepEqual(
+      groups[0]?.report.observed.coverage.poll_cycles,
+      report.observed.coverage.poll_cycles,
+    );
+    assert.equal(groups[0]?.report.observed.coverage.last_full_reconcile_at, null);
+    assert.equal(groups[1]?.report.observed.coverage.poll_cycles.total, 0);
+    assert.equal(
+      groups[1]?.report.observed.coverage.last_full_reconcile_at,
+      new Date(startedAtMs).toISOString(),
+    );
+    assert.equal(groups[0]?.report.as_of, groups[1]?.report.as_of);
+    const groupedText = run("--since", "12h", "--repo", "30003", "--repo", "40004");
+    assert.equal(groupedText.status, 0, groupedText.stderr);
+    assert.match(groupedText.stdout, /^Repository 30003\nGROM Queue report/mu);
+    assert.match(groupedText.stdout, /^Repository 40004\nGROM Queue report/mu);
+  } finally {
+    await writer.close();
+  }
 });
 
 test("the report counts recorded speculative gate verdicts and verified landings", async (t) => {

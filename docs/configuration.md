@@ -91,7 +91,9 @@ admission:
 
 ### Merge Queue Participation
 
-Each `grom serve` instance hosts a queue for one repository and its default branch. Set both `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to select a repository listed in `repositories.json` for the same GitHub App installation. Participation is enabled only when the instance and the repository's exact-base configuration each set `queue.enabled: true`. The less permissive configured mode wins.
+Set `queue.enabled: true` in the instance configuration to host queues for repositories in `repositories.json`. Each repository participates only when its `.grom/grom.yaml` at the exact default-branch head also sets `queue.enabled: true`. The less permissive configured mode wins independently for each repository.
+
+During migration, set both deprecated variables `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to restrict the hosted queue to one repository. When the instance queue is enabled, `grom serve` logs `queue.config_deprecated` if either variable is present. Remove both after following the [migration steps](self-hosting.md#migrating-from-the-single-repository-filter).
 
 ```yaml
 version: 1
@@ -112,7 +114,9 @@ queue:
     enabled: true # Needs the instance to agree and canary or active mode
 ```
 
-A disabled queue observes the base, PRs, and CI. `shadow` also assembles local `B=1` and `B=3` scenarios. Both modes perform zero GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches and reports the result. `active` can also land verified candidates. New speculative batches wait until the leading lane has at least `minSize` eligible PRs before the next global barrier and select at most `maxSize`. A global barrier can only form a singleton, so a minimum above one prevents a speculative batch while the barrier leads. The active single-PR fast path and diagnostic CI probes can run below the minimum. The fixed shadow scenarios use their own sizes.
+With the instance queue enabled, a registered repository whose exact-base policy leaves the queue disabled stays dormant. Regular polling checks the default-branch head conditionally. On `304 Not Modified`, GROM reuses the cached head and its `.grom/grom.yaml` policy. A push to the default branch wakes the runner to resolve policy at the live head. The runner skips PR and CI polling while dormant.
+
+`shadow` observes the base, PRs, and CI and assembles local `B=1` and `B=3` scenarios. Dormant and shadow queues perform zero GitHub writes. `canary` tests candidate commits on ephemeral `grom-queue/*` branches and reports the result. `active` can also land verified candidates. New speculative batches wait until the leading lane has at least `minSize` eligible PRs before the next global barrier and select at most `maxSize`. A global barrier can only form a singleton, so a minimum above one prevents a speculative batch while the barrier leads. The active single-PR fast path and diagnostic CI probes can run below the minimum. The fixed shadow scenarios use their own sizes.
 
 The repository must run its required checks on the ephemeral branches. Each required check must complete successfully on the exact candidate SHA with the name and GitHub App ID pinned by the target branch ruleset. A required check that never reports ends the attempt without bisection.
 
@@ -131,6 +135,8 @@ Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out 
 
 Timer settings take positive whole seconds within the runtime timer range.
 
+See [Queue CLI Commands](../README.md#queue-cli-commands) for report and replay syntax and repository selection.
+
 A pull request joins the queue when it carries the `queue.optIn.label` label or when an authorized actor comments `/grom queue`. The comment must consist of exactly one supported command line; surrounding whitespace is ignored, while any other text makes the comment an ordinary comment:
 
 | Command | Effect |
@@ -139,7 +145,7 @@ A pull request joins the queue when it carries the `queue.optIn.label` label or 
 | `/grom queue remove` / `/grom queue cancel` | Opt the pull request out; this overrides the label until a new `/grom queue` |
 | `/grom queue status` | Request a fresh `grom/queue` Check Run sync when publication is enabled in canary or active mode. Normal publication rules still apply. The command leaves membership unchanged and posts no reply. |
 
-A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands.
+A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands. In `canary` and `active` modes, unauthorized `/grom queue*` commands receive a `confused` reaction on the command comment; `dormant` and `shadow` queues perform zero GitHub writes.
 
 The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `testing`, `landed`, `evicted`, or `blocked`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 

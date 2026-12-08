@@ -1,5 +1,6 @@
 import { createHash, type KeyLike } from "node:crypto";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
+import type { QueueRepository } from "./storage/queue-repository.js";
 import { GROM_VERSION } from "./version.js";
 
 const pageSize = 100;
@@ -61,32 +62,67 @@ function seconds(value: string | null): number | undefined {
   return Number.isSafeInteger(ms) ? ms : undefined;
 }
 
+/** Queue pollers for one installation share a single request slot and pause deadline. */
+export class QueueGitHubInstallationGate {
+  #tail: Promise<unknown> = Promise.resolve();
+  #pauseUntilMs: number;
+
+  constructor(
+    readonly installationId: string,
+    private readonly repository?: Pick<QueueRepository, "loadGitHubPause" | "recordGitHubPause">,
+  ) {
+    this.#pauseUntilMs = repository?.loadGitHubPause(installationId) ?? 0;
+  }
+
+  get pauseUntilMs(): number {
+    return this.#pauseUntilMs;
+  }
+
+  pauseUntil(deadline: number): void {
+    if (deadline <= this.#pauseUntilMs) return;
+    this.#pauseUntilMs = deadline;
+    try {
+      this.repository?.recordGitHubPause(this.installationId, deadline);
+    } catch {
+      throw new QueueGitHubFatal("Could not persist the Queue GitHub pause");
+    }
+  }
+
+  run<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#tail.then(operation, operation);
+    this.#tail = result;
+    return result;
+  }
+}
+
 export class QueueGitHubPoller {
   #provider: GitHubInstallationTokenProvider;
   #repositoryId: string | undefined;
   readonly #cache = new Map<string, CachedPage>();
   readonly #now: () => number;
-  #tail: Promise<unknown> = Promise.resolve();
-  #pauseUntilMs: number;
+  readonly #gate: QueueGitHubInstallationGate;
   #pollIntervalMs = 0;
 
   constructor(
     private readonly options: {
       readonly appId: string;
-      readonly initialRepositoryLookup?: boolean;
+      readonly initialRepositoryLookup?: string;
       readonly installationId: string;
       readonly privateKey: KeyLike;
       readonly fetch?: typeof globalThis.fetch;
       readonly now?: () => number;
       readonly signal?: AbortSignal;
-      readonly pauseUntilMs?: number;
-      readonly onPause?: (untilMs: number) => void;
+      readonly installationGate?: QueueGitHubInstallationGate;
       readonly onResponse?: (status: number) => void;
       readonly onNetworkError?: () => void;
     },
   ) {
     this.#now = options.now ?? Date.now;
-    this.#pauseUntilMs = options.pauseUntilMs ?? 0;
+    this.#gate =
+      options.installationGate ?? new QueueGitHubInstallationGate(options.installationId);
+    if (this.#gate.installationId !== options.installationId) {
+      throw new Error("Queue request gate belongs to another installation");
+    }
     this.#provider = this.#createProvider();
   }
 
@@ -101,14 +137,13 @@ export class QueueGitHubPoller {
   }
 
   #createProvider(): GitHubInstallationTokenProvider {
-    const repositoryId = this.#repositoryId;
+    const lookup =
+      this.#repositoryId === undefined && this.options.initialRepositoryLookup !== undefined;
+    const repositoryId = this.#repositoryId ?? this.options.initialRepositoryLookup;
     return new GitHubInstallationTokenProvider({
       ...this.options,
       nowMs: this.#now,
-      permissions:
-        repositoryId === undefined && this.options.initialRepositoryLookup
-          ? { metadata: "read" }
-          : permissions,
+      permissions: lookup ? { metadata: "read" } : permissions,
       ...(repositoryId === undefined ? {} : { repositoryIds: [repositoryId] }),
       fetch: async (url, init) => {
         const response = await this.#request(url, init);
@@ -125,7 +160,7 @@ export class QueueGitHubPoller {
   }
 
   get pauseUntilMs(): number {
-    return this.#pauseUntilMs;
+    return this.#gate.pauseUntilMs;
   }
 
   get pollIntervalMs(): number {
@@ -178,21 +213,8 @@ export class QueueGitHubPoller {
         deadline = now + 60_000;
       }
     }
-    if (deadline > this.#pauseUntilMs) {
-      this.#pauseUntilMs = deadline;
-      try {
-        this.options.onPause?.(deadline);
-      } catch {
-        throw new QueueGitHubFatal("Could not persist the Queue GitHub pause");
-      }
-    }
+    this.#gate.pauseUntil(deadline);
     return response;
-  }
-
-  #serial<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.#tail.then(operation, operation);
-    this.#tail = result;
-    return result;
   }
 
   async #token() {
@@ -207,14 +229,20 @@ export class QueueGitHubPoller {
   }
 
   tokenForMirror(): Promise<string> {
-    return this.#serial(async () => (await this.#token()).token);
+    return this.#gate.run(async () => {
+      this.options.signal?.throwIfAborted();
+      if (this.#now() < this.pauseUntilMs) throw new QueueGitHubPaused();
+      const token = await this.#token();
+      if (this.#now() < this.pauseUntilMs) throw new QueueGitHubPaused();
+      return token.token;
+    });
   }
 
   get(
     path: string,
     validate: (body: unknown) => unknown = (body) => body,
   ): Promise<QueueGitHubResponse> {
-    return this.#serial(async () => {
+    return this.#gate.run(async () => {
       const url = allowedUrl(path);
       const token = await this.#token();
       const scope = createHash("sha256")

@@ -200,7 +200,7 @@ function recordBatch(
       },
     });
   }
-  const items = [...ledger.loadSnapshot().items.values()];
+  const items = [...ledger.loadSnapshot(repositoryId).items.values()];
   const memberItemIds = members.map(({ prNumber, headSha }) => {
     const matches = items
       .filter((item) => item.prNumber === prNumber && item.headSha === headSha)
@@ -296,7 +296,7 @@ test("a single green up-to-date pull request lands at its head without speculati
     assert.deepEqual([...github.refs], [[main, head]]);
     assert.deepEqual(ledger.listUnresolvedOutbox(repositoryId), []);
     assert.equal(
-      ledger.getOutboxIntent(`land:${repositoryId}:b1-7`)?.status,
+      ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b1-7`)?.status,
       queueOutboxStatuses.landed,
     );
   });
@@ -320,7 +320,7 @@ test("a branch requiring no reviews lands when approvalsSatisfied is true, and b
     };
     assert.deepEqual(await queue.land(request), { status: "blocked", reason: "missing_approval" });
     assert.deepEqual(github.updates, []);
-    assert.equal(ledger.getOutboxIntent(`land:${repositoryId}:b1-7`), undefined);
+    assert.equal(ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b1-7`), undefined);
 
     // When the target branch ruleset requires zero reviews (`approvalsSatisfied: true`), landing proceeds.
     github.pull(7, head, { approvalsSatisfied: true, writeApprovalOnHead: false });
@@ -537,7 +537,7 @@ test("a tested batch lands through compare-and-swap on the exact base", async ()
     assert.deepEqual(github.updates, [
       { ref: main, beforeOid: base, afterOid: batch, force: false },
     ]);
-    const intent = ledger.getOutboxIntent(`land:${repositoryId}:b3-1`);
+    const intent = ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b3-1`);
     assert.deepEqual(JSON.parse(intent?.payloadJson ?? "null"), {
       mode: "speculative",
       members: [
@@ -581,7 +581,7 @@ test("a speculative candidate must be the exact recorded batch commit", async ()
       assert.deepEqual(await queue.land(request), mismatch);
     }
     assert.deepEqual(github.updates, []);
-    assert.equal(ledger.getOutboxIntent(`land:${repositoryId}:b3-1`), undefined);
+    assert.equal(ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b3-1`), undefined);
     assert.equal((await queue.land(speculative("b3-1"))).status, "landed");
   });
 });
@@ -678,7 +678,7 @@ test("live re-verification fails closed before any intent or mutation", async ()
       assert.deepEqual(await lander(ledger, github).land(speculative("b3-1")), expected);
     }
     assert.deepEqual(github.updates, []);
-    assert.equal(ledger.getOutboxIntent(`land:${repositoryId}:b3-1`), undefined);
+    assert.equal(ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b3-1`), undefined);
   });
 });
 
@@ -699,7 +699,7 @@ test("an external merge during the compare-and-swap preempts without blaming mem
       observedSha: external,
     });
     assert.equal(github.refs.get(main), external);
-    const intent = ledger.getOutboxIntent(`land:${repositoryId}:b3-1`);
+    const intent = ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b3-1`);
     assert.equal(intent?.status, queueOutboxStatuses.preemptedByExternalMerge);
     assert.equal(intent?.observedSha, external);
     // The target is free for the next batch, rebuilt on the new base.
@@ -780,7 +780,7 @@ test("concurrent landing and reconciliation of one target never settle an in-fli
       inFlight,
     ]);
     assert.equal(
-      ledger.getOutboxIntent(`land:${repositoryId}:b3-1`)?.status,
+      ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b3-1`)?.status,
       queueOutboxStatuses.landed,
     );
     assert.equal(github.updates.length, 1);
@@ -800,7 +800,7 @@ test("a lost response stays receipt_pending and is reconciled after a restart", 
       intentId: `land:${repositoryId}:b3-1`,
     });
     assert.equal(
-      ledger.getOutboxIntent(`land:${repositoryId}:b3-1`)?.status,
+      ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b3-1`)?.status,
       queueOutboxStatuses.receiptPending,
     );
     await ledger.close();

@@ -59,7 +59,7 @@ export class ShadowQueueRunner implements QueueModeRunner {
     const batchId = createHash("sha256")
       .update(JSON.stringify([this.#repositoryId, targetRef, baseSha, size, members]))
       .digest("hex");
-    if (repository.loadSnapshot().batches.has(batchId)) return;
+    if (repository.loadSnapshot(this.#repositoryId).batches.has(batchId)) return;
     const lane = candidates[0]?.cohortLane ?? "fifo";
     const authorDateMs = this.#now();
     this.#events.record({

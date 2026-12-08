@@ -82,7 +82,8 @@ triage:
       maxWeightedTokens: 512000
       maxOutputBytes: 131072
 
-# Merge queue defaults. The selected repository's exact-base configuration must also opt in.
+# Merge queue defaults. Each registered repository must also opt in through
+# its exact-base .grom/grom.yaml.
 # queue:
 #   enabled: false
 #   mode: shadow
@@ -113,8 +114,6 @@ GROM_GITHUB_APP_ID=
 GROM_GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/github-app.pem
 GROM_GITHUB_WEBHOOK_SECRET_PATH=/run/secrets/github-webhook-secret
 GROM_GITHUB_REPOSITORIES_PATH=/etc/grom/repositories.json
-# GROM_QUEUE_REPO_OWNER=
-# GROM_QUEUE_REPO_NAME=
 # Codex provider image: copy the pinned ghcr.io/onecraft-ai/grom-codex@sha256:<digest> reference
 # from the GitHub Release notes and docker pull it first. Provider containers start with
 # --pull never, so the image must already be present locally.

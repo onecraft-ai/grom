@@ -25,7 +25,7 @@ export class CanaryQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     const payload = { batchId };
     const original =
       attemptKind === speculativeQueueAttemptKinds.retry && parentBatchId !== null
-        ? this.repository.getBatch(parentBatchId)?.batch
+        ? this.repository.getBatch(batch.repositoryId, parentBatchId)?.batch
         : batch;
 
     await this.speculation.cleanBeforeFinish(batchId, cycle.detail);
@@ -40,7 +40,7 @@ export class CanaryQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     const failedParent =
       original?.parentBatchId == null
         ? undefined
-        : this.repository.getBatch(original.parentBatchId);
+        : this.repository.getBatch(batch.repositoryId, original.parentBatchId);
     if (failedParent?.batch.state === "split" && failedParent.members.length > members.length) {
       await this.speculation.publish(cycle, {
         batchId: randomUUID(),

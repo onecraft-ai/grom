@@ -11,7 +11,7 @@
 
 ## SQLite ledger
 
-`src/storage/queue-sqlite-repository.ts` owns the queue's SQLite WAL database at `<GROM_HOST_STATE_PATH>/queue/grom-queue.sqlite`. The hosted process holds a dedicated writer lock and applies the append-only `migrations/queue/` stream at open. Each event append atomically verifies the planned versions, inserts the event and transition rows, and updates the item and batch projections. Repeated event IDs are accepted only when the recorded content agrees.
+`src/storage/queue-sqlite-repository.ts` owns the shared SQLite WAL database at `<GROM_HOST_STATE_PATH>/queue/grom-queue.sqlite`. Repository IDs scope queue history and projections within the ledger. The hosted process holds a dedicated writer lock and applies the append-only `migrations/queue/` stream at open. Each event append atomically verifies the planned versions, inserts the event and transition rows, and updates the item and batch projections. Repeated event IDs are accepted only when the recorded content agrees.
 
 | Data | Tables |
 | --- | --- |
@@ -26,6 +26,6 @@ Before publishing an ephemeral ref, the testing transition records the cleanup o
 
 ## Replay and flight records
 
-`grom queue replay --verify` reads events, transitions, and materialized state from one read-only SQLite snapshot. It folds events in sequence and compares transitions and projections without executing effects. It can run while `grom serve` holds the writer lock. With no ledger it reports zero events and creates no ledger or state directory.
+`grom queue replay --verify [--repo <owner/name|id>]` reads events, transitions, and materialized state from one read-only SQLite snapshot. With a selector it verifies one repository. Without a selector it verifies the entire ledger, including a ledger with several repositories. It folds events in sequence and compares transitions and projections without executing effects. It can run while `grom serve` holds the writer lock. With no ledger it reports zero events and creates no ledger or state directory.
 
 The rotating `grom-queue.jsonl` flight recorder emits structured event and transition diagnostics through the shared log sink. The SQLite ledger supplies replay evidence.

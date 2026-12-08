@@ -17,6 +17,7 @@ export const queueDeliveryReasonCodes = {
   commandStaleHead: "command_stale_head",
   commandSubjectUnavailable: "command_subject_unavailable",
   commandStatusOnly: "command_status_only",
+  queueDisabled: "queue_disabled",
 } as const;
 
 export type QueueDeliveryReasonCode =
@@ -69,6 +70,7 @@ export interface QueueDeliveryConsumerOptions {
   readonly maxDebounceMs: number;
   /** Silence after which the webhook stream is presumed to have a gap. */
   readonly webhookGapMs: number;
+  readonly isUrgent?: (delivery: QueueDeliveryRecord) => boolean;
   readonly batchLimit?: number;
   readonly now?: () => number;
 }
@@ -158,6 +160,7 @@ export class QueueDeliveryConsumer {
   readonly #options: QueueDeliveryConsumerOptions;
   readonly #now: () => number;
   readonly #served: ReadonlySet<string>;
+  readonly #suspended = new Set<string>();
   readonly #windows = new Map<string, WakeWindow>();
   /** Claimed delivery IDs with their receipt times. */
   readonly #claimed = new Map<string, number>();
@@ -190,6 +193,7 @@ export class QueueDeliveryConsumer {
     let claimed = 0;
     let ignored = 0;
     for (const delivery of repository.listPendingDeliveries(batchLimit)) {
+      if (this.#suspended.has(delivery.repositoryId)) continue;
       if (this.#claimed.has(delivery.id)) continue;
       const badCommand =
         delivery.eventName === "issue_comment" && parseQueueCommandDelivery(delivery) === null;
@@ -223,40 +227,48 @@ export class QueueDeliveryConsumer {
   }
 
   #dueAtMs(window: WakeWindow): number {
+    if (this.#options.isUrgent && window.deliveries.some(this.#options.isUrgent)) {
+      return window.firstAtMs;
+    }
     return Math.min(
       window.lastAtMs + this.#options.debounceMs,
       window.firstAtMs + this.#options.maxDebounceMs,
     );
   }
 
-  /** The earliest time at which `takeDue` can return a wake, or null when none is scheduled. */
-  nextDeadlineMs(): number | null {
-    let deadline: number | null = null;
-    for (const window of this.#windows.values()) {
-      const due = this.#dueAtMs(window);
-      deadline = deadline === null ? due : Math.min(deadline, due);
+  /** The earliest time at which a ready runner can receive a wake. */
+  nextDeadlineMs(readyAt?: (repositoryId: string) => number): number | null {
+    let deadline = Infinity;
+    for (const [repositoryId, window] of this.#windows) {
+      deadline = Math.min(
+        deadline,
+        Math.max(this.#dueAtMs(window), readyAt?.(repositoryId) ?? -Infinity),
+      );
     }
     for (const [repositoryId, signalAtMs] of this.#lastSignalAtMs) {
-      // An open window postpones the gap exactly as `takeDue` does; counting it here would return
-      // an already expired deadline and spin the runtime loop until the window settles.
+      // An open window postpones the gap exactly as `takeDue` does.
       if (this.#windows.has(repositoryId)) continue;
       const gap = signalAtMs + this.#options.webhookGapMs;
-      deadline = deadline === null ? gap : Math.min(deadline, gap);
+      deadline = Math.min(deadline, Math.max(gap, readyAt?.(repositoryId) ?? -Infinity));
     }
-    return deadline;
+    return deadline === Infinity ? null : deadline;
   }
 
-  /** Removes and returns every wake whose debounce settled or whose webhook stream fell silent. */
-  takeDue(): QueueWake[] {
+  /** Leaves windows open while the target runner cannot take them. */
+  takeDue(readyAt?: (repositoryId: string) => number): QueueWake[] {
     const now = this.#now();
     const wakes: QueueWake[] = [];
     for (const [repositoryId, window] of this.#windows) {
-      if (this.#dueAtMs(window) > now) continue;
+      if ((readyAt?.(repositoryId) ?? -Infinity) > now || this.#dueAtMs(window) > now) continue;
       this.#windows.delete(repositoryId);
       wakes.push(this.#wake(repositoryId, window.deliveries));
     }
     for (const [repositoryId, signalAtMs] of this.#lastSignalAtMs) {
-      if (this.#windows.has(repositoryId) || now - signalAtMs < this.#options.webhookGapMs) {
+      if (
+        (readyAt?.(repositoryId) ?? -Infinity) > now ||
+        this.#windows.has(repositoryId) ||
+        now - signalAtMs < this.#options.webhookGapMs
+      ) {
         continue;
       }
       this.#lastSignalAtMs.set(repositoryId, now);
@@ -352,9 +364,19 @@ export class QueueDeliveryConsumer {
   release(wake: QueueWake): void {
     for (const id of wake.deliveryIds) this.#claimed.delete(id);
   }
+
+  /** Stops taking work for this repository until the next process opens the ledger. */
+  suspendRepository(repositoryId: string): void {
+    this.#suspended.add(repositoryId);
+    for (const delivery of this.#windows.get(repositoryId)?.deliveries ?? []) {
+      this.#claimed.delete(delivery.id);
+    }
+    this.#windows.delete(repositoryId);
+    this.#lastSignalAtMs.delete(repositoryId);
+  }
 }
 
-/** A wakeable sleep: the webhook receiver notifies, and the runtime loop stops waiting. */
+/** A wakeable sleep for the delivery loop and repository runners. */
 export class QueueWakeSignal {
   #pending = false;
   #resolve: (() => void) | undefined;

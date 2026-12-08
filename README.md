@@ -5,9 +5,9 @@
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
-    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.19.0-0969DA?style=flat-square" alt="Version 0.19.0" /></a>
+    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.21.0-0969DA?style=flat-square" alt="Version 0.21.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2DA44E?style=flat-square" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/node-24-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 24" />
+    <img src="https://img.shields.io/badge/node-26-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 26" />
     <img src="https://img.shields.io/badge/containers-Docker%20hardened-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker hardened" />
     <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/DCO-required-6E40C9?style=flat-square" alt="DCO sign-off required" /></a>
   </p>
@@ -101,13 +101,13 @@ Label-driven or `/grom`-triggered issue triage and specification synthesis that 
 
 ### Progressive Rollout Modes
 
-Set `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to host the queue for one repository and its default branch in `grom serve`. The instance configuration and the selected repository's exact-base `.grom/grom.yaml` jointly determine the mode.
+Set `queue.enabled: true` in the instance configuration to host queues for repositories in `repositories.json`. Each repository opts in by setting `queue.enabled: true` in its `.grom/grom.yaml` at the exact default-branch head. The less permissive configured mode wins. Existing deployments can temporarily keep the [deprecated repository filter](docs/configuration.md#merge-queue-participation) while [migrating to multiple repositories](docs/self-hosting.md#migrating-from-the-single-repository-filter).
 
 | Mode | What It Does | GitHub Writes |
 | :--- | :--- | :--- |
-| Disabled | Observes the base branch, pull requests, and CI. | None |
+| Dormant | Conditionally polls the default-branch head. A `304` reuses cached policy from `.grom/grom.yaml`. A push to the default branch wakes the runner to check for updated policy. | None |
 | **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly and estimates batching savings. | None |
-| **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs and optional `grom/queue` Check Runs |
+| **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs, optional `grom/queue` Check Runs, and `confused` reactions on unauthorized commands |
 | **`active`** | Tries the single-PR fast path first. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
 
 The hosted queue polls CI across cycles and resumes in-flight batches from SQLite. Required checks must run on `grom-queue/**` and report on the exact candidate SHA. Speculative refs are built from opted-in PRs with branches in the target repository. Monotonic failures take up to `ceil(log2 B)` prefix probes. Canary can test the remaining suffix separately to confirm an interaction. An infrastructure failure gets at most one retry per batch lineage, and a required check that never reports expires after ten minutes.
@@ -117,7 +117,7 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 - **Local ORT assembly** uses bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
 - **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
 - **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
-- **Honest telemetry & deterministic replay:** `grom queue report --since 12h [--json]` keeps **Observed** facts strictly separate from bounded **Scenario** estimates, and `grom queue replay --verify` verifies event and materialized state parity from a read-only snapshot of the live ledger.
+- **Honest telemetry & deterministic replay:** Queue reports keep **Observed** facts separate from bounded **Scenario** estimates, and replay verifies event and materialized state parity from a read-only snapshot of the live ledger.
 
 <p align="center">
   <img src="docs/assets/screenshots/queue-check-run.png" alt="Live grom/queue Check Run on PR #55 showing Landed by the merge queue" width="880" />
@@ -132,10 +132,14 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 ### Queue CLI Commands
 
 ```bash
-grom queue report --since 12h [--json]                  # Single-snapshot Observed vs Scenario report
-grom queue replay --verify                              # Verify state parity from a read-only SQLite snapshot
+grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
+grom queue replay --verify [--repo <owner/name|id>]
 grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partitioning and B=1/B=3 plan
 ```
+
+Without `--repo`, `report` uses the only repository in a single-repository ledger and requires a selector when it finds data for multiple repositories, including dormant repositories with recorded polls. Repeat `--repo` to get separate reports from one snapshot. With `--json`, multiple reports are returned in a `repositories` array.
+
+Without `--repo`, `replay` verifies the whole ledger, whether it contains one repository or several. Supply one selector to verify a single repository. For either command, names resolve through `GROM_GITHUB_REPOSITORIES_PATH`. Numeric GitHub repository IDs also work for historical repositories outside the current registry.
 
 ## How GROM Compares
 
@@ -155,7 +159,7 @@ grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partition
 
 ```mermaid
 flowchart LR
-  GH["GitHub Webhooks\n(Issues, PRs, /grom comments)"] -->|HMAC-SHA256 verified| Core["GROM Coordinator\n(Node.js 24 + SQLite)"]
+  GH["GitHub Webhooks\n(Issues, PRs, /grom comments)"] -->|HMAC-SHA256 verified| Core["GROM Coordinator\n(Node.js 26 + SQLite)"]
   Core -->|Triage, specification, and PR review| Work["Analysis workflows"]
   Work -->|Exact-head detached snapshot| Snap["Ephemeral Workspace\n(Secrets scrubbed)"]
   Work -->|Stage & lease run| Engine["Neutral Engine Adapter"]
@@ -164,8 +168,8 @@ flowchart LR
   Claude -->|Typed structured output| Core
   Codex -->|Typed structured output| Core
   Core -->|Outbox publication| GHOut["GitHub Checks,\nPR Reviews & Issue Comments"]
-  Core -->|Queue webhook wakeups| Queue["Merge Queue\n(Exact-base policy, SQLite ledger, bare mirror)"]
-  Queue -->|Observe live PRs and required checks| GHState["GitHub repository"]
+  Core -->|Queue webhook wakeups| Queue["Merge Queue\n(Per-repository policy and mirrors, shared SQLite ledger)"]
+  Queue -->|Observe live PRs and required checks| GHState["Registered GitHub repositories"]
   Queue -->|Canary and active candidate refs| GHState
   Queue -->|Active compare-and-swap landing| GHState
   Queue -->|Optional grom/queue check| GHOut
@@ -196,14 +200,14 @@ docker build -t grom:dev .
 docker build -t grom-codex:dev -f docker/codex.Dockerfile .
 ```
 
-Once a release (such as `0.19.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.19.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.19.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
+Once a release (such as `0.21.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.21.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.21.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
 
 ```bash
-docker pull ghcr.io/onecraft-ai/grom:0.19.0
-docker pull ghcr.io/onecraft-ai/grom-codex:0.19.0   # or pass --pull to review-local
+docker pull ghcr.io/onecraft-ai/grom:0.21.0
+docker pull ghcr.io/onecraft-ai/grom-codex:0.21.0   # or pass --pull to review-local
 ```
 
-Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.19.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.19.0`:
+Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.21.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.21.0`:
 
 ```bash
 GROM_CLAUDE_CONTEXT="$PWD" \
@@ -239,7 +243,7 @@ rm -rf "$state"
 - `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
 - `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
 
-Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.19.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.21.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
 
 Codex with your own ChatGPT subscription, for a personal local run on your own machine only: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
@@ -250,7 +254,7 @@ Codex with your own ChatGPT subscription, for a personal local run on your own m
 
 ### Run from a Source Checkout
 
-With Node.js 24 on the host, from a GROM checkout:
+With Node.js 26 on the host, from a GROM checkout:
 
 ```bash
 npm ci && npm run build
@@ -300,7 +304,7 @@ From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t gr
 node dist/cli.js review-local <base> <head> --engine codex --credential subscription --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
-Once `0.19.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.19.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.19.0`.
+Once `0.21.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.21.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.21.0`.
 
 | Revision range (`onecraft-ai/grom`) | Change under review | Outcome | Tool calls | Duration | Weighted tokens (uncached input / cache-read input / output / reasoning) | Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -329,7 +333,7 @@ To try a review on your own repository before installing the GitHub App, see [5-
 
 ### 1. Scaffold an Instance Directory
 
-The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.19.0` for release `v0.19.0`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
+The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.21.0` for release `v0.21.0`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
 
 ```bash
 mkdir -p grom-instance
@@ -373,7 +377,7 @@ The optional Claude provider runs in one of two images, and `GROM_CLAUDE_IMAGE` 
 ```bash
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.19.0
+docker image inspect --format '{{.Id}}' grom-claude:0.21.0
 ```
 
 ### 3. Configure & Start the Stack
@@ -430,7 +434,7 @@ docker compose run --rm --no-deps grom doctor
 
 ### 5. Evaluate Review Quality Locally
 
-This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 24 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`; `GROM_STAND_CLAUDE_RUNTIME=messages_api` selects the Claude Messages runtime instead of the default `agent_sdk`):
+This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 26 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`; `GROM_STAND_CLAUDE_RUNTIME=messages_api` selects the Claude Messages runtime instead of the default `agent_sdk`):
 
 ```bash
 npm run stand -- <base-sha> <head-sha> --repo-root=/path/to/repo --stage=source
@@ -514,7 +518,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 
 We welcome issues, bug reports, and pull requests! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a PR. [`ROADMAP.md`](ROADMAP.md) shows where the project is heading, and [`docs/contributing-providers.md`](docs/contributing-providers.md) explains how to add a provider adapter.
 
-Contributors need Node.js 24. All commits require a Developer Certificate of Origin sign-off (`git commit -s`), and local changes must pass:
+Contributors need Node.js 26. All commits require a Developer Certificate of Origin sign-off (`git commit -s`), and local changes must pass:
 
 ```bash
 npm run agent:check && npm test && npm run lint && npm run format:check

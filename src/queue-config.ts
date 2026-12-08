@@ -1,4 +1,5 @@
 import { isAbsolute, join } from "node:path";
+import type { RepositoryRegistration } from "./repository-registry.js";
 
 export interface QueueConfig {
   readonly owner: string;
@@ -17,13 +18,19 @@ export interface QueueConfig {
   readonly mirrorDirectory: string;
 }
 
-export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConfig {
-  function requireValue(key: string, pattern: RegExp): string {
-    const value = env[key];
-    if (value === undefined || !pattern.test(value)) throw new Error(`Invalid or missing ${key}`);
-    return value;
-  }
+function requireValue(env: NodeJS.ProcessEnv, key: string, pattern: RegExp): string {
+  const value = env[key];
+  if (value === undefined || !pattern.test(value)) throw new Error(`Invalid or missing ${key}`);
+  return value;
+}
 
+function repositoryCoordinates(env: NodeJS.ProcessEnv): Pick<QueueConfig, "owner" | "name"> {
+  const name = requireValue(env, "GROM_QUEUE_REPO_NAME", /^[\w.-]+$/u);
+  if (name === "." || name === "..") throw new Error("Invalid GROM_QUEUE_REPO_NAME");
+  return { owner: requireValue(env, "GROM_QUEUE_REPO_OWNER", /^[a-z\d][a-z\d-]*$/iu), name };
+}
+
+export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConfig {
   function absolutePath(key: string, fallback?: string): string {
     const value = env[key] ?? fallback;
     if (value === undefined || !isAbsolute(value) || value.includes("\0")) {
@@ -33,13 +40,13 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
   }
 
   function interval(key: string, seconds: number): number {
-    const value = env[key] === undefined ? seconds : Number(requireValue(key, /^[1-9][0-9]*$/u));
+    const value =
+      env[key] === undefined ? seconds : Number(requireValue(env, key, /^[1-9][0-9]*$/u));
     if (value * 1000 > 2_147_483_647) throw new Error(`${key} exceeds the timer range`);
     return value * 1000;
   }
 
-  const name = requireValue("GROM_QUEUE_REPO_NAME", /^[\w.-]+$/u);
-  if (name === "." || name === "..") throw new Error("Invalid GROM_QUEUE_REPO_NAME");
+  const coordinates = repositoryCoordinates(env);
   const statePath = absolutePath("GROM_HOST_STATE_PATH");
   const webhookDebounceMs = interval("GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS", 5);
   const webhookMaxDebounceMs = interval("GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS", 30);
@@ -47,10 +54,9 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     throw new Error("GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS must not be below the debounce");
   }
   return {
-    owner: requireValue("GROM_QUEUE_REPO_OWNER", /^[a-z\d][a-z\d-]*$/iu),
-    name,
-    appId: requireValue("GROM_GITHUB_APP_ID", /^[1-9][0-9]*$/u),
-    installationId: requireValue("GROM_GITHUB_INSTALLATION_ID", /^[1-9][0-9]*$/u),
+    ...coordinates,
+    appId: requireValue(env, "GROM_GITHUB_APP_ID", /^[1-9][0-9]*$/u),
+    installationId: requireValue(env, "GROM_GITHUB_INSTALLATION_ID", /^[1-9][0-9]*$/u),
     privateKeyPath: absolutePath("GROM_GITHUB_APP_PRIVATE_KEY_PATH"),
     pollIntervalMs: interval("GROM_QUEUE_POLL_INTERVAL_SECONDS", 60),
     reconcileIntervalMs: interval("GROM_QUEUE_RECONCILE_INTERVAL_SECONDS", 600),
@@ -60,4 +66,44 @@ export function loadQueueConfig(env: NodeJS.ProcessEnv = process.env): QueueConf
     statePath,
     mirrorDirectory: absolutePath("GROM_QUEUE_MIRROR_DIR", join(statePath, "queue", "mirrors")),
   };
+}
+
+export type HostedQueueConfig = QueueConfig & Pick<RepositoryRegistration, "repositoryId">;
+
+export function loadHostedQueueConfigs(
+  env: NodeJS.ProcessEnv,
+  repositories: readonly RepositoryRegistration[],
+): HostedQueueConfig[] {
+  if (hasLegacyQueueFilter(env)) {
+    const { owner, name } = repositoryCoordinates(env);
+    const target = `${owner}/${name}`;
+    const registration = repositories.find(
+      (entry) => `${entry.owner}/${entry.name}`.toLowerCase() === target.toLowerCase(),
+    );
+    if (registration !== undefined) repositories = [registration];
+    else {
+      // Older serve configurations register one repository by ID alone.
+      const legacy = repositories.find(
+        (entry) => entry.owner === "*" && entry.installationId === env.GROM_GITHUB_INSTALLATION_ID,
+      );
+      if (legacy === undefined)
+        throw new Error(`Queue repository ${target} must be listed in repositories.json`);
+      repositories = [{ ...legacy, owner, name }];
+    }
+  }
+  return repositories
+    .filter(({ owner }) => owner !== "*")
+    .map(({ owner, name, installationId, repositoryId }) => ({
+      ...loadQueueConfig({
+        ...env,
+        GROM_GITHUB_INSTALLATION_ID: installationId,
+        GROM_QUEUE_REPO_OWNER: owner,
+        GROM_QUEUE_REPO_NAME: name,
+      }),
+      repositoryId,
+    }));
+}
+
+export function hasLegacyQueueFilter(env: NodeJS.ProcessEnv): boolean {
+  return env.GROM_QUEUE_REPO_OWNER !== undefined || env.GROM_QUEUE_REPO_NAME !== undefined;
 }

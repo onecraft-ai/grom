@@ -1,5 +1,5 @@
 import { accessSync, constants, lstatSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { analysisImagePresence, type openAnalysisContainerSession } from "./analysis-container.js";
 import { EngineExecutionError } from "./engines/contract.js";
 import { observeCodexApiKeyAuth } from "./engines/codex-agentic-review.js";
@@ -17,7 +17,7 @@ import {
 } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
-import { loadQueueConfig, type QueueConfig } from "./queue-config.js";
+import { loadHostedQueueConfigs } from "./queue-config.js";
 import { requireQueueGitVersion } from "./queue-git-mirror.js";
 import {
   claudeProvisioningFailure,
@@ -55,55 +55,90 @@ class ClaudeRuntimeMismatchError extends Error {}
 function validateQueueConfiguration(
   environment: NodeJS.ProcessEnv,
   configuration: ServeConfiguration,
-): QueueConfig | undefined {
-  if (
-    environment.GROM_QUEUE_REPO_OWNER === undefined &&
-    environment.GROM_QUEUE_REPO_NAME === undefined
-  ) {
-    return undefined;
-  }
-  const queue = loadQueueConfig({
-    ...environment,
-    // The deployment registry supplies the installation ID when the environment omits it.
-    GROM_GITHUB_INSTALLATION_ID:
-      environment.GROM_GITHUB_INSTALLATION_ID ?? configuration.githubInstallationId,
-  });
-  const repository = `${queue.owner}/${queue.name}`;
-  if (
-    !configuration.githubRepositories?.some(
-      ({ owner, name }) => `${owner}/${name}`.toLowerCase() === repository.toLowerCase(),
-    )
-  ) {
-    throw new Error(`Queue repository ${repository} must be listed in repositories.json`);
-  }
-  return queue;
+  enabled: boolean,
+) {
+  if (!enabled) return [];
+  return loadHostedQueueConfigs(
+    {
+      ...environment,
+      GROM_GITHUB_INSTALLATION_ID:
+        environment.GROM_GITHUB_INSTALLATION_ID ?? configuration.githubInstallationId,
+    },
+    configuration.githubRepositories ?? [],
+  );
 }
 
-function checkQueueMirrorDirectory(path: string, hostStatePath: string | null): string {
+function queueDeprecationWarning(environment: NodeJS.ProcessEnv): string[] {
+  return Object.keys(environment).some(
+    (key) => key.startsWith("GROM_QUEUE_REPO_") && environment[key] !== undefined,
+  )
+    ? ["GROM_QUEUE_REPO_* is deprecated. Use instance queue.enabled and repositories.json."]
+    : [];
+}
+
+function checkQueueMirrorDirectory(
+  path: string,
+  hostStatePath: string | null,
+  boundary: "inside-state" | "outside-snapshots",
+): string {
   let directory = path;
   while (lstatSync(directory, { throwIfNoEntry: false }) === undefined) {
     directory = dirname(directory);
   }
   const exists = directory === path;
-  assertHostVisiblePath(
-    path,
-    hostStatePath,
-    "Queue mirror directory",
-    exists ? "outside-snapshots" : "inside-state",
-  );
   try {
     if (!statSync(directory).isDirectory()) throw new Error("Path must be a directory");
     accessSync(directory, constants.W_OK | constants.X_OK);
   } catch (cause) {
     throw new Error("Queue mirror directory must be writable or creatable", { cause });
   }
+  assertHostVisiblePath(path, hostStatePath, "Queue mirror directory", boundary);
   return exists ? "writable" : "creatable";
+}
+
+async function inspectQueue(
+  queueConfigs: ReturnType<typeof validateQueueConfiguration>,
+  hostStatePath: string | null,
+) {
+  const [queueConfig] = queueConfigs;
+  if (queueConfig === undefined) return undefined;
+  const root = queueConfig.mirrorDirectory;
+  const boundary = lstatSync(root, { throwIfNoEntry: false })
+    ? "outside-snapshots"
+    : "inside-state";
+  checkQueueMirrorDirectory(root, hostStatePath, boundary);
+  const repositories = queueConfigs.map(({ owner, name, repositoryId, installationId }) => {
+    const mirrorDirectory = join(root, `${repositoryId}.git`);
+    if (lstatSync(mirrorDirectory, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Invalid queue mirror directory for ${owner}/${name}: symbolic link`);
+    }
+    return {
+      repository: `${owner}/${name}`,
+      repositoryId,
+      installationId,
+      repositoryRegistered: true,
+      mirrorDirectory,
+      mirrorStatus: checkQueueMirrorDirectory(mirrorDirectory, hostStatePath, boundary),
+    };
+  });
+  const gitVersion = await requireQueueGitVersion(root);
+  const databasePath = join(queueConfig.statePath, "queue", "grom-queue.sqlite");
+  assertHostVisiblePath(databasePath, hostStatePath, "Queue database");
+  const ledger = {
+    databasePath,
+    ...(statSync(databasePath, { throwIfNoEntry: false }) === undefined
+      ? { quickCheck: "missing" }
+      : verifyDatabasePath(databasePath)),
+  };
+  return { configurationValid: true, repositories, gitVersion, ledger };
 }
 
 export function validateConfiguration(environment: NodeJS.ProcessEnv = process.env): unknown {
   const configuration = loadServeConfiguration(environment);
-  const resolved = resolveGromConfig(loadInstanceConfig(environment), undefined);
-  validateQueueConfiguration(environment, configuration);
+  const instance = loadInstanceConfig(environment);
+  const resolved = resolveGromConfig(instance, undefined);
+  validateQueueConfiguration(environment, configuration, instance.queue?.enabled === true);
+  const warnings = queueDeprecationWarning(environment);
   if (resolved.config.engine.providers.codex.enabled) {
     const failure = codexProvisioningFailure(
       configuration,
@@ -127,6 +162,7 @@ export function validateConfiguration(environment: NodeJS.ProcessEnv = process.e
     repositories: configuration.githubRepositories ?? [],
     listenAddress: `${configuration.listenHost}:${String(configuration.listenPort)}`,
     publicationMode: resolved.config.review.publicationMode,
+    ...(warnings.length === 0 ? {} : { warnings }),
   };
 }
 
@@ -177,18 +213,13 @@ export async function runDoctor(
   const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
   const hostStatePath = resolveHostStatePath(environment);
   assertHostVisiblePath(configuration.databasePath, hostStatePath, "GROM database");
-  const queueConfig = validateQueueConfiguration(environment, configuration);
-  const queue =
-    queueConfig === undefined
-      ? undefined
-      : {
-          configurationValid: true,
-          repository: `${queueConfig.owner}/${queueConfig.name}`,
-          repositoryRegistered: true,
-          mirrorDirectory: queueConfig.mirrorDirectory,
-          mirrorStatus: checkQueueMirrorDirectory(queueConfig.mirrorDirectory, hostStatePath),
-          gitVersion: await requireQueueGitVersion(queueConfig.mirrorDirectory),
-        };
+  const queueConfigs = validateQueueConfiguration(
+    environment,
+    configuration,
+    instanceConfig.queue?.enabled === true,
+  );
+  const warnings = queueDeprecationWarning(environment);
+  const queue = await inspectQueue(queueConfigs, hostStatePath);
   const codexSubscriptionHome = subscriptionHomePath(
     resolvedInstance.engine.providers.codex,
     configuration.codexHomePath,
@@ -453,6 +484,7 @@ export async function runDoctor(
     permissions: requiredPermissions,
     repositories: repositoryResults,
     ...(queue === undefined ? {} : { queue }),
+    ...(warnings.length === 0 ? {} : { warnings }),
     storage: verifyDatabasePath(configuration.databasePath),
     providers: {
       codex: codexStatus,

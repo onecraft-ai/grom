@@ -24,7 +24,6 @@ import { QueueRunner } from "./queue-runner.js";
 import { QueueCheckRunSync, type QueuePolicy } from "./queue-runtime-policy.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { QueueSpeculation } from "./queue-speculation.js";
-import { verifyQueueReplay } from "./queue-state-machine.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 type RunnerOptions = Omit<ConstructorParameters<typeof QueueRunner>[0], "modes" | "queuePolicy"> & {
@@ -387,7 +386,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     runner = makeRunner();
     const cycle = () => runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
     const batchFor = (oid: string) =>
-      [...repository.loadSnapshot().batches.values()].find((batch) => batch.batchSha === oid);
+      [...repository.loadSnapshot(String(repositoryId)).batches.values()].find(
+        (batch) => batch.batchSha === oid,
+      );
     await cycle();
     assert.equal(publications.length, 0);
     assert.equal(updates.length, 0);
@@ -455,7 +456,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         batchFor(second.afterOid)?.members.map(({ itemId }) => itemId),
         batch?.members.map(({ itemId }) => itemId),
       );
-      assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+      assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
       await repository.close();
       repository = await openQueueRepository(database);
       runner = makeRunner();
@@ -486,11 +487,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     if (scenario === "shadow_downgrade" || scenario === "disabled_downgrade") {
       if (scenario === "shadow_downgrade") mode = "shadow";
       else enabled = false;
-      const before = repository.loadSnapshot().batches.size;
+      const before = repository.loadSnapshot(String(repositoryId)).batches.size;
       const readsBeforeDisable = mirrorReads;
       await cycle();
       if (!enabled) {
-        assert.equal(repository.loadSnapshot().batches.size, before);
+        assert.equal(repository.loadSnapshot(String(repositoryId)).batches.size, before);
         assert.equal(mirrorReads, readsBeforeDisable);
       }
       assert.equal(batchFor(first.afterOid)?.state, "superseded");
@@ -507,7 +508,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       await cycle();
       assert.equal(await readRef(first.ref), null);
       assert.deepEqual(seenAtDeletion, ["superseded"]);
-      assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+      assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
       return;
     } else if (scenario === "mode_retry_cap") {
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -592,7 +593,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           await cycle();
           assert.equal(await readRef(first.ref), null);
           assert.deepEqual(seenAtDeletion, ["landed"]);
-          assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+          assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
           return;
         }
       }
@@ -665,8 +666,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         assert.equal(await readRef(second.ref), null);
         assert.equal(batchFor(second.afterOid)?.state, "landed");
         assert.equal(
-          [...repository.loadSnapshot().items.values()].find(({ prNumber }) => prNumber === 2)
-            ?.state,
+          [...repository.loadSnapshot(String(repositoryId)).items.values()].find(
+            ({ prNumber }) => prNumber === 2,
+          )?.state,
           "queued",
         );
       } else if (scenario === "interaction") {
@@ -691,14 +693,15 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         assert.equal(await readRef(second.ref), null);
         assert.equal(publications.length, 2);
         assert.equal(
-          [...repository.loadSnapshot().items.values()].find(({ prNumber }) => prNumber === 2)
-            ?.state,
+          [...repository.loadSnapshot(String(repositoryId)).items.values()].find(
+            ({ prNumber }) => prNumber === 2,
+          )?.state,
           "queued",
         );
       }
     }
     assert.equal(await readRef(first.ref), null);
     assert.ok(updates.some(({ ref, afterOid }) => ref === first.ref && afterOid === zero));
-    assert.deepEqual(verifyQueueReplay(repository).mismatches, []);
+    assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
   });
 }

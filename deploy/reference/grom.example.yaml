@@ -61,7 +61,8 @@ quota:
     maxInvocationsPerRepository: 200
     maxInvocationsPerInstance: 200
 
-# Merge queue defaults. The selected repository's exact-base configuration must also opt in.
+# Merge queue defaults. Each registered repository must also opt in through
+# its exact-base .grom/grom.yaml.
 # queue:
 #   enabled: false
 #   mode: shadow

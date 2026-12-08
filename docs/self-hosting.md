@@ -14,7 +14,7 @@ Two outbound paths are separate, and only one of them is yours to restrict (see 
 ## Prerequisites
 
 - **OS:** Linux host (Docker Engine / Docker Compose v2)
-- **Node.js:** not needed to run GROM; `24.x` (`>=24.18.1 <25`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
+- **Node.js:** not needed to run GROM; `26.x` (`>=26 <27`) only for developing from a source checkout (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
 - **Public HTTPS endpoint:** Reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) forwarding `POST /webhooks/github` to `127.0.0.1:8787`
 - **Provider credentials:** An OpenAI API key (`OPENAI_API_KEY`, Codex) and/or an Anthropic API key (`ANTHROPIC_API_KEY`, Claude). For Claude, an operator-controlled Anthropic-compatible gateway (`credential: gateway`) is the alternative, and `engine.providers.claude.runtime` selects between the default `agent_sdk` runtime and the `messages_api` runtime. Read [`compliance.md`](compliance.md) before choosing a credential mode; all modes are described in [`providers.md`](providers.md).
 
@@ -60,7 +60,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --webhook-url https://your-domain.example/webhooks/github
 ```
 
-On a host with Node.js 24 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
+On a host with Node.js 26 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
 
 ```sh
 grom init --directory ./grom-instance --github-app --webhook-url https://grom.example.com/webhooks/github
@@ -105,7 +105,7 @@ Then run plain `init` as described in step 2 and place the key and the webhook s
 
 If you registered the App with `--github-app` in step 1, `init` has already scaffolded the directory, written both secret files, and created `.env`: skip the `init` command and the secret placement below and only apply the permissions (the `.env` line keeps the `.env` it created). Plain `init` never overwrites existing files, so running it again is harmless.
 
-Otherwise, create the instance directory owned by the operating user, then run `init` from the released coordinator image with that directory mounted at `/out` (or copy [`deploy/reference/`](../deploy/reference/README.md) from the repository instead). Copy the pinned reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of the [GitHub Release](https://github.com/onecraft-ai/grom/releases); the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>` (for example `:0.19.0` for release `v0.19.0`), but only the digest is immutable:
+Otherwise, create the instance directory owned by the operating user, then run `init` from the released coordinator image with that directory mounted at `/out` (or copy [`deploy/reference/`](../deploy/reference/README.md) from the repository instead). Copy the pinned reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of the [GitHub Release](https://github.com/onecraft-ai/grom/releases); the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>` (for example `:0.21.0` for release `v0.21.0`), but only the digest is immutable:
 
 ```sh
 sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/grom
@@ -160,10 +160,10 @@ The Claude provider has two runtimes, and `GROM_CLAUDE_IMAGE` must point to the 
 cd /srv/grom
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.19.0
+docker image inspect --format '{{.Id}}' grom-claude:0.21.0
 ```
 
-The build tags `grom-claude:0.19.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
+The build tags `grom-claude:0.21.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
 
 ### Building from Source (or Pre-Release Checkout)
 
@@ -180,7 +180,7 @@ docker build -t grom:local .
 docker build -f docker/codex.Dockerfile -t grom-codex:local .
 
 # 3. Claude provider image (if using Claude with the default agent_sdk runtime)
-docker build -f docker/claude.Dockerfile -t grom-claude:0.19.0 .
+docker build -f docker/claude.Dockerfile -t grom-claude:0.21.0 .
 
 # 3b. Claude Messages provider image (if using Claude with runtime: messages_api)
 docker build -f docker/claude-messages.Dockerfile -t grom-claude-messages:local .
@@ -213,7 +213,7 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 - `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
-- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.19.0` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
+- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.21.0` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
 - `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider explicitly set to `credential: subscription` (not available with `runtime: messages_api`), or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optionally supplemented by `ANTHROPIC_CUSTOM_HEADERS`, which does not replace the token) for Claude `credential: gateway`; with `runtime: messages_api`, an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the place of the token, and `CLAUDE_CODE_OAUTH_TOKEN` does not authenticate that runtime
 
 `config/repositories.json` lists the repositories GROM serves: 1–100 repositories of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
@@ -255,11 +255,22 @@ To write the file by hand instead, use this format:
 
 ### Merge Queue
 
-1. Set `queue.enabled: true` in the instance's `config/grom.yaml`. Set both `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` in `.env` and include that repository in `config/repositories.json`.
-2. Set `queue.enabled: true` in the repository's `.grom/grom.yaml` on the target branch. Start in `shadow` mode to observe the queue. The [queue configuration](configuration.md#merge-queue-participation) describes the requirements for `canary` and `active`.
+1. Set `queue.enabled: true` in the instance's `config/grom.yaml` and list the repositories in `config/repositories.json`.
+2. Set `queue.enabled: true` in each participating repository's `.grom/grom.yaml` on its default branch. GROM reads the file at the exact base SHA. Start in `shadow` mode to observe the queue. The [queue configuration](configuration.md#merge-queue-participation) describes the requirements for `canary` and `active`.
 3. Configure the required CI workflows to run on `push` to `grom-queue/**` so they test the speculative batch commits. Check workflow filters as well as branch triggers.
 4. Before enabling `active` mode, add the GitHub App to the target branch ruleset bypass list so it can push the verified batch directly to the target branch.
-5. Monitor queue throughput and latency with `grom queue report --since 12h` and verify SQLite ledger parity anytime with `grom queue replay --verify`.
+5. Monitor queue throughput and latency with `grom queue report --since 12h --repo owner/name` and verify SQLite ledger parity anytime with `grom queue replay --verify --repo owner/name`. In Compose, pass the same arguments after `docker compose run --rm --no-deps grom`. See [Queue CLI Commands](../README.md#queue-cli-commands) for all options and the behavior when `--repo` is omitted.
+
+Registered repositories that leave the queue disabled stay dormant. GROM conditionally polls their default-branch heads and reuses the saved `.grom/grom.yaml` policy on `304 Not Modified`. A default-branch push wakes the runner to check the exact-base policy again.
+
+#### Migrating from the Single-Repository Filter
+
+The optional pair `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` still limits the hosted queue to one repository. An enabled instance logs `queue.config_deprecated` when it sees the filter.
+
+1. Before removing either variable, audit `.grom/grom.yaml` on the default branch of every repository in `config/repositories.json`. Confirm that only intended repositories opt in and that each resolves to the intended mode. For an older registration that supplies only a repository ID, add a named entry to `config/repositories.json` with the same repository ID and its installation ID.
+2. Back up `state/queue/grom-queue.sqlite` (`<GROM_HOST_STATE_PATH>/queue/grom-queue.sqlite`) using SQLite's online backup facility or a consistent filesystem copy after stopping the coordinator, including any remaining WAL file. Record a scoped report for each repository with existing history and verify it with `grom queue replay --verify --repo <id>`.
+3. Remove both variables from `.env` and recreate the coordinator with the updated environment. Keep the existing state volume. Use scoped reports and replay again to verify that each repository's existing history is still readable and replay has zero mismatches.
+4. Verify a second repository in its intended `shadow` or `active` mode. With an opted-in PR, confirm a shadow assembly in the scoped report or verify exact-candidate CI and landing for an active queue. Check that the first repository still reports independently.
 
 ## 5. Validate, Start & Verify
 
@@ -276,7 +287,7 @@ docker compose run --rm --no-deps grom doctor
 A healthy `doctor` check confirms:
 - GitHub App identity and required installation permissions (`issues:write`, `pull_requests:write`, `checks:write`, `contents:write`, `metadata:read`, `statuses:read`, `actions:read`)
 - Repository authority and default branch resolution
-- When a queue repository is configured, valid queue settings, registry membership, a writable mirror directory or one that can be created under state, and Git 2.38 or newer
+- When the instance queue is enabled for registered repositories, valid queue settings, a writable mirror directory or one that can be created under state, and Git 2.38 or newer
 - SQLite quick check and zero foreign-key violations
 - Enabled provider image availability and auth/quota status; for `credential: api_key`, and for both credentials of the Claude `messages_api` runtime, only that the provider inside the image loaded the credential (`verification: "local_configuration"`, `authenticated: null`), not that it is valid or has credit or model access
 - That `GROM_CLAUDE_IMAGE` fits `engine.providers.claude.runtime`, by its `org.onecraft-ai.grom.claude-runtime` label: a failure names `claude_image_missing`, `claude_image_inspect_failed`, `claude_runtime_mismatch`, or `claude_auth_unavailable`
@@ -303,6 +314,16 @@ Terminate public webhook HTTPS with **Caddy 2.10 or newer** (built with Go 1.24+
   ```sh
   openssl s_client -connect <host>:443 -groups X25519MLKEM768 -brief
   ```
+
+Measured container TLS baseline (Node `26.14.0` / OpenSSL `3.5.9`, Debian Trixie `git 2.47.3` / `libgnutls30t64 3.8.9`, `@anthropic-ai/claude-agent-sdk 0.3.337`, `@openai/codex 0.174.0`):
+
+| Client / Stack | Endpoint | TLS Version | Negotiated Group | Cipher |
+| --- | --- | --- | --- | --- |
+| Coordinator (`Node 26.14.0` / `OpenSSL 3.5.9`) | `api.github.com:443` | `TLSv1.3` | `X25519` | `TLS_AES_128_GCM_SHA256` |
+| Coordinator (`git 2.47.3` / `libcurl` + `libgnutls30t64 3.8.9`) | `github.com:443` | `TLSv1.3` | Not exposed in `GIT_CURL_VERBOSE` | `ECDHE_RSA_AES_128_GCM_SHA256` (`libcurl`/`GnuTLS` log) |
+| Claude image (`Node 26.14.0` / `OpenSSL 3.5.9`, `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`) | `api.anthropic.com:443` | `TLSv1.3` | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` |
+| Codex image (`Node 26.14.0` / `OpenSSL 3.5.9` probe; Codex CLI uses its native TLS stack) | `api.openai.com:443` | `TLSv1.3` | `X25519MLKEM768` (Node/OpenSSL probe) | `TLS_AES_256_GCM_SHA384` |
+| Webhook reverse proxy (`Caddy v2.11.4`, verified via `openssl s_client -groups X25519MLKEM768`) | `<webhook-host>:443` | `TLSv1.3` | `X25519MLKEM768` | `TLS_AES_128_GCM_SHA256` |
 
 ### Secret Rotation, State Encryption & Host Administration
 
