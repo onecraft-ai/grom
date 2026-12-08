@@ -134,6 +134,7 @@ export async function loadProjectSizeBinding(input: {
         } }
       }`,
       { organization: project.organization, number: project.number },
+      { owner: input.owner, name: input.repository },
     ),
   );
   const projectNode = record(record(record(dictionary?.data)?.organization)?.projectV2);
@@ -244,6 +245,7 @@ export async function applyProjectSize(input: {
         field: input.binding.fieldId,
         option: option.id,
       },
+      { owner: input.owner, name: input.repository },
     ),
   );
   if (Array.isArray(mutation?.errors) && mutation.errors.length > 0) {
