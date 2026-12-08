@@ -210,7 +210,10 @@ function runScopedRequest(request: ReviewEngineRequest, passes: number): ReviewE
     budgets: {
       ...budgets,
       maxOutputBytes: budgets.maxOutputBytes * passes,
-      maxWeightedTokens: budgets.maxWeightedTokens * passes,
+      maxWeightedTokens:
+        budgets.maxWeightedTokens === "unlimited"
+          ? "unlimited"
+          : budgets.maxWeightedTokens * passes,
       maxCostMicrounits: budgets.maxCostMicrounits * passes,
     },
   };

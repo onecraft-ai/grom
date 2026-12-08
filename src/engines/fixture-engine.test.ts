@@ -326,6 +326,22 @@ test("cancellation, deadline, and output budgets fail with typed outcomes", asyn
       return true;
     },
   );
+  const unlimitedResult = await executeEngine(
+    {
+      descriptor: fixture.descriptor,
+      async execute(request, signal) {
+        const result = await fixture.execute(request, signal);
+        return { ...result, usage: { ...result.usage, weightedTokens: 5_000_000 } };
+      },
+    },
+    {
+      ...reviewRequest(),
+      budgets: { ...reviewRequest().budgets, maxWeightedTokens: "unlimited" },
+    },
+    new AbortController().signal,
+    () => 1,
+  );
+  assert.equal(unlimitedResult.usage.weightedTokens, 5_000_000);
 
   const cyclic: { self?: unknown } = {};
   cyclic.self = cyclic;

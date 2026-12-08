@@ -614,7 +614,9 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
       Math.min(result.usage.inputTokens, result.usage.cachedInputTokens) +
       result.usage.outputTokens +
       (result.usage.reasoningTokens ?? 0);
-    const budgetExhausted = weightedTokens > request.budgets.maxWeightedTokens;
+    const budgetExhausted =
+      request.budgets.maxWeightedTokens !== "unlimited" &&
+      weightedTokens > request.budgets.maxWeightedTokens;
     return {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: request.workflow,

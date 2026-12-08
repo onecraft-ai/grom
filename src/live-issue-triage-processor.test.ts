@@ -4302,7 +4302,7 @@ test("analysis and specification receive the configured 30-minute deep deadline"
   const budgetEvents: Array<{
     workflow?: "issue_triage" | "issue_specification";
     timeoutMs?: number;
-    maxWeightedTokens?: number;
+    maxWeightedTokens?: number | "unlimited";
   }> = [];
   const processor = new LiveIssueTriageProcessor({
     repository,

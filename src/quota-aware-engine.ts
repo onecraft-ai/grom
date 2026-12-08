@@ -11,8 +11,21 @@ import { randomUUID } from "node:crypto";
 export interface UnreadableQuotaPolicy {
   readonly windowMs: number;
   readonly instanceWindowMs?: number;
-  readonly repositoryLimit: number;
-  readonly instanceLimit: number;
+  readonly repositoryLimit: number | "unlimited";
+  readonly instanceLimit: number | "unlimited";
+}
+
+export function isValidQuotaLimit(value: number | "unlimited"): boolean {
+  return value === "unlimited" || (Number.isSafeInteger(value) && value >= 1);
+}
+
+export function narrowQuotaLimit(
+  repositoryLimit: number | "unlimited",
+  instanceLimit: number | "unlimited",
+): number | "unlimited" {
+  if (instanceLimit === "unlimited") return repositoryLimit;
+  if (repositoryLimit === "unlimited") return instanceLimit;
+  return Math.min(repositoryLimit, instanceLimit);
 }
 
 interface QuotaObservationEvent {
@@ -80,10 +93,10 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
       policy.windowMs < 1 ||
       (policy.instanceWindowMs !== undefined &&
         (!Number.isSafeInteger(policy.instanceWindowMs) || policy.instanceWindowMs < 1)) ||
-      !Number.isSafeInteger(policy.repositoryLimit) ||
-      policy.repositoryLimit < 1 ||
-      !Number.isSafeInteger(policy.instanceLimit) ||
-      policy.instanceLimit < policy.repositoryLimit
+      !isValidQuotaLimit(policy.repositoryLimit) ||
+      !isValidQuotaLimit(policy.instanceLimit) ||
+      (policy.instanceLimit !== "unlimited" &&
+        (policy.repositoryLimit === "unlimited" || policy.instanceLimit < policy.repositoryLimit))
     ) {
       throw new Error("quota configuration policy is invalid");
     }
