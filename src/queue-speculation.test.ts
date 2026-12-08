@@ -356,9 +356,11 @@ test("speculation assembles, bisects, and replays batches larger than 16 members
   });
   const afterBisect = [...repository.loadSnapshot("100").batches.values()];
   assert.equal(afterBisect.length, 2);
-  assert.equal(afterBisect[0]?.state, "split");
-  assert.equal(afterBisect[1]?.state, "testing");
-  assert.equal(afterBisect[1]?.members.length, 9);
+  const splitBatch = afterBisect.find((batch) => batch.id === initialBatches[0]?.id);
+  const childBatch = afterBisect.find((batch) => batch.id !== initialBatches[0]?.id);
+  assert.equal(splitBatch?.state, "split");
+  assert.equal(childBatch?.state, "testing");
+  assert.equal(childBatch?.members.length, 9);
   assert.equal(published.length, 2);
 
   const replayed = replayQueueEvents(repository.listEvents("100").map(({ event }) => event));
