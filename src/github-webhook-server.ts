@@ -14,7 +14,23 @@ import { type QueueRepository, queueDeliveryDispositions } from "./storage/queue
 import type { CoordinatorRepository, JsonObject, RecordDelivery } from "./storage/repository.js";
 import { issueSemanticActions } from "./storage/repository.js";
 
-export const maxGitHubWebhookBodyBytes = 5 * 1024 * 1024;
+export const maxGitHubWebhookBodyBytes = 25 * 1024 * 1024;
+export const webhookMaxBodyBytesEnvVar = "GROM_WEBHOOK_MAX_BODY_BYTES";
+
+export function loadGitHubWebhookMaxBodyBytes(
+  environment: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = environment[webhookMaxBodyBytesEnvVar];
+  if (raw === undefined) return maxGitHubWebhookBodyBytes;
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    throw new Error(`${webhookMaxBodyBytesEnvVar} must be a positive integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${webhookMaxBodyBytesEnvVar} must be a positive integer`);
+  }
+  return value;
+}
 
 interface GitHubWebhookServerOptions {
   readonly repository: CoordinatorRepository;
@@ -622,7 +638,7 @@ export function createGitHubWebhookServer(options: GitHubWebhookServerOptions): 
         name: "*",
       },
     ],
-    maxBodyBytes: options.maxBodyBytes ?? maxGitHubWebhookBodyBytes,
+    maxBodyBytes: options.maxBodyBytes ?? loadGitHubWebhookMaxBodyBytes(),
     nowMs: options.nowMs ?? Date.now,
     nextId: options.nextId ?? randomUUID,
     appSlug: options.appSlug ?? "grom",
