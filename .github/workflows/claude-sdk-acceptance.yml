@@ -1,0 +1,50 @@
+name: Claude SDK Acceptance
+
+on:
+  pull_request:
+    paths:
+      - "docker/claude/**"
+      - "docker/claude.Dockerfile"
+      - "src/engines/claude-*"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - "scripts/security-container-acceptance.mjs"
+      - "src/security-acceptance.test.ts"
+      - ".github/workflows/claude-sdk-acceptance.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docker/claude/**"
+      - "docker/claude.Dockerfile"
+      - "src/engines/claude-*"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - "scripts/security-container-acceptance.mjs"
+      - "src/security-acceptance.test.ts"
+      - ".github/workflows/claude-sdk-acceptance.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  claude-sdk-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build in the pinned runtime
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e npm_config_cache=/tmp/npm-cache \
+            -v "$PWD:$PWD" -w "$PWD" \
+            node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 \
+            sh -lc 'npm ci --no-audit --no-fund && npm run build'
+      - name: Prove grom-claude Agent SDK safeInit
+        run: node scripts/security-container-acceptance.mjs --mode=claude-sdk
