@@ -1701,3 +1701,188 @@ test("continuous targeted webhooks still trigger a scheduled full poll on nextFu
     await host.close();
   }
 });
+
+test("command rejection notification 403 falls back to update-only grom/queue check run and logs diagnostics", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const activeInstance = parseGromConfig(
+    "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n",
+  );
+  const { host } = await openRegisteredQueue(t, [sample], "60", activeInstance, "1");
+  t.after(() => host.close());
+  const logs: { event: string; reasonCode?: string; status?: string; checkRunId?: string }[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.command_rejection_')) logs.push(JSON.parse(line));
+    return write(...args);
+  });
+
+  const base = "a".repeat(40);
+  const head1 = "b".repeat(40);
+  const head2 = "c".repeat(40);
+  const patchedCheckRuns: Array<{ id: string; body: Record<string, unknown> }> = [];
+  const postedCheckRuns: unknown[] = [];
+  const fallbackHandled = Promise.withResolvers<void>();
+  const maybeResolve = () => {
+    if (
+      logs.some((l) => l.event === "queue.command_rejection_fallback_published") &&
+      logs.some((l) => l.event === "queue.command_rejection_fallback_skipped")
+    ) {
+      fallbackHandled.resolve();
+    }
+  };
+
+  mockQueueReads(t, [sample], (_reg, resource, _url, init) => {
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(
+          "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n",
+        ).toString("base64"),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: 100 } },
+        head: { sha: head1, repo: { id: 100 } },
+      });
+    }
+    if (resource === "/pulls/2") {
+      return Response.json({
+        number: 2,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: 100 } },
+        head: { sha: head2, repo: { id: 100 } },
+      });
+    }
+    if (resource === "/collaborators/outsider/permission") {
+      return Response.json({ permission: "read", user: { id: 40004, login: "outsider" } });
+    }
+    if (
+      (resource === "/issues/comments/8001/reactions" ||
+        resource === "/issues/comments/8002/reactions" ||
+        resource === "/issues/1/comments" ||
+        resource === "/issues/2/comments") &&
+      init?.method === "POST"
+    ) {
+      return Response.json({}, { status: 403 });
+    }
+    if (resource === `/commits/${head1}/check-runs`) {
+      return Response.json({
+        check_runs: [
+          {
+            id: 9501,
+            name: "grom/queue",
+            external_id: `grom-queue:${sample.repositoryId}:1:${head1}`,
+            status: "queued",
+            output: {
+              title: "Waiting in the merge queue",
+              summary: `Pull request #1 at \`${head1}\` is waiting in the merge queue.`,
+            },
+            app: { id: 7, slug: "grom" },
+          },
+        ],
+      });
+    }
+    if (resource === `/commits/${head2}/check-runs`) {
+      return Response.json({ check_runs: [] });
+    }
+    if (resource === "/check-runs" && init?.method === "POST") {
+      postedCheckRuns.push(JSON.parse(String(init.body)));
+      return Response.json({ id: 9999 }, { status: 201 });
+    }
+    if (resource === "/check-runs/9501" && init?.method === "PATCH") {
+      const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+      patchedCheckRuns.push({ id: "9501", body: parsed });
+      setImmediate(maybeResolve);
+      return Response.json({ id: 9501 });
+    }
+    return undefined;
+  });
+
+  for (const [id, prNumber, commentId] of [
+    ["fallback-hit", 1, 8001],
+    ["fallback-absent", 2, 8002],
+  ] as const) {
+    recordQueueWebhookDelivery({
+      repository: host.repository,
+      deliveryId: id,
+      eventName: "issue_comment",
+      payload: {
+        action: "created",
+        installation: { id: Number(sample.installationId) },
+        repository: {
+          id: Number(sample.repositoryId),
+          full_name: `${sample.owner}/${sample.name}`,
+        },
+        issue: { number: prNumber, pull_request: {} },
+        comment: {
+          id: commentId,
+          body: "/grom queue",
+          created_at: new Date().toISOString(),
+          user: { id: 40004, login: "outsider", type: "User" },
+        },
+      },
+      receivedAtMs: Date.now(),
+      nextId: () => id,
+    });
+  }
+
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([fallbackHandled.promise, stopped.promise]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(postedCheckRuns.length, 0);
+    assert.ok(patchedCheckRuns.length >= 1);
+    const patchedBody = patchedCheckRuns[0]?.body as {
+      status?: string;
+      conclusion?: string;
+      output?: { title?: string; summary?: string };
+    };
+    assert.equal(patchedBody.status, undefined);
+    assert.equal(patchedBody.conclusion, undefined);
+    assert.ok(patchedBody.output?.summary?.includes("was rejected"));
+    assert.ok(patchedBody.output?.summary?.includes("command_stale_head"));
+    // Subsequent QueueCheckRunSync.sync() preserves the rejection note in output.summary.
+    for (const patch of patchedCheckRuns) {
+      const summary = (patch.body as { output?: { summary?: string } }).output?.summary;
+      assert.ok(summary?.includes("command_stale_head"));
+    }
+    assert.ok(
+      logs.some(
+        (l) => l.event === "queue.command_rejection_fallback_published" && l.status === "updated",
+      ),
+    );
+    assert.ok(
+      logs.some(
+        (l) =>
+          l.event === "queue.command_rejection_fallback_skipped" &&
+          l.reasonCode === "check_run_absent",
+      ),
+    );
+  } finally {
+    await host.close();
+  }
+});

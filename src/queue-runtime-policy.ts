@@ -419,9 +419,32 @@ export class QueueCheckRunSync {
   readonly #publish: QueueCheckRunPublisher;
   /** The last state settled on GitHub per pull request head, including "no check run". */
   readonly #published = new Map<string, string>();
+  /** Command rejection fallback notes preserved across syncs per pull request head. */
+  readonly #rejectionNotes = new Map<string, string>();
 
   constructor(publish: QueueCheckRunPublisher) {
     this.#publish = publish;
+  }
+
+  /** Records a rejection note for `(prNumber, headSha)` so subsequent syncs preserve it. */
+  recordRejectionNote(prNumber: number, headSha: string, note: string): void {
+    const prefix = `${String(prNumber)}:`;
+    for (const key of this.#rejectionNotes.keys()) {
+      if (key.startsWith(prefix)) this.#rejectionNotes.delete(key);
+    }
+    this.#rejectionNotes.set(`${prefix}${headSha}`, note);
+  }
+
+  /** Clears the rejection note for `(prNumber, headSha)` (or all heads of `prNumber`). */
+  clearRejectionNote(prNumber: number, headSha?: string): void {
+    const prefix = `${String(prNumber)}:`;
+    if (headSha !== undefined) {
+      this.#rejectionNotes.delete(`${prefix}${headSha}`);
+      return;
+    }
+    for (const key of this.#rejectionNotes.keys()) {
+      if (key.startsWith(prefix)) this.#rejectionNotes.delete(key);
+    }
   }
 
   /** Forgets what was settled for a pull request, so the next sync checks GitHub again. */
@@ -445,6 +468,7 @@ export class QueueCheckRunSync {
     const { verify: _verify, ...target } = input;
     const result = await this.#publish({ ...target, state: "landed", createIfMissing: true });
     if (result.status === "skipped") return false;
+    this.#rejectionNotes.delete(key);
     this.#published.set(key, "landed:");
     return true;
   }
@@ -485,7 +509,8 @@ export class QueueCheckRunSync {
       view.state === "evicted" &&
       view.reasonCode === "singleton_failure_confirmed" &&
       input.policy.optIn.commands;
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}`;
+    const rejectionNote = this.#rejectionNotes.get(key);
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${rejectionNote ?? ""}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -496,6 +521,7 @@ export class QueueCheckRunSync {
       state: view.state,
       ...(view.reasonCode === undefined ? {} : { reasonCode: view.reasonCode }),
       enableRequeueAction: input.policy.optIn.commands,
+      ...(rejectionNote === undefined ? {} : { rejectionNote }),
       createIfMissing: optedIn,
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {

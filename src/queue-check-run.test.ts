@@ -6,6 +6,7 @@ import {
   buildQueueCheckRun,
   type PublishQueueCheckRunInput,
   publishQueueCheckRun,
+  publishQueueCheckRunRejectionNote,
   queueCheckRunExternalId,
   queueCheckRunPermissions,
   queueCheckRunStates,
@@ -466,6 +467,120 @@ test("buildQueueCheckRun includes Re-queue action only for singleton_failure_con
   );
 });
 
+test("buildQueueCheckRun appends rejectionNote to output.summary when provided", () => {
+  const note = "`/grom queue` was rejected (`command_unauthorized`).";
+  const payload = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "queued",
+    rejectionNote: note,
+  });
+  assert.ok(payload.output.summary.endsWith(`\n\n${note}`));
+});
+
+test("publishQueueCheckRunRejectionNote updates existing owned run in place without POST or changing status/conclusion", async () => {
+  const note = "`/grom queue` was rejected (`command_unauthorized`).";
+  const baseInput = {
+    config: activeConfig(),
+    repository: { owner: "acme", name: "grom" },
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    appId,
+    rejectionNote: note,
+  };
+
+  // Never POSTs when check run is absent.
+  const absentGithub = fakeGitHub();
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(absentGithub.api, baseInput), {
+    status: "skipped",
+    reason: "check_run_absent",
+  });
+  assert.equal(
+    absentGithub.requests.some((request) => request.startsWith("POST ")),
+    false,
+  );
+
+  // Never touches GitHub API in shadow or disabled modes.
+  assert.deepEqual(
+    await publishQueueCheckRunRejectionNote(forbiddenApi(), {
+      ...baseInput,
+      config: activeConfig({ mode: "shadow" }),
+    }),
+    { status: "skipped", reason: "not_active" },
+  );
+  assert.deepEqual(
+    await publishQueueCheckRunRejectionNote(forbiddenApi(), {
+      ...baseInput,
+      config: activeConfig({ enabled: false }),
+    }),
+    { status: "skipped", reason: "queue_disabled" },
+  );
+
+  // Skips landed check runs (completed + success).
+  const landedGithub = fakeGitHub({
+    runs: [
+      {
+        id: 9001,
+        name: "grom/queue",
+        external_id: externalId,
+        status: "completed",
+        conclusion: "success",
+        output: { title: "Landed by the merge queue", summary: "Pull request #42 landed." },
+        app: ownApp,
+      },
+    ],
+  });
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(landedGithub.api, baseInput), {
+    status: "skipped",
+    reason: "check_run_landed",
+  });
+  assert.equal(
+    landedGithub.requests.some((request) => !request.startsWith("GET ")),
+    false,
+  );
+
+  // Updates existing non-landed owned check run in place, preserving status and conclusion.
+  const existingGithub = fakeGitHub({
+    runs: [
+      {
+        id: 9002,
+        name: "grom/queue",
+        external_id: externalId,
+        status: "completed",
+        conclusion: "action_required",
+        output: { title: "Blocked in the merge queue", summary: "Existing summary." },
+        app: ownApp,
+      },
+    ],
+  });
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(existingGithub.api, baseInput), {
+    status: "updated",
+    checkRunId: "9002",
+  });
+  assert.deepEqual(
+    existingGithub.requests.filter((request) => !request.startsWith("GET ")),
+    ["PATCH /repos/acme/grom/check-runs/9002"],
+  );
+  assert.deepEqual(existingGithub.bodies, [
+    {
+      output: {
+        title: "Blocked in the merge queue",
+        summary: `Existing summary.\n\n${note}`,
+      },
+    },
+  ]);
+  assert.equal(existingGithub.runs[0]?.status, "completed");
+  assert.equal(existingGithub.runs[0]?.conclusion, "action_required");
+
+  // Republishing the same rejection note is a no-op.
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(existingGithub.api, baseInput), {
+    status: "unchanged",
+    checkRunId: "9002",
+  });
+});
+
 test("a failed publication does not block the next one for the same head", async () => {
   const github = fakeGitHub({ invalidListings: 1 });
   const [failed, created] = await Promise.allSettled([
@@ -735,4 +850,118 @@ test("buildQueueCheckRun includes Re-queue action only for singleton_failure_con
     }).actions,
     undefined,
   );
+});
+
+test("buildQueueCheckRun appends rejectionNote to output.summary when provided", () => {
+  const note = "`/grom queue` was rejected (`command_unauthorized`).";
+  const payload = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "queued",
+    rejectionNote: note,
+  });
+  assert.ok(payload.output.summary.endsWith(`\n\n${note}`));
+});
+
+test("publishQueueCheckRunRejectionNote updates existing owned run in place without POST or changing status/conclusion", async () => {
+  const note = "`/grom queue` was rejected (`command_unauthorized`).";
+  const baseInput = {
+    config: activeConfig(),
+    repository: { owner: "acme", name: "grom" },
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    appId,
+    rejectionNote: note,
+  };
+
+  // Never POSTs when check run is absent.
+  const absentGithub = fakeGitHub();
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(absentGithub.api, baseInput), {
+    status: "skipped",
+    reason: "check_run_absent",
+  });
+  assert.equal(
+    absentGithub.requests.some((request) => request.startsWith("POST ")),
+    false,
+  );
+
+  // Never touches GitHub API in shadow or disabled modes.
+  assert.deepEqual(
+    await publishQueueCheckRunRejectionNote(forbiddenApi(), {
+      ...baseInput,
+      config: activeConfig({ mode: "shadow" }),
+    }),
+    { status: "skipped", reason: "not_active" },
+  );
+  assert.deepEqual(
+    await publishQueueCheckRunRejectionNote(forbiddenApi(), {
+      ...baseInput,
+      config: activeConfig({ enabled: false }),
+    }),
+    { status: "skipped", reason: "queue_disabled" },
+  );
+
+  // Skips landed check runs (completed + success).
+  const landedGithub = fakeGitHub({
+    runs: [
+      {
+        id: 9001,
+        name: "grom/queue",
+        external_id: externalId,
+        status: "completed",
+        conclusion: "success",
+        output: { title: "Landed by the merge queue", summary: "Pull request #42 landed." },
+        app: ownApp,
+      },
+    ],
+  });
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(landedGithub.api, baseInput), {
+    status: "skipped",
+    reason: "check_run_landed",
+  });
+  assert.equal(
+    landedGithub.requests.some((request) => !request.startsWith("GET ")),
+    false,
+  );
+
+  // Updates existing non-landed owned check run in place, preserving status and conclusion.
+  const existingGithub = fakeGitHub({
+    runs: [
+      {
+        id: 9002,
+        name: "grom/queue",
+        external_id: externalId,
+        status: "completed",
+        conclusion: "action_required",
+        output: { title: "Blocked in the merge queue", summary: "Existing summary." },
+        app: ownApp,
+      },
+    ],
+  });
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(existingGithub.api, baseInput), {
+    status: "updated",
+    checkRunId: "9002",
+  });
+  assert.deepEqual(
+    existingGithub.requests.filter((request) => !request.startsWith("GET ")),
+    ["PATCH /repos/acme/grom/check-runs/9002"],
+  );
+  assert.deepEqual(existingGithub.bodies, [
+    {
+      output: {
+        title: "Blocked in the merge queue",
+        summary: `Existing summary.\n\n${note}`,
+      },
+    },
+  ]);
+  assert.equal(existingGithub.runs[0]?.status, "completed");
+  assert.equal(existingGithub.runs[0]?.conclusion, "action_required");
+
+  // Republishing the same rejection note is a no-op.
+  assert.deepEqual(await publishQueueCheckRunRejectionNote(existingGithub.api, baseInput), {
+    status: "unchanged",
+    checkRunId: "9002",
+  });
 });

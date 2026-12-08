@@ -842,3 +842,75 @@ test("QueueCheckRunSync updates evicted check run when optIn.commands toggles", 
   });
   assert.deepEqual(seenActions, [false, true]);
 });
+
+test("QueueCheckRunSync preserves recorded rejectionNote across syncs until head changes or cleared", async () => {
+  const seenNotes: Array<string | undefined> = [];
+  const sync = new QueueCheckRunSync(async (content) => {
+    seenNotes.push(content.rejectionNote);
+    return { status: "updated", checkRunId: "9001" };
+  });
+  const verify = async () => true;
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const eligible = { status: "eligible" } as const;
+  const blocked = { status: "blocked", reason: "required_check_failed" } as const;
+  const note = "`/grom queue` was rejected (`command_unauthorized`).";
+
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: eligible,
+    verify,
+  });
+  sync.recordRejectionNote(7, head, note);
+
+  // Next sync on a new readiness state preserves the rejection note.
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    verify,
+  });
+  // Invalidate + re-sync on same head still preserves the rejection note.
+  sync.invalidate(7);
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    verify,
+  });
+
+  // Clearing on accepted command removes the rejection note on next sync.
+  sync.clearRejectionNote(7, head);
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: head,
+    optIn,
+    readiness: blocked,
+    verify,
+  });
+
+  // Re-recording for old head does not leak onto a new head.
+  sync.recordRejectionNote(7, head, note);
+  await sync.sync({
+    policy: active,
+    repositoryId: "20002",
+    prNumber: 7,
+    headSha: newerHead,
+    optIn: { eligible: true, via: "label", headSha: newerHead },
+    readiness: eligible,
+    verify,
+  });
+
+  assert.deepEqual(seenNotes, [undefined, note, note, undefined, undefined]);
+});

@@ -10,7 +10,11 @@ import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { cancelSupersededActionRuns, createQueueActionsCancelApi } from "./queue-actions-cancel.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
-import { publishQueueCheckRun, queueCheckRunPermissions } from "./queue-check-run.js";
+import {
+  publishQueueCheckRun,
+  publishQueueCheckRunRejectionNote,
+  queueCheckRunPermissions,
+} from "./queue-check-run.js";
 import {
   hasLegacyQueueFilter,
   type HostedQueueConfig,
@@ -683,6 +687,10 @@ async function startRepositoryQueue(
             consumer.settleSome(settlements);
             for (const command of commands) {
               const settlement = applied.settlements.get(command.deliveryId);
+              if (settlement?.disposition === queueDeliveryDispositions.processed) {
+                checkRuns.clearRejectionNote(command.prNumber, settlement.headSha);
+                continue;
+              }
               if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
                 continue;
               }
@@ -735,6 +743,83 @@ async function startRepositoryQueue(
                     : {}),
                   error: firstError,
                 });
+                const rejectionNote = formatQueueCommandRejectionComment(
+                  command.command,
+                  settlement.reasonCode,
+                );
+                let headSha: string | undefined =
+                  command.source === "check_run"
+                    ? command.checkRunHeadSha
+                    : (repository.listPrHeadObservations(repositoryId, command.prNumber).at(-1)
+                        ?.headSha ??
+                      command.headBeforeCommand ??
+                      undefined);
+                if (headSha === undefined) {
+                  try {
+                    const prResponse = await api.get(`${root}/pulls/${command.prNumber}`, (body) =>
+                      string(object(object(body).head).sha),
+                    );
+                    if (
+                      prResponse.status === 200 ||
+                      (prResponse.status === 304 && prResponse.body !== null)
+                    ) {
+                      headSha = string(object(object(prResponse.body).head).sha);
+                    }
+                  } catch {
+                    headSha = undefined;
+                  }
+                }
+                if (headSha === undefined) {
+                  logger.warn("queue.command_rejection_fallback_skipped", {
+                    repository: repositoryName,
+                    subject,
+                    deliveryId: command.deliveryId,
+                    reasonCode: "check_run_head_unavailable",
+                  });
+                } else {
+                  if (policy.checkRun.enabled) {
+                    checkRuns.recordRejectionNote(command.prNumber, headSha, rejectionNote);
+                  }
+                  try {
+                    const fallbackResult = await publishQueueCheckRunRejectionNote(checkRunApi, {
+                      config: { queue: policy },
+                      repository: { owner: config.owner, name: config.name },
+                      repositoryId,
+                      prNumber: command.prNumber,
+                      headSha,
+                      appId: Number(config.appId),
+                      rejectionNote,
+                    });
+                    if (fallbackResult.status === "skipped") {
+                      logger.warn("queue.command_rejection_fallback_skipped", {
+                        repository: repositoryName,
+                        subject,
+                        deliveryId: command.deliveryId,
+                        reasonCode: fallbackResult.reason,
+                      });
+                    } else {
+                      logger.info("queue.command_rejection_fallback_published", {
+                        repository: repositoryName,
+                        subject,
+                        deliveryId: command.deliveryId,
+                        status: fallbackResult.status,
+                      });
+                    }
+                  } catch (error) {
+                    if (!signal.aborted) {
+                      logger.warn("queue.command_rejection_fallback_failed", {
+                        repository: repositoryName,
+                        subject,
+                        deliveryId: command.deliveryId,
+                        reasonCode: "command_rejection_fallback_failed",
+                        ...(error instanceof GitHubRestError
+                          ? { status: String(error.status) }
+                          : {}),
+                        error,
+                      });
+                    }
+                  }
+                }
               }
             }
             paused = applied.paused;

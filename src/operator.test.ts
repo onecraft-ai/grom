@@ -659,6 +659,84 @@ for (const permission of ["statuses", "actions"]) {
   });
 }
 
+test("doctor checks issues:write across all distinct queue installations and names failing installation", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const registrations = [
+    {
+      ...queueRegistration,
+      installationId: "300000003",
+    },
+    {
+      ...secondQueueRegistration,
+      installationId: "300000003",
+    },
+  ];
+  const environment = {
+    ...queueEnvironment(directory, registrations),
+    GROM_GITHUB_INSTALLATION_ID: queueRegistration.installationId,
+    OPENAI_API_KEY: undefined,
+    ANTHROPIC_API_KEY: undefined,
+  };
+  const requestedInstallations: string[] = [];
+  const failingInstallations = new Set<string>(["300000003"]);
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    const tokenMatch = /^\/app\/installations\/([^/]+)\/access_tokens$/u.exec(url.pathname);
+    if (tokenMatch !== null) {
+      const installationId = tokenMatch[1] ?? "";
+      requestedInstallations.push(installationId);
+      return Response.json(
+        {
+          token: `token-${installationId}`,
+          expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+          permissions: {
+            issues: failingInstallations.has(installationId) ? "read" : "write",
+            pull_requests: "write",
+            checks: "write",
+            contents: "write",
+            metadata: "read",
+            statuses: "read",
+            actions: "read",
+          },
+        },
+        { status: 201 },
+      );
+    }
+    if (url.pathname === "/app") {
+      return Response.json({ id: 4000001, slug: "grom-app" });
+    }
+    if (url.pathname.startsWith("/repositories/")) {
+      const id = url.pathname.split("/").at(-1);
+      const names: Record<string, string> = {
+        "200000001": queueRegistration.name,
+        "200000002": secondQueueRegistration.name,
+      };
+      return Response.json({
+        id: Number(id),
+        owner: { login: "octocat" },
+        name: names[id ?? ""] ?? "unknown",
+        default_branch: "main",
+      });
+    }
+    if (url.pathname.endsWith("/branches/main")) {
+      return Response.json({ commit: { sha: "a".repeat(40) } });
+    }
+    throw new Error(`Unexpected GitHub request: ${String(input)}`);
+  };
+
+  await assert.rejects(runDoctor(environment), /300000003/u);
+  // Deduplicates 300000003 across both registered repositories and the main installation check.
+  assert.deepEqual(requestedInstallations, ["300000003"]);
+
+  requestedInstallations.length = 0;
+  failingInstallations.clear();
+  const report = (await runDoctor(environment)) as DoctorReport;
+  assert.equal(report.ready, true);
+  assert.deepEqual(requestedInstallations, ["300000003"]);
+});
+
 // An app-server whose bootstrap loaded the key: it answers account/read with an API-key account
 // without any call to the provider API.
 function apiKeyAccountSession(): AnalysisContainerSession {
