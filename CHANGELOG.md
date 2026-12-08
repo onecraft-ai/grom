@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-08
+
 ### Added
 - **Bounded wait for undersized speculative batches (#103):** New `queue.batch.minWaitSeconds` (default `0`, range 0–86400, the longer of the instance and repository values wins) puts a ceiling on how long a speculative batch below `queue.batch.minSize` waits for more pull requests. The deadline is the leading candidate's recorded eligibility time plus the ceiling, so restarts and unrelated webhook activity neither reset nor extend it; once it passes, the available smaller batch starts, including a singleton cut off by a global barrier. Batches that reach `minSize` still start immediately, and the runner wakes at the deadline without waiting for the next poll. With `0` or no value the wait stays unbounded as before.
+- **Linear fast-forward landing under `required_linear_history` (#104):** When a repository requires linear history without enforcing merge commits, GROM Queue now lands ready pull requests via fast-forward (`mergeMethod: "fast-forward"`) using Git's `--ff-only` update, preserving linear commit history without synthetic merge commits.
+- **Opt-in singleton confirmation on batch failure (#105):** Added `queue.speculation.confirmFailedSingleton` (`boolean`, default `false`) so teams can opt into a single-PR confirmation run when a multi-PR speculative batch fails CI, isolating the culprit without slowing down normal fast-path batches.
+- **Higher batch size limit (#106):** Raised the `queue.batch.maxSize` ceiling from `3` to `16` across instance and repository configs, allowing larger speculative batches on high-throughput repositories.
+- **Depth-2 canary lane pipelining (#107):** Added `docs/decisions/grom-queue-lane-pipelining.md` and depth-2 canary pipelining support (`queue.lanes.depth: 2`) so a second speculative lane can prepare and run CI concurrently behind the active head lane.
+
+### Changed
+- **Compact `queue_deliveries` payloads (#102):** Added append-only migration `migrations/queue/0007_reduce_delivery_payloads.sql` and compacted stored webhook delivery payloads in `queue_deliveries` to retain only fields needed for replay and policy evaluation, curbing SQLite growth.
+
+### Fixed
+- **Persist `/grom queue` `head_sha` across restarts (#121):** `markDeliveryProcessed()` now persists the bound `head_sha` for authorized `issue_comment` queue commands and `QueueCommandLedger.restore()` restores it, preventing coordinator restarts or deployments from evicting queued PRs as `not_opted_in`.
+- **ORT batch conflict fallback (#124):** When speculative Git ORT assembly hits a merge conflict inside a multi-PR batch, GROM Queue now isolates the conflicting PR and falls back to the clean prefix instead of stalling or failing the entire batch.
+- **v0.22 queue specs & lint cleanup (#108):** Updated `docs/specs/grom-queue/01-state-machine-and-storage.md` and `04-failure-modes-and-test-matrix.md` for v0.22 behavior and resolved remaining Biome lint warnings.
 
 ## [0.21.2] - 2026-12-08
 
