@@ -677,9 +677,7 @@ function byChronology(left: ConversationCandidate, right: ConversationCandidate)
   );
 }
 
-// A page of formal closing references: GitHub only returns them paginated, and a PR closing more than
-// twenty issues is pathological; the operator learns of it through a material gap, not silence.
-const closingIssuesPageSize = 20;
+const closingIssuesPageSize = 100;
 
 async function formalPullRequestContext(
   api: GitHubReviewContextApi,
@@ -696,54 +694,75 @@ async function formalPullRequestContext(
   }[];
   readonly truncated: boolean;
 }> {
-  const response = record(
-    await api.requestGraphql(
-      `query GromPullRequestContext($owner: String!, $name: String!, $number: Int!) {
-        repository(owner: $owner, name: $name) {
-          pullRequest(number: $number) {
-            closingIssuesReferences(first: ${String(closingIssuesPageSize)}) {
-              nodes {
-                number
-                title
-                body
-                author { login ... on User { databaseId } }
-                repository { owner { login } name }
+  const issues: Array<{
+    readonly owner: string;
+    readonly name: string;
+    readonly number: number;
+    readonly title: string;
+    readonly body: string;
+    readonly actorId?: string;
+    readonly actorLogin?: string;
+  }> = [];
+  let after: string | null = null;
+  let truncated = false;
+  for (;;) {
+    const response = record(
+      await api.requestGraphql(
+        `query GromPullRequestContext($owner: String!, $name: String!, $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              closingIssuesReferences(first: ${String(closingIssuesPageSize)}, after: $after) {
+                nodes {
+                  number
+                  title
+                  body
+                  author { login ... on User { databaseId } }
+                  repository { owner { login } name }
+                }
+                pageInfo { hasNextPage endCursor }
               }
-              pageInfo { hasNextPage }
             }
           }
-        }
-      }`,
-      input,
-    ),
-  );
-  if (Array.isArray(response.errors) && response.errors.length > 0) {
-    throw new GitHubReviewContextError("invalid_context");
-  }
-  const pullRequest = record(record(record(response.data).repository).pullRequest);
-  const closingIssues = record(pullRequest.closingIssuesReferences);
-  const nodes = closingIssues.nodes;
-  if (!Array.isArray(nodes)) throw new GitHubReviewContextError("invalid_context");
-  const truncated = record(closingIssues.pageInfo).hasNextPage;
-  if (typeof truncated !== "boolean") throw new GitHubReviewContextError("invalid_context");
-  const issues = nodes.map((value) => {
-    const issue = record(value);
-    if (!Number.isSafeInteger(issue.number) || Number(issue.number) < 1) {
+        }`,
+        { ...input, after },
+        { owner: input.owner, name: input.name },
+      ),
+    );
+    if (Array.isArray(response.errors) && response.errors.length > 0) {
       throw new GitHubReviewContextError("invalid_context");
     }
-    const actorId = optionalActorId(issue.author);
-    const actorLogin = optionalLogin(issue.author);
-    const issueRepository = record(issue.repository);
-    return {
-      owner: text(record(issueRepository.owner).login),
-      name: text(issueRepository.name),
-      number: Number(issue.number),
-      title: text(issue.title),
-      body: issue.body === null ? "" : text(issue.body, true),
-      ...(actorId === null ? {} : { actorId }),
-      ...(actorLogin === null ? {} : { actorLogin }),
-    };
-  });
+    const pullRequest = record(record(record(response.data).repository).pullRequest);
+    const closingIssues = record(pullRequest.closingIssuesReferences);
+    const nodes = closingIssues.nodes;
+    if (!Array.isArray(nodes)) throw new GitHubReviewContextError("invalid_context");
+    const pageInfo = record(closingIssues.pageInfo);
+    const hasNextPage = pageInfo.hasNextPage;
+    if (typeof hasNextPage !== "boolean") throw new GitHubReviewContextError("invalid_context");
+    for (const value of nodes) {
+      const issue = record(value);
+      if (!Number.isSafeInteger(issue.number) || Number(issue.number) < 1) {
+        throw new GitHubReviewContextError("invalid_context");
+      }
+      const actorId = optionalActorId(issue.author);
+      const actorLogin = optionalLogin(issue.author);
+      const issueRepository = record(issue.repository);
+      issues.push({
+        owner: text(record(issueRepository.owner).login),
+        name: text(issueRepository.name),
+        number: Number(issue.number),
+        title: text(issue.title),
+        body: issue.body === null ? "" : text(issue.body, true),
+        ...(actorId === null ? {} : { actorId }),
+        ...(actorLogin === null ? {} : { actorLogin }),
+      });
+    }
+    if (!hasNextPage) break;
+    if (typeof pageInfo.endCursor !== "string" || pageInfo.endCursor.length === 0) {
+      truncated = true;
+      break;
+    }
+    after = pageInfo.endCursor;
+  }
   return { issues, truncated };
 }
 

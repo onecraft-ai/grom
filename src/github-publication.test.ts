@@ -836,7 +836,7 @@ test("invalid persisted inline comments reject the entire Review before observat
   }
 });
 
-test("aggregate Review wire payload is bounded before observation or mutation", async () => {
+test("large valid Review wire payloads above 2 MiB are delivered without an arbitrary local cap", async () => {
   const inlineComments = Array.from({ length: 100 }, (_, index) => ({
     findingLocalId: `candidate-${String(index)}`,
     findingId: `grom-${index.toString(16).padStart(32, "0")}`,
@@ -848,25 +848,17 @@ test("aggregate Review wire payload is bounded before observation or mutation", 
   }));
   const api = new MemoryGitHubApi();
   const transport = new LiveGitHubPublicationTransport({ api, appSlug: "grom-app" });
-  let observations = 0;
 
-  await assert.rejects(
-    transport.execute(
-      claim("review", { inlineComments }),
-      async () => {
-        observations += 1;
-        return observation();
-      },
-      () => true,
-    ),
-    (error: unknown) =>
-      error instanceof PublicationTransportError && error.code === "unsupported_review_mutation",
+  await transport.execute(
+    claim("review", { inlineComments }),
+    async () => observation(),
+    () => true,
   );
-  assert.equal(observations, 0);
-  assert.equal(
-    api.calls.some(({ method }) => method === "POST" || method === "PATCH"),
-    false,
+  const postedReview = api.calls.find(
+    ({ method, path }) => method === "POST" && path === "/repos/maintainer/grom/pulls/1/reviews",
   );
+  assert.ok(postedReview);
+  assert.equal((postedReview.body as { comments: unknown[] }).comments.length, 100);
 });
 
 test("transport rejects stale heads and foreign check predecessors before mutation", async () => {

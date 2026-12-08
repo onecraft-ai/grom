@@ -81,3 +81,50 @@ test("manual review and triage deliveries target their exact command comment", (
     { kind: "subject", number: 7 },
   );
 });
+
+test("acknowledgement scans past page 1 when >100 eyes reactions exist", async () => {
+  const paths: string[] = [];
+  const api: GitHubRestApi = {
+    async request(method, path) {
+      paths.push(`${method} ${path}`);
+      if (
+        method === "GET" &&
+        path === "/repos/maintainer/grom/issues/7/reactions?content=eyes&per_page=100"
+      ) {
+        return Array.from({ length: 100 }, (_, index) => ({
+          id: 1000 + index,
+          content: "eyes",
+          user: { login: `user-${String(index)}` },
+        }));
+      }
+      if (
+        method === "GET" &&
+        path === "/repos/maintainer/grom/issues/7/reactions?content=eyes&per_page=100&page=2"
+      ) {
+        return [
+          {
+            id: 4242,
+            content: "eyes",
+            user: { login: "grom-app[bot]" },
+          },
+        ];
+      }
+      throw new Error(`unexpected GitHub request: ${method} ${path}`);
+    },
+  };
+
+  assert.deepEqual(
+    await acknowledgeGitHubWork({
+      api,
+      appSlug: "grom-app",
+      owner: "maintainer",
+      repository: "grom",
+      target: { kind: "subject", number: 7 },
+    }),
+    { disposition: "existing", reactionId: "4242" },
+  );
+  assert.deepEqual(paths, [
+    "GET /repos/maintainer/grom/issues/7/reactions?content=eyes&per_page=100",
+    "GET /repos/maintainer/grom/issues/7/reactions?content=eyes&per_page=100&page=2",
+  ]);
+});

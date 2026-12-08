@@ -124,26 +124,46 @@ export async function loadProjectSizeBinding(input: {
     return null;
   }
   const projectApi = input.projectApi?.() ?? input.api;
-  const dictionary = record(
-    await projectApi.requestGraphql(
-      `query GromProjectManifest($organization: String!, $number: Int!) {
-        organization(login: $organization) { projectV2(number: $number) {
-          id number closed fields(first: 100) { nodes { ... on ProjectV2SingleSelectField {
-            id name options { id name }
-          } } }
-        } }
-      }`,
-      { organization: project.organization, number: project.number },
-      { owner: input.owner, name: input.repository },
-    ),
-  );
-  const projectNode = record(record(record(dictionary?.data)?.organization)?.projectV2);
-  if (projectNode === null || projectNode.closed === true || typeof projectNode.id !== "string") {
-    throw new Error("project Size authority is unavailable");
+  let projectId: string | null = null;
+  const allFields: Record<string, unknown>[] = [];
+  let fieldsAfter: string | null = null;
+  for (;;) {
+    const dictionary = record(
+      await projectApi.requestGraphql(
+        `query GromProjectManifest($organization: String!, $number: Int!, $fieldsAfter: String) {
+          organization(login: $organization) { projectV2(number: $number) {
+            id number closed fields(first: 100, after: $fieldsAfter) {
+              nodes { ... on ProjectV2SingleSelectField {
+                id name options { id name }
+              } }
+              pageInfo { hasNextPage endCursor }
+            }
+          } }
+        }`,
+        { organization: project.organization, number: project.number, fieldsAfter },
+        { owner: input.owner, name: input.repository },
+      ),
+    );
+    const currentProjectNode = record(record(record(dictionary?.data)?.organization)?.projectV2);
+    if (
+      currentProjectNode === null ||
+      currentProjectNode.closed === true ||
+      typeof currentProjectNode.id !== "string"
+    ) {
+      throw new Error("project Size authority is unavailable");
+    }
+    projectId = currentProjectNode.id;
+    const fieldsConnection = record(currentProjectNode.fields);
+    allFields.push(...nodes(fieldsConnection));
+    const pageInfo = record(fieldsConnection?.pageInfo);
+    if (pageInfo?.hasNextPage !== true) break;
+    if (typeof pageInfo.endCursor !== "string" || pageInfo.endCursor.length === 0) {
+      throw new Error("project Size fields pagination cursor is missing");
+    }
+    fieldsAfter = pageInfo.endCursor;
   }
-  const matchingFields = nodes(record(projectNode.fields)).filter(
-    (field) => field.name === size.field,
-  );
+  if (projectId === null) throw new Error("project Size authority is unavailable");
+  const matchingFields = allFields.filter((field) => field.name === size.field);
   const field = matchingFields[0];
   const fieldId = field?.id;
   if (matchingFields.length !== 1 || field === undefined || typeof fieldId !== "string") {
@@ -166,7 +186,7 @@ export async function loadProjectSizeBinding(input: {
     input.repository,
     input.issueNumber,
   );
-  const items = itemState.filter((item) => record(item.project)?.id === projectNode.id);
+  const items = itemState.filter((item) => record(item.project)?.id === projectId);
   if (items.length !== 1 || typeof items[0]?.id !== "string") {
     throw new Error("project Size item is unavailable or ambiguous");
   }
@@ -176,7 +196,7 @@ export async function loadProjectSizeBinding(input: {
     projectKey: project.key,
     organization: project.organization,
     projectNumber: Number(project.number),
-    projectId: projectNode.id,
+    projectId,
     itemId: items[0].id,
     fieldId,
     fieldName: size.field,
@@ -191,19 +211,85 @@ async function observeProjectItem(
   repository: string,
   issueNumber: number,
 ): Promise<readonly Record<string, unknown>[]> {
-  const value = record(
-    await api.requestGraphql(
-      `query GromIssueProjectItem($owner: String!, $repository: String!, $issue: Int!) {
-        repository(owner: $owner, name: $repository) { issue(number: $issue) {
-          projectItems(first: 20) { nodes { id project { id } fieldValues(first: 100) {
-            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } } }
-          } } }
-        } }
-      }`,
-      { owner, repository, issue: issueNumber },
-    ),
-  );
-  return nodes(record(record(record(value?.data)?.repository)?.issue)?.projectItems);
+  const allItems: Record<string, unknown>[] = [];
+  let itemsAfter: string | null = null;
+  for (;;) {
+    const value = record(
+      await api.requestGraphql(
+        `query GromIssueProjectItem($owner: String!, $repository: String!, $issue: Int!, $itemsAfter: String) {
+          repository(owner: $owner, name: $repository) { issue(number: $issue) {
+            projectItems(first: 100, after: $itemsAfter) {
+              nodes { id project { id } fieldValues(first: 100) {
+                nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } } }
+                pageInfo { hasNextPage endCursor }
+              } }
+              pageInfo { hasNextPage endCursor }
+            }
+          } }
+        }`,
+        { owner, repository, issue: issueNumber, itemsAfter },
+        { owner, name: repository },
+      ),
+    );
+    const itemsConnection = record(
+      record(record(record(value?.data)?.repository)?.issue)?.projectItems,
+    );
+    for (const item of nodes(itemsConnection)) {
+      allItems.push(await hydrateFieldValues(api, owner, repository, item));
+    }
+    const pageInfo = record(itemsConnection?.pageInfo);
+    if (pageInfo?.hasNextPage !== true) break;
+    if (typeof pageInfo.endCursor !== "string" || pageInfo.endCursor.length === 0) {
+      throw new Error("project Size items pagination cursor is missing");
+    }
+    itemsAfter = pageInfo.endCursor;
+  }
+  return allItems;
+}
+
+async function hydrateFieldValues(
+  api: GitHubReviewContextApi,
+  owner: string,
+  repository: string,
+  item: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const fieldValuesConnection = record(item.fieldValues);
+  const pageInfo = record(fieldValuesConnection?.pageInfo);
+  if (pageInfo?.hasNextPage !== true) return item;
+  if (
+    typeof item.id !== "string" ||
+    typeof pageInfo.endCursor !== "string" ||
+    pageInfo.endCursor.length === 0
+  ) {
+    throw new Error("project Size fieldValues pagination cursor is missing");
+  }
+  const allValues = [...nodes(fieldValuesConnection)];
+  let valuesAfter: string = pageInfo.endCursor;
+  for (;;) {
+    const response = record(
+      await api.requestGraphql(
+        `query GromProjectItemFieldValues($itemId: ID!, $valuesAfter: String) {
+          node(id: $itemId) { ... on ProjectV2Item {
+            fieldValues(first: 100, after: $valuesAfter) {
+              nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          } }
+        }`,
+        { itemId: item.id, valuesAfter },
+        { owner, name: repository },
+      ),
+    );
+    const nextConnection = record(record(record(response?.data)?.node)?.fieldValues);
+    allValues.push(...nodes(nextConnection));
+    const nextPageInfo = record(nextConnection?.pageInfo);
+    if (nextPageInfo?.hasNextPage !== true) break;
+    if (typeof nextPageInfo.endCursor !== "string" || nextPageInfo.endCursor.length === 0) {
+      throw new Error("project Size fieldValues pagination cursor is missing");
+    }
+    valuesAfter = nextPageInfo.endCursor;
+  }
+  return { ...item, fieldValues: { nodes: allValues } };
 }
 
 export async function applyProjectSize(input: {
