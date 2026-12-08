@@ -7,10 +7,12 @@ import {
   type QueueCommandFact,
   type QueueOptInDecision,
 } from "./queue-authority.js";
-import type {
-  PublishQueueCheckRunResult,
-  QueueCheckRunContent,
-  QueueCheckRunState,
+import {
+  findOwnedQueueCheckRun,
+  type PublishQueueCheckRunResult,
+  type QueueCheckRunContent,
+  type QueueCheckRunState,
+  queueCheckRunExternalId,
 } from "./queue-check-run.js";
 import {
   parseQueueCommandDelivery,
@@ -199,6 +201,9 @@ export class QueueCommandLedger {
     readonly currentHeadSha: string | null;
     /** Recorded head observations of the pull request, in time order. */
     readonly headHistory: readonly QueuePrHeadObservation[];
+    readonly repository?: { readonly owner: string; readonly name: string };
+    readonly appId?: number;
+    readonly isLatestOwnedCompletedCheckRun?: () => Promise<boolean>;
   }): Promise<QueueDeliverySettlement> {
     const { command, currentHeadSha } = input;
     const ignored = (
@@ -216,9 +221,44 @@ export class QueueCommandLedger {
         reasonCode: queueDeliveryReasonCodes.commandStatusOnly,
       };
     }
-    // Opting in authorizes exact code, so it binds only to a head the author provably saw. Opting
-    // out only narrows the queue, so it binds to the current head whatever the author saw.
-    if (
+    if (command.source === "check_run") {
+      if (input.appId !== undefined && command.checkRunAppId !== String(input.appId)) {
+        return ignored(queueDeliveryReasonCodes.commandUnauthorized);
+      }
+      if (
+        command.checkRunHeadSha !== currentHeadSha ||
+        command.checkRunExternalId !==
+          queueCheckRunExternalId({
+            repositoryId: command.repositoryId,
+            prNumber: command.prNumber,
+            headSha: currentHeadSha,
+          })
+      ) {
+        return ignored(queueDeliveryReasonCodes.commandStaleHead);
+      }
+      if (input.isLatestOwnedCompletedCheckRun !== undefined) {
+        if (!(await input.isLatestOwnedCompletedCheckRun())) {
+          return ignored(queueDeliveryReasonCodes.commandStaleHead);
+        }
+      } else if (input.repository !== undefined && input.appId !== undefined) {
+        const owned = await findOwnedQueueCheckRun(input.api, {
+          repository: input.repository,
+          repositoryId: command.repositoryId,
+          prNumber: command.prNumber,
+          headSha: currentHeadSha,
+          appId: input.appId,
+        });
+        const ownedId =
+          owned !== undefined && (typeof owned.id === "number" || typeof owned.id === "string")
+            ? String(owned.id)
+            : "";
+        if (owned === undefined || owned.status !== "completed" || ownedId !== command.checkRunId) {
+          return ignored(queueDeliveryReasonCodes.commandStaleHead);
+        }
+      }
+    } else if (
+      // Opting in authorizes exact code, so it binds only to a head the author provably saw. Opting
+      // out only narrows the queue, so it binds to the current head whatever the author saw.
       command.command === "enqueue" &&
       (command.headChangedAfterCommand ||
         (command.headBeforeCommand !== null && command.headBeforeCommand !== currentHeadSha) ||
@@ -441,7 +481,11 @@ export class QueueCheckRunSync {
         : queueCheckRunStateFor(input.readiness)
       : { state: "evicted" as const, reasonCode: "not_opted_in" };
     if (view === null) return null;
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}`;
+    const hasRequeueAction =
+      view.state === "evicted" &&
+      view.reasonCode === "singleton_failure_confirmed" &&
+      input.policy.optIn.commands;
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -451,6 +495,7 @@ export class QueueCheckRunSync {
       headSha: input.headSha,
       state: view.state,
       ...(view.reasonCode === undefined ? {} : { reasonCode: view.reasonCode }),
+      enableRequeueAction: input.policy.optIn.commands,
       createIfMissing: optedIn,
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {

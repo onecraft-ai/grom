@@ -310,6 +310,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
   const [wake] = queue.takeDue();
   assert.deepEqual(wake?.commands, [
     {
+      source: "comment",
       deliveryId: enqueue,
       repositoryId: "20",
       prNumber: 7,
@@ -323,6 +324,7 @@ test("queue commands carry the actor and whether the head moved around them", ()
       headChangedAfterCommand: true,
     },
     {
+      source: "comment",
       deliveryId: dequeue,
       repositoryId: "20",
       prNumber: 7,
@@ -598,5 +600,71 @@ test("settle and settleSome forward settlement headSha to markDeliveryProcessed"
   assert.deepEqual(marked, [
     { id: id1, disposition: "processed", reasonCode: "command_authorized", headSha: headA },
     { id: id2, disposition: "processed", reasonCode: "command_authorized", headSha: headB },
+  ]);
+});
+
+test("consumer parses check_run requested_action requeue commands and ignores malformed ones", () => {
+  const clock = { now: 0 };
+  const { repository, add, marked } = ledger();
+  const queue = consumer(repository, clock);
+  const { invalidPayload } = queueDeliveryReasonCodes;
+
+  const valid = add({
+    eventName: "check_run",
+    action: "requested_action",
+    subjectNumber: 7,
+    receivedAtMs: 42_000,
+    payloadJson: JSON.stringify({
+      check_run: {
+        id: 801,
+        external_id: `grom-queue:20:7:${headA}`,
+        head_sha: headA,
+        app: { id: 99 },
+      },
+      requested_action: { identifier: "requeue" },
+      sender: { id: 30003, login: "maintainer", type: "User" },
+    }),
+  });
+  const malformed = add({
+    eventName: "check_run",
+    action: "requested_action",
+    subjectNumber: 7,
+    receivedAtMs: 42_000,
+    payloadJson: JSON.stringify({
+      check_run: { id: 802, external_id: "x", head_sha: "bad", app: { id: 99 } },
+      requested_action: { identifier: "requeue" },
+      sender: { id: 30003, login: "maintainer", type: "User" },
+    }),
+  });
+  // Non-command check_run actions are not validated as command payloads.
+  add({
+    eventName: "check_run",
+    action: "completed",
+    subjectNumber: 7,
+    payloadJson: "{}",
+  });
+
+  assert.deepEqual(queue.poll(), { claimed: 2, ignored: 1 });
+  assert.deepEqual(marked, [{ id: malformed, disposition: "ignored", reasonCode: invalidPayload }]);
+  clock.now = 1_000;
+  const [wake] = queue.takeDue();
+  assert.deepEqual(wake?.commands, [
+    {
+      source: "check_run",
+      deliveryId: valid,
+      repositoryId: "20",
+      prNumber: 7,
+      command: "enqueue",
+      checkRunId: "801",
+      checkRunExternalId: `grom-queue:20:7:${headA}`,
+      checkRunHeadSha: headA,
+      checkRunAppId: "99",
+      actorId: "30003",
+      actorLogin: "maintainer",
+      actorType: "User",
+      commentCreatedAtMs: 42_000,
+      headBeforeCommand: null,
+      headChangedAfterCommand: false,
+    },
   ]);
 });

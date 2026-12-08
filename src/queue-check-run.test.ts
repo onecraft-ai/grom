@@ -427,6 +427,45 @@ test("concurrent publications for one head create a single check run", async () 
   ]);
 });
 
+test("buildQueueCheckRun includes Re-queue action only for singleton_failure_confirmed when enabled", () => {
+  const base = {
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "evicted" as const,
+    reasonCode: "singleton_failure_confirmed",
+  };
+  const withAction = buildQueueCheckRun({ ...base, enableRequeueAction: true });
+  assert.deepEqual(withAction.actions, [
+    { label: "Re-queue", description: "Re-enter the merge queue", identifier: "requeue" },
+  ]);
+  const [action] = withAction.actions ?? [];
+  assert.ok(action);
+  assert.ok(action.label.length <= 20);
+  assert.ok(action.description.length <= 40);
+  assert.ok(action.identifier.length <= 20);
+
+  assert.equal(buildQueueCheckRun(base).actions, undefined);
+  assert.equal(buildQueueCheckRun({ ...base, enableRequeueAction: false }).actions, undefined);
+  assert.equal(
+    buildQueueCheckRun({
+      ...base,
+      reasonCode: "not_opted_in",
+      enableRequeueAction: true,
+    }).actions,
+    undefined,
+  );
+  assert.equal(
+    buildQueueCheckRun({
+      ...base,
+      state: "blocked",
+      reasonCode: "singleton_failure_confirmed",
+      enableRequeueAction: true,
+    }).actions,
+    undefined,
+  );
+});
+
 test("a failed publication does not block the next one for the same head", async () => {
   const github = fakeGitHub({ invalidListings: 1 });
   const [failed, created] = await Promise.allSettled([
@@ -657,4 +696,43 @@ test("subsequent sync after reopening matches the newly created check run withou
     "POST /repos/acme/grom/check-runs",
     "PATCH /repos/acme/grom/check-runs/9001",
   ]);
+});
+
+test("buildQueueCheckRun includes Re-queue action only for singleton_failure_confirmed when enabled", () => {
+  const base = {
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "evicted" as const,
+    reasonCode: "singleton_failure_confirmed",
+  };
+  const withAction = buildQueueCheckRun({ ...base, enableRequeueAction: true });
+  assert.deepEqual(withAction.actions, [
+    { label: "Re-queue", description: "Re-enter the merge queue", identifier: "requeue" },
+  ]);
+  const [action] = withAction.actions ?? [];
+  assert.ok(action);
+  assert.ok(action.label.length <= 20);
+  assert.ok(action.description.length <= 40);
+  assert.ok(action.identifier.length <= 20);
+
+  assert.equal(buildQueueCheckRun(base).actions, undefined);
+  assert.equal(buildQueueCheckRun({ ...base, enableRequeueAction: false }).actions, undefined);
+  assert.equal(
+    buildQueueCheckRun({
+      ...base,
+      reasonCode: "not_opted_in",
+      enableRequeueAction: true,
+    }).actions,
+    undefined,
+  );
+  assert.equal(
+    buildQueueCheckRun({
+      ...base,
+      state: "blocked",
+      reasonCode: "singleton_failure_confirmed",
+      enableRequeueAction: true,
+    }).actions,
+    undefined,
+  );
 });

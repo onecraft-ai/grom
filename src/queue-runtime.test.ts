@@ -1424,3 +1424,117 @@ test("authorized /grom queue command persists head_sha across host restarts", {
     await reopened.close();
   }
 });
+
+test("rejected check_run requeue command skips comment reaction and posts explanatory PR comment", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const activeInstance = parseGromConfig(
+    "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n",
+  );
+  const { host } = await openRegisteredQueue(t, [sample], "60", activeInstance, "1");
+  const head = "1".repeat(40);
+  const base = "b".repeat(40);
+  const logs: { event: string; status?: string; reasonCode?: string }[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.command_')) logs.push(JSON.parse(line));
+    return write(...args);
+  });
+  const postedComments: { prNumber: string; body: string }[] = [];
+  const postedReactions: string[] = [];
+  const commented = Promise.withResolvers<void>();
+  mockQueueReads(t, [sample], (_reg, resource, _url, init) => {
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(
+          "version: 1\nqueue:\n  enabled: true\n  mode: active\n  checkRun:\n    enabled: true\n  optIn:\n    commands: true\n",
+        ).toString("base64"),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: Number(sample.repositoryId) } },
+        head: { sha: head, repo: { id: Number(sample.repositoryId) } },
+      });
+    }
+    if (resource === `/commits/${head}/check-runs`) {
+      return Response.json({
+        total_count: 1,
+        check_runs: [
+          {
+            id: 9001,
+            name: "grom/queue",
+            external_id: `grom-queue:${sample.repositoryId}:1:${head}`,
+            status: "completed",
+            app: { id: 1, slug: "grom" },
+          },
+        ],
+      });
+    }
+    if (resource === "/collaborators/outsider/permission") {
+      return Response.json({ permission: "read", user: { id: 40004, login: "outsider" } });
+    }
+    if (/^\/issues\/comments\/\d+\/reactions$/u.test(resource) && init?.method === "POST") {
+      postedReactions.push(resource);
+      return Response.json({}, { status: 201 });
+    }
+    if (resource === "/issues/1/comments" && init?.method === "POST") {
+      postedComments.push({
+        prNumber: "1",
+        body: String((JSON.parse(String(init.body ?? "{}")) as { body?: string }).body ?? ""),
+      });
+      commented.resolve();
+      return Response.json({ id: 2 }, { status: 201 });
+    }
+    return undefined;
+  });
+  recordQueueWebhookDelivery({
+    repository: host.repository,
+    deliveryId: "cr-unauth-1",
+    eventName: "check_run",
+    payload: {
+      action: "requested_action",
+      installation: { id: Number(sample.installationId) },
+      repository: { id: Number(sample.repositoryId), full_name: `${sample.owner}/${sample.name}` },
+      check_run: {
+        id: 9001,
+        name: "grom/queue",
+        external_id: `grom-queue:${sample.repositoryId}:1:${head}`,
+        head_sha: head,
+        app: { id: 1 },
+        pull_requests: [{ number: 1 }],
+      },
+      requested_action: { identifier: "requeue" },
+      sender: { id: 40004, login: "outsider", type: "User" },
+    },
+    receivedAtMs: Date.now(),
+    nextId: () => "cr-unauth-1",
+  });
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([commented.promise, stopped.promise]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(postedReactions, []);
+    assert.equal(postedComments.length, 1);
+    assert.match(postedComments[0]?.body ?? "", /command_unauthorized/u);
+    assert.equal(logs.filter((l) => l.event === "queue.command_rejected").length, 1);
+  } finally {
+    await host.close();
+  }
+});

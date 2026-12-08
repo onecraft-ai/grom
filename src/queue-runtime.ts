@@ -607,6 +607,7 @@ async function startRepositoryQueue(
     }),
     commands,
     commandActors,
+    appId: Number(config.appId),
     checkRuns,
     recentClosedMs: config.reconcileIntervalMs,
     onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
@@ -661,7 +662,11 @@ async function startRepositoryQueue(
           if (policy.enabled) delete wakes.dormantTargetRef;
           else wakes.dormantTargetRef = identity.targetRef;
           if (commands.length === 0) return true;
-          const applied = await runner.applyCommands(commands, policy.enabled);
+          const applied = await runner.applyCommands(
+            commands,
+            policy.enabled,
+            policy.optIn.commands,
+          );
           for (const [deliveryId, settlement] of applied.settlements) {
             settlements.set(deliveryId, settlement);
             deferred.delete(deliveryId);
@@ -683,14 +688,16 @@ async function startRepositoryQueue(
             });
             if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
             const notifyErrors: unknown[] = [];
-            try {
-              await issueWriteApi.request(
-                "POST",
-                `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
-                { content: "confused" },
-              );
-            } catch (error) {
-              if (!signal.aborted) notifyErrors.push(error);
+            if (command.commentId !== undefined) {
+              try {
+                await issueWriteApi.request(
+                  "POST",
+                  `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
+                  { content: "confused" },
+                );
+              } catch (error) {
+                if (!signal.aborted) notifyErrors.push(error);
+              }
             }
             if (!signal.aborted) {
               try {
