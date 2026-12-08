@@ -65,6 +65,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.lanes.includeDefaultBarriers` | `true` | Repository value replaces the instance value; `false` disables built-in lockfile, barrier directory, and default glob barriers |
 | `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `canary` or `active` mode |
 | `queue.speculation.confirmFailedSingleton` | `false` | `true` only when **both** instance and repository set `true`; a failed single-PR batch is tested once more on a fresh commit before the PR is removed |
+| `queue.speculation.cancelSupersededRuns` | `false` | `true` only when **both** instance and repository set `true`; lazily mints a repository-scoped `actions: write` token to cancel active GitHub Actions runs on superseded or cancelled `grom-queue/**` branches |
 | `queue.speculation.maxWaitMs` | `3600000` | `min(instance, repository)`; maximum CI wait for a speculative batch |
 | `queue.speculation.missingCheckWaitMs` | `600000` | `min(instance, repository)`; wait before unreported required checks are treated as missing |
 | `queue.speculation.siblingTransitionGraceMs` | `120000` | `min(instance, repository)`; grace period after a sibling check completes |
@@ -206,11 +207,11 @@ A `/grom queue` command is bound to the head SHA it was posted for: after a new 
 With `queue.speculation.confirmFailedSingleton` enabled, a single-PR speculative batch whose required check reports a failure is not blamed at once. GROM assembles one fresh commit of the same tree on a new ephemeral branch, so CI runs from scratch on a new candidate SHA; it never calls the GitHub Actions rerun API. The outcome is final either way:
 
 - **Passes:** the first failure is recorded as a flake (`batch_flake_confirmed` in the ledger, `flake_confirmed` on the `grom/queue` check run, and `ci.speculative_flakes` in `grom queue report`). In `active` mode the confirmed commit itself lands.
-- **Fails again:** the pull request is evicted with `singleton_failure_confirmed` and counted in `ci.speculative_confirmed_failures`. The eviction belongs to the head SHA, so a base advance does not re-admit it. It re-enters on a new head SHA or, with `queue.optIn.commands` enabled, on a new `/grom queue` comment written after the eviction.
+- **Fails again:** the pull request is evicted with `singleton_failure_confirmed` and counted in `ci.speculative_confirmed_failures`. The eviction belongs to the head SHA, so a base advance does not re-admit it. It re-enters on a new head SHA or, with `queue.optIn.commands` enabled, on a new `/grom queue` comment or `Re-queue` check-run action button click written after the eviction.
 
 Only a reported failure is confirmed. A required check that never reports and an infrastructure conclusion (`cancelled`, `timed_out`, `startup_failure`, `stale`) keep their own bounded handling and never evict. Batches of two or three PRs are bisected as before; the confirmation applies to the singletons that bisection isolates.
 
-The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one `grom/queue` check run per pull request head SHA (`queued`, `testing`, `landed`, `evicted`, or `blocked`), updated in place. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
+The `grom/queue` check run is published only when `queue.enabled` is `true`, `queue.mode` resolves to `canary` or `active`, and `queue.checkRun.enabled` resolves to `true`. When published, there is one logical `grom/queue` check run per pull request head SHA (`queued`, `testing`, `landed`, `evicted`, or `blocked`), updated in place while active; if a `completed` run re-enters `queued` or `testing` on the same head SHA, GROM creates a fresh `grom/queue` check run via `POST` and tracks the latest owned run by numeric ID. GROM only updates check runs created by its own GitHub App, verifies the repository ID before every write, and uses the `checks: write` installation permission only.
 
 ## Publication Mode & GitHub Check Conclusion Matrix
 

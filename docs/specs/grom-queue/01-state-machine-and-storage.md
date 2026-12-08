@@ -5,9 +5,9 @@
 `src/queue-state-machine.ts` owns the event, state, and reason vocabularies. The reducer takes an exact snapshot and one event. Clock times and external results enter as recorded facts. It returns a transition plan and mechanical effect intents for mirror fetch, assembly, and scenario recording. The runner owns I/O.
 
 - A PR observation creates or updates a queue item. Later head, base, or readiness changes can supersede an item generation or withdraw it from the queue.
-- Eligible items move among `queued` and `batched` until a terminal outcome. A failed or superseded batch releases members that remain eligible. A confirmed merge or batch landing records `landed`.
+- Eligible items move among `queued` and `batched` until a terminal outcome. A failed or superseded batch releases members that remain eligible. A confirmed merge or batch landing records `landed`. `batch_assembly_started` optionally records `bypassedItemIds` so `bypassCount` persists across reloads and deterministic replay.
 - A batch starts in `assembling`. ORT yields `built`, `conflicted`, or `technical_error`. Published speculative batches move to `testing`. Pass, failure, missing checks, or cancellation determine the next transition. A failed multi-member batch records a split reason and schedules a narrower probe.
-- Active landing moves a green speculative batch through `landing`. An unknown mutation receipt moves it to `receipt_pending` until the live target determines the outcome.
+- Active landing moves a green speculative batch through `landing`. An unknown mutation receipt moves it to `receipt_pending` until the live target determines the outcome. In both `canary` and `active` modes, a 2-deep dependent batch (`AB` after `A`) can test concurrently; when `A` records `batch_landed` in `active` mode, `AB` is promoted to `A`'s commit SHA and clears its predecessor link for fresh landing verification instead of being invalidated.
 
 ## SQLite ledger
 
@@ -22,7 +22,7 @@
 | Landing intent and receipt | `queue_outbox` |
 | Ephemeral ref cleanup obligations | `queue_pending_refs` |
 
-`queue_deliveries` hashes the raw HTTP body for deduplication and conflict detection, retains only the reduced typed payload needed for command recovery and `push` ref checks, and persists `head_sha` when a `/grom queue` command is authorized so exact-head bindings survive coordinator restarts.
+`queue_deliveries` hashes the raw HTTP body for deduplication and conflict detection, retains only the reduced typed payload needed for command recovery (both `issue_comment` and `check_run` `requested_action` `requeue`) and `push` ref checks, and persists `head_sha` when a queue command is authorized so exact-head bindings survive coordinator restarts.
 
 Before publishing an ephemeral ref, the testing transition records the cleanup obligation. Before landing, the coordinator records the expected old SHA, candidate SHA, and request identity in the outbox. Recovery compares an unresolved landing intent to the live target. Ref cleanup clears an obligation after deletion is verified.
 
