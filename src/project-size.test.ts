@@ -221,3 +221,32 @@ test("labels opt-in does not require a ProjectV2 Size binding", async () => {
     { labelsEnabled: true, sizeEnabled: false },
   );
 });
+
+test("project.yaml manifest over 64 KiB loads cleanly", async () => {
+  const baseApi = new ProjectApi();
+  const paddingComment = `# ${"x".repeat(70 * 1024)}\n`;
+  const largeApi: GitHubReviewContextApi = {
+    async request(method, path) {
+      assert.equal(method, "GET");
+      const base = (await baseApi.request(method, path)) as { content: string };
+      const text = paddingComment + Buffer.from(base.content, "base64").toString("utf8");
+      assert.ok(Buffer.byteLength(text) > 64 * 1024);
+      return {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(text).toString("base64"),
+      };
+    },
+    requestText: baseApi.requestText.bind(baseApi),
+    requestGraphql: baseApi.requestGraphql.bind(baseApi),
+  };
+  const project = await loadProjectSizeBinding({
+    api: largeApi,
+    owner: "acme",
+    repository: "grom",
+    issueNumber: 150,
+    baseSha: "a".repeat(40),
+  });
+  assert.ok(project);
+  assert.equal(project.projectKey, "grom");
+});

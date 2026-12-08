@@ -53,7 +53,8 @@ test("GitHub review source fetches the authoritative base SHA after the branch a
     git(repository, "checkout", "-b", "feature");
     writeFileSync(join(repository, "file.txt"), "head\n");
     mkdirSync(join(repository, ".grom"));
-    writeFileSync(join(repository, ".grom", "sources.md"), "- Node: https://nodejs.org/api/\n");
+    const sourcesAdvisory = `- Node: https://nodejs.org/api/\n${"x".repeat(70 * 1024)}\n`;
+    writeFileSync(join(repository, ".grom", "sources.md"), sourcesAdvisory);
     git(repository, "add", "file.txt", ".grom/sources.md");
     git(repository, "commit", "-m", "head");
     const headSha = git(repository, "rev-parse", "HEAD");
@@ -132,7 +133,10 @@ process.exit(result.status ?? 99);
     try {
       assert.equal(snapshot.sha, headSha);
       assert.equal(readFileSync(join(snapshot.workspacePath, "file.txt"), "utf8"), "head\n");
-      assert.equal(snapshot.sourcesAdvisory, "- Node: https://nodejs.org/api/\n");
+      assert.equal(
+        snapshot.sourcesAdvisory,
+        `- Node: https://nodejs.org/api/\n${"x".repeat(70 * 1024)}\n`,
+      );
       assert.equal(existsSync(join(snapshot.workspacePath, ".git")), false);
       assert.equal(existsSync(join(snapshot.workspacePath, "..", "review.diff")), false);
     } finally {

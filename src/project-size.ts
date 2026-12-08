@@ -42,7 +42,6 @@ function decodeManifest(value: unknown): unknown {
     throw new Error("project Size manifest response is invalid");
   }
   const text = Buffer.from(file.content.replaceAll("\n", ""), "base64").toString("utf8");
-  if (Buffer.byteLength(text) > 64 * 1024) throw new Error("project Size manifest is too large");
   return parse(text);
 }
 
