@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-08
+
+### Fixed
+- **Immediate `/grom queue` on PR open (#100):** Preserve `pull_request.opened` provenance in `listPrHeadObservations()` and accept it in `commandSawHead()` when no subsequent `synchronize` or mismatched `headSha` occurred, preventing `/grom queue` posted right after PR creation from being rejected as `command_stale_head` when the `pull_request.opened` webhook arrives a few seconds after `comment.created_at`.
+- **Waiting `grom/queue` check run while CI runs (#100):** `queueCheckRunStateFor()` now maps `check_never_reported`, `required_check_pending`, and `mergeability_pending` to `queued` with `reasonCode`, so opted-in PRs show a `grom/queue` check run immediately and automatically advance to batching/landing once required CI turns green.
+- **Loud rejection feedback for all `/grom queue*` commands (#100):** Every `ignored` queue command now logs `queue.command_rejected` and, in `canary` and `active` modes, adds a `confused` reaction and posts an explanatory PR comment via `formatQueueCommandRejectionComment()` (`dormant` and `shadow` modes continue to perform zero GitHub writes).
+
 ## [0.21.1] - 2026-12-08
 
 ### Fixed
