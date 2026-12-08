@@ -9,7 +9,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import { digestJson } from "./engines/contract.js";
-import { createGitHubWebhookServer, maxGitHubWebhookBodyBytes } from "./github-webhook-server.js";
+import {
+  createGitHubWebhookServer,
+  loadGitHubWebhookMaxBodyBytes,
+  maxGitHubWebhookBodyBytes,
+} from "./github-webhook-server.js";
 import { openQueueRepository, QueueEventConflictError } from "./storage/queue-sqlite-repository.js";
 import { openCoordinatorRepository } from "./storage/sqlite-repository.js";
 
@@ -586,7 +590,7 @@ test("configured repository registry admits automatic and manual workflows", asy
 });
 
 test("oversized, malformed, and cross-repository requests never receive 202", async (t) => {
-  assert.equal(maxGitHubWebhookBodyBytes, 5 * 1024 * 1024);
+  assert.equal(maxGitHubWebhookBodyBytes, 25 * 1024 * 1024);
   const directory = mkdtempSync(join(tmpdir(), "grom-webhook-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const databasePath = join(directory, "grom.sqlite");
@@ -1563,4 +1567,51 @@ test("a configured assistant may issue the exact command while its prose may not
       { subjectNumber: 10, route: "unrecognized", authorization: "not_applicable" },
     ],
   );
+});
+
+test("webhook max body bytes defaults to 25 MiB and allows operator override via env", async (t) => {
+  assert.equal(loadGitHubWebhookMaxBodyBytes({}), 25 * 1024 * 1024);
+  assert.equal(
+    loadGitHubWebhookMaxBodyBytes({ GROM_WEBHOOK_MAX_BODY_BYTES: "67108864" }),
+    67_108_864,
+  );
+  for (const invalid of ["", "0", "-1", "1.5", "abc"]) {
+    assert.throws(
+      () => loadGitHubWebhookMaxBodyBytes({ GROM_WEBHOOK_MAX_BODY_BYTES: invalid }),
+      /GROM_WEBHOOK_MAX_BODY_BYTES/,
+    );
+  }
+
+  const previous = process.env.GROM_WEBHOOK_MAX_BODY_BYTES;
+  process.env.GROM_WEBHOOK_MAX_BODY_BYTES = "512";
+  t.after(() => {
+    if (previous === undefined) delete process.env.GROM_WEBHOOK_MAX_BODY_BYTES;
+    else process.env.GROM_WEBHOOK_MAX_BODY_BYTES = previous;
+  });
+
+  const directory = mkdtempSync(join(tmpdir(), "grom-webhook-env-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const repository = await openCoordinatorRepository(join(directory, "grom.sqlite"));
+  t.after(() => repository.close());
+  const server = createGitHubWebhookServer({
+    repository,
+    webhookSecret: secret,
+    installationId: "100000001",
+    repositoryId: "200000001",
+  });
+  t.after(() => close(server));
+  const baseUrl = await listen(server);
+
+  const oversizedBody = "x".repeat(513);
+  const oversized = await fetch(`${baseUrl}/webhooks/github`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-github-delivery": randomUUID(),
+      "x-github-event": "pull_request",
+      "x-hub-signature-256": signature(oversizedBody),
+    },
+    body: oversizedBody,
+  });
+  assert.equal(oversized.status, 413);
 });

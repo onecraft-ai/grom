@@ -1886,8 +1886,8 @@ class SqliteCoordinatorRepository implements CoordinatorRepository {
 
   listPendingCommandDeliveries(limit: number): readonly PendingCommandDelivery[] {
     this.#assertOwnership();
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-      throw new Error("pending delivery limit must be an integer from 1 to 100");
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error("pending delivery limit must be a positive integer");
     }
     return this.#database
       .prepare(

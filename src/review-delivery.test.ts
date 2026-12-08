@@ -2928,3 +2928,70 @@ test("evaluateValidatedReview runs without any repository store or engine result
   assert.deepEqual(evaluated.evidenceObservations, []);
   assert.equal(new ReviewWorkflowError("invalid_model_output", "x").code, "invalid_model_output");
 });
+
+test("review.passes above 4 executes all 6 passes, scales run budget, takes one slot, and merges cleanly", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-review-six-passes-"));
+  const runId = "run-six-passes";
+  try {
+    const passCount = 6;
+    const engine = new ScriptedReviewEngine(
+      Array.from(
+        { length: passCount },
+        (_unused, index) => (request: ReviewEngineRequest) =>
+          fixtureReviewOutput(request, [
+            {
+              ...fixtureReviewFinding(request, `Pass ${String(index + 1)} finding`),
+              location: { type: "file", path: "src/publisher.ts", line: (index + 1) * 10 },
+            },
+          ]),
+      ),
+      [],
+      Array.from({ length: passCount }, () => ({
+        weightedTokens: 5_000,
+        costMicrounits: 20,
+      })),
+    );
+    const admitted: { readonly scope: string; readonly limit: number }[] = [];
+    const result = await runDelivery({
+      databasePath: join(directory, "grom.sqlite"),
+      runId,
+      engine,
+      passes: passCount,
+      modelConcurrency: {
+        gate: {
+          runScoped: async (request, _signal, task) => {
+            admitted.push({ scope: request.scope, limit: request.globalLimit });
+            return await task();
+          },
+        },
+        limit: 1,
+        scope: "77:200000004",
+        scopeLimit: 1,
+        workflow: "pull_request_review",
+      },
+    });
+    assert.equal(result.verdict, "CHANGES_REQUIRED");
+    assert.equal(engine.invocations.length, passCount);
+    assert.deepEqual(engine.invocations, [
+      `${runId}:invocation`,
+      `${runId}:invocation:pass:2`,
+      `${runId}:invocation:pass:3`,
+      `${runId}:invocation:pass:4`,
+      `${runId}:invocation:pass:5`,
+      `${runId}:invocation:pass:6`,
+    ]);
+    assert.deepEqual(
+      engine.passes,
+      Array.from({ length: passCount }, (_unused, index) => ({
+        number: index + 1,
+        of: passCount,
+      })),
+    );
+    assert.deepEqual(admitted, [{ scope: "77:200000004", limit: 1 }]);
+    assert.equal(result.engineResult.usage.weightedTokens, 30_000);
+    assert.equal(result.engineResult.usage.costMicrounits, 120);
+    assert.equal(result.findings.length, passCount);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -11,12 +11,8 @@ export function parseReportDuration(value: string): number {
   if (match === null) throw new Error("report duration must use <number>h or <number>d");
   const amount = Number(match[1]);
   const durationMs = amount * (match[2] === "h" ? 60 * 60_000 : 24 * 60 * 60_000);
-  if (
-    !Number.isSafeInteger(durationMs) ||
-    durationMs < 60 * 60_000 ||
-    durationMs > 90 * 24 * 60 * 60_000
-  ) {
-    throw new Error("report duration must be from 1h to 90d");
+  if (!Number.isSafeInteger(durationMs) || durationMs < 60 * 60_000) {
+    throw new Error("report duration must be at least 1h");
   }
   return durationMs;
 }
