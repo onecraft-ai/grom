@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-08
+
+### Added
+- **2-deep speculative pipelining in `active` mode (#180):** Enabled 2-deep `T -> A -> AB` speculative batching in `active` mode alongside `canary`: once predecessor `A` lands cleanly via compare-and-swap, dependent batch `AB` is promoted to `A`'s commit SHA and lands with a fresh live verification and CAS instead of being invalidated, while external target advances or predecessor failures still invalidate the chain.
+- **`Re-queue` check-run action button (#178):** Evicted `grom/queue` check runs (`singleton_failure_confirmed`) expose an interactive `Re-queue` action button (`check_run.requested_action`) when `queue.optIn.commands` is enabled, routed through the same `QueueCommandLedger` authorization, exact-head verification, and restart-persistence pipeline as `/grom queue`.
+- **Persistent `bypassCount` tracking (#175):** Recorded `bypassedItemIds` on `batch_assembly_started` events so `bypassCount` persists across ledger reloads and deterministic `grom queue replay --verify`, ensuring `queue.batch.maxBypass` reliably pins bypassed pull requests.
+- **Opt-in cancellation of superseded Actions runs (#176):** Added `queue.speculation.cancelSupersededRuns` (default `false`, requires `true` on both instance and repository) to lazily mint a repository-scoped `actions: write` token and cancel active GitHub Actions runs on superseded or cancelled `grom-queue/**` ephemeral branches.
+- **Explicit head binding `/grom queue <sha>` (#183):** Added `/grom queue <40-hex-sha>` to explicitly bind enqueue commands to a target commit SHA and bypass the 5-second clock-skew margin when it matches the live head.
+
+### Changed
+- **Cached per-PR observations on targeted webhook wakes (#179):** `QueueRunner.cycle()` caches the latest complete open-PR observation snapshot per `(baseSha, policyDigest)` and re-fetches only affected PRs and active batch members on unambiguous webhook wakes while maintaining an independent `nextFullPoll` timer.
+- **Dependencies (#148, #185):** Bumped `actions/setup-node` to `7.2.0` in `.github/workflows/ci.yml` and applied green Dependabot lockfile updates (`fast-uri`, `proxy-addr`, `cross-spawn`, `ip-address`, `@modelcontextprotocol/sdk`, `hono`, `qs`, `body-parser`) in `package-lock.json` and `docker/claude/package-lock.json`.
+
+### Fixed
+- **Reopening completed `grom/queue` check runs (#174):** When a PR re-enters `queued` or `in_progress` on the same head SHA after a `completed` check run (such as `neutral` or `failure`), `publishQueueCheckRun()` now creates a new check run via `POST` instead of `PATCH`ing the completed run, and `findOwnedCheckRun()` selects the owned run with the highest numeric ID across all pages.
+- **`mergeable: null` starvation & pre-landing veto (#177):** Under non-strict branch policies without legacy protection or advanced review rules, pull requests with `mergeable: null` (while GitHub recomputes after a base advance) remain eligible for speculative planning and local ORT conflict checking instead of being hidden as `mergeability_pending`. `QueueLander` now explicitly vetoes `merge_conflict` (`mergeable: false` / `dirty`) and `github_merge_blocked` (`mergeableState: "blocked"`) before creating an outbox landing intent.
+- **Same-actor push-then-enqueue provenance (#183):** Recorded `sender.id` in `queue_deliveries.payload_json` on `pull_request.synchronize` (zero SQLite migration) and narrowed `QueueDeliveryConsumer` / `commandSawHead()` so bare `/grom queue` posted within 5 seconds of the commenter's own `synchronize` to the same head succeeds while cross-actor or different-SHA races remain rejected.
+- **Rejection fallback on `grom/queue` & multi-installation `grom doctor` (#184):** When `issues: write` reaction/comment notification fails (e.g., `403`), GROM surfaces the rejection reason in the existing owned `grom/queue` check run summary (without altering status/conclusion or creating a new run), and `grom doctor` verifies `issues: write` across every distinct registered queue installation ID.
+
 ## [0.23.0] - 2026-12-08
 
 ### Added
