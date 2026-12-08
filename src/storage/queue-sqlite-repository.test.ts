@@ -338,6 +338,11 @@ test("head observations merge poll sightings with pull request webhooks in time 
       mergeCommitSha: null,
       observedAtMs: 100,
     };
+    repository.recordDelivery({
+      ...delivery("opened", 50),
+      action: "opened",
+      headSha: sha("a"),
+    });
     repository.recordPrSnapshot(snapshot);
     repository.recordPrSnapshot({ ...snapshot, observedAtMs: 400 });
     repository.recordDelivery({
@@ -353,9 +358,10 @@ test("head observations merge poll sightings with pull request webhooks in time 
       headSha: null,
     });
     assert.deepEqual(repository.listPrHeadObservations(repositoryId, 42), [
-      { headSha: sha("a"), atMs: 100, synchronize: false },
-      { headSha: sha("b"), atMs: 300, synchronize: true },
-      { headSha: sha("a"), atMs: 400, synchronize: false },
+      { headSha: sha("a"), atMs: 50, synchronize: false, opened: true },
+      { headSha: sha("a"), atMs: 100, synchronize: false, opened: false },
+      { headSha: sha("b"), atMs: 300, synchronize: true, opened: false },
+      { headSha: sha("a"), atMs: 400, synchronize: false, opened: false },
     ]);
     assert.deepEqual(repository.listPrHeadObservations("99999", 42), []);
   });

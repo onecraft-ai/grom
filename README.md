@@ -107,7 +107,7 @@ Set `queue.enabled: true` in the instance configuration to host queues for repos
 | :--- | :--- | :--- |
 | Dormant | Conditionally polls the default-branch head. A `304` reuses cached policy from `.grom/grom.yaml`. A push to the default branch wakes the runner to check for updated policy. | None |
 | **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly and estimates batching savings. | None |
-| **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs, optional `grom/queue` Check Runs, and `confused` reactions on unauthorized commands |
+| **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs, optional `grom/queue` Check Runs, and `confused` reactions + explanatory PR comments on rejected commands |
 | **`active`** | Tries the single-PR fast path first. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
 
 The hosted queue polls CI across cycles and resumes in-flight batches from SQLite. Required checks must run on `grom-queue/**` and report on the exact candidate SHA. Speculative refs are built from opted-in PRs with branches in the target repository. Monotonic failures take up to `ceil(log2 B)` prefix probes. Canary can test the remaining suffix separately to confirm an interaction. An infrastructure failure gets at most one retry per batch lineage, and a required check that never reports expires after ten minutes.

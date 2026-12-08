@@ -61,6 +61,8 @@ export interface QueuePrHeadObservation {
   readonly atMs: number;
   /** A `pull_request.synchronize` webhook: the head moved at about this time. */
   readonly synchronize: boolean;
+  /** A `pull_request.opened` webhook: this head existed when the pull request was created. */
+  readonly opened?: boolean;
 }
 
 export const queueOutboxKinds = { landRef: "land_ref" } as const;

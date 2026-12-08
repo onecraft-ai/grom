@@ -15,6 +15,7 @@ import type {
 import {
   parseQueueCommandDelivery,
   type QueueCommandDelivery,
+  type QueueDeliveryReasonCode,
   type QueueDeliverySettlement,
   queueDeliveryReasonCodes,
 } from "./queue-delivery-consumer.js";
@@ -96,11 +97,17 @@ export function commandSawHead(
   headSha: string,
 ): boolean {
   const cutoffMs = commentCreatedAtMs - queueCommandClockMarginMs;
-  const before = history.filter(({ atMs }) => atMs < cutoffMs);
-  if (before.length === 0) return false;
-  // The latest head reported before the comment is the code its author could have seen.
-  const seen = before.reduce((latest, item) => (item.atMs >= latest.atMs ? item : latest));
-  if (seen.headSha !== headSha) return false;
+  const before = history.filter(({ atMs, opened }) => !opened && atMs < cutoffMs);
+  if (before.length > 0) {
+    // The latest head reported before the comment is the code its author could have seen.
+    const seen = before.reduce((latest, item) => (item.atMs >= latest.atMs ? item : latest));
+    if (seen.headSha !== headSha) return false;
+  } else {
+    // A pull_request.opened webhook is causally prior to any comment on that PR, even if
+    // its webhook receipt arrived a few seconds after comment.created_at.
+    const opened = history.filter((item) => item.opened === true);
+    if (opened.length === 0 || !opened.every((item) => item.headSha === headSha)) return false;
+  }
   // Any push at or after the comment means the current head may postdate it.
   return history
     .filter(({ atMs }) => atMs >= cutoffMs)
@@ -255,12 +262,50 @@ export function gateQueueReadiness(input: {
     : { readiness: { status: "blocked", reason: "not_opted_in" }, optIn };
 }
 
+const queueCommandLabels: Readonly<Record<QueueCommandDelivery["command"], string>> = {
+  enqueue: "/grom queue",
+  remove: "/grom queue remove",
+  cancel: "/grom queue cancel",
+  status: "/grom queue status",
+};
+
+/**
+ * Formats an explanatory pull request comment for a rejected queue command without echoing
+ * untrusted comment text.
+ */
+export function formatQueueCommandRejectionComment(
+  command: QueueCommandDelivery["command"],
+  reasonCode: QueueDeliveryReasonCode,
+): string {
+  const commandLabel = queueCommandLabels[command];
+  switch (reasonCode) {
+    case queueDeliveryReasonCodes.commandUnauthorized:
+      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): only repository collaborators with write, maintain, or admin permission or configured command actors can run queue commands.`;
+    case queueDeliveryReasonCodes.commandStaleHead:
+      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): the pull request head could not be confirmed as seen before the command (a push happened around the same time, or the head was not yet observed). Re-post \`${commandLabel}\` once the current head is settled.`;
+    case queueDeliveryReasonCodes.commandSubjectUnavailable:
+      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): the pull request is closed, unavailable, or does not target the queue's default branch.`;
+    case queueDeliveryReasonCodes.queueDisabled:
+      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`): the merge queue is disabled for this repository.`;
+    default:
+      return `\`${commandLabel}\` was rejected (\`${reasonCode}\`).`;
+  }
+}
+
 export function queueCheckRunStateFor(
   readiness: QueueReadiness,
 ): { readonly state: QueueCheckRunState; readonly reasonCode?: string } | null {
   if (readiness.status === "eligible") return { state: "queued" };
-  if (readiness.status === "blocked") return { state: "blocked", reasonCode: readiness.reason };
-  // An unknown readiness is not a claim the queue can make on the pull request.
+  if (readiness.status === "blocked") {
+    if (readiness.reason === "required_check_pending") {
+      return { state: "queued", reasonCode: readiness.reason };
+    }
+    return { state: "blocked", reasonCode: readiness.reason };
+  }
+  if (readiness.reason === "check_never_reported" || readiness.reason === "mergeability_pending") {
+    return { state: "queued", reasonCode: readiness.reason };
+  }
+  // Other unknown readiness states are not claims the queue can make on the pull request.
   return null;
 }
 
