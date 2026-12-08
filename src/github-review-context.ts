@@ -636,6 +636,7 @@ export async function resolveClosedFindingThreads(
           resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
         }`,
           { threadId },
+          { owner: input.owner, name: input.name },
         ),
       );
     } catch (error) {

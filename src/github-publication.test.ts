@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import { digestJson } from "./engines/contract.js";
-import { GitHubInstallationTokenProvider } from "./github-app.js";
+import {
+  GitHubInstallationTokenProvider,
+  RepositoryScopedGitHubInstallationTokenProvider,
+} from "./github-app.js";
 import {
   GitHubPublicationAuthority,
   type GitHubRestApi,
@@ -459,6 +462,56 @@ test("installation REST client uses a cached installation token without exposing
   });
   assert.deepEqual(await api.request("GET", "/repositories/200000001"), { id: 200000001 });
   assert.equal(authorization, "Bearer installation-token");
+});
+
+test("installation REST client selects per-repository scoped tokens across REST and GraphQL", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const repositoryIds = Array.from({ length: 505 }, (_, i) => String(200000001 + i));
+  const mintedIds: number[][] = [];
+  const provider = new RepositoryScopedGitHubInstallationTokenProvider({
+    appId: "4000001",
+    installationId: "100000001",
+    privateKey,
+    repositoryIds,
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { repository_ids: number[] };
+      mintedIds.push(body.repository_ids);
+      return new Response(
+        JSON.stringify({
+          token: `token-${String(body.repository_ids[0])}`,
+          expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+        }),
+        { status: 201 },
+      );
+    },
+  });
+  const seenAuths: string[] = [];
+  const api = new InstallationGitHubRestApi(
+    provider,
+    async (_input, init) => {
+      seenAuths.push(new Headers(init?.headers).get("authorization") ?? "");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    {
+      resolveRepositoryId: (owner, name) =>
+        owner === "acme" && name === "repo-504" ? "200000505" : undefined,
+    },
+  );
+  await api.request("GET", "/repositories/200000502");
+  await api.request("GET", "/repos/acme/repo-504/pulls/1");
+  await api.requestGraphql("query { viewer { login } }", { owner: "acme", name: "repo-504" });
+  await api.requestGraphql(
+    "mutation { resolveReviewThread { thread { id } } }",
+    { threadId: "t1" },
+    { owner: "acme", name: "repo-504" },
+  );
+  assert.deepEqual(mintedIds, [[200000502], [200000505]]);
+  assert.deepEqual(seenAuths, [
+    "Bearer token-200000502",
+    "Bearer token-200000505",
+    "Bearer token-200000505",
+    "Bearer token-200000505",
+  ]);
 });
 
 test("live authority observes exact repository, PR head, base, and merge-base", async () => {

@@ -19,9 +19,9 @@ import {
   createGitHubGitSnapshotSourceFactory,
 } from "./git-review-source.js";
 import {
-  GitHubInstallationTokenProvider,
   loadGitHubAppPrivateKey,
   observeGitHubAppIdentity,
+  RepositoryScopedGitHubInstallationTokenProvider,
 } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
 import {
@@ -481,6 +481,19 @@ export async function startGromServe(
     },
   ];
   const registeredRepositoryIds = registeredRepositories.map(({ repositoryId }) => repositoryId);
+  const repositoryIdByFullName = new Map<string, string>();
+  for (const entry of registeredRepositories) {
+    if (entry.owner !== "*" && entry.name !== "*") {
+      repositoryIdByFullName.set(
+        `${entry.owner.toLocaleLowerCase("en-US")}/${entry.name.toLocaleLowerCase("en-US")}`,
+        entry.repositoryId,
+      );
+    }
+  }
+  const resolveRepositoryId = (owner: string, name: string): string | undefined =>
+    repositoryIdByFullName.get(
+      `${owner.toLocaleLowerCase("en-US")}/${name.toLocaleLowerCase("en-US")}`,
+    );
   const ordinaryTokenPermissions: Readonly<Record<string, "read" | "write">> = {
     metadata: "read",
     contents: "read",
@@ -488,7 +501,7 @@ export async function startGromServe(
     pull_requests: "write",
     checks: "write",
   };
-  const tokenProvider = new GitHubInstallationTokenProvider({
+  const tokenProvider = new RepositoryScopedGitHubInstallationTokenProvider({
     appId: configuration.githubAppId,
     installationId: configuration.githubInstallationId,
     privateKey,
@@ -496,7 +509,7 @@ export async function startGromServe(
     permissions: ordinaryTokenPermissions,
     ...(dependencies.fetch === undefined ? {} : { fetch: dependencies.fetch }),
   });
-  const reviewSourceTokenProvider = new GitHubInstallationTokenProvider({
+  const reviewSourceTokenProvider = new RepositoryScopedGitHubInstallationTokenProvider({
     appId: configuration.githubAppId,
     installationId: configuration.githubInstallationId,
     privateKey,
@@ -504,7 +517,7 @@ export async function startGromServe(
     permissions: { metadata: "read", contents: "read" },
     ...(dependencies.fetch === undefined ? {} : { fetch: dependencies.fetch }),
   });
-  const threadResolveTokenProvider = new GitHubInstallationTokenProvider({
+  const threadResolveTokenProvider = new RepositoryScopedGitHubInstallationTokenProvider({
     appId: configuration.githubAppId,
     installationId: configuration.githubInstallationId,
     privateKey,
@@ -512,7 +525,7 @@ export async function startGromServe(
     permissions: { metadata: "read", contents: "write", pull_requests: "write" },
     ...(dependencies.fetch === undefined ? {} : { fetch: dependencies.fetch }),
   });
-  const projectSizeTokenProvider = new GitHubInstallationTokenProvider({
+  const projectSizeTokenProvider = new RepositoryScopedGitHubInstallationTokenProvider({
     appId: configuration.githubAppId,
     installationId: configuration.githubInstallationId,
     privateKey,
@@ -595,14 +608,18 @@ export async function startGromServe(
       itemCount: reconciledInvocations,
     });
   }
-  const api = new InstallationGitHubRestApi(tokenProvider, dependencies.fetch ?? globalThis.fetch);
+  const api = new InstallationGitHubRestApi(tokenProvider, dependencies.fetch ?? globalThis.fetch, {
+    resolveRepositoryId,
+  });
   const threadResolveApi = new InstallationGitHubRestApi(
     threadResolveTokenProvider,
     dependencies.fetch ?? globalThis.fetch,
+    { resolveRepositoryId },
   );
   const projectSizeApi = new InstallationGitHubRestApi(
     projectSizeTokenProvider,
     dependencies.fetch ?? globalThis.fetch,
+    { resolveRepositoryId },
   );
   const runStatusPublisher = new GitHubRunStatusCommentPublisher({
     api,
@@ -830,6 +847,7 @@ export async function startGromServe(
     engine,
     gitReviewSourceFactory: createGitHubGitReviewSourceFactory({
       tokenProvider: reviewSourceTokenProvider,
+      resolveRepositoryId,
     }),
     knownSecrets: outputKnownSecrets,
     // Hosted admission debouncing runs before reading `.grom/grom.yaml` from the exact-base
@@ -998,6 +1016,7 @@ export async function startGromServe(
     engine,
     gitSnapshotSourceFactory: createGitHubGitSnapshotSourceFactory({
       tokenProvider: reviewSourceTokenProvider,
+      resolveRepositoryId,
     }),
     knownSecrets: outputKnownSecrets,
     // Hosted admission debouncing runs before reading `.grom/grom.yaml` from the exact-base
