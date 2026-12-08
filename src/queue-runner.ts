@@ -86,6 +86,8 @@ export interface QueueModeCycle {
   readonly observedMembers: ReadonlySet<number>;
   readonly detail: Record<string, unknown>;
   readonly attemptRead: AttemptRead;
+  /** Asks for another cycle at this time even when GitHub stays silent. */
+  readonly requestWake: (atMs: number) => void;
   readonly verifySpeculation: (
     baseSha: string,
     members: readonly BatchMember[],
@@ -135,6 +137,7 @@ export class QueueRunner {
   #policy: BranchPolicy = null;
   #reconcileFromMs: number | null;
   #needsReconcile = false;
+  #wakeAtMs: number | null = null;
 
   constructor(
     private readonly options: QueueEventResources & {
@@ -165,6 +168,14 @@ export class QueueRunner {
     this.#landingCheckRunSinceMs = (this.#reconcileFromMs ?? this.#now()) - options.recentClosedMs;
     this.#observations = new QueueEventRecorder(options, true);
     this.#speculativeEvents = new QueueEventRecorder(options, false);
+  }
+
+  /**
+   * The earliest time the latest cycle asked to run again, or `null`. Each cycle derives it
+   * anew from ledger facts, so a cycle that ends early only falls back to regular polling.
+   */
+  get wakeAtMs(): number | null {
+    return this.#wakeAtMs;
   }
 
   async #appendWithCleanup(
@@ -575,6 +586,7 @@ export class QueueRunner {
     const { api, repository, targetRef, signal } = this.options;
     const cycleId = randomUUID();
     const startedAtMs = this.#now();
+    this.#wakeAtMs = null;
     // Barrier diagnostics stay present when a cycle ends before lane planning.
     const detail: Record<string, unknown> = { barrier_reason: [] };
     api.pruneCache();
@@ -858,6 +870,9 @@ export class QueueRunner {
         observedMembers,
         detail,
         attemptRead,
+        requestWake: (atMs) => {
+          this.#wakeAtMs = Math.min(this.#wakeAtMs ?? Infinity, atMs);
+        },
         verifySpeculation: (baseSha, members, speculativeMode) =>
           this.#verifySpeculation(baseSha, members, speculativeMode),
       };

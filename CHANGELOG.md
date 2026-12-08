@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Bounded wait for undersized speculative batches (#103):** New `queue.batch.minWaitSeconds` (default `0`, range 0–86400, the longer of the instance and repository values wins) puts a ceiling on how long a speculative batch below `queue.batch.minSize` waits for more pull requests. The deadline is the leading candidate's recorded eligibility time plus the ceiling, so restarts and unrelated webhook activity neither reset nor extend it; once it passes, the available smaller batch starts, including a singleton cut off by a global barrier. Batches that reach `minSize` still start immediately, and the runner wakes at the deadline without waiting for the next poll. With `0` or no value the wait stays unbounded as before.
+
 ## [0.21.2] - 2026-12-08
 
 ### Fixed

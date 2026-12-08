@@ -308,13 +308,19 @@ export class QueueSpeculation {
       ({ id, headSha }) => localHeads.has(headSha) && !failedHeads.has(id),
     );
     while (remaining.length > 0) {
-      const { laneKey, members } = planSpeculativeQueueBatch(remaining, {
+      const { laneKey, members, waitUntilMs } = planSpeculativeQueueBatch(remaining, {
         batch: policy.batch,
         lanes: policy.lanes,
         nowMs: startedAtMs,
         agingStepMs: 60_000,
       });
-      if (laneKey === null) break;
+      if (laneKey === null) {
+        if (waitUntilMs !== null) {
+          cycle.detail.batchWaitUntilMs = waitUntilMs;
+          cycle.requestWake(waitUntilMs);
+        }
+        break;
+      }
       const compositionId = digest({
         repository: this.#repositoryId,
         targetRef,

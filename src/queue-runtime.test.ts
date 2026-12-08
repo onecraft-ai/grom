@@ -12,7 +12,7 @@ import { createLogger } from "./logger.js";
 import { QueueWakeSignal } from "./queue-delivery-consumer.js";
 import { type QueueFetchInput, QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubFatal } from "./queue-github-poller.js";
-import { openHostedQueueRuntime } from "./queue-runtime.js";
+import { nextQueuePollMs, openHostedQueueRuntime } from "./queue-runtime.js";
 import { recordQueueWebhookDelivery as recordWebhook } from "./queue-webhook.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
@@ -70,6 +70,30 @@ test("closing the hosted queue aborts an in-flight request and releases the writ
   assert.equal(requestSignal?.aborted, true);
   const reopened = await openQueueRepository(join(root, "queue", "grom-queue.sqlite"));
   await reopened.close();
+});
+
+test("a cycle's requested wake brings the next poll forward within the poll spacing", () => {
+  const startMs = 1_000_000;
+  const next = (wakeAtMs: number | null) =>
+    nextQueuePollMs({ startMs, scheduledMs: startMs + 63_000, wakeAtMs, minSpacingMs: 5_000 });
+  assert.equal(next(null), startMs + 63_000);
+  // A silent repository wakes exactly at the deadline, well before its regular poll.
+  assert.equal(next(startMs + 20_000), startMs + 20_000);
+  // A deadline inside GitHub's spacing, or already past, waits only for that spacing.
+  assert.equal(next(startMs + 1_000), startMs + 5_000);
+  assert.equal(next(startMs - 60_000), startMs + 5_000);
+  // A deadline beyond the regular poll never postpones it.
+  assert.equal(next(startMs + 600_000), startMs + 63_000);
+  // Every cycle before the deadline, whatever triggered it, schedules the same wake.
+  assert.equal(
+    nextQueuePollMs({
+      startMs: startMs + 7_000,
+      scheduledMs: startMs + 70_000,
+      wakeAtMs: startMs + 20_000,
+      minSpacingMs: 5_000,
+    }),
+    startMs + 20_000,
+  );
 });
 
 test("the instance must enable the hosted queue before the ledger or filter is loaded", async () => {

@@ -6,3 +6,5 @@ speculativeQueueScenario("bisect");
 speculativeQueueScenario("interaction");
 speculativeQueueScenario("retry");
 speculativeQueueScenario("missing");
+speculativeQueueScenario("min_wait");
+speculativeQueueScenario("min_wait_full");
