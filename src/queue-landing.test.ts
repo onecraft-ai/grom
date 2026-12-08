@@ -14,7 +14,6 @@ import {
   createGitHubQueueRefReader,
   createGitQueueRefPush,
   GitHubQueueRefTransport,
-  linearHistoryRequirement,
   QueueEphemeralRefPublisher,
   QueueLander,
   type QueueLandingMember,
@@ -59,6 +58,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
   readonly statuses = new Map<string, readonly StatusCheck[]>();
   readonly updates: QueueRefUpdate[] = [];
   linearHistoryRequired: boolean | null = false;
+  mergeMethods = { merge: true, rebase: true };
   unsupportedRule: string | null = null;
   requiredChecks: QueueLandingTargetState["requiredChecks"] = [build];
   // Runs inside the ref update before the compare-and-swap, as a concurrent push would.
@@ -110,6 +110,7 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
       tipSha: this.refs.get(main) ?? null,
       unsupportedRule: this.unsupportedRule,
       linearHistoryRequired: this.linearHistoryRequired,
+      mergeMethods: this.mergeMethods,
       requiredChecks: this.requiredChecks,
     };
   }
@@ -128,6 +129,10 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
 
   async contains(descendant: string, ancestor: string): Promise<boolean | null> {
     return descendant === ancestor || this.ancestry.has(`${descendant}>${ancestor}`);
+  }
+
+  async linearHistory(baseSha: string, headSha: string): Promise<boolean | null> {
+    return this.contains(headSha, baseSha);
   }
 }
 
@@ -299,6 +304,228 @@ test("a single green up-to-date pull request lands at its head without speculati
       ledger.getOutboxIntent(repositoryId, `land:${repositoryId}:b1-7`)?.status,
       queueOutboxStatuses.landed,
     );
+  });
+});
+
+test("the live fast path verifies linear history and merge methods independently", async (t) => {
+  const root = "/repos/octo/repo";
+  const compare = `/compare/${base}...${head}`;
+  const shas = Array.from({ length: 100 }, (_, index) =>
+    (index + 1).toString(16).padStart(40, "0"),
+  );
+  const chain = [...shas, head].map((oid, index) => ({
+    sha: oid,
+    parents: [{ sha: shas[index - 1] ?? base }],
+  }));
+  const rules = (...methods: string[]) => [
+    { type: "required_linear_history" },
+    {
+      type: "pull_request",
+      parameters: { allowed_merge_methods: methods, required_approving_review_count: 1 },
+    },
+    {
+      type: "required_status_checks",
+      parameters: {
+        required_status_checks: [{ context: build.name, integration_id: build.appId }],
+      },
+    },
+  ];
+  type Case = {
+    name: string;
+    responses?: Record<string, unknown>;
+    headSha?: string;
+    mergeCommit?: boolean;
+    omitNextPage?: boolean;
+    expected: Record<string, unknown>;
+  };
+  const cases: Case[] = [
+    { name: "rebase policy with merge commits disabled", expected: { status: "landed" } },
+    {
+      name: "a merge commit before the head",
+      mergeCommit: true,
+      expected: { status: "blocked", reason: "linear_history" },
+    },
+    {
+      name: "a truncated comparison",
+      omitNextPage: true,
+      expected: { status: "not_ready", reason: "ancestry_unreadable" },
+    },
+    {
+      name: "squash-only rules",
+      responses: { "/rules/branches/main": rules("squash") },
+      expected: { status: "blocked", reason: "merge_method" },
+    },
+    {
+      name: "disallowed repository merge methods",
+      responses: { "": { allow_merge_commit: false, allow_rebase_merge: false } },
+      expected: { status: "blocked", reason: "merge_method" },
+    },
+    {
+      name: "an unsupported rule",
+      responses: { "/rules/branches/main": [...rules("rebase"), { type: "required_signatures" }] },
+      expected: {
+        status: "blocked",
+        reason: "unsupported_ruleset_rule",
+        ruleType: "required_signatures",
+      },
+    },
+    {
+      name: "unreadable rules even with merge commits disabled",
+      responses: { "/rules/branches/main": null },
+      expected: { status: "not_ready", reason: "merge_policy_unreadable" },
+    },
+    {
+      name: "classic protection with unknown history policy",
+      responses: { "/branches/main": { commit: { sha: base }, protection: { enabled: true } } },
+      expected: { status: "not_ready", reason: "merge_policy_unreadable" },
+    },
+    {
+      name: "base drift",
+      responses: {
+        "/branches/main": { commit: { sha: external }, protection: { enabled: false } },
+      },
+      expected: { status: "preempted_by_external_merge", intentId: null, observedSha: external },
+    },
+    {
+      name: "head drift",
+      headSha: otherHead,
+      expected: { status: "superseded", reason: "member_head_changed" },
+    },
+    {
+      name: "missing approval",
+      responses: { "/pulls/7/reviews": [] },
+      expected: { status: "blocked", reason: "missing_approval" },
+    },
+    {
+      name: "head behind the verified base",
+      responses: { [compare]: { status: "behind" } },
+      expected: { status: "not_ready", reason: "candidate_not_fast_forward" },
+    },
+    {
+      name: "required check missing on the head",
+      responses: { [`/commits/${head}/check-runs`]: { check_runs: [] } },
+      expected: {
+        status: "checks_unsatisfied",
+        gate: { status: "checks_missing", reason: "check_never_reported" },
+      },
+    },
+  ];
+  await withLedger(async (open) => {
+    const ledger = await open();
+    for (const [index, scenario] of cases.entries()) {
+      await t.test(scenario.name, async () => {
+        const github = new FakeGitHub();
+        const commits = chain.map((commit, i) =>
+          i === 99 && scenario.mergeCommit
+            ? { ...commit, parents: [...commit.parents, { sha: external }] }
+            : commit,
+        );
+        const pull = {
+          number: 7,
+          state: "open",
+          draft: false,
+          head: { sha: scenario.headSha ?? head },
+          base: { ref: "main", sha: base, repo: { id: Number(repositoryId) } },
+          merged_at: null,
+          merge_commit_sha: null,
+        };
+        const replies: Record<string, unknown> = {
+          "": { allow_merge_commit: false, allow_rebase_merge: true },
+          "/branches/main": { commit: { sha: base }, protection: { enabled: false } },
+          "/rules/branches/main": rules("rebase", "squash"),
+          "/pulls/7": pull,
+          "/pulls/7/reviews": [
+            {
+              id: 1,
+              state: "APPROVED",
+              commit_id: head,
+              user: { id: 9, login: "reviewer", type: "User" },
+            },
+          ],
+          "/collaborators/reviewer/permission": { permission: "write", user: { id: 9 } },
+          [`/commits/${head}/check-runs`]: {
+            check_runs: [
+              {
+                id: 1,
+                head_sha: head,
+                name: build.name,
+                app: { id: build.appId },
+                status: "completed",
+                conclusion: "success",
+                started_at: null,
+                completed_at: null,
+              },
+            ],
+          },
+          [`/commits/${head}/statuses`]: [],
+          ...scenario.responses,
+        };
+        const comparisonPages: string[] = [];
+        const mint = tokenFetch({ metadata: "read", contents: "read" }, []);
+        const api = new QueueGitHubPoller({
+          appId: "3",
+          installationId: "17",
+          privateKey,
+          fetch: async (target, init) => {
+            const url = new URL(String(target));
+            if (url.pathname.endsWith("/access_tokens")) return mint(target, init);
+            assert.equal(init?.method, "GET");
+            const path = url.pathname.slice(root.length);
+            if (path === compare && !(path in replies)) {
+              const page = url.searchParams.get("page") ?? "1";
+              if (!url.searchParams.has("per_page")) return Response.json({ status: "ahead" });
+              comparisonPages.push(page);
+              const headers = new Headers();
+              if (page === "1" && !scenario.omitNextPage) {
+                headers.set("link", `<${url.href}&page=2>; rel="next"`);
+              }
+              return Response.json(
+                {
+                  status: "ahead",
+                  ahead_by: commits.length,
+                  behind_by: 0,
+                  total_commits: commits.length,
+                  commits: page === "1" ? commits.slice(0, 100) : commits.slice(100),
+                },
+                { headers },
+              );
+            }
+            assert.ok(path in replies, `Unexpected GitHub endpoint ${path}`);
+            return Response.json(replies[path], { status: replies[path] === null ? 403 : 200 });
+          },
+        });
+        const queue = new QueueLander({
+          repositoryId,
+          ledger,
+          transport: github,
+          observer: createGitHubQueueLandingObserver(api, root),
+          verifyAuthority: async () => "verified",
+        });
+        const request: QueueLandingRequest = {
+          batchId: `linear-${index}`,
+          targetBranch: "main",
+          baseSha: base,
+          candidateSha: head,
+          mode: "fast_path",
+          members: [{ prNumber: 7, headSha: head }],
+        };
+        const result = await queue.land(request);
+        const intentId = `land:${repositoryId}:${request.batchId}`;
+        if (scenario.expected.status === "landed") {
+          assert.deepEqual(comparisonPages, ["1", "2"]);
+          assert.deepEqual(result, { status: "landed", intentId, landedSha: head });
+          assert.deepEqual(github.updates, [
+            { ref: main, beforeOid: base, afterOid: head, force: false },
+          ]);
+          assert.equal(await github.readRef(main), head);
+          assert.equal(ledger.getOutboxIntent(repositoryId, intentId)?.observedSha, head);
+        } else {
+          assert.deepEqual(result, scenario.expected);
+          assert.deepEqual(github.updates, []);
+          assert.equal(ledger.getOutboxIntent(repositoryId, intentId), undefined);
+        }
+      });
+    }
   });
 });
 
@@ -605,6 +832,12 @@ test("live re-verification fails closed before any intent or mutation", async ()
         { status: "not_ready", reason: "merge_policy_unreadable" },
       ],
       [
+        () => {
+          github.mergeMethods = { merge: false, rebase: true };
+        },
+        { status: "blocked", reason: "merge_method" },
+      ],
+      [
         () => github.refs.set(main, external),
         { status: "preempted_by_external_merge", intentId: null, observedSha: external },
       ],
@@ -671,6 +904,7 @@ test("live re-verification fails closed before any intent or mutation", async ()
     for (const [arrange, expected] of cases) {
       github.refs.set(main, base);
       github.linearHistoryRequired = false;
+      github.mergeMethods = { merge: true, rebase: true };
       github.unsupportedRule = null;
       github.statuses.clear();
       readyBatch(github);
@@ -1182,22 +1416,4 @@ test("live ref reads use the read-only branch endpoint", async () => {
   reply = { status: 502, headers: new Headers(), body: null };
   await assert.rejects(reader.readRef(main), /HTTP 502/u);
   await assert.rejects(reader.readRef("main"), /Invalid/u);
-});
-
-test("linear history or disabled merge commits block landing, unreadable policy is unknown", () => {
-  const policy = (
-    ruleTypes: readonly string[] | null,
-    legacyProtection: boolean | null,
-    allowMergeCommit: boolean | null,
-  ) => linearHistoryRequirement({ ruleTypes, legacyProtection, allowMergeCommit });
-  assert.equal(policy([], false, true), false);
-  assert.equal(policy(["pull_request"], false, true), false);
-  assert.equal(policy(["required_linear_history"], false, true), true);
-  assert.equal(policy([], false, false), true);
-  assert.equal(policy(null, false, false), true);
-  assert.equal(policy(null, false, true), null);
-  assert.equal(policy([], true, true), null);
-  assert.equal(policy([], null, true), null);
-  assert.equal(policy([], false, null), false);
-  assert.equal(policy(null, false, null), null);
 });
