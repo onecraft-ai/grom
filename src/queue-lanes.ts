@@ -116,13 +116,16 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
   options: {
     readonly depth?: number;
     readonly barrierGlobs?: readonly string[];
+    readonly includeDefaultBarriers?: boolean;
   } = {},
 ): QueueLane<T>[] {
   const depth = options.depth ?? 2;
   if (!Number.isSafeInteger(depth) || depth < 1) throw new RangeError("Invalid lane depth");
-  const globs = [...defaultBarrierGlobs, ...(options.barrierGlobs ?? [])].map((glob) =>
-    glob.split("/"),
-  );
+  const includeDefaultBarriers = options.includeDefaultBarriers ?? true;
+  const globs = [
+    ...(includeDefaultBarriers ? defaultBarrierGlobs : []),
+    ...(options.barrierGlobs ?? []),
+  ].map((glob) => glob.split("/"));
   const parents = new Map<string, string>();
 
   function root(key: string): string {
@@ -145,8 +148,9 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
 
   function barrierReason(path: string): QueueBarrierReason | null {
     if (!validPath(path)) return "invalid_path";
-    if (barrierDirectories.has(path.split("/", 1)[0] ?? "")) return "barrier_directory";
-    if (lockfiles.has(posix.basename(path))) return "lockfile";
+    if (includeDefaultBarriers && barrierDirectories.has(path.split("/", 1)[0] ?? ""))
+      return "barrier_directory";
+    if (includeDefaultBarriers && lockfiles.has(posix.basename(path))) return "lockfile";
     if (globs.some((glob) => matchesBarrierGlob(path.split("/"), glob))) return "barrier_glob";
     return null;
   }

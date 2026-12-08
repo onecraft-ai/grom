@@ -18,93 +18,7 @@ import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 test("a fast-path candidate that is refused or out of attempts never stalls the next one", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "queue-shadow-fast-path-"));
   t.after(() => rm(root, { force: true, recursive: true }));
-  const work = join(root, "work");
-  const remote = join(root, "remote.git");
-  const env = {
-    ...gitEnvironment(root),
-    GIT_AUTHOR_NAME: "Fixture",
-    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
-    GIT_COMMITTER_NAME: "Fixture",
-    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-  };
-  const gitWork = async (...args: string[]) =>
-    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
-  await mkdir(work, { recursive: true });
-  await gitWork("init", "--initial-branch=main");
-  await gitWork("commit", "--allow-empty", "-m", "base");
-  const base = await gitWork("rev-parse", "HEAD");
-  const heads = new Map<number, string>();
-  for (const number of [1, 2]) {
-    await gitWork("switch", "-c", `pull-${number}`, base);
-    await mkdir(join(work, "src"), { recursive: true });
-    await writeFile(join(work, "src", `feature-${number}.ts`), `pull ${number}\n`);
-    await gitWork("add", ".");
-    await gitWork("commit", "-m", `pull ${number}`);
-    heads.set(number, await gitWork("rev-parse", "HEAD"));
-  }
-  await gitWork("switch", "main");
-  await gitWork("clone", "--bare", ".", remote);
-
-  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const now = Date.parse("2026-03-01T10:00:00Z");
-  const repositoryId = 55;
-  const repoPath = "/repos/fixture/sample";
-  const api = new QueueGitHubPoller({
-    appId: "90",
-    installationId: "95",
-    privateKey,
-    now: () => now,
-    fetch: async (target) => {
-      const url = new URL(String(target));
-      if (url.pathname.endsWith("/access_tokens")) {
-        return Response.json(
-          {
-            token: "fixture-token",
-            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
-            expires_at: new Date(now + 3_600_000).toISOString(),
-          },
-          { status: 201 },
-        );
-      }
-      const path = url.pathname.slice(repoPath.length);
-      if (path === "/rules/branches/main") return Response.json([]);
-      if (path === "/branches/main") {
-        return Response.json({
-          commit: { sha: base },
-          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
-        });
-      }
-      if (path === "/pulls") {
-        return Response.json(
-          url.searchParams.get("state") === "open"
-            ? [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() }))
-            : [],
-        );
-      }
-      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
-      if (pullNumber) {
-        const number = Number(pullNumber);
-        return Response.json({
-          number,
-          state: "open",
-          draft: false,
-          mergeable: true,
-          mergeable_state: "clean",
-          labels: [{ name: "queue" }],
-          head: { sha: heads.get(number) },
-          base: { ref: "main", sha: base, repo: { id: repositoryId } },
-          merged_at: null,
-          merge_commit_sha: null,
-        });
-      }
-      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
-        return Response.json({ check_runs: [] });
-      }
-      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
-      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
-      return Response.json({}, { status: 404 });
-    },
-  });
+  const { remote, base, heads, api, now, repositoryId } = await setupFastPathRepo(root, 55);
   const database = join(root, "queue.sqlite");
   const repository = await openQueueRepository(database);
   const flight = createQueueFlightRecorder({
@@ -223,3 +137,169 @@ speculativeQueueScenario("confirm_flake");
 speculativeQueueScenario("confirm_evict");
 speculativeQueueScenario("confirm_missing");
 speculativeQueueScenario("confirm_infra");
+
+async function setupFastPathRepo(root: string, repositoryId: number) {
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  await mkdir(work, { recursive: true });
+  await gitWork("init", "--initial-branch=main");
+  await gitWork("commit", "--allow-empty", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const number of [1, 2]) {
+    await gitWork("switch", "-c", `pull-${number}`, base);
+    await mkdir(join(work, "src"), { recursive: true });
+    await writeFile(join(work, "src", `feature-${number}.ts`), `pull ${number}\n`);
+    await gitWork("add", ".");
+    await gitWork("commit", "-m", `pull ${number}`);
+    heads.set(number, await gitWork("rev-parse", "HEAD"));
+  }
+  await gitWork("switch", "main");
+  await gitWork("clone", "--bare", ".", remote);
+
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repoPath = "/repos/fixture/sample";
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "95",
+    privateKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          url.searchParams.get("state") === "open"
+            ? [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() }))
+            : [],
+        );
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber) {
+        const number = Number(pullNumber);
+        return Response.json({
+          number,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          labels: [{ name: "queue" }],
+          head: { sha: heads.get(number) },
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/check-runs$/u.test(path)) {
+        return Response.json({ check_runs: [] });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  return { remote, base, heads, api, now, repositoryId };
+}
+
+test("fast-path landing respects configured fastPathAttempts", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-attempts-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { remote, base, heads, api, now, repositoryId } = await setupFastPathRepo(root, 707);
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const calls: string[] = [];
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      return { ready: true, outcomes: [] };
+    },
+    async selectFastPath(input) {
+      calls.push(`select:${input.members.map(({ prNumber }) => prNumber).join(",")}`);
+      return { eligible: true, candidateSha: input.members[0]?.headSha ?? "" };
+    },
+    async land(request) {
+      const [member] = request.members;
+      calls.push(`land:${String(member?.prNumber)}`);
+      return { status: "landed", intentId: "landed-intent", landedSha: request.candidateSha };
+    },
+  };
+  const head1 = heads.get(1) ?? "";
+  const digest = createHash("sha256")
+    .update(JSON.stringify([String(repositoryId), "main", base, 1, head1]))
+    .digest("hex");
+  const batchId = `fast-path-${digest}-1`;
+  const id = `land:${String(repositoryId)}:${batchId}`;
+  repository.recordOutboxIntent({
+    id,
+    repositoryId: String(repositoryId),
+    batchId,
+    kind: "land_ref",
+    targetRef: "refs/heads/main",
+    expectedOldSha: base,
+    newSha: head1,
+    payloadJson: "{}",
+    createdAtMs: now,
+  });
+  assert.ok(repository.resolveOutbox(String(repositoryId), id, "rejected", now, base));
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: {
+        resolve: async () => ({
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active",
+          landing: { fastPathAttempts: 1 },
+        }),
+      },
+      commands: new QueueCommandLedger(),
+      lander,
+    });
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.deepEqual(calls, ["select:2", "land:2"]);
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});

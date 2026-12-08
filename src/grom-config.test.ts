@@ -925,10 +925,18 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     enabled: false,
     mode: "shadow",
     optIn: { commands: true, label: "queue" },
-    batch: { minSize: 1, maxSize: 3, minWaitSeconds: 0 },
-    lanes: { depth: 2, barrierGlobs: [] },
+    batch: { minSize: 1, maxSize: 3, minWaitSeconds: 0, maxBypass: 3, agingStepMs: 60_000 },
+    lanes: { depth: 2, barrierGlobs: [], includeDefaultBarriers: true },
     checkRun: { enabled: false },
-    speculation: { confirmFailedSingleton: false },
+    speculation: {
+      confirmFailedSingleton: false,
+      maxWaitMs: 60 * 60_000,
+      missingCheckWaitMs: 10 * 60_000,
+      siblingTransitionGraceMs: 2 * 60_000,
+      speculativeAttempts: 3,
+    },
+    landing: { fastPathAttempts: 3 },
+    poller: { maxPages: 100 },
   };
   assert.deepEqual(defaultGromConfig.queue, expected);
   const defaults = resolveGromConfig(undefined, undefined);
@@ -1045,19 +1053,72 @@ test("queue merge fails closed across instance and repository", () => {
   assert.deepEqual(queue(lanes(4, ["a/**", "b/**"]), lanes(1, ["b/**", "c/**"])).lanes, {
     depth: 1,
     barrierGlobs: ["a/**", "b/**", "c/**"],
+    includeDefaultBarriers: true,
   });
   assert.deepEqual(queue(lanes(4, ["a/**"]), undefined).lanes, {
     depth: 4,
     barrierGlobs: ["a/**"],
+    includeDefaultBarriers: true,
   });
   assert.deepEqual(queue(undefined, "  lanes:\n    depth: 6\n").lanes, {
     depth: 2,
     barrierGlobs: [],
+    includeDefaultBarriers: true,
   });
   assert.deepEqual(queue(lanes(4, []), lanes(6, [])).lanes, {
     depth: 4,
     barrierGlobs: [],
+    includeDefaultBarriers: true,
   });
+  assert.equal(
+    queue("  lanes:\n    includeDefaultBarriers: false\n", undefined).lanes.includeDefaultBarriers,
+    false,
+  );
+  assert.equal(
+    queue(undefined, "  lanes:\n    includeDefaultBarriers: false\n").lanes.includeDefaultBarriers,
+    false,
+  );
+  assert.equal(
+    queue(
+      "  lanes:\n    includeDefaultBarriers: false\n",
+      "  lanes:\n    includeDefaultBarriers: true\n",
+    ).lanes.includeDefaultBarriers,
+    true,
+  );
+
+  const custom = queue(
+    [
+      "  batch:",
+      "    maxBypass: 5",
+      "    agingStepMs: 30000",
+      "  speculation:",
+      "    maxWaitMs: 5400000",
+      "    missingCheckWaitMs: 900000",
+      "    siblingTransitionGraceMs: 180000",
+      "    speculativeAttempts: 5",
+      "  landing:",
+      "    fastPathAttempts: 4",
+      "  poller:",
+      "    maxPages: 0",
+    ].join("\n"),
+    [
+      "  batch:",
+      "    maxBypass: 2",
+      "    agingStepMs: 15000",
+      "  speculation:",
+      "    maxWaitMs: 4200000",
+      "  landing:",
+      "    fastPathAttempts: 2",
+    ].join("\n"),
+  );
+  assert.equal(custom.batch.maxBypass, 2);
+  assert.equal(custom.batch.agingStepMs, 15_000);
+  assert.equal(custom.speculation.maxWaitMs, 4_200_000);
+  assert.equal(custom.speculation.missingCheckWaitMs, 900_000);
+  assert.equal(custom.speculation.siblingTransitionGraceMs, 180_000);
+  assert.equal(custom.speculation.speculativeAttempts, 5);
+  assert.equal(custom.landing.fastPathAttempts, 2);
+  assert.equal(custom.poller.maxPages, 0);
 });
 
 test("queue merge rejects a resolved batch minimum above the resolved maximum", () => {
@@ -1091,10 +1152,19 @@ test("queue configuration is documented in the configuration reference", () => {
     "queue.optIn.label",
     "queue.batch.minSize",
     "queue.batch.minWaitSeconds",
+    "queue.batch.maxBypass",
+    "queue.batch.agingStepMs",
     "queue.lanes.depth",
     "queue.lanes.barrierGlobs",
+    "queue.lanes.includeDefaultBarriers",
     "queue.checkRun.enabled",
     "queue.speculation.confirmFailedSingleton",
+    "queue.speculation.maxWaitMs",
+    "queue.speculation.missingCheckWaitMs",
+    "queue.speculation.siblingTransitionGraceMs",
+    "queue.speculation.speculativeAttempts",
+    "queue.landing.fastPathAttempts",
+    "queue.poller.maxPages",
     "singleton_failure_confirmed",
     "/grom queue remove",
     "/grom queue cancel",

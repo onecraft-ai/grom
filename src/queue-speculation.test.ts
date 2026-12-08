@@ -10,6 +10,7 @@ import { QueueEventRecorder, type QueueFlightRecorder } from "./queue-flight-rec
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import type { QueueGitHubPoller } from "./queue-github-poller.js";
 import { QueueSpeculation } from "./queue-speculation.js";
+import { replayQueueEvents } from "./queue-state-machine.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const execFileAsync = promisify(execFile);
@@ -149,4 +150,372 @@ test("advance isolates conflicting member and immediately builds clean prefix on
     true,
   );
   assert.equal(published.length, 1);
+});
+
+test("speculation assembles, bisects, and replays batches larger than 16 members", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-large-batch-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "commit.gpgsign",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const runGit = async (directory: string, ...args: string[]) =>
+    (await execFileAsync("git", ["-C", directory, ...args], { env })).stdout.trim();
+
+  await execFileAsync("git", ["init", "--bare", "--initial-branch=main", remote], { env });
+  await execFileAsync("git", ["clone", remote, work], { env });
+  await writeFile(join(work, "README.md"), "base\n", "utf8");
+  await runGit(work, "add", "README.md");
+  await runGit(work, "commit", "-m", "base");
+  const baseSha = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "main");
+
+  const pulls: { prNumber: number; sha: string }[] = [];
+  for (let prNumber = 1; prNumber <= 18; prNumber++) {
+    await runGit(work, "checkout", "-b", `pr-${String(prNumber)}`, baseSha);
+    await writeFile(
+      join(work, `src/file-${String(prNumber)}.ts`),
+      `export const n = ${String(prNumber)};\n`,
+      "utf8",
+    ).catch(async () => {
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(work, "src"), { recursive: true });
+      await writeFile(
+        join(work, `src/file-${String(prNumber)}.ts`),
+        `export const n = ${String(prNumber)};\n`,
+        "utf8",
+      );
+    });
+    await runGit(work, "add", ".");
+    await runGit(work, "commit", "-m", `pr ${String(prNumber)}`);
+    const sha = await runGit(work, "rev-parse", "HEAD");
+    await runGit(work, "push", "origin", `HEAD:refs/pull/${String(prNumber)}/head`);
+    pulls.push({ prNumber, sha });
+  }
+
+  const mirror = await QueueGitMirror.open(root, 100);
+  await mirror.fetch({ remote, base: { ref: "main", sha: baseSha }, pulls });
+
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+  const flight = {
+    record() {},
+    async close() {},
+  } as unknown as QueueFlightRecorder;
+  let now = 1_000_000;
+  const recorder = new QueueEventRecorder(
+    { repository, flight, repositoryId: 100, now: () => ++now },
+    false,
+  );
+  for (const { prNumber, sha } of pulls) {
+    recorder.record({
+      kind: "pr_observed",
+      payload: {
+        prNumber,
+        headSha: sha,
+        baseRef: "main",
+        draft: false,
+        readiness: "eligible",
+        readinessReason: null,
+        laneKey: "src",
+        priority: 0,
+      },
+    });
+  }
+
+  const published: string[] = [];
+  let checkConclusion: "pending" | "failure" = "pending";
+  const get = async (path: string) => {
+    if (path.includes("/rules/branches/main")) {
+      return { status: 200, headers: new Headers(), body: [] };
+    }
+    if (path.includes("/branches/main")) {
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          commit: { sha: baseSha },
+          protection: {
+            enabled: true,
+            required_status_checks: { contexts: [], checks: [{ context: "ci", app_id: 1 }] },
+          },
+        },
+      };
+    }
+    const checkRunsMatch = path.match(/\/commits\/([0-9a-f]{40})\/check-runs/u);
+    if (checkRunsMatch) {
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          total_count: 1,
+          check_runs: [
+            {
+              id: 1,
+              head_sha: checkRunsMatch[1],
+              check_suite: { id: 1 },
+              name: "ci",
+              app: { id: 1 },
+              status: checkConclusion === "pending" ? "in_progress" : "completed",
+              conclusion: checkConclusion === "pending" ? null : "failure",
+              started_at: new Date(now).toISOString(),
+              completed_at: checkConclusion === "pending" ? null : new Date(now).toISOString(),
+            },
+          ],
+        },
+      };
+    }
+    if (path.includes("/statuses")) {
+      return { status: 200, headers: new Headers(), body: [] };
+    }
+    throw new Error(`Unexpected GET ${path}`);
+  };
+  const api = {
+    get,
+    async pages(path: string, parse: (body: unknown) => unknown[]) {
+      const response = await get(path);
+      return { items: parse(response.body), complete: true };
+    },
+  } as unknown as QueueGitHubPoller;
+
+  const speculation = new QueueSpeculation({
+    repository,
+    flight,
+    repositoryId: 100,
+    owner: "fixture",
+    name: "sample",
+    targetRef: "main",
+    api,
+    mirror,
+    refPublisher: {
+      async create(ref) {
+        published.push(ref);
+      },
+      async delete() {},
+    },
+    now: () => now,
+  });
+
+  const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
+    ...item,
+    changedPaths: [`src/file-${String(item.prNumber)}.ts`],
+    barrier: false,
+    cohortLane: "src",
+  }));
+  const cycle = {
+    requiredChecks: [{ name: "ci", appId: 1 }],
+    baseSha,
+    policy: {
+      ...defaultGromConfig.queue,
+      enabled: true,
+      mode: "active" as const,
+      batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 18 },
+      speculation: { ...defaultGromConfig.queue.speculation, maxWaitMs: 90 * 60_000 },
+    },
+    startedAtMs: now,
+    localHeads: new Set(pulls.map(({ sha }) => sha)),
+    observedMembers: new Set(pulls.map(({ prNumber }) => prNumber)),
+    detail: {},
+    attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
+    requestWake: () => {},
+    verifySpeculation: async () => true,
+    mirrorTransport: async () => ({ remote }),
+    prepareCandidates: async () => ({ paths: items, candidates: items }),
+  };
+
+  await speculation.advance(cycle as never, "active");
+  const initialBatches = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(initialBatches.length, 1);
+  assert.equal(initialBatches[0]?.members.length, 18);
+
+  // Verify >60m CI wait remains pending when maxWaitMs is 90m.
+  now += 75 * 60_000;
+  const stillPending = await speculation.settle(cycle as never, {
+    mode: "active",
+    passed: async () => "stop",
+  });
+  assert.equal(stillPending, false);
+  assert.equal(
+    repository.loadSnapshot("100").batches.get(initialBatches[0]?.id ?? "")?.state,
+    "testing",
+  );
+
+  // Trigger a failure to verify bisection splits 18 -> 9 and replays cleanly.
+  checkConclusion = "failure";
+  await speculation.settle(cycle as never, {
+    mode: "active",
+    passed: async () => "stop",
+  });
+  const afterBisect = [...repository.loadSnapshot("100").batches.values()];
+  assert.equal(afterBisect.length, 2);
+  assert.equal(afterBisect[0]?.state, "split");
+  assert.equal(afterBisect[1]?.state, "testing");
+  assert.equal(afterBisect[1]?.members.length, 9);
+  assert.equal(published.length, 2);
+
+  const replayed = replayQueueEvents(repository.listEvents("100").map(({ event }) => event));
+  assert.deepEqual(replayed, repository.loadSnapshot("100"));
+  assert.equal(replayed.batches.size, 2);
+});
+
+test("speculation respects custom missingCheckWaitMs and speculativeAttempts", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-custom-speculation-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "commit.gpgsign",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const runGit = async (directory: string, ...args: string[]) =>
+    (await execFileAsync("git", ["-C", directory, ...args], { env })).stdout.trim();
+
+  await execFileAsync("git", ["init", "--bare", "--initial-branch=main", remote], { env });
+  await execFileAsync("git", ["clone", remote, work], { env });
+  await writeFile(join(work, "a.txt"), "base\n", "utf8");
+  await runGit(work, "add", "a.txt");
+  await runGit(work, "commit", "-m", "base");
+  const baseSha = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "main");
+
+  await runGit(work, "checkout", "-b", "pr-1", baseSha);
+  await writeFile(join(work, "a.txt"), "pr1\n", "utf8");
+  await runGit(work, "commit", "-am", "pr 1");
+  const head1 = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "HEAD:refs/pull/1/head");
+
+  const mirror = await QueueGitMirror.open(root, 100);
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: baseSha },
+    pulls: [{ prNumber: 1, sha: head1 }],
+  });
+
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+  const flight = {
+    record() {},
+    async close() {},
+  } as unknown as QueueFlightRecorder;
+  let now = 2_000_000;
+  const recorder = new QueueEventRecorder(
+    { repository, flight, repositoryId: 100, now: () => ++now },
+    false,
+  );
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 1,
+      headSha: head1,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "/",
+      priority: 0,
+    },
+  });
+
+  const get = async (path: string) => {
+    if (path.includes("/rules/branches/main")) {
+      return { status: 200, headers: new Headers(), body: [] };
+    }
+    if (path.includes("/branches/main")) {
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          commit: { sha: baseSha },
+          protection: {
+            enabled: true,
+            required_status_checks: { contexts: [], checks: [{ context: "ci", app_id: 1 }] },
+          },
+        },
+      };
+    }
+    if (path.includes("/check-runs")) {
+      return { status: 200, headers: new Headers(), body: { total_count: 0, check_runs: [] } };
+    }
+    if (path.includes("/statuses")) {
+      return { status: 200, headers: new Headers(), body: [] };
+    }
+    throw new Error(`Unexpected GET ${path}`);
+  };
+  const api = {
+    get,
+    async pages(path: string, parse: (body: unknown) => unknown[]) {
+      const response = await get(path);
+      return { items: parse(response.body), complete: true };
+    },
+  } as unknown as QueueGitHubPoller;
+
+  const speculation = new QueueSpeculation({
+    repository,
+    flight,
+    repositoryId: 100,
+    owner: "fixture",
+    name: "sample",
+    targetRef: "main",
+    api,
+    mirror,
+    refPublisher: { async create() {}, async delete() {} },
+    now: () => now,
+  });
+
+  const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
+    ...item,
+    changedPaths: ["a.txt"],
+    barrier: false,
+    cohortLane: "/",
+  }));
+  const cycle = {
+    requiredChecks: [{ name: "ci", appId: 1 }],
+    baseSha,
+    policy: {
+      ...defaultGromConfig.queue,
+      enabled: true,
+      mode: "active" as const,
+      speculation: {
+        ...defaultGromConfig.queue.speculation,
+        missingCheckWaitMs: 30_000,
+        speculativeAttempts: 1,
+      },
+    },
+    startedAtMs: now,
+    localHeads: new Set([head1]),
+    observedMembers: new Set([1]),
+    detail: {},
+    attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
+    requestWake: () => {},
+    verifySpeculation: async () => true,
+    mirrorTransport: async () => ({ remote }),
+    prepareCandidates: async () => ({ paths: items, candidates: items }),
+  };
+
+  await speculation.advance(cycle as never, "active");
+  assert.equal(repository.loadSnapshot("100").batches.size, 1);
+
+  // Advance past the custom 30s missingCheckWaitMs (far below default 10m).
+  now += 31_000;
+  await speculation.settle(cycle as never, { mode: "active", passed: async () => "stop" });
+  const settled = [...repository.loadSnapshot("100").batches.values()][0];
+  assert.equal(settled?.state, "checks_missing");
+
+  // With speculativeAttempts: 1, advancing again does not start a second attempt.
+  await speculation.advance(cycle as never, "active");
+  assert.equal(repository.loadSnapshot("100").batches.size, 1);
 });

@@ -20,7 +20,7 @@ interface FastPathAttempt {
 
 // Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
 // skipped until the base or the head moves.
-const fastPathAttempts = 3;
+const defaultFastPathAttempts = 3;
 
 /**
  * The reason a landing refusal concerns only its own candidate, so the next queued pull request
@@ -72,7 +72,11 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     const prepared = await cycle.prepareCandidates();
     if (prepared === null) return;
     const landed = await cycle.attemptRead("landing", () =>
-      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs),
+      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs, {
+        agingStepMs: cycle.policy.batch.agingStepMs,
+        maxBypass: cycle.policy.batch.maxBypass,
+        fastPathAttempts: cycle.policy.landing.fastPathAttempts,
+      }),
     );
     if (landed === null) return;
     cycle.detail.landing = landed;
@@ -137,7 +141,11 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
    * update that never reached GitHub allows a bounded number of new attempts; any other recorded
    * landing is reported again instead of being retried. Null once every attempt was refused.
    */
-  #fastPathBatchId(baseSha: string, member: QueueCandidateInLane): string | null {
+  #fastPathBatchId(
+    baseSha: string,
+    member: QueueCandidateInLane,
+    fastPathAttempts: number,
+  ): string | null {
     const { repository, repositoryId, targetRef } = this.options;
     const digest = createHash("sha256")
       .update(
@@ -172,16 +180,26 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     baseSha: string,
     candidates: readonly QueueCandidateInLane[],
     nowMs: number,
+    policy: {
+      readonly agingStepMs: number;
+      readonly maxBypass: number;
+      readonly fastPathAttempts: number;
+    } = { agingStepMs: 60_000, maxBypass: 3, fastPathAttempts: defaultFastPathAttempts },
   ): Promise<FastPathAttempt> {
     const { lander, targetRef, signal, onLanding } = this.options;
     const skipped: { prNumber: number; reason: string }[] = [];
     let remaining = candidates;
     while (remaining.length > 0) {
       signal?.throwIfAborted();
-      const [member] = planQueueBatch(remaining, { nowMs, agingStepMs: 60_000, size: 1 }).members;
+      const [member] = planQueueBatch(remaining, {
+        nowMs,
+        agingStepMs: policy.agingStepMs,
+        maxBypass: policy.maxBypass,
+        size: 1,
+      }).members;
       if (member === undefined) break;
       remaining = remaining.filter(({ id }) => id !== member.id);
-      const batchId = this.#fastPathBatchId(baseSha, member);
+      const batchId = this.#fastPathBatchId(baseSha, member, policy.fastPathAttempts);
       if (batchId === null) {
         skipped.push({ prNumber: member.prNumber, reason: "attempts_exhausted" });
         continue;

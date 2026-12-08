@@ -39,9 +39,9 @@ type PipelineRole =
       readonly predecessorMembers: readonly BatchMember[];
       readonly orderCurrent: boolean;
     };
-const missingCheckWaitMs = 10 * 60_000;
-const siblingTransitionGraceMs = 2 * 60_000;
-const speculativeAttempts = 3;
+const defaultMissingCheckWaitMs = 10 * 60_000;
+const defaultSiblingTransitionGraceMs = 2 * 60_000;
+const defaultSpeculativeAttempts = 3;
 
 function digest(value: object): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -374,7 +374,7 @@ export class QueueSpeculation {
       return "continue";
     }
 
-    const gate = await this.#observeGate(batch, batchSha);
+    const gate = await this.#observeGate(batch, batchSha, cycle.policy.speculation);
     report(gate.status, "reason" in gate ? gate.reason : undefined);
     if (gate.status === "pending") return "pending";
 
@@ -466,10 +466,18 @@ export class QueueSpeculation {
     return "stop";
   }
 
-  async #observeGate(batch: QueueBatchRecord, batchSha: string) {
+  async #observeGate(
+    batch: QueueBatchRecord,
+    batchSha: string,
+    speculationPolicy?: QueueModeCycle["policy"]["speculation"],
+  ) {
     const { api, targetRef } = this.options;
     const required = await observeBranchPolicy(api, this.#root, targetRef);
     const observed = await observeQueueCommitChecks(api, this.#root, batchSha);
+    const missingCheckWaitMs = speculationPolicy?.missingCheckWaitMs ?? defaultMissingCheckWaitMs;
+    const siblingGraceMs =
+      speculationPolicy?.siblingTransitionGraceMs ?? defaultSiblingTransitionGraceMs;
+    const maxWaitMs = this.options.maxWaitMs ?? speculationPolicy?.maxWaitMs;
     return evaluateQueueCiGate({
       candidateSha: batchSha,
       requiredChecks: required.complete ? (required.policy?.requiredChecks ?? null) : null,
@@ -480,9 +488,9 @@ export class QueueSpeculation {
       },
       nowMs: this.#now(),
       missingDeadlineMs: batch.createdAtMs + missingCheckWaitMs,
-      siblingGraceMs: siblingTransitionGraceMs,
+      siblingGraceMs,
       startedAtMs: batch.createdAtMs,
-      ...(this.options.maxWaitMs === undefined ? {} : { maxWaitMs: this.options.maxWaitMs }),
+      ...(maxWaitMs === undefined ? {} : { maxWaitMs }),
     });
   }
 
@@ -571,7 +579,8 @@ export class QueueSpeculation {
         batch: policy.batch,
         lanes: policy.lanes,
         nowMs: startedAtMs,
-        agingStepMs: 60_000,
+        agingStepMs: policy.batch.agingStepMs,
+        maxBypass: policy.batch.maxBypass,
       });
       if (laneKey === null) {
         if (expected === undefined && waitUntilMs !== null) {
@@ -601,9 +610,10 @@ export class QueueSpeculation {
       ) {
         return { batchId: expected.id, laneKey, members: selectedMembers };
       }
+      const maxAttempts = policy.speculation.speculativeAttempts ?? defaultSpeculativeAttempts;
       let batchId = compositionId;
       let attempt = 1;
-      for (; attempt <= speculativeAttempts; attempt++) {
+      for (; attempt <= maxAttempts; attempt++) {
         const prior = snapshot.batches.get(batchId);
         if (prior === undefined) break;
         if (
@@ -618,7 +628,7 @@ export class QueueSpeculation {
         // Each attempt needs its own ledger identity and ephemeral ref.
         batchId = digest({ compositionId, attempt: attempt + 1 });
       }
-      if (attempt > speculativeAttempts || snapshot.batches.has(batchId)) {
+      if (attempt > maxAttempts || snapshot.batches.has(batchId)) {
         const prior = snapshot.batches.get(batchId);
         if (prior?.state === "conflicted" && members.length > 1) {
           const conflictIndex = prior.members.findIndex((m) => m.stepOutcome === "conflict");

@@ -4,7 +4,7 @@ import type { QueueRepository } from "./storage/queue-repository.js";
 import { GROM_VERSION } from "./version.js";
 
 const pageSize = 100;
-const maxPages = 100;
+const defaultMaxPages = 100;
 const origin = "https://api.github.com";
 const permissions = {
   metadata: "read",
@@ -113,10 +113,17 @@ export class QueueGitHubPoller {
       readonly now?: () => number;
       readonly signal?: AbortSignal;
       readonly installationGate?: QueueGitHubInstallationGate;
+      readonly maxPages?: number;
       readonly onResponse?: (status: number) => void;
       readonly onNetworkError?: () => void;
     },
   ) {
+    if (
+      options.maxPages !== undefined &&
+      (!Number.isSafeInteger(options.maxPages) || options.maxPages < 0)
+    ) {
+      throw new RangeError("Invalid Queue GitHub maxPages");
+    }
     this.#now = options.now ?? Date.now;
     this.#gate =
       options.installationGate ?? new QueueGitHubInstallationGate(options.installationId);
@@ -313,8 +320,11 @@ export class QueueGitHubPoller {
     const seenNumbers = new Set<number>();
     let lastUpdatedAtMs = Infinity;
     let totalCount: number | undefined;
+    const maxPages = this.options.maxPages ?? defaultMaxPages;
     while (url !== null) {
-      if (visited.size >= maxPages || visited.has(url.href)) return { items, complete: false };
+      if ((maxPages > 0 && visited.size >= maxPages) || visited.has(url.href)) {
+        return { items, complete: false };
+      }
       visited.add(url.href);
       try {
         const response = await this.get(url.href, parse);
