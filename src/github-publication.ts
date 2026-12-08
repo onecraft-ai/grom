@@ -602,15 +602,8 @@ function validateReviewMutation(claim: ClaimedPublicationOutbox): ValidatedRevie
     };
   });
   const body = `${review.body}\n\n${markerFor(claim)}`;
-  const wirePayload = {
-    commit_id: claim.headSha,
-    event: claim.reviewEvent,
-    body,
-    comments: reviewWireComments(comments),
-  };
-  if (Buffer.byteLength(JSON.stringify(wirePayload)) > 2 * 1024 * 1024) {
-    throw new PublicationTransportError("unsupported_review_mutation", false);
-  }
+  // Do not impose an arbitrary local aggregate wire-size cap (Constitution §10); the persisted
+  // outbox draft remains preserved if GitHub's API rejects an oversized payload at transport time.
   return { event: claim.reviewEvent, body, comments };
 }
 

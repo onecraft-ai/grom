@@ -295,20 +295,28 @@ export async function observeGitHubIssue(
   const baseSha = text(object(branch.commit).sha);
   const title = text(issue.title);
   const body = issue.body === null ? "" : text(issue.body, true);
-  const labels = Array.isArray(issue.labels)
-    ? issue.labels
-        .map((value) =>
-          typeof value === "string" ? value : isObject(value) ? text(value.name) : null,
-        )
-        .filter((value): value is string => value !== null)
-        .slice(0, 100)
-        .sort()
-    : [];
+  let rawLabels: readonly unknown[] = Array.isArray(issue.labels) ? issue.labels : [];
+  if (rawLabels.length >= 100) {
+    const paginatedLabels: unknown[] = [];
+    for (let page = 1; ; page += 1) {
+      const response = await api.request(
+        "GET",
+        `${issueRoot}/labels?per_page=100&page=${String(page)}`,
+      );
+      if (!Array.isArray(response)) throw new GitHubTriageContextError("invalid_context");
+      paginatedLabels.push(...response);
+      if (response.length < 100) break;
+    }
+    rawLabels = paginatedLabels;
+  }
+  const labels = rawLabels
+    .map((value) => (typeof value === "string" ? value : isObject(value) ? text(value.name) : null))
+    .filter((value): value is string => value !== null)
+    .sort();
   const assignees = Array.isArray(issue.assignees)
     ? issue.assignees
         .map((value) => (isObject(value) ? text(value.login) : null))
         .filter((value): value is string => value !== null)
-        .slice(0, 100)
         .sort()
     : [];
   const milestoneRecord = issue.milestone == null ? null : object(issue.milestone);
