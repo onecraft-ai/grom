@@ -1529,3 +1529,29 @@ test("tracked repository files contain no key material or private key blocks", (
   });
   assert.deepEqual(keyMaterialViolations(entries), []);
 });
+
+test("queue advisor stays read-only, log-scoped, and isolated from queue state mutations", () => {
+  const engineSource = readFileSync("src/engines/queue-diagnosis-engine.ts", "utf8");
+  for (const forbidden of [
+    "repository-tool-broker",
+    "web_search",
+    "web_open",
+    "queue-git-mirror",
+    "queue-landing",
+  ]) {
+    assert.equal(
+      engineSource.includes(forbidden),
+      false,
+      `queue-diagnosis-engine imports ${forbidden}`,
+    );
+  }
+  const advisorSource = readFileSync("src/queue-advisor.ts", "utf8");
+  for (const forbidden of ["queue-state-machine", "queue-landing", "queue-runner"]) {
+    assert.equal(advisorSource.includes(forbidden), false, `queue-advisor imports ${forbidden}`);
+  }
+  assert.match(engineSource, /disableHostedWeb:\s*true/u);
+  const claudeRunner = readFileSync("src/engines/claude-review-runner.ts", "utf8");
+  assert.match(claudeRunner, /disableHostedWeb/u);
+  const messagesRunner = readFileSync("src/engines/claude-messages-runner.ts", "utf8");
+  assert.match(messagesRunner, /disableHostedWeb/u);
+});

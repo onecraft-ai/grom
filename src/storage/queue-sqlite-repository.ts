@@ -35,6 +35,7 @@ import {
   type QueueDeliveryDisposition,
   type QueueDeliveryRecord,
   type QueueDeliveryRecordResult,
+  type QueueFailedSingletonContext,
   type QueueOutboxIntentResult,
   type QueueOutboxRecord,
   type QueueOutboxResolution,
@@ -1269,6 +1270,37 @@ export class SqliteQueueRepository implements QueueRepository {
       };
     });
     return read.deferred();
+  }
+
+  getLatestFailedSingletonContext(
+    repositoryId: string,
+    targetRef: string,
+    prNumber: number,
+    headSha: string,
+  ): QueueFailedSingletonContext | undefined {
+    const rows = this.#database
+      .prepare(
+        `SELECT b.id AS batchId, b.batch_sha AS batchSha
+        FROM queue_items i
+        JOIN queue_batch_members m ON m.item_id = i.id
+        JOIN queue_batches b ON b.id = m.batch_id
+        WHERE i.repository_id = ? AND i.pr_number = ?
+          AND b.repository_id = ? AND b.target_ref = ?
+          AND b.state = 'failed' AND b.simulated = 0
+          AND b.batch_sha IS NOT NULL AND m.pr_head_sha = ?
+        ORDER BY b.created_at_ms DESC, b.id DESC
+        LIMIT 2`,
+      )
+      .all(repositoryId, prNumber, repositoryId, targetRef, headSha) as {
+      readonly batchId: string;
+      readonly batchSha: string;
+    }[];
+    const first = rows[0];
+    if (first === undefined) return undefined;
+    return {
+      batchId: first.batchId,
+      candidateShas: [...new Set(rows.map((r) => r.batchSha))],
+    };
   }
 
   listUnresolvedOutbox(repositoryId: string): QueueOutboxRecord[] {

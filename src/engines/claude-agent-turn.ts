@@ -353,6 +353,7 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
           effort: this.#options.effort,
           outputSchema: input.outputSchema,
           tools: input.tools,
+          ...(input.disableHostedWeb === true ? { disableHostedWeb: true } : {}),
           review_completion_authorized: input.canCompleteReview(),
           ...(messages
             ? {

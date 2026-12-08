@@ -1,0 +1,13 @@
+{
+  "category": "test_failure",
+  "summary": "Unit test in src/queue-runner.test.ts failed because expected status 'queued' differed from 'evicted'.",
+  "evidence": [
+    {
+      "file": "src/queue-runner.test.ts",
+      "line": 214,
+      "snippet": "AssertionError [ERR_ASSERTION]: 'evicted' === 'queued'"
+    }
+  ],
+  "suggestedAction": "Inspect src/queue-runner.test.ts:214 and verify eviction reason handling.",
+  "confidence": "high"
+}

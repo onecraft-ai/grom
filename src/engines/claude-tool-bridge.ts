@@ -130,6 +130,7 @@ export interface ClaudeReviewRequest {
   readonly effort: "medium" | "high" | "xhigh";
   readonly outputSchema: JsonValue;
   readonly tools: readonly ClaudeReviewToolSpec[];
+  readonly disableHostedWeb?: boolean;
   readonly review_completion_authorized: boolean;
   // Milliseconds left until the coordinator's turn deadline when the request was sent.
   readonly requestTimeoutMs?: number;
@@ -184,7 +185,8 @@ export function parsedRequest(line: string): ClaudeReviewRequest | undefined {
   if (
     message.type !== "request" ||
     typeof message.prompt !== "string" ||
-    typeof message.review_completion_authorized !== "boolean"
+    typeof message.review_completion_authorized !== "boolean" ||
+    (message.disableHostedWeb !== undefined && typeof message.disableHostedWeb !== "boolean")
   )
     return undefined;
   if (!Array.isArray(message.tools) || message.tools.length === 0) return undefined;

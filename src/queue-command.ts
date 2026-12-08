@@ -1,5 +1,5 @@
-import { statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { serializeQueueFlightRecord } from "./queue-flight-recorder.js";
 import { isQueueGitOid, QueueGitMirror } from "./queue-git-mirror.js";
 import { partitionQueueLanes } from "./queue-lanes.js";
@@ -7,10 +7,10 @@ import { planQueueBatch, shadowBatchSizes } from "./queue-policy.js";
 import { loadRepositoryRegistry } from "./repository-registry.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
 import {
-  buildQueueReports,
-  formatQueueReportJson,
-  formatQueueReportText,
-} from "./storage/queue-report-storage.js";
+  type QueueAdvisorReportSummary,
+  SqliteQueueAdvisorStorage,
+} from "./storage/queue-advisor-storage.js";
+import { buildQueueReports, formatQueueReportText } from "./storage/queue-report-storage.js";
 import { verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
 const usage = `Usage:
@@ -190,29 +190,83 @@ function queueDatabasePath(): string {
   return database;
 }
 
+function advisorSinceMs(since: string): number | undefined {
+  const match = /^([0-9]+)(s|m|h|d|w)$/u.exec(since);
+  if (match === null) return undefined;
+  const amount = Number(match[1]);
+  const unitMs: Record<string, number> = {
+    s: 1_000,
+    m: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+    w: 604_800_000,
+  };
+  const unit = unitMs[match[2] ?? ""] ?? 0;
+  return unit > 0 ? Date.now() - amount * unit : undefined;
+}
+
+function readAdvisorSummary(
+  queueDbPath: string,
+  since: string,
+  repositoryId?: string,
+): QueueAdvisorReportSummary | undefined {
+  const advisorDbPath = join(dirname(queueDbPath), "grom-queue-advisor.sqlite");
+  const sinceMs = advisorSinceMs(since);
+  if (sinceMs === undefined || !existsSync(advisorDbPath)) return undefined;
+  const storage = new SqliteQueueAdvisorStorage(advisorDbPath, { readonly: true });
+  try {
+    return storage.summarizeSince(sinceMs, repositoryId);
+  } finally {
+    storage.close();
+  }
+}
+
+function formatAdvisorText(summary: QueueAdvisorReportSummary): string {
+  return `Advisor diagnoses: total=${String(summary.total)} completed=${String(summary.completed)} failed=${String(summary.failed)} budget_exhausted=${String(summary.budget_exhausted)} pending=${String(summary.pending)} tokens_in=${String(summary.input_tokens)} tokens_out=${String(summary.output_tokens)}\n`;
+}
+
 function printReport({
   since,
   json,
   repositories,
 }: NonNullable<ReturnType<typeof parseReportArguments>>): void {
+  const dbPath = queueDatabasePath();
   const reports = buildQueueReports(
-    { databasePath: queueDatabasePath(), since },
+    { databasePath: dbPath, since },
     resolveRepositoryIds(repositories),
   );
   const [first, ...rest] = reports;
   if (rest.length === 0) {
-    process.stdout.write(
-      json ? formatQueueReportJson(first.report) : formatQueueReportText(first.report),
-    );
+    const advisor = readAdvisorSummary(dbPath, since, first.repositoryId ?? undefined);
+    if (json) {
+      const payload = advisor === undefined ? first.report : { ...first.report, advisor };
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `${formatQueueReportText(first.report)}${advisor === undefined ? "" : formatAdvisorText(advisor)}`,
+      );
+    }
   } else {
     process.stdout.write(
       json
-        ? `${JSON.stringify({ repositories: reports }, null, 2)}\n`
+        ? `${JSON.stringify(
+            {
+              repositories: reports.map(({ repositoryId, report }) => {
+                const advisor = readAdvisorSummary(dbPath, since, repositoryId ?? undefined);
+                return {
+                  repositoryId,
+                  report: advisor === undefined ? report : { ...report, advisor },
+                };
+              }),
+            },
+            null,
+            2,
+          )}\n`
         : reports
-            .map(
-              ({ repositoryId, report }) =>
-                `Repository ${repositoryId}\n${formatQueueReportText(report)}`,
-            )
+            .map(({ repositoryId, report }) => {
+              const advisor = readAdvisorSummary(dbPath, since, repositoryId ?? undefined);
+              return `Repository ${repositoryId}\n${formatQueueReportText(report)}${advisor === undefined ? "" : formatAdvisorText(advisor)}`;
+            })
             .join("\n"),
     );
   }

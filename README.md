@@ -116,7 +116,8 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 
 - **Local ORT assembly** uses bare-mirror `git merge-tree --write-tree -z` with pinned `gc.auto=0`, `core.hooksPath=/dev/null`, and `merge.renameLimit`, parsing NUL-delimited conflict paths rather than human prose.
 - **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
-- **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green.
+- **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green. Pure GitHub Actions runner-shutdown failures can be retried as infrastructure failures when `queue.speculation.detectRunnerShutdown` is enabled.
+- **Actionable `grom/queue` diagnostics:** When `grom/queue` Check Runs are enabled, `merge_conflict` and `batch_composition` blocks surface conflicting paths and prefix PRs; when `queue.advisor` is enabled, confirmed singleton failures (`singleton_failure_confirmed`) receive a non-blocking, read-only AI failure diagnosis over CI logs without any queue mutation or automatic retry authority.
 - **Honest telemetry & deterministic replay:** Queue reports keep **Observed** facts separate from bounded **Scenario** estimates, and replay verifies event and materialized state parity from a read-only snapshot of the live ledger.
 
 <p align="center">

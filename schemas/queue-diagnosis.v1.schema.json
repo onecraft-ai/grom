@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://onecraft.ai/schemas/queue-diagnosis.v1.schema.json",
+  "title": "GROM Queue Failure Diagnosis v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["category", "summary", "evidence", "suggestedAction", "confidence"],
+  "properties": {
+    "category": {
+      "type": "string",
+      "enum": [
+        "test_failure",
+        "build_error",
+        "lint_or_format",
+        "infra_or_flaky",
+        "dependency_or_env",
+        "unknown"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["snippet"],
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "snippet": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400
+          }
+        }
+      }
+    },
+    "suggestedAction": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["high", "medium", "low"]
+    }
+  }
+}

@@ -149,6 +149,11 @@ export interface QueueBatchComposition {
   }[];
 }
 
+export interface QueueFailedSingletonContext {
+  readonly batchId: string;
+  readonly candidateShas: readonly string[];
+}
+
 export interface QueueBatchConflictContext {
   readonly batchId: string;
   readonly baseSha: string;
@@ -274,6 +279,12 @@ export interface QueueRepository {
     prNumber: number,
     headSha: string,
   ): QueueBatchConflictContext | undefined;
+  getLatestFailedSingletonContext?(
+    repositoryId: string,
+    targetRef: string,
+    prNumber: number,
+    headSha: string,
+  ): QueueFailedSingletonContext | undefined;
   getPendingRef(repositoryId: string, batchId: string): QueuePendingRef | undefined;
   maintain?(options?: { readonly incrementalVacuumPages?: number }): QueueStorageMaintenanceResult;
   listFinishedPendingRefs(repositoryId: string, targetRef: string): QueuePendingRef[];

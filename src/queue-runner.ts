@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GromConfig } from "./grom-config.js";
+import type { QueueAdvisor } from "./queue-advisor.js";
+import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 import { evaluateQueueOptIn } from "./queue-authority.js";
 import {
   type QueueCommandDelivery,
@@ -186,6 +188,7 @@ export class QueueRunner {
       readonly queuePolicy: { resolve(baseSha: string): Promise<QueuePolicy | null> };
       readonly commands?: QueueCommandLedger;
       readonly checkRuns?: QueueCheckRunSync;
+      readonly advisor?: Pick<QueueAdvisor, "getDiagnosis" | "scheduleDiagnosis">;
       readonly commandActors?: readonly string[];
       readonly appId?: number;
       readonly modes: QueueModes;
@@ -1108,6 +1111,44 @@ export class QueueRunner {
                 };
               }
             }
+            let advisorDiagnosis: QueueDiagnosisStructuredOutput | undefined;
+            if (
+              optIn?.eligible === true &&
+              effectiveReadiness.status === "blocked" &&
+              effectiveReadiness.reason === "singleton_failure_confirmed" &&
+              policy.advisor.enabled
+            ) {
+              const failedContext = repository.getLatestFailedSingletonContext?.(
+                this.#repositoryId,
+                targetRef,
+                pull.prNumber,
+                pull.headSha,
+              );
+              const candidateBatchId = failedContext?.batchId ?? pull.headSha;
+              this.options.advisor?.scheduleDiagnosis({
+                repository: `${this.options.owner}/${this.options.name}`,
+                repositoryId: this.#repositoryId,
+                prNumber: pull.prNumber,
+                headSha: pull.headSha,
+                batchId: candidateBatchId,
+                ...(failedContext === undefined
+                  ? {}
+                  : { candidateShas: failedContext.candidateShas }),
+                targetRef,
+                model: policy.advisor.model,
+                timeoutMs: policy.advisor.timeoutMs,
+                maxConcurrent: policy.advisor.maxConcurrent,
+                maxPerDay: policy.advisor.maxPerDay,
+              });
+              if (policy.advisor.publish) {
+                advisorDiagnosis = this.options.advisor?.getDiagnosis(
+                  this.#repositoryId,
+                  pull.prNumber,
+                  pull.headSha,
+                  candidateBatchId,
+                );
+              }
+            }
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1128,6 +1169,7 @@ export class QueueRunner {
                         .replace(/\.\d{3}Z$/u, "Z"),
                     }),
                 ...(conflictContext === undefined ? {} : { conflictContext }),
+                ...(advisorDiagnosis === undefined ? {} : { advisorDiagnosis }),
                 verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
               }),
             );

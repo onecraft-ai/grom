@@ -10,6 +10,11 @@ import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { cancelSupersededActionRuns, createQueueActionsCancelApi } from "./queue-actions-cancel.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
+import {
+  QueueAdvisor,
+  type QueueDiagnosisRequest,
+  type QueueDiagnosisResult,
+} from "./queue-advisor.js";
 import { createQueueJobLogFetcher } from "./queue-job-logs.js";
 import {
   publishQueueCheckRun,
@@ -35,7 +40,7 @@ import {
   queueFlightLogDirectory,
 } from "./queue-flight-recorder.js";
 import { queueGitCredentialDirectory, QueueGitMirror } from "./queue-git-mirror.js";
-import { id, object, read, string } from "./queue-github-observations.js";
+import { id, object, observeQueueCommitChecks, read, string } from "./queue-github-observations.js";
 import {
   QueueGitHubFatal,
   QueueGitHubInstallationGate,
@@ -63,6 +68,7 @@ import { QueueSpeculation } from "./queue-speculation.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
 import { queueDeliveryDispositions, type QueueRepository } from "./storage/queue-repository.js";
+import { SqliteQueueAdvisorStorage } from "./storage/queue-advisor-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 async function prepareQueueDatabase(config: Pick<QueueConfig, "statePath">): Promise<string> {
@@ -92,6 +98,7 @@ export interface QueueHostApp {
   readonly repositories: readonly RepositoryRegistration[];
   readonly instanceConfig: Partial<GromConfig>;
   readonly logger?: ReturnType<typeof createLogger>;
+  readonly diagnose?: (request: QueueDiagnosisRequest) => Promise<QueueDiagnosisResult>;
 }
 
 /**
@@ -119,6 +126,20 @@ export async function openHostedQueueRuntime(
   const [config] = configs;
   if (config === undefined) return undefined;
   const repository = await openQueueRepository(await prepareQueueDatabase(config));
+  let advisorStorage: SqliteQueueAdvisorStorage | undefined;
+  if (app.diagnose !== undefined && app.instanceConfig.queue?.advisor?.enabled === true) {
+    try {
+      advisorStorage = new SqliteQueueAdvisorStorage(
+        join(config.statePath, "queue", "grom-queue-advisor.sqlite"),
+      );
+    } catch (error) {
+      logger.warn("queue.storage_maintenance_failed", {
+        error,
+        reasonCode: "advisor_storage_unavailable",
+      });
+    }
+  }
+  const sharedInFlight = { count: 0 };
   const servedRepositoryIds = new Set(configs.map(({ repositoryId }) => repositoryId));
   const delivery: DeliverySignal = { signal: new QueueWakeSignal(), pollRequested: true };
   const controller = new AbortController();
@@ -139,6 +160,9 @@ export async function openHostedQueueRuntime(
         delivery,
         app.instanceConfig,
         logger,
+        advisorStorage,
+        sharedInFlight,
+        app.diagnose,
       ).catch(onStopped);
     },
     async close() {
@@ -146,6 +170,7 @@ export async function openHostedQueueRuntime(
       try {
         await running;
       } finally {
+        advisorStorage?.close();
         await repository.close();
       }
     },
@@ -185,6 +210,9 @@ async function runQueueHost(
   delivery: DeliverySignal,
   instanceConfig: Partial<GromConfig>,
   logger: ReturnType<typeof createLogger>,
+  advisorStorage: SqliteQueueAdvisorStorage | undefined,
+  sharedInFlight: { count: number },
+  diagnose: ((request: QueueDiagnosisRequest) => Promise<QueueDiagnosisResult>) | undefined,
 ): Promise<void> {
   const { signal } = controller;
   let privateKey: ReturnType<typeof createPrivateKey>;
@@ -328,6 +356,9 @@ async function runQueueHost(
           wakes,
           delivery,
           dispatchDue,
+          advisorStorage,
+          sharedInFlight,
+          diagnose,
         });
       } catch (error) {
         stopped(route, "queue_repository_failed", error);
@@ -411,6 +442,9 @@ async function startRepositoryQueue(
     wakes,
     delivery,
     dispatchDue,
+    advisorStorage,
+    sharedInFlight,
+    diagnose,
   }: {
     readonly repository: QueueRepository;
     readonly flight: QueueFlightRecorder;
@@ -423,6 +457,11 @@ async function startRepositoryQueue(
     readonly wakes: RepositoryWakes;
     readonly delivery: DeliverySignal;
     readonly dispatchDue: () => void;
+    readonly advisorStorage: SqliteQueueAdvisorStorage | undefined;
+    readonly sharedInFlight: { count: number };
+    readonly diagnose:
+      | ((request: QueueDiagnosisRequest) => Promise<QueueDiagnosisResult>)
+      | undefined;
   },
 ): Promise<void> {
   const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
@@ -632,11 +671,40 @@ async function startRepositoryQueue(
     });
   }
   const commands = new QueueCommandLedger();
+  const advisor =
+    advisorStorage !== undefined && diagnose !== undefined
+      ? new QueueAdvisor({
+          storage: advisorStorage,
+          listFailingJobs: async (headSha) => {
+            const observed = await observeQueueCommitChecks(api, root, headSha);
+            return observed.latestCheckRunFacts
+              .filter(
+                (c): c is typeof c & { readonly checkRunId: number } =>
+                  c.conclusion === "failure" && c.checkRunId !== null,
+              )
+              .map((c) => ({ id: c.checkRunId, name: c.name }));
+          },
+          fetchJobLog: createQueueJobLogFetcher({
+            appId: config.appId,
+            installationId: config.installationId,
+            privateKey,
+            repositoryId,
+            owner: config.owner,
+            name: config.name,
+            signal,
+          }),
+          diagnose,
+          onDiagnosisReady: () => wakes.signal.notify(),
+          ownsStorage: false,
+          sharedInFlight,
+        })
+      : undefined;
   const { commandAuthorized } = queueDeliveryReasonCodes;
   commands.restore(repository.listDeliveriesWithReason(repositoryId, commandAuthorized));
   runner = new QueueRunner({
     ...resources,
     modes,
+    ...(advisor === undefined ? {} : { advisor }),
     ...(speculation === undefined ? {} : { speculation }),
     ...(lander === undefined
       ? {}
@@ -681,6 +749,7 @@ async function startRepositoryQueue(
   let nextPoll = 0;
   let nextFullPoll = 0;
   let lastStartMs = Number.NEGATIVE_INFINITY;
+  signal.addEventListener("abort", () => void advisor?.close(), { once: true });
   while (!signal.aborted) {
     const pause = api.pauseUntilMs - Date.now();
     if (pause > 0) {
@@ -910,4 +979,5 @@ async function startRepositoryQueue(
     delivery.signal.notify();
     await wakes.signal.wait(Math.min(nextPoll, nextFullPoll) - Date.now(), signal);
   }
+  await advisor?.close();
 }

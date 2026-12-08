@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { type GitHubRestApi, GitHubRestError } from "./github-publication.js";
 import { resolveGitHubRepositoryConfig } from "./github-repository-snapshot.js";
 import type { GromConfig } from "./grom-config.js";
+import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 import {
   authorizeQueueCommand,
   evaluateQueueOptIn,
@@ -522,6 +523,7 @@ export class QueueCheckRunSync {
     readonly batchId?: string;
     readonly startedAt?: string;
     readonly conflictContext?: QueueCheckRunConflictContext;
+    readonly advisorDiagnosis?: QueueDiagnosisStructuredOutput;
     /**
      * Re-reads live GitHub state immediately before a write and confirms it still matches the
      * decision. Internal state never overrides fresher GitHub state.
@@ -557,7 +559,14 @@ export class QueueCheckRunSync {
             .update(JSON.stringify(input.conflictContext))
             .digest("hex")
             .slice(0, 16);
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}:${conflictDigest}`;
+    const advisorDigest =
+      input.advisorDiagnosis === undefined
+        ? ""
+        : createHash("sha256")
+            .update(JSON.stringify(input.advisorDiagnosis))
+            .digest("hex")
+            .slice(0, 16);
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}:${conflictDigest}:${advisorDigest}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -576,6 +585,7 @@ export class QueueCheckRunSync {
       enableRequeueAction: input.policy.optIn.commands,
       ...(rejectionNote === undefined ? {} : { rejectionNote }),
       ...(input.conflictContext === undefined ? {} : { conflictContext: input.conflictContext }),
+      ...(input.advisorDiagnosis === undefined ? {} : { advisorDiagnosis: input.advisorDiagnosis }),
       createIfMissing: optedIn,
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {
