@@ -175,7 +175,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const checks = new Map([...heads.values()].map((head) => [head, "success"]));
     const optedIn = new Set([1, 2]);
     let merged = false;
-    let ruleType: string | null = null;
+    let ruleType: string | null = scenario === "fast_land" ? "required_linear_history" : null;
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const api = new QueueGitHubPoller({
       appId: "90",
@@ -338,6 +338,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             runGit(remote, "merge-base", "--is-ancestor", ancestor, descendant).then(
               () => true,
               () => false,
+            ),
+          linearHistory: (baseSha, headSha) =>
+            runGit(remote, "rev-list", "--merges", `${baseSha}..${headSha}`).then(
+              (mergeCommits) => mergeCommits === "",
+              () => null,
             ),
         },
         now: () => now,

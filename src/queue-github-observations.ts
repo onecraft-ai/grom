@@ -92,7 +92,8 @@ interface BranchPolicy {
   readonly reviewCount: number;
   readonly advancedReviews: boolean;
   readonly legacyProtection: boolean;
-  readonly ruleTypes: readonly string[];
+  readonly linearHistoryRequired: boolean;
+  readonly mergeMethods: { readonly merge: boolean; readonly rebase: boolean };
   readonly unsupportedRule: string | null;
 }
 
@@ -134,6 +135,8 @@ export async function observeBranchPolicy(
   const requiredChecks = [...(legacy.checks ?? [])];
   let reviewCount = 0;
   let advancedReviews = false;
+  let merge = true;
+  let rebase = true;
   let unsupportedRule: string | null = null;
   for (const { type, parameters } of rules.items) {
     if (type === "required_status_checks") {
@@ -149,11 +152,15 @@ export async function observeBranchPolicy(
       }
     } else if (type === "pull_request") {
       const rule = object(parameters);
-      if (
-        rule.allowed_merge_methods !== undefined &&
-        !array(rule.allowed_merge_methods).map(string).includes("merge")
-      ) {
-        unsupportedRule ??= type;
+      if (rule.allowed_merge_methods !== undefined) {
+        const methods = array(rule.allowed_merge_methods);
+        if (
+          methods.some((method) => method !== "merge" && method !== "squash" && method !== "rebase")
+        ) {
+          invalid();
+        }
+        merge &&= methods.includes("merge");
+        rebase &&= methods.includes("rebase");
       }
       const count = rule.required_approving_review_count;
       reviewCount = Math.max(reviewCount, count === 0 ? 0 : id(count));
@@ -179,11 +186,51 @@ export async function observeBranchPolicy(
       reviewCount,
       advancedReviews,
       legacyProtection: legacy.enabled,
-      ruleTypes: rules.items.map(({ type }) => type),
+      linearHistoryRequired: rules.items.some(({ type }) => type === "required_linear_history"),
+      mergeMethods: { merge, rebase },
       unsupportedRule,
     },
     complete: true,
   };
+}
+
+// Prove that the complete exact-SHA range is one chain of single-parent commits.
+export async function observeLinearHistory(
+  api: QueueGitHubPoller,
+  root: string,
+  base: string,
+  head: string,
+): Promise<boolean | null> {
+  const comparison = await api.pages(
+    `${root}/compare/${base}...${head}`,
+    (body) => {
+      const row = object(body);
+      if (row.status !== "ahead" || row.behind_by !== 0 || row.ahead_by !== row.total_commits) {
+        invalid();
+      }
+      return array(row.commits).map((value) => {
+        const commit = object(value);
+        return {
+          oid: sha(commit.sha),
+          parents: array(commit.parents).map((parent) => sha(object(parent).sha)),
+        };
+      });
+    },
+    { totalCount: (body) => id(object(body).total_commits) },
+  );
+  if (!comparison.complete) return null;
+  const commits = new Map(comparison.items.map(({ oid, parents }) => [oid, parents]));
+  if (commits.size !== comparison.items.length || commits.has(base) || !commits.has(head)) {
+    return null;
+  }
+  if (comparison.items.some(({ parents }) => parents.length > 1)) return false;
+  let oid = head;
+  for (let remaining = commits.size; remaining > 0; remaining--) {
+    const parent = commits.get(oid)?.[0];
+    if (parent === undefined) return null;
+    oid = parent;
+  }
+  return oid === base ? true : null;
 }
 
 export async function observeApprovals(
