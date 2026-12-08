@@ -1057,3 +1057,523 @@ test("check_run requeue button re-queues an evicted PR, creates a new queued che
     await repository.close();
   }
 });
+
+async function setupMergeabilityRepo(
+  root: string,
+  repositoryId: number,
+  prs: readonly { readonly prNumber: number; readonly file: string; readonly content: string }[],
+) {
+  const remote = join(root, "remote.git");
+  const work = join(root, "work");
+  const git = async (cwd: string, ...args: string[]) => {
+    const { stdout } = await execFileAsync("git", args, { cwd, env: gitEnvironment(root) });
+    return stdout.trim();
+  };
+  await git(root, "init", "--bare", remote);
+  await git(root, "clone", remote, work);
+  await git(work, "config", "user.name", "GROM Test");
+  await git(work, "config", "user.email", "grom@example.test");
+  await writeFile(join(work, "README.md"), "base\n", "utf8");
+  await git(work, "add", "README.md");
+  await git(work, "commit", "-m", "base");
+  await git(work, "branch", "-M", "main");
+  await git(work, "push", "-u", "origin", "main");
+  const base = await git(work, "rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const pr of prs) {
+    await git(work, "checkout", "-B", `pr-${pr.prNumber}`, base);
+    await writeFile(join(work, pr.file), pr.content, "utf8");
+    await git(work, "add", pr.file);
+    await git(work, "commit", "-m", `pr-${pr.prNumber}`);
+    await git(work, "push", "origin", `pr-${pr.prNumber}:refs/pull/${pr.prNumber}/head`);
+    heads.set(pr.prNumber, await git(work, "rev-parse", "HEAD"));
+  }
+  return { remote, base, heads, repositoryId };
+}
+
+test("10 queued PRs with mergeable: null under a simple ruleset are all eligible, batched in fair order, and fast-path skips them", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-null-ten-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const prs = Array.from({ length: 10 }, (_, i) => ({
+    prNumber: i + 1,
+    file: `file-${i + 1}.txt`,
+    content: `content-${i + 1}\n`,
+  }));
+  const { remote, base, heads, repositoryId } = await setupMergeabilityRepo(root, 601, prs);
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = pathname.replace("/repos/fixture/sample", "");
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          {
+            type: "required_status_checks",
+            parameters: {
+              strict_required_status_checks_policy: false,
+              required_status_checks: [{ context: "CI passed", integration_id: 15368 }],
+            },
+          },
+        ]);
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          prs.map(({ prNumber }) => ({
+            number: prNumber,
+            updated_at: new Date(now).toISOString(),
+          })),
+        );
+      }
+      const pullMatch = /^\/pulls\/(\d+)$/u.exec(path);
+      if (pullMatch) {
+        const prNumber = Number(pullMatch[1]);
+        const head = heads.get(prNumber);
+        if (head !== undefined) {
+          return Response.json({
+            number: prNumber,
+            state: "open",
+            draft: false,
+            mergeable: null,
+            mergeable_state: "unknown",
+            labels: [{ name: "queue" }],
+            head: { sha: head, repo: { id: repositoryId } },
+            base: { ref: "main", sha: base, repo: { id: repositoryId } },
+            merged_at: null,
+            merge_commit_sha: null,
+          });
+        }
+      }
+      const checksMatch = /^\/commits\/([a-f0-9]{40})\/check-runs$/u.exec(path);
+      if (checksMatch) {
+        const oid = checksMatch[1];
+        return Response.json({
+          check_runs: [
+            {
+              id: 10,
+              name: "CI passed",
+              head_sha: oid,
+              status: "completed",
+              conclusion: "success",
+              app: { id: 15368 },
+              check_suite: { id: 99 },
+              started_at: new Date(now).toISOString(),
+              completed_at: new Date(now).toISOString(),
+            },
+          ],
+        });
+      }
+      if (/^\/commits\/[a-f0-9]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const fastPathSelections: number[] = [];
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      return { ready: true, outcomes: [] };
+    },
+    async selectFastPath(input) {
+      fastPathSelections.push(input.members[0]?.prNumber ?? 0);
+      return { eligible: true, candidateSha: input.members[0]?.headSha ?? "" };
+    },
+    async land() {
+      throw new Error("should not fast-path land mergeable: null PRs");
+    },
+  };
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: {
+        resolve: async () => ({
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active",
+          batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 10 },
+          speculation: { ...defaultGromConfig.queue.speculation, pipelineDepth: 1 },
+        }),
+      },
+      commands: new QueueCommandLedger(),
+      lander,
+      refPublisher: { async create() {}, async delete() {} },
+    });
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.deepEqual(fastPathSelections, []);
+    const snapshot = repository.loadSnapshot(String(repositoryId));
+    assert.equal(snapshot.items.size, 10);
+    const batches = [...snapshot.batches.values()];
+    assert.equal(batches.length, 1);
+    const batch = batches[0];
+    assert.ok(batch);
+    assert.equal(batch.state, "testing");
+    assert.deepEqual(
+      batch.members.map(({ itemId }) => snapshot.items.get(itemId)?.prNumber),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    );
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+
+test("conflicting PR with mergeable: null is isolated by ORT", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-null-ort-conflict-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const prs = [
+    { prNumber: 1, file: "shared.txt", content: "from-pr-1\n" },
+    { prNumber: 2, file: "shared.txt", content: "from-pr-2\n" },
+    { prNumber: 3, file: "clean.txt", content: "from-pr-3\n" },
+  ];
+  const { remote, base, heads, repositoryId } = await setupMergeabilityRepo(root, 602, prs);
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = pathname.replace("/repos/fixture/sample", "");
+      if (path === "/branches/main") {
+        return Response.json({
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          {
+            type: "required_status_checks",
+            parameters: {
+              required_status_checks: [{ context: "CI passed", integration_id: 15368 }],
+            },
+          },
+        ]);
+      }
+      if (path === "/pulls") {
+        return Response.json(
+          prs.map(({ prNumber }) => ({
+            number: prNumber,
+            updated_at: new Date(now).toISOString(),
+          })),
+        );
+      }
+      const pullMatch = /^\/pulls\/(\d+)$/u.exec(path);
+      if (pullMatch) {
+        const prNumber = Number(pullMatch[1]);
+        const head = heads.get(prNumber);
+        if (head !== undefined) {
+          return Response.json({
+            number: prNumber,
+            state: "open",
+            draft: false,
+            mergeable: null,
+            mergeable_state: "unknown",
+            labels: [{ name: "queue" }],
+            head: { sha: head, repo: { id: repositoryId } },
+            base: { ref: "main", sha: base, repo: { id: repositoryId } },
+            merged_at: null,
+            merge_commit_sha: null,
+          });
+        }
+      }
+      const checksMatch = /^\/commits\/([a-f0-9]{40})\/check-runs$/u.exec(path);
+      if (checksMatch) {
+        return Response.json({
+          check_runs: [
+            {
+              id: 10,
+              name: "CI passed",
+              head_sha: checksMatch[1],
+              status: "completed",
+              conclusion: "success",
+              app: { id: 15368 },
+              check_suite: { id: 99 },
+              started_at: new Date(now).toISOString(),
+              completed_at: new Date(now).toISOString(),
+            },
+          ],
+        });
+      }
+      if (/^\/commits\/[a-f0-9]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      return { ready: true, outcomes: [] };
+    },
+    async selectFastPath() {
+      return { eligible: false, reason: "mergeability_pending" };
+    },
+    async land() {
+      throw new Error("not expected");
+    },
+  };
+  try {
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      repositoryId,
+      targetRef: "main",
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({ remote }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: {
+        resolve: async () => ({
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active",
+          batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 3 },
+          speculation: { ...defaultGromConfig.queue.speculation, pipelineDepth: 1 },
+        }),
+      },
+      commands: new QueueCommandLedger(),
+      lander,
+      refPublisher: { async create() {}, async delete() {} },
+    });
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    const snapshot = repository.loadSnapshot(String(repositoryId));
+    const batches = [...snapshot.batches.values()];
+    const conflicted = batches.find((batch) => batch.state === "conflicted");
+    assert.ok(conflicted);
+    assert.equal(
+      conflicted.members.find((m) => snapshot.items.get(m.itemId)?.prNumber === 2)?.stepOutcome,
+      "conflict",
+    );
+    const testing = batches.find((batch) => batch.state === "testing");
+    assert.ok(testing);
+    assert.deepEqual(
+      testing.members.map(({ itemId }) => snapshot.items.get(itemId)?.prNumber),
+      [1, 3],
+    );
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+
+test("legacyProtection, advancedReviews, and strictRequiredChecks still withhold mergeable: null", async (t) => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const repositoryId = 603;
+
+  const scenarios = [
+    {
+      name: "legacyProtection",
+      rules: [],
+      protection: {
+        enabled: true,
+        required_status_checks: { contexts: [], checks: [{ context: "CI passed", app_id: 15368 }] },
+      },
+    },
+    {
+      name: "advancedReviews",
+      rules: [
+        {
+          type: "pull_request",
+          parameters: { required_approving_review_count: 0, require_code_owner_review: true },
+        },
+        {
+          type: "required_status_checks",
+          parameters: { required_status_checks: [{ context: "CI passed", integration_id: 15368 }] },
+        },
+      ],
+      protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+    },
+    {
+      name: "strictRequiredChecks",
+      rules: [
+        {
+          type: "required_status_checks",
+          parameters: {
+            strict_required_status_checks_policy: true,
+            required_status_checks: [{ context: "CI passed", integration_id: 15368 }],
+          },
+        },
+      ],
+      protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const dir = await mkdtemp(join(tmpdir(), `queue-strict-${scenario.name}-`));
+    t.after(() => rm(dir, { force: true, recursive: true }));
+    const api = new QueueGitHubPoller({
+      appId: "90",
+      installationId: "93",
+      privateKey,
+      now: () => now,
+      fetch: async (url) => {
+        const pathname = new URL(String(url)).pathname;
+        if (pathname.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "fixture-token",
+              permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+              expires_at: new Date(now + 3_600_000).toISOString(),
+            },
+            { status: 201 },
+          );
+        }
+        if (pathname === `/repositories/${String(repositoryId)}`) {
+          return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+        }
+        const path = pathname.replace("/repos/fixture/sample", "");
+        if (path === "/branches/main") {
+          return Response.json({ commit: { sha: base }, protection: scenario.protection });
+        }
+        if (path === "/rules/branches/main") return Response.json(scenario.rules);
+        if (path === "/pulls") {
+          return Response.json([{ number: 1, updated_at: new Date(now).toISOString() }]);
+        }
+        if (path === "/pulls/1") {
+          return Response.json({
+            number: 1,
+            state: "open",
+            draft: false,
+            mergeable: null,
+            mergeable_state: "unknown",
+            labels: [{ name: "queue" }],
+            head: { sha: head, repo: { id: repositoryId } },
+            base: { ref: "main", sha: base, repo: { id: repositoryId } },
+            merged_at: null,
+            merge_commit_sha: null,
+          });
+        }
+        if (path === "/pulls/1/reviews") return Response.json([]);
+        if (path === `/commits/${head}/check-runs`) {
+          return Response.json({
+            check_runs: [
+              {
+                id: 10,
+                name: "CI passed",
+                head_sha: head,
+                status: "completed",
+                conclusion: "success",
+                app: { id: 15368 },
+                check_suite: { id: 99 },
+                started_at: new Date(now).toISOString(),
+                completed_at: new Date(now).toISOString(),
+              },
+            ],
+          });
+        }
+        if (path === `/commits/${head}/statuses`) return Response.json([]);
+        if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+        return Response.json({}, { status: 404 });
+      },
+    });
+    const repository = await openQueueRepository(join(dir, "queue.sqlite"));
+    const flight = createQueueFlightRecorder({
+      directory: join(dir, "logs"),
+      maxFileBytes: 1024 ** 2,
+      maxFiles: 3,
+      maxTotalBytes: 3 * 1024 ** 2,
+    });
+    try {
+      const runner = makeTestQueueRunner({
+        owner: "fixture",
+        name: "sample",
+        repositoryId,
+        targetRef: "main",
+        api,
+        repository,
+        mirror: await QueueGitMirror.open(dir, repositoryId),
+        flight,
+        mirrorTransport: async () => {
+          throw new Error("mirror should not be fetched when PR is withheld");
+        },
+        recentClosedMs: 600_000,
+        now: () => now,
+        queuePolicy: {
+          resolve: async () => ({
+            ...defaultGromConfig.queue,
+            enabled: true,
+            mode: "shadow",
+          }),
+        },
+        commands: new QueueCommandLedger(),
+      });
+      await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+      const observed = repository
+        .listEvents(String(repositoryId))
+        .map(({ event }) => event)
+        .filter((event) => event.kind === "pr_observed")
+        .at(-1);
+      assert.equal(observed?.payload.readiness, "unknown", scenario.name);
+      assert.equal(observed?.payload.readinessReason, "mergeability_pending", scenario.name);
+    } finally {
+      flight.close();
+      await repository.close();
+    }
+  }
+});

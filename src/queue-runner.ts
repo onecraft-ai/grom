@@ -71,6 +71,7 @@ export type QueueModeName = GromConfig["queue"]["mode"];
 export type QueueCandidateInLane = QueueItemRecord & {
   readonly barrier: boolean;
   readonly cohortLane: string;
+  readonly fastPathAllowed?: boolean;
 };
 
 export interface PreparedCandidates {
@@ -798,6 +799,11 @@ export class QueueRunner {
         );
         if (!approvals?.complete) coverageGaps.add("approvals");
         const observed = ci.get(pull.headSha);
+        const speculativeMergeabilityAllowed =
+          this.#policy !== null &&
+          !this.#policy.legacyProtection &&
+          !this.#policy.advancedReviews &&
+          !this.#policy.strictRequiredChecks;
         const mergeability =
           pull.mergeable === false || pull.mergeableState === "dirty"
             ? "conflict"
@@ -806,7 +812,11 @@ export class QueueRunner {
               : pull.mergeable === true &&
                   ["clean", "blocked", "unstable"].includes(pull.mergeableState ?? "")
                 ? "clean"
-                : "pending";
+                : pull.mergeable === null &&
+                    pull.mergeableState !== "blocked" &&
+                    speculativeMergeabilityAllowed
+                  ? "clean"
+                  : "pending";
         let readiness = evaluateQueueEligibility({
           open: pull.open,
           draft: pull.draft,
@@ -1055,7 +1065,12 @@ export class QueueRunner {
       )
       .map(({ prNumber }) => prNumber);
     const candidates = lanes.flatMap(({ key, barrier, items }) =>
-      items.map((item) => ({ ...item, barrier, cohortLane: key })),
+      items.map((item) => ({
+        ...item,
+        barrier,
+        cohortLane: key,
+        fastPathAllowed: pulls.get(item.prNumber)?.mergeable === true,
+      })),
     );
     return { candidates, paths };
   }
