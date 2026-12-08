@@ -29,7 +29,10 @@ import {
   runFailureReasonCode,
   webhookRepositoryCoordinates,
 } from "./github-run-status-comment.js";
-import { createGitHubWebhookServer } from "./github-webhook-server.js";
+import {
+  createGitHubWebhookServer,
+  loadGitHubWebhookMaxBodyBytes,
+} from "./github-webhook-server.js";
 import { type ClaudeRuntimeMode, loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
 import { LiveIssueTriageProcessor } from "./live-issue-triage-processor.js";
 import { LiveReviewCommandProcessor } from "./live-review-command-processor.js";
@@ -120,6 +123,7 @@ export interface ServeConfiguration {
   readonly claudeGatewayCaPath?: string;
   readonly logLevel?: LogLevel;
   readonly logFile?: LogFileOptions;
+  readonly maxWebhookBodyBytes?: number;
 }
 
 export interface RunningGromServe {
@@ -323,6 +327,9 @@ export function loadServeConfiguration(
         }),
     logLevel: loadLogLevel(environment),
     ...(logFile === undefined ? {} : { logFile }),
+    ...(environment.GROM_WEBHOOK_MAX_BODY_BYTES === undefined
+      ? {}
+      : { maxWebhookBodyBytes: loadGitHubWebhookMaxBodyBytes(environment) }),
   };
 }
 
@@ -1255,6 +1262,9 @@ export async function startGromServe(
           onQueueDelivery: queueRuntime.notify,
         }),
     webhookSecret,
+    ...(configuration.maxWebhookBodyBytes === undefined
+      ? {}
+      : { maxBodyBytes: configuration.maxWebhookBodyBytes }),
     installationId: configuration.githubInstallationId,
     repositoryId: configuration.githubRepositoryId,
     appSlug: appIdentity.slug,

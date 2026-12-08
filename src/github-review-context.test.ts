@@ -559,6 +559,71 @@ test("a closing issue list cut by its own page limit is declared a material omis
   ]);
 });
 
+test("formal closing issues paginate across multiple GraphQL pages without truncation", async () => {
+  const api = new ContextApi() as ContextApi & GitHubReviewContextApi;
+  const cursors: Array<string | null> = [];
+  api.requestGraphql = async (query: string, variables?: Readonly<Record<string, unknown>>) => {
+    if (query.includes("reviewThreads")) {
+      return { data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } };
+    }
+    const after = (variables?.after as string | null | undefined) ?? null;
+    cursors.push(after);
+    if (after === null) {
+      return {
+        data: {
+          repository: {
+            pullRequest: {
+              closingIssuesReferences: {
+                nodes: [{ number: 7, title: "Issue 7", body: "One.", repository: gromRepository }],
+                pageInfo: { hasNextPage: true, endCursor: "closing-p2" },
+              },
+              commits: { nodes: [] },
+            },
+          },
+        },
+      };
+    }
+    assert.equal(after, "closing-p2");
+    return {
+      data: {
+        repository: {
+          pullRequest: {
+            closingIssuesReferences: {
+              nodes: [{ number: 8, title: "Issue 8", body: "Two.", repository: gromRepository }],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+            commits: { nodes: [] },
+          },
+        },
+      },
+    };
+  };
+  const context = await buildGitHubReviewContext({
+    api,
+    observed,
+    runId: "run-paginated-formal-links",
+    policy: createFixtureReviewPolicy(),
+    retrievedAtMs: 3,
+  });
+  const manifest = context.contextManifest as {
+    readonly intent: { readonly status: string };
+    readonly sources: readonly {
+      readonly kind: string;
+      readonly provenance: { readonly locator: string };
+    }[];
+    readonly omissions: readonly unknown[];
+  };
+  assert.deepEqual(cursors, [null, "closing-p2"]);
+  assert.equal(manifest.intent.status, "linked_issues");
+  assert.deepEqual(
+    manifest.sources
+      .filter((source) => source.kind === "linked_issue")
+      .map((source) => source.provenance.locator),
+    ["maintainer/grom#7", "maintainer/grom#8"],
+  );
+  assert.deepEqual(manifest.omissions, []);
+});
+
 test("a closing issue of another repository never lends its number to local comments", async () => {
   const api = new ContextApi() as ContextApi & GitHubReviewContextApi;
   api.requestGraphql = async (query: string) =>

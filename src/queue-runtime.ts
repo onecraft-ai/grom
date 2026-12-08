@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
 import { GitHubRestError, InstallationGitHubRestApi } from "./github-publication.js";
 import { type GromConfig, resolveGromConfig } from "./grom-config.js";
+import { loadLogRotationOptions } from "./log-sink.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
@@ -266,11 +267,10 @@ async function runQueueHost(
     }),
   );
   if (signal.aborted) return;
+  const rotation = loadLogRotationOptions();
   const flight = createQueueFlightRecorder({
     directory,
-    maxFileBytes: 32 * 1024 ** 2,
-    maxFiles: 16,
-    maxTotalBytes: 512 * 1024 ** 2,
+    ...rotation,
     onFailure: () => logger.warn("queue.flight_recorder_failed"),
   });
   const readyAt = (repositoryId: string): number => {
