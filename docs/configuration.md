@@ -198,11 +198,11 @@ A pull request joins the queue when it carries the `queue.optIn.label` label or 
 
 | Command | Effect |
 | --- | --- |
-| `/grom queue` | Opt the pull request in at the head SHA it had when the command was posted |
+| `/grom queue` / `/grom queue <sha>` | Opt the pull request in at the head SHA it had when the command was posted (or explicitly bind to the 40-hex commit SHA `<sha>`) |
 | `/grom queue remove` / `/grom queue cancel` | Opt the pull request out; this overrides the label until a new `/grom queue` |
 | `/grom queue status` | Request a fresh `grom/queue` Check Run sync when publication is enabled in canary or active mode. Normal publication rules still apply. The command leaves membership unchanged and posts no reply. |
 
-A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands. In `canary` and `active` modes, rejected `/grom queue*` commands receive a `confused` reaction on the command comment and an explanatory PR comment; `dormant` and `shadow` queues perform zero GitHub writes.
+A `/grom queue` command is bound to the head SHA it was posted for: after a new push, the command no longer opts the pull request in (`stale_head_sha`) and must be repeated. Bare `/grom queue` accepts a `pull_request.synchronize` within 5 seconds when sent by the same actor to the same head, while `/grom queue <sha>` (40-hex commit SHA) binds explicitly without the 5-second clock margin. Human actors need `write`, `maintain`, or `admin` repository permission; bot actors must be listed in the instance `admission.commandActors` and pass the same live identity check as review commands. In `canary` and `active` modes, rejected `/grom queue*` commands receive a `confused` reaction on the command comment and an explanatory PR comment (falling back to updating an existing `grom/queue` check run summary if comment/reaction writes fail); `dormant` and `shadow` queues perform zero GitHub writes.
 
 With `queue.speculation.confirmFailedSingleton` enabled, a single-PR speculative batch whose required check reports a failure is not blamed at once. GROM assembles one fresh commit of the same tree on a new ephemeral branch, so CI runs from scratch on a new candidate SHA; it never calls the GitHub Actions rerun API. The outcome is final either way:
 
