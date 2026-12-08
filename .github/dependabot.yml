@@ -1,47 +1,104 @@
 version: 2
 updates:
+  - package-ecosystem: "npm"
+    directories:
+      - "/"
+      - "/docker/codex"
+      - "/docker/claude"
+      - "/docker/claude-messages"
+    schedule:
+      interval: "weekly"
+      day: "tuesday"
+      time: "07:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+      semver-patch-days: 3
+      semver-minor-days: 7
+      semver-major-days: 21
+    versioning-strategy: "increase"
+    labels:
+      - "dependencies"
+      - "javascript"
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"
+    groups:
+      prod-minor-patch:
+        applies-to: "version-updates"
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+      dev-minor-patch:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+      security-prod:
+        applies-to: "security-updates"
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+      security-dev:
+        applies-to: "security-updates"
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+      time: "07:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    labels:
+      - "dependencies"
+      - "github_actions"
+    commit-message:
+      prefix: "ci(deps)"
     groups:
       github-actions:
+        applies-to: "version-updates"
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
-  - package-ecosystem: "npm"
-    directory: "/"
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/docker"
     schedule:
       interval: "weekly"
-    versioning-strategy: "increase"
+      day: "thursday"
+      time: "07:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(docker)"
     groups:
-      dev-dependencies:
-        dependency-type: "development"
-
-  - package-ecosystem: "npm"
-    directory: "/docker/codex"
-    schedule:
-      interval: "weekly"
-    versioning-strategy: "increase"
-
-  - package-ecosystem: "npm"
-    directory: "/docker/claude"
-    schedule:
-      interval: "weekly"
-    versioning-strategy: "increase"
-
-  - package-ecosystem: "npm"
-    directory: "/docker/claude-messages"
-    schedule:
-      interval: "weekly"
-    versioning-strategy: "increase"
-
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-
-  - package-ecosystem: "docker"
-    directory: "/docker"
-    schedule:
-      interval: "weekly"
+      docker-minor-patch:
+        applies-to: "version-updates"
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "node"
+        update-types:
+          - "version-update:semver-major"
