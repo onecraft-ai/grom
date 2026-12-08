@@ -821,7 +821,6 @@ export class LiveReviewProcessor {
     const worker = new TrustedPublicationWorker(this.#repository, authority, this.#transport, {
       leaseOwner: "live-review-recovery",
       leaseDurationMs: 60_000,
-      retryBackoffMs: 1_000,
       workflow: "pull_request_review",
       now: this.#now,
     });
