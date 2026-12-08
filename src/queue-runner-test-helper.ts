@@ -131,7 +131,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const largeBatch = scenario === "bisect_eight";
     // Singleton batches with the failed-singleton confirmation opted in.
     const confirms = scenario.startsWith("confirm_");
-    const prCount = largeBatch ? 8 : fast || confirms ? 1 : 2;
+    const prCount = largeBatch ? 8 : fast ? 1 : 2;
     const heads = new Map<number, string>();
     for (let number = 1; number <= prCount; number++) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
