@@ -84,6 +84,12 @@ export class QueueSpeculation {
       readonly mirror: QueueGitMirror;
       readonly refPublisher: QueueRefPublisher;
       readonly signal?: AbortSignal;
+      readonly onCleanBeforeFinish?: (input: {
+        readonly batchId: string;
+        readonly batchSha: string;
+        readonly ref: string;
+        readonly branch: string;
+      }) => Promise<void>;
     },
   ) {
     this.#repositoryId = String(options.repositoryId);
@@ -98,7 +104,17 @@ export class QueueSpeculation {
 
   async cleanBeforeFinish(batchId: string, detail: Record<string, unknown>): Promise<void> {
     const ref = this.options.repository.getPendingRef(this.#repositoryId, batchId);
-    if (ref !== undefined) await this.#delete(ref, detail);
+    if (ref === undefined) return;
+    await this.#delete(ref, detail);
+    if (this.options.onCleanBeforeFinish !== undefined) {
+      const fullRef = speculativeRef(ref);
+      await this.options.onCleanBeforeFinish({
+        batchId: ref.id,
+        batchSha: ref.batchSha,
+        ref: fullRef,
+        branch: fullRef.startsWith("refs/heads/") ? fullRef.slice("refs/heads/".length) : fullRef,
+      });
+    }
   }
 
   async sweep(detail: Record<string, unknown>): Promise<void> {

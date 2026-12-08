@@ -918,6 +918,7 @@ test("queue configuration validates a closed schema", () => {
     "queue:\n  checkRun:\n    enabled: 1\n",
     "queue:\n  checkRun:\n    extra: true\n",
     "queue:\n  speculation:\n    confirmFailedSingleton: 1\n",
+    "queue:\n  speculation:\n    cancelSupersededRuns: 1\n",
     "queue:\n  speculation:\n    retries: 2\n",
   ]) {
     assert.throws(() => parseGromConfig(`version: 1\n${invalid}`), GromConfigError, invalid);
@@ -934,6 +935,7 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     checkRun: { enabled: false },
     speculation: {
       confirmFailedSingleton: false,
+      cancelSupersededRuns: false,
       maxWaitMs: 60 * 60_000,
       missingCheckWaitMs: 10 * 60_000,
       siblingTransitionGraceMs: 2 * 60_000,
@@ -946,7 +948,9 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
   const defaults = resolveGromConfig(undefined, undefined);
   assert.deepEqual(defaults.config.queue, expected);
   const explicit = resolveGromConfig(
-    parseGromConfig("version: 1\nqueue:\n  enabled: false\n  mode: shadow\n"),
+    parseGromConfig(
+      "version: 1\nqueue:\n  enabled: false\n  mode: shadow\n  speculation:\n    cancelSupersededRuns: false\n",
+    ),
     parseGromConfig("version: 1\nqueue:\n  batch:\n    maxSize: 3\n    minWaitSeconds: 0\n"),
   );
   assert.deepEqual(explicit.config, defaults.config);
@@ -1003,6 +1007,18 @@ test("queue merge fails closed across instance and repository", () => {
   assert.equal(confirms(undefined, confirm), false);
   assert.equal(confirms(confirm, noConfirm), false);
   assert.equal(confirms(noConfirm, confirm), false);
+
+  // Cancelling superseded Actions runs requires actions: write, so it is opt-in on both sides.
+  const cancelRuns = "  speculation:\n    cancelSupersededRuns: true\n";
+  const noCancelRuns = "  speculation:\n    cancelSupersededRuns: false\n";
+  const cancelsRuns = (instance: string | undefined, repository: string | undefined) =>
+    queue(instance, repository).speculation.cancelSupersededRuns;
+  assert.equal(cancelsRuns(cancelRuns, cancelRuns), true);
+  assert.equal(cancelsRuns(undefined, undefined), false);
+  assert.equal(cancelsRuns(cancelRuns, undefined), false);
+  assert.equal(cancelsRuns(undefined, cancelRuns), false);
+  assert.equal(cancelsRuns(cancelRuns, noCancelRuns), false);
+  assert.equal(cancelsRuns(noCancelRuns, cancelRuns), false);
 
   const noCommands = "  optIn:\n    commands: false\n";
   const commands = "  optIn:\n    commands: true\n";
