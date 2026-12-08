@@ -413,7 +413,8 @@ function mockQueueReads(
     resource: string,
     url: URL,
     init?: RequestInit,
-  ) => Response | undefined,
+  ) => Response | Promise<Response> | undefined,
+  onAccessToken?: (permissions: Record<string, string>) => void,
 ) {
   const base = "a".repeat(40);
   t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
@@ -424,6 +425,7 @@ function mockQueueReads(
         repository_ids: number[];
         permissions: Record<string, string>;
       };
+      onAccessToken?.(body.permissions);
       const registration = registrations.find(({ repositoryId }) =>
         body.repository_ids.includes(Number(repositoryId)),
       );
@@ -439,6 +441,16 @@ function mockQueueReads(
         { status: 201 },
       );
     }
+    if (pathname.startsWith("/repositories/")) {
+      const repoId = pathname.slice("/repositories/".length);
+      const registration = registrations.find(({ repositoryId }) => repositoryId === repoId);
+      assert.ok(registration, pathname);
+      return Response.json({
+        id: Number(registration.repositoryId),
+        owner: { login: registration.owner },
+        name: registration.name,
+      });
+    }
     const registration = registrations.find(({ owner, name }) => {
       const root = `/repos/${owner}/${name}`;
       return pathname === root || pathname.startsWith(`${root}/`);
@@ -448,7 +460,7 @@ function mockQueueReads(
     const fullName = `${owner}/${name}`;
     const resource = pathname.slice(`/repos/${fullName}`.length);
     assert.equal(new Headers(init?.headers).get("authorization"), `Bearer token-${repositoryId}`);
-    const response = observe(registration, resource, url, init);
+    const response = await observe(registration, resource, url, init);
     if (response !== undefined) return response;
     switch (resource) {
       case "":
@@ -811,6 +823,346 @@ test("a fatal poll leaves its deliveries pending and a sibling queue continues p
     );
     assert.equal(polls.get(sample.repositoryId), samplePolls + 1);
     assert.ok((polls.get(independent.repositoryId) ?? 0) > independentPolls);
+  } finally {
+    await host.close();
+  }
+});
+
+test("slow poll cycles do not starve pending queue deliveries", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  const { host } = await openRegisteredQueue(t, [sample], "1", enabledInstance, "1");
+  let branchReads = 0;
+  const firstCycleInFlight = Promise.withResolvers<void>();
+  mockQueueReads(t, [sample], (_reg, resource) => {
+    if (resource !== "/branches/main") return;
+    branchReads++;
+    if (branchReads === 1) {
+      firstCycleInFlight.resolve();
+      // Exceed the 1s poll interval so nextPoll is already in the past when cycle 1 finishes.
+      return new Promise<Response>((resolve) =>
+        setTimeout(
+          () =>
+            resolve(
+              Response.json({ commit: { sha: "a".repeat(40) }, protection: { enabled: false } }),
+            ),
+          1100,
+        ),
+      );
+    }
+    return undefined;
+  });
+  const settled = Promise.withResolvers<string | null | undefined>();
+  const markProcessed = host.repository.markDeliveryProcessed.bind(host.repository);
+  t.mock.method(
+    host.repository,
+    "markDeliveryProcessed",
+    (...args: Parameters<typeof markProcessed>) => {
+      const result = markProcessed(...args);
+      if (args[0] === "delivery-slow-1") settled.resolve(args[3]);
+      return result;
+    },
+  );
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([firstCycleInFlight.promise, stopped.promise]);
+    recordQueueWebhookDelivery({
+      repository: host.repository,
+      deliveryId: "delivery-slow-1",
+      eventName: "status",
+      payload: {
+        installation: { id: Number(sample.installationId) },
+        repository: {
+          id: Number(sample.repositoryId),
+          full_name: `${sample.owner}/${sample.name}`,
+        },
+        sha: "a".repeat(40),
+      },
+      receivedAtMs: Date.now(),
+      nextId: () => "delivery-slow-1",
+    });
+    host.notify(sample.repositoryId);
+    assert.equal(await Promise.race([settled.promise, stopped.promise]), "wake_triggered");
+    assert.deepEqual(host.repository.listPendingDeliveries(), []);
+  } finally {
+    await host.close();
+  }
+});
+
+test("unauthorized queue commands post a confused reaction after settlement in active mode and log failures without blocking", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const activeInstance = parseGromConfig("version: 1\nqueue:\n  enabled: true\n  mode: active\n");
+  const { host } = await openRegisteredQueue(t, [sample], "60", activeInstance, "1");
+  t.after(() => host.close());
+  host.repository.recordPrSnapshot({
+    id: "snap-1",
+    repositoryId: sample.repositoryId,
+    prNumber: 1,
+    headSha: "b".repeat(40),
+    baseRef: "main",
+    draft: false,
+    mergeableState: "clean",
+    readiness: "eligible",
+    readinessReason: null,
+    mergedAtMs: null,
+    mergeCommitSha: null,
+    observedAtMs: Date.now() - 60_000,
+  });
+  const logs: { event: string; status?: string; reasonCode?: string }[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.command_')) logs.push(JSON.parse(line));
+    return write(...args);
+  });
+  const base = "a".repeat(40);
+  const reactions: { commentId: string; body: unknown; settledBeforePost: boolean }[] = [];
+  const bothPosted = Promise.withResolvers<void>();
+  mockQueueReads(t, [sample], (_reg, resource, _url, init) => {
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from("version: 1\nqueue:\n  enabled: true\n  mode: active\n").toString(
+          "base64",
+        ),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: 100 } },
+        head: { sha: "b".repeat(40), repo: { id: 100 } },
+      });
+    }
+    if (resource === "/collaborators/outsider/permission") {
+      return Response.json({ permission: "read", user: { id: 40004, login: "outsider" } });
+    }
+    if (resource === "/issues/comments/7001/reactions" && init?.method === "POST") {
+      reactions.push({
+        commentId: "7001",
+        body: JSON.parse(String(init.body)),
+        settledBeforePost: !host.repository
+          .listPendingDeliveries()
+          .some(({ id }) => id === "unauth-ok"),
+      });
+      if (reactions.length === 2) bothPosted.resolve();
+      return Response.json({ id: 1 }, { status: 201 });
+    }
+    if (resource === "/issues/comments/7002/reactions" && init?.method === "POST") {
+      reactions.push({
+        commentId: "7002",
+        body: JSON.parse(String(init.body)),
+        settledBeforePost: !host.repository
+          .listPendingDeliveries()
+          .some(({ id }) => id === "unauth-fail"),
+      });
+      if (reactions.length === 2) bothPosted.resolve();
+      return Response.json({}, { status: 403 });
+    }
+    return undefined;
+  });
+  for (const [id, commentId] of [
+    ["unauth-ok", 7001],
+    ["unauth-fail", 7002],
+  ] as const) {
+    recordQueueWebhookDelivery({
+      repository: host.repository,
+      deliveryId: id,
+      eventName: "issue_comment",
+      payload: {
+        action: "created",
+        installation: { id: Number(sample.installationId) },
+        repository: {
+          id: Number(sample.repositoryId),
+          full_name: `${sample.owner}/${sample.name}`,
+        },
+        issue: { number: 1, pull_request: {} },
+        comment: {
+          id: commentId,
+          body: "/grom queue",
+          created_at: new Date().toISOString(),
+          user: { id: 40004, login: "outsider", type: "User" },
+        },
+      },
+      receivedAtMs: Date.now(),
+      nextId: () => id,
+    });
+  }
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([bothPosted.promise, stopped.promise]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(reactions, [
+      { commentId: "7001", body: { content: "confused" }, settledBeforePost: true },
+      { commentId: "7002", body: { content: "confused" }, settledBeforePost: true },
+    ]);
+    assert.deepEqual(
+      host.repository.listDeliveriesWithReason("100", "command_unauthorized").map(({ id }) => id),
+      ["unauth-ok", "unauth-fail"],
+    );
+    assert.equal(logs.filter((l) => l.event === "queue.command_rejected").length, 2);
+    assert.deepEqual(
+      logs
+        .filter((l) => l.event === "queue.command_rejection_notify_failed")
+        .map(({ status, reasonCode }) => ({ status, reasonCode })),
+      [{ status: "403", reasonCode: "command_rejection_notify_failed" }],
+    );
+  } finally {
+    await host.close();
+  }
+});
+
+test("dormant and shadow queues settle unauthorized commands without minting write tokens or posting reactions", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const shadowInstance = parseGromConfig("version: 1\nqueue:\n  enabled: true\n  mode: shadow\n");
+  const { host } = await openRegisteredQueue(t, [sample, sibling], "60", shadowInstance, "1");
+  t.after(() => host.close());
+  host.repository.recordPrSnapshot({
+    id: "snap-1",
+    repositoryId: sample.repositoryId,
+    prNumber: 1,
+    headSha: "b".repeat(40),
+    baseRef: "main",
+    draft: false,
+    mergeableState: "clean",
+    readiness: "eligible",
+    readinessReason: null,
+    mergedAtMs: null,
+    mergeCommitSha: null,
+    observedAtMs: Date.now() - 60_000,
+  });
+  const settled = Promise.withResolvers<void>();
+  let rejectedLogs = 0;
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+    const line = String(args[0]);
+    if (line.includes('"event":"queue.command_rejected"')) {
+      rejectedLogs++;
+      if (rejectedLogs === 2) settled.resolve();
+    }
+    return write(...args);
+  });
+  const base = "a".repeat(40);
+  const settledIds = new Set<string>();
+  const bothSettled = Promise.withResolvers<void>();
+  const markProcessed = host.repository.markDeliveryProcessed.bind(host.repository);
+  t.mock.method(
+    host.repository,
+    "markDeliveryProcessed",
+    (...args: Parameters<typeof markProcessed>) => {
+      const result = markProcessed(...args);
+      if (args[3] === "command_unauthorized") {
+        settledIds.add(args[0]);
+        if (settledIds.size === 2) bothSettled.resolve();
+      }
+      return result;
+    },
+  );
+  const writeTokenMints: Record<string, string>[] = [];
+  const writeRequests: string[] = [];
+  mockQueueReads(
+    t,
+    [sample, sibling],
+    (reg, resource, _url, init) => {
+      if (resource === "/contents/.grom/grom.yaml") {
+        const yaml =
+          reg.repositoryId === sample.repositoryId
+            ? "version: 1\nqueue:\n  enabled: true\n  mode: shadow\n"
+            : "version: 1\nqueue:\n  enabled: false\n";
+        return Response.json({
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from(yaml).toString("base64"),
+          sha: base,
+        });
+      }
+      if (resource === "/pulls/1") {
+        return Response.json({
+          number: 1,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          merged_at: null,
+          merge_commit_sha: null,
+          labels: [],
+          updated_at: new Date().toISOString(),
+          base: { ref: "main", sha: base, repo: { id: Number(reg.repositoryId) } },
+          head: { sha: "b".repeat(40), repo: { id: Number(reg.repositoryId) } },
+        });
+      }
+      if (resource === "/collaborators/outsider/permission") {
+        return Response.json({ permission: "read", user: { id: 40004, login: "outsider" } });
+      }
+      if (init?.method !== undefined && init.method !== "GET") {
+        writeRequests.push(`${init.method} ${resource}`);
+        return Response.json({}, { status: 201 });
+      }
+      return undefined;
+    },
+    (permissions) => {
+      if (Object.values(permissions).includes("write")) writeTokenMints.push(permissions);
+    },
+  );
+  for (const [reg, id, body] of [
+    [sample, "shadow-unauth", "/grom queue"],
+    [sibling, "dormant-unauth", "/grom queue remove"],
+  ] as const) {
+    recordQueueWebhookDelivery({
+      repository: host.repository,
+      deliveryId: id,
+      eventName: "issue_comment",
+      payload: {
+        action: "created",
+        installation: { id: Number(reg.installationId) },
+        repository: { id: Number(reg.repositoryId), full_name: `${reg.owner}/${reg.name}` },
+        issue: { number: 1, pull_request: {} },
+        comment: {
+          id: 8001,
+          body,
+          created_at: new Date().toISOString(),
+          user: { id: 40004, login: "outsider", type: "User" },
+        },
+      },
+      receivedAtMs: Date.now(),
+      nextId: () => id,
+    });
+  }
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([bothSettled.promise, stopped.promise]);
+    await Promise.race([settled.promise, stopped.promise]);
+    assert.equal(rejectedLogs, 2);
+    assert.deepEqual(writeTokenMints, []);
+    assert.deepEqual(writeRequests, []);
+    assert.deepEqual(
+      host.repository.listDeliveriesWithReason("100", "command_unauthorized").map(({ id }) => id),
+      ["shadow-unauth"],
+    );
+    assert.deepEqual(
+      host.repository.listDeliveriesWithReason("101", "command_unauthorized").map(({ id }) => id),
+      ["dormant-unauth"],
+    );
   } finally {
     await host.close();
   }
