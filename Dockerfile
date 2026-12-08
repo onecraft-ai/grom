@@ -65,7 +65,7 @@ COPY schemas/issue-specification.v2.schema.json ./schemas/issue-specification.v2
 COPY schemas/queue-diagnosis.v1.schema.json ./schemas/queue-diagnosis.v1.schema.json
 COPY schemas/review.v5.schema.json ./schemas/review.v5.schema.json
 # Last, so a version bump does not invalidate the apt and dependency layers above.
-LABEL org.opencontainers.image.title="GROM" org.opencontainers.image.version="0.24.1" org.opencontainers.image.source="https://github.com/onecraft-ai/grom" org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.title="GROM" org.opencontainers.image.version="0.25.0" org.opencontainers.image.source="https://github.com/onecraft-ai/grom" org.opencontainers.image.licenses="Apache-2.0"
 USER node
 ENTRYPOINT ["node", "dist/cli.js"]
 CMD ["serve"]

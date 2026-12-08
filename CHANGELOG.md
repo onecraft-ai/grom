@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-08
+
+### Added
+- **GitHub Actions runner-shutdown detection & retry (`queue.speculation.detectRunnerShutdown`):** Added dual opt-in inspection of failed GitHub Actions job logs via single-hop allowlisted HTTPS redirects within a 5 s budget; pure runner-shutdown failures are classified as retryable `infra_failure` instead of penalizing PRs as `singleton_failure_confirmed`.
+- **Conflict context in `grom/queue` Check Runs:** Surfaced conflicting file paths from local ORT `git merge-tree` for `merge_conflict` blocks and batch ID, conflicting paths, and prefix PRs (including predecessor members for `speculative_dependent` batches) for `batch_composition` blocks, safely within GitHub's 65,535-character summary limit.
+- **Read-only Queue Failure Advisor (`queue.advisor`):** Added dual opt-in (`enabled`, `publish`), non-blocking, budget-capped (`maxConcurrent`, `maxPerDay`, `timeoutMs`) AI log diagnosis for `singleton_failure_confirmed` failures. Runs inside the isolated Claude container with `disableHostedWeb: true` and only `log_search`/`log_read` tools over secret-scrubbed CI job logs, validates structured output against `schemas/queue-diagnosis.v1.schema.json`, stores diagnoses in a separate SQLite database (`grom-queue-advisor.sqlite`) to preserve instant rollback to `v0.24.1`, and surfaces summaries in `grom/queue` and `grom queue report`.
+
 ## [0.24.1] - 2026-12-08
 
 ### Fixed
