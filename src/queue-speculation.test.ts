@@ -130,9 +130,10 @@ test("advance isolates conflicting member and immediately builds clean prefix on
       attemptRead: async (_label, fn) => fn(),
       requestWake: () => {},
       verifySpeculation: async () => true,
+      mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({ paths: items, candidates: items }),
     },
-    "canary",
+    "active",
   );
 
   const batches = [...repository.loadSnapshot("100").batches.values()];
