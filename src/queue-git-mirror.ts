@@ -92,6 +92,7 @@ export interface QueueFetchInput {
   readonly remote: string;
   readonly credentials?: { readonly owner: string; readonly name: string; readonly token: string };
   readonly base: { readonly ref: string; readonly sha: string };
+  readonly candidateBase?: { readonly batchId: string; readonly ref: string; readonly sha: string };
   readonly pulls: readonly { readonly prNumber: number; readonly sha: string }[];
   readonly signal?: AbortSignal;
 }
@@ -189,10 +190,25 @@ export class QueueGitMirror {
       return { status: "technical_error", error: new Error("Duplicate PR number in queue fetch") };
     }
     return this.#serialize(async () => {
-      const { base, pulls, credentials, remote, signal } = input;
+      const { base, candidateBase, pulls, credentials, remote, signal } = input;
       try {
         await this.#git(["check-ref-format", `refs/heads/${base.ref}`], signal);
+        if (candidateBase !== undefined) {
+          if (!candidateBase.ref.startsWith("refs/heads/grom-queue/")) {
+            throw new Error("Expected an ephemeral queue ref");
+          }
+          await this.#git(["check-ref-format", candidateBase.ref], signal);
+        }
         const pins = [
+          ...(candidateBase === undefined
+            ? []
+            : [
+                {
+                  ref: batchRef(candidateBase.batchId),
+                  sha: candidateBase.sha,
+                  source: candidateBase.ref,
+                },
+              ]),
           { ref: `refs/grom-queue/base/${base.ref}`, sha: base.sha },
           ...pulls.map(({ prNumber, sha }) => {
             requirePositiveId(prNumber);
@@ -215,7 +231,7 @@ export class QueueGitMirror {
                 "--no-write-fetch-head",
                 "--",
                 remote,
-                ...pins.map(({ ref, sha }) => `+${sha}:${ref}`),
+                ...pins.map(({ ref, sha, source }) => `+${source ?? sha}:${ref}`),
               ],
               signal,
             );
@@ -470,6 +486,16 @@ export class QueueGitMirror {
         if (match !== null && !retained.has(Number(match[1]))) {
           await this.#git(["update-ref", "-d", ref]);
         }
+      }
+    });
+  }
+
+  sweepBatchPins(): Promise<void> {
+    return this.#serialize(async () => {
+      const prefix = "refs/grom-queue/batch/";
+      const refs = await this.#git(["for-each-ref", "--format=%(refname)", prefix]);
+      for (const ref of refs.trim().split("\n")) {
+        if (ref.startsWith(prefix)) await this.#git(["update-ref", "-d", ref]);
       }
     });
   }

@@ -69,7 +69,7 @@ export type QueueCandidateInLane = QueueItemRecord & {
   readonly cohortLane: string;
 };
 
-interface PreparedCandidates {
+export interface PreparedCandidates {
   readonly candidates: readonly QueueCandidateInLane[];
   readonly paths: readonly (QueueItemRecord & {
     readonly changedPaths: readonly string[] | null;
@@ -82,6 +82,7 @@ export interface QueueModeCycle {
   readonly requiredChecks: NonNullable<BranchPolicy>["requiredChecks"];
   readonly startedAtMs: number;
   readonly prepareCandidates: () => Promise<PreparedCandidates | null>;
+  readonly mirrorTransport: () => Promise<MirrorTransport>;
   readonly localHeads: ReadonlySet<string>;
   readonly observedMembers: ReadonlySet<number>;
   readonly detail: Record<string, unknown>;
@@ -189,6 +190,13 @@ export class QueueRunner {
     // Base and pull observations can finish a batch as a side effect of the recorded event.
     const snapshot = this.options.repository.loadSnapshot(this.#repositoryId);
     const plan = planRecordedQueueStep(snapshot, event);
+    // Commit a pipeline invalidation before network cleanup so a lost response cannot
+    // leave the dependent candidate eligible for settlement after a restart.
+    const invalidatesPipeline = plan.transitions.some(
+      (transition) =>
+        transition.entityType === "batch" && transition.next.predecessor !== undefined,
+    );
+    if (invalidatesPipeline) this.#observations.append(event, plan);
     for (const transition of plan.transitions) {
       if (transition.entityType !== "batch" || transition.next.finishedAtMs === null) continue;
       const batch = transition.next;
@@ -196,7 +204,7 @@ export class QueueRunner {
         await this.options.speculation?.cleanBeforeFinish(batch.id, cleanupDetail);
       }
     }
-    this.#observations.append(event, plan);
+    if (!invalidatesPipeline) this.#observations.append(event, plan);
   }
 
   async #snapshot(
@@ -264,8 +272,10 @@ export class QueueRunner {
         kind: "batch_assembly_failed",
         payload: { batchId: batch.id, ortDurationMs: null, steps: [] },
       });
-      await mirror.releaseBatch(batch.id);
     }
+    // A crash can leave a local assembly pin even after the batch reached testing.
+    // The restart uses the published ref for any further assembly.
+    await mirror.sweepBatchPins();
   }
 
   async #reconcileBatches(
@@ -336,11 +346,15 @@ export class QueueRunner {
         batch.scenarioId === selected
       )
         continue;
-      if (writable) await speculation?.cleanBeforeFinish(batch.id, detail);
-      this.#speculativeEvents.record({
-        kind: "batch_superseded",
-        payload: { batchId: batch.id, reason: "queue_mode_changed" },
-      });
+      const live = repository.getBatch(this.#repositoryId, batch.id)?.batch;
+      if (live?.finishedAtMs !== null) continue;
+      await this.#appendWithCleanup(
+        this.#speculativeEvents.event({
+          kind: "batch_superseded",
+          payload: { batchId: batch.id, reason: "queue_mode_changed" },
+        }),
+        writable ? detail : undefined,
+      );
     }
     return true;
   }
@@ -866,6 +880,7 @@ export class QueueRunner {
             coverageGaps,
             attemptRead,
           )),
+        mirrorTransport: this.options.mirrorTransport,
         localHeads,
         observedMembers,
         detail,
@@ -935,7 +950,7 @@ export class QueueRunner {
     const queued = [...repository.loadSnapshot(this.#repositoryId).items.values()].filter(
       (item) =>
         item.simulated &&
-        item.state === "queued" &&
+        (item.state === "queued" || (policy.mode === "canary" && item.state === "batched")) &&
         item.baseRef === targetRef &&
         eligible.has(item.prNumber),
     );

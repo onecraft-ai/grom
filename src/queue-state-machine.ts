@@ -113,6 +113,8 @@ export const queueLifecycleReasons = [
   "ref_publish_failed",
   "landing_refused",
   "queue_mode_changed",
+  "queue_reordered",
+  "predecessor_invalidated",
   "shutdown",
 ] as const;
 
@@ -240,6 +242,11 @@ export interface ItemEvictedPayload {
   readonly reason: QueueReason;
 }
 
+export interface QueueBatchPredecessor {
+  readonly batchId: string;
+  readonly candidateSha: string;
+}
+
 export interface BatchAssemblyStartedPayload {
   readonly batchId: string;
   readonly targetRef: string;
@@ -247,6 +254,7 @@ export interface BatchAssemblyStartedPayload {
   readonly attemptKind: string;
   readonly laneKey: string;
   readonly parentBatchId: string | null;
+  readonly predecessor?: QueueBatchPredecessor;
   readonly baseSha: string;
   readonly memberItemIds: readonly string[];
   readonly depth: number;
@@ -258,6 +266,7 @@ export const speculativeQueueAttemptKinds = {
   initial: "speculative",
   retry: "speculative_retry",
   interaction: "speculative_interaction",
+  dependent: "speculative_dependent",
 } as const;
 
 export function isSpeculativeQueueBatch(batch: QueueBatchRecord): boolean {
@@ -388,6 +397,7 @@ export interface QueueBatchRecord {
   readonly attemptKind: string;
   readonly laneKey: string;
   readonly parentBatchId: string | null;
+  readonly predecessor?: QueueBatchPredecessor;
   readonly baseSha: string;
   readonly treeSha: string | null;
   readonly batchSha: string | null;
@@ -673,6 +683,17 @@ class QueueStep {
       }
       this.releaseMembers(next);
     }
+    if (to === "failed" || (terminal && to !== "passed")) {
+      for (const dependent of this.activeBatches()) {
+        if (dependent.predecessor?.batchId === batch.id) {
+          this.moveBatch(
+            dependent,
+            "superseded",
+            reason === "base_moved" ? reason : "predecessor_invalidated",
+          );
+        }
+      }
+    }
   }
 
   // A member returns to the queue once no unfinished batch holds it any more.
@@ -691,11 +712,15 @@ class QueueStep {
   supersedeBatchesHolding(itemId: string, reason: QueueReason): void {
     for (const listed of this.activeBatches()) {
       const batch = this.batch(listed.id) ?? listed;
-      if (terminalQueueBatchStates.has(batch.state) || landingBatchStates.has(batch.state)) {
-        continue;
-      }
+      if (batch.finishedAtMs !== null || landingBatchStates.has(batch.state)) continue;
+      const predecessor = batch.predecessor && this.batch(batch.predecessor.batchId);
       if (batch.members.some((member) => member.itemId === itemId)) {
         this.moveBatch(batch, "superseded", reason);
+      } else if (
+        predecessor?.finishedAtMs != null &&
+        predecessor.members.some((member) => member.itemId === itemId)
+      ) {
+        this.moveBatch(batch, "superseded", "predecessor_invalidated");
       }
     }
   }
@@ -805,7 +830,7 @@ function planBaseAdvanced(step: QueueStep, payload: BaseAdvancedPayload): QueueS
   for (const listed of step.activeBatches()) {
     if (listed.targetRef !== payload.targetRef || listed.baseSha === payload.sha) continue;
     const batch = step.batch(listed.id) ?? listed;
-    if (terminalQueueBatchStates.has(batch.state) || landingBatchStates.has(batch.state)) continue;
+    if (batch.finishedAtMs !== null || landingBatchStates.has(batch.state)) continue;
     step.moveBatch(batch, "superseded", "base_moved");
   }
   return step.plan(null);
@@ -829,6 +854,29 @@ function planBatchAssemblyStarted(
   if (payload.parentBatchId !== null && step.batch(payload.parentBatchId) === undefined) {
     return step.ignore("unknown_batch");
   }
+  if (payload.attemptKind === speculativeQueueAttemptKinds.dependent) {
+    const predecessor = payload.predecessor && step.batch(payload.predecessor.batchId);
+    if (
+      event.simulated ||
+      payload.scenarioId !== "canary" ||
+      payload.parentBatchId !== null ||
+      payload.depth !== 0 ||
+      predecessor?.scenarioId !== "canary" ||
+      predecessor.simulated ||
+      predecessor.attemptKind !== speculativeQueueAttemptKinds.initial ||
+      predecessor.parentBatchId !== null ||
+      predecessor.state !== "testing" ||
+      predecessor.batchSha !== payload.predecessor?.candidateSha ||
+      predecessor.targetRef !== payload.targetRef ||
+      predecessor.baseSha !== payload.baseSha ||
+      predecessor.members.some(({ itemId }) => payload.memberItemIds.includes(itemId)) ||
+      step.activeBatches().some((batch) => batch.predecessor?.batchId === predecessor.id)
+    ) {
+      return step.ignore("invalid_transition");
+    }
+  } else if (payload.predecessor !== undefined) {
+    return step.ignore("invalid_transition");
+  }
   if (new Set(payload.memberItemIds).size !== payload.memberItemIds.length) {
     return step.ignore("duplicate_member");
   }
@@ -850,6 +898,7 @@ function planBatchAssemblyStarted(
     attemptKind: payload.attemptKind,
     laneKey: payload.laneKey,
     parentBatchId: payload.parentBatchId,
+    ...(payload.predecessor && { predecessor: payload.predecessor }),
     baseSha: payload.baseSha,
     treeSha: null,
     batchSha: null,
@@ -919,6 +968,16 @@ function planBatchProgress(step: QueueStep): QueueStepPlan {
   const batch = step.batch(event.payload.batchId);
   if (batch === undefined) return step.ignore("unknown_batch");
   if (batch.finishedAtMs !== null) return step.ignore("invalid_transition");
+  if (batch.predecessor !== undefined) {
+    if (
+      event.kind === "batch_checks_passed" ||
+      event.kind === "batch_landing_started" ||
+      (event.kind === "batch_canary_passed" &&
+        step.batch(batch.predecessor.batchId)?.state !== "passed")
+    ) {
+      return step.ignore("invalid_transition");
+    }
+  }
   const rule = batchProgress[event.kind];
   const allowed =
     rule.from === "unfinished"
@@ -1189,6 +1248,10 @@ class PayloadReader {
     return Object.hasOwn(this.#record, key);
   }
 
+  value(key: string): unknown {
+    return this.#record[key];
+  }
+
   text(key: string): string {
     const value = this.#record[key];
     return typeof value === "string" && value.length > 0 ? value : this.fail();
@@ -1288,6 +1351,11 @@ class PayloadReader {
   }
 }
 
+export function parseQueueBatchPredecessor(value: unknown): QueueBatchPredecessor {
+  const reader = new PayloadReader("batch_assembly_started", value, ["batchId", "candidateSha"]);
+  return { batchId: reader.text("batchId"), candidateSha: reader.sha("candidateSha") };
+}
+
 function parsePrObserved(value: unknown): PrObservedPayload {
   const reader = new PayloadReader("pr_observed", value, [
     "prNumber",
@@ -1345,18 +1413,26 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
       return { kind, payload: { itemId: reader.text("itemId"), reason: reader.reason("reason") } };
     }
     case "batch_assembly_started": {
-      const reader = new PayloadReader(kind, payload, [
-        "batchId",
-        "targetRef",
-        "scenarioId",
-        "attemptKind",
-        "laneKey",
-        "parentBatchId",
-        "baseSha",
-        "memberItemIds",
-        "depth",
-        "authorDateMs",
-      ]);
+      const reader = new PayloadReader(
+        kind,
+        payload,
+        [
+          "batchId",
+          "targetRef",
+          "scenarioId",
+          "attemptKind",
+          "laneKey",
+          "parentBatchId",
+          "baseSha",
+          "memberItemIds",
+          "depth",
+          "authorDateMs",
+        ],
+        ["predecessor"],
+      );
+      const predecessor = reader.has("predecessor")
+        ? parseQueueBatchPredecessor(reader.value("predecessor"))
+        : undefined;
       return {
         kind,
         payload: {
@@ -1366,6 +1442,7 @@ function parseEventBody(kind: QueueEventKind, payload: unknown): QueueEventBody 
           attemptKind: reader.token("attemptKind"),
           laneKey: reader.text("laneKey"),
           parentBatchId: reader.nullableText("parentBatchId"),
+          ...(predecessor && { predecessor }),
           baseSha: reader.sha("baseSha"),
           memberItemIds: reader.textList("memberItemIds"),
           depth: reader.integer("depth", 0),

@@ -97,6 +97,15 @@ const speculativeScenarios = [
   "receipt_disabled",
   "min_wait",
   "min_wait_full",
+  "pipeline_active",
+  "pipeline_restart",
+  "pipeline_failure",
+  "pipeline_reorder",
+  "pipeline_head_changed",
+  "pipeline_passed_head_changed",
+  "pipeline_predecessor_regressed",
+  "pipeline_base_moved",
+  "pipeline_suffix_failure",
 ] as const;
 
 const minWaitSeconds = 300;
@@ -124,11 +133,13 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const base = await runGit(work, "rev-parse", "HEAD");
     const fast = scenario === "fast_land" || scenario === "fast_opt_out" || scenario === "workflow";
     const largeBatch = scenario === "bisect_eight";
-    const prCount = largeBatch ? 8 : fast ? 1 : 2;
+    const pipeline = scenario.startsWith("pipeline_");
+    const prCount = largeBatch ? 8 : pipeline ? 3 : fast ? 1 : 2;
     const heads = new Map<number, string>();
     for (let number = 1; number <= prCount; number++) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
-      const directory = scenario === "workflow" ? ".github/workflows" : "src";
+      const directory =
+        scenario === "workflow" ? ".github/workflows" : pipeline ? `src/lane-${number}` : "src";
       await mkdir(join(work, directory), { recursive: true });
       await writeFile(join(work, directory, `feature-${number}.txt`), `pull ${number}\n`);
       await runGit(work, "add", ".");
@@ -148,6 +159,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     let losePublicationResponse = scenario === "ref_publish_failed";
     let receiptUnavailable = false;
     let failDeletion = scenario === "ref_publish_failed";
+    let failDependentDeletion = scenario === "pipeline_failure";
     const seenAtDeletion: (string | undefined)[] = [];
     const refReads: string[] = [];
     const readRef = (ref: string) => runGit(remote, "rev-parse", "--verify", ref).catch(() => null);
@@ -163,6 +175,10 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         if ((await readRef(ref)) !== beforeOid) return { status: "refused" } as const;
         if (afterOid === zero) {
           seenAtDeletion.push(batchFor(beforeOid)?.state);
+          if (failDependentDeletion && ref === publications[1]?.ref) {
+            failDependentDeletion = false;
+            throw new Error("Transient dependent ref deletion failure");
+          }
           if (failDeletion) {
             failDeletion = false;
             throw new Error("Transient ref deletion failure");
@@ -183,6 +199,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const repoPath = "/repos/fixture/sample";
     const checks = new Map([...heads.values()].map((head) => [head, "success"]));
     const optedIn = new Set(heads.keys());
+    if (scenario === "pipeline_reorder") optedIn.delete(1);
     let merged = false;
     let ruleType: string | null = null;
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -391,7 +408,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             ...defaultGromConfig.queue,
             enabled,
             mode,
-            batch: batchPolicy,
+            batch: pipeline ? { minSize: 1, maxSize: 1, minWaitSeconds: 0 } : batchPolicy,
             checkRun: { enabled: true },
             // Two pull requests share the lane: a minimum of three leaves the batch undersized.
             ...(scenario === "min_wait" && { batch: { minSize: 3, maxSize: 3, minWaitSeconds } }),
@@ -417,6 +434,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     assert.equal(checkWrites.length, 0);
 
     mode =
+      (pipeline && scenario !== "pipeline_active") ||
       scenario === "interaction" ||
       scenario === "canary_to_active" ||
       scenario === "preempt" ||
@@ -430,6 +448,164 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         ? "canary"
         : "active";
     await cycle();
+    if (pipeline) {
+      const [first, second] = publications;
+      assert.ok(first);
+      if (scenario === "pipeline_active") {
+        assert.equal(second, undefined);
+        checks.set(first.afterOid, "pending");
+        await cycle();
+        assert.equal(publications.length, 1);
+        assert.equal(await readRef(target), advancedBase);
+        return;
+      }
+
+      assert.ok(second);
+      assert.equal(publications.length, 2);
+      const prefix = batchFor(first.afterOid);
+      const suffix = batchFor(second.afterOid);
+      assert.ok(prefix);
+      assert.ok(suffix);
+      assert.equal(prefix.state, "testing");
+      assert.equal(suffix.state, "testing");
+      assert.equal(suffix.baseSha, advancedBase);
+      assert.equal(suffix.parentBatchId, null);
+      assert.deepEqual(suffix.predecessor, { batchId: prefix.id, candidateSha: first.afterOid });
+      assert.equal(await runGit(remote, "rev-parse", `${second.afterOid}^1`), first.afterOid);
+      const firstNumber = scenario === "pipeline_reorder" ? 2 : 1;
+      const secondNumber = firstNumber + 1;
+      assert.deepEqual(
+        prefix.members.map(({ prHeadSha }) => prHeadSha),
+        [heads.get(firstNumber)],
+      );
+      assert.deepEqual(
+        suffix.members.map(({ prHeadSha }) => prHeadSha),
+        [heads.get(secondNumber)],
+      );
+      assert.deepEqual(
+        (await runGit(remote, "ls-tree", "-r", "--name-only", second.afterOid)).split("\n"),
+        [
+          `src/lane-${firstNumber}/feature-${firstNumber}.txt`,
+          `src/lane-${secondNumber}/feature-${secondNumber}.txt`,
+        ],
+      );
+      assert.equal(await readRef(first.ref), first.afterOid);
+      assert.equal(await readRef(second.ref), second.afterOid);
+
+      const restart = async () => {
+        await repository.close();
+        repository = await openQueueRepository(database);
+        runner = makeRunner();
+        await runner.finishInterruptedAttempts();
+        now += 1_000;
+      };
+      await runGit(
+        mirror.path,
+        "update-ref",
+        `refs/grom-queue/batch/${suffix.id}`,
+        second.afterOid,
+      );
+      await restart();
+      assert.equal(await runGit(mirror.path, "for-each-ref", "refs/grom-queue/batch/"), "");
+      checks.set(first.afterOid, "pending");
+      checks.set(second.afterOid, "success");
+      await cycle();
+      assert.equal(batchFor(first.afterOid)?.state, "testing");
+      assert.equal(batchFor(second.afterOid)?.state, "testing");
+      assert.equal(publications.length, 2);
+
+      if (scenario === "pipeline_base_moved") {
+        await runGit(remote, "update-ref", target, base, advancedBase);
+      }
+      if (scenario === "pipeline_reorder") optedIn.add(1);
+      if (scenario === "pipeline_failure") checks.set(first.afterOid, "failure");
+      if (
+        scenario === "pipeline_restart" ||
+        scenario === "pipeline_passed_head_changed" ||
+        scenario === "pipeline_predecessor_regressed" ||
+        scenario === "pipeline_suffix_failure"
+      ) {
+        checks.set(second.afterOid, "pending");
+        checks.set(first.afterOid, "success");
+        await cycle();
+        assert.equal(batchFor(first.afterOid)?.state, "passed");
+        assert.equal(await readRef(first.ref), null);
+        assert.equal(batchFor(second.afterOid)?.state, "testing");
+        assert.equal(await readRef(second.ref), second.afterOid);
+        await restart();
+      }
+      if (scenario === "pipeline_head_changed" || scenario === "pipeline_passed_head_changed") {
+        await runGit(work, "switch", `pull-${firstNumber}`);
+        await runGit(work, "commit", "--allow-empty", "-m", "updated predecessor");
+        const head = await runGit(work, "rev-parse", "HEAD");
+        await runGit(
+          remote,
+          "fetch",
+          work,
+          `+refs/heads/pull-${firstNumber}:refs/heads/pull-${firstNumber}`,
+        );
+        heads.set(firstNumber, head);
+        checks.set(head, "success");
+      }
+      if (scenario === "pipeline_predecessor_regressed") {
+        checks.set(first.afterOid, "failure");
+        checks.set(second.afterOid, "success");
+      }
+      if (scenario === "pipeline_suffix_failure") checks.set(second.afterOid, "failure");
+      if (scenario === "pipeline_restart") checks.set(second.afterOid, "success");
+      await cycle();
+      const suffixReason =
+        scenario === "pipeline_base_moved"
+          ? "base_moved"
+          : scenario === "pipeline_suffix_failure"
+            ? "required_check_failed"
+            : scenario === "pipeline_restart"
+              ? null
+              : "predecessor_invalidated";
+      assert.equal(batchFor(second.afterOid)?.failureReason, suffixReason);
+      assert.equal(
+        batchFor(second.afterOid)?.state,
+        scenario === "pipeline_restart"
+          ? "passed"
+          : scenario === "pipeline_suffix_failure"
+            ? "cancelled"
+            : "superseded",
+      );
+      if (scenario === "pipeline_failure") {
+        assert.equal(await readRef(second.ref), second.afterOid);
+        assert.equal(batchFor(first.afterOid)?.failureReason, "required_check_failed");
+        assert.ok(repository.getPendingRef(String(repositoryId), suffix.id));
+        await restart();
+        await cycle();
+      }
+      if (scenario === "pipeline_reorder") {
+        assert.equal(batchFor(first.afterOid)?.failureReason, "queue_reordered");
+        await cycle();
+        const reordered = publications[2];
+        assert.ok(reordered);
+        assert.equal(batchFor(reordered.afterOid)?.members[0]?.prHeadSha, heads.get(1));
+      }
+      if (scenario === "pipeline_suffix_failure") {
+        await cycle();
+        const standalone = publications[2];
+        assert.ok(standalone);
+        assert.equal(batchFor(standalone.afterOid)?.members[0]?.prHeadSha, heads.get(2));
+        assert.equal(await runGit(remote, "rev-parse", `${standalone.afterOid}^1`), advancedBase);
+      }
+      assert.equal(await readRef(first.ref), null);
+      assert.equal(await readRef(second.ref), null);
+      assert.equal(repository.getPendingRef(String(repositoryId), suffix.id), undefined);
+      assert.equal(await runGit(mirror.path, "for-each-ref", "refs/grom-queue/batch/"), "");
+      assert.equal(await readRef(target), scenario === "pipeline_base_moved" ? base : advancedBase);
+      assert.ok(updates.every(({ ref }) => ref !== target));
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [fileURLToPath(new URL("./cli.js", import.meta.url)), "queue", "replay", "--verify"],
+        { env: { ...process.env, GROM_HOST_STATE_PATH: root } },
+      );
+      assert.match(stdout, /0 mismatches/u);
+      return;
+    }
     if (scenario === "min_wait") {
       const eligibleAt = () =>
         [...repository.loadSnapshot(String(repositoryId)).items.values()]

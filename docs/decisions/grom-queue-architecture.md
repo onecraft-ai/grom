@@ -7,7 +7,7 @@ GROM hosts issue triage, specification, pull request review, and merge queue in 
 ## Decision
 
 - Use one shared `grom-queue.sqlite` WAL ledger per instance, with one writer lock and one migration stream. Keep the queue flight recorder and give each repository its own bare mirror. Signed webhooks wake the queue, while conditional GitHub reads and periodic full reconciliation establish live state.
-- Keep ordering, lanes, and state transitions deterministic. Build candidate commits with Git ORT from exact base and member SHAs. Path lanes guide selection and failure attribution. One speculative batch at a time per repository targets its live default branch tip.
+- Keep ordering, lanes, and state transitions deterministic. Build candidate commits with Git ORT from exact base and member SHAs. Path lanes guide selection and failure attribution. Speculation is ordered per target branch. Canary can overlap CI for two [dependent candidates](grom-queue-lane-pipelining.md).
 - Use three opt-in modes. Shadow assembles locally. Canary publishes ephemeral refs for required CI. Active can also land the exact tested commit or an already-green PR head on the current base. Disabled policy leaves observation running without assembly.
 - Scope runner snapshots, entity lookups and updates, pending refs, and landing intents to the GitHub repository ID. Repositories can use the same PR numbers, branches, and commit SHAs independently.
 - Keep target-branch writes in the coordinator. Before a landing it rechecks the base, member heads, approvals, required checks, and branch policy. The ledger records a durable intent before the exact-old-SHA compare-and-swap. Reconciliation resolves unknown outcomes against the live target.

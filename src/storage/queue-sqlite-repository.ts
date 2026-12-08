@@ -7,6 +7,7 @@ import {
   isQueueBatchState,
   isQueueItemState,
   isQueueReason,
+  parseQueueBatchPredecessor,
   parseQueueEvent,
   planRecordedQueueStep,
   type QueueBatchMemberRecord,
@@ -19,6 +20,7 @@ import {
   type QueueTransition,
   type StoredQueueEvent,
   type StoredQueueTransition,
+  speculativeQueueAttemptKinds,
   validateQueueEvent,
   verifyQueueReplay,
 } from "../queue-state-machine.js";
@@ -107,6 +109,7 @@ interface BatchRow {
   readonly attemptKind: string;
   readonly laneKey: string;
   readonly parentBatchId: string | null;
+  readonly predecessor: string | null;
   readonly baseSha: string;
   readonly treeSha: string | null;
   readonly batchSha: string | null;
@@ -130,13 +133,20 @@ interface MemberRow {
   readonly stepOutcome: string;
 }
 
+// The immutable assembly event owns the dependency. Its creation transition links it
+// to the batch through the existing entity index, including on ledgers from older builds.
 const batchColumns = `id, repository_id AS repositoryId, target_ref AS targetRef,
   scenario_id AS scenarioId, attempt_kind AS attemptKind, lane_key AS laneKey,
   parent_batch_id AS parentBatchId, base_sha AS baseSha, tree_sha AS treeSha,
   batch_sha AS batchSha, state, state_version AS stateVersion,
   member_count AS memberCount, depth, author_date_ms AS authorDateMs,
   ort_duration_ms AS ortDurationMs, created_at_ms AS createdAtMs,
-  finished_at_ms AS finishedAtMs, failure_reason AS failureReason, simulated`;
+  finished_at_ms AS finishedAtMs, failure_reason AS failureReason, simulated,
+  CASE WHEN attempt_kind = '${speculativeQueueAttemptKinds.dependent}' THEN (
+    SELECT json_extract(e.payload_json, '$.predecessor')
+    FROM queue_transitions t JOIN queue_events e ON e.seq = t.event_seq
+    WHERE t.entity_type = 'batch' AND t.entity_id = queue_batches.id AND t.from_state IS NULL
+  ) END AS predecessor`;
 
 // Qualified with the `m` alias so the columns can be joined against items.
 const memberColumns = `m.batch_id AS batchId, m.item_id AS itemId, m.position,
@@ -254,6 +264,9 @@ function batchFromRow(row: BatchRow, members: readonly QueueBatchMemberRecord[])
     attemptKind: row.attemptKind,
     laneKey: row.laneKey,
     parentBatchId: row.parentBatchId,
+    ...(row.predecessor === null
+      ? {}
+      : { predecessor: parseQueueBatchPredecessor(JSON.parse(row.predecessor)) }),
     baseSha: row.baseSha,
     treeSha: row.treeSha,
     batchSha: row.batchSha,

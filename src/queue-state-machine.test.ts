@@ -25,6 +25,7 @@ import {
   replayQueueEvents,
   type StoredQueueEvent,
   type StoredQueueTransition,
+  speculativeQueueAttemptKinds,
   storedQueueTransition,
   terminalQueueBatchStates,
   terminalQueueItemStates,
@@ -659,4 +660,63 @@ test("replay verification reports drift between the ledger and its materializati
     { scope: "item", id: item(2), detail: "missing_in_ledger" },
     { scope: "item", id: "stray", detail: "missing_in_replay" },
   ]);
+});
+
+test("a canary dependent binds the exact testing predecessor and settles in order", () => {
+  const live = (event: QueueEvent): QueueEvent => ({ ...event, simulated: false });
+  const built = (at: number, batchId: string, candidate: string) =>
+    live(
+      queueEvent(at, {
+        kind: "batch_built",
+        payload: { batchId, batchSha: sha(candidate), treeSha: sha("f"), ortDurationMs: 1 },
+      }),
+    );
+  const common = { scenarioId: "canary" };
+  const predecessor = { batchId: "prefix", candidateSha: sha("d") };
+  const suffix = (at: number, overrides: Partial<BatchAssemblyStartedPayload> = {}) =>
+    live(
+      batchStarted(at, "suffix", [item(2)], {
+        ...common,
+        attemptKind: speculativeQueueAttemptKinds.dependent,
+        predecessor,
+        ...overrides,
+      }),
+    );
+
+  const { snapshot, plans } = fold([
+    prObserved(1, 1, "b"),
+    prObserved(2, 2, "c"),
+    live(batchStarted(3, "prefix", [item(1)], common)),
+    built(4, "prefix", "d"),
+    live(signal(5, "batch_testing_started", "prefix")),
+    suffix(6, { predecessor: { ...predecessor, candidateSha: sha("e") } }),
+    suffix(7, { scenarioId: "active" }),
+    suffix(8, { parentBatchId: "prefix" }),
+    suffix(9, { memberItemIds: [item(1)] }),
+    suffix(10),
+    built(11, "suffix", "e"),
+    live(signal(12, "batch_testing_started", "suffix")),
+    live(signal(13, "batch_canary_passed", "suffix")),
+  ]);
+  assert.deepEqual(
+    plans.slice(5, 9).map(({ ignoredReason }) => ignoredReason),
+    ["invalid_transition", "invalid_transition", "invalid_transition", "invalid_transition"],
+  );
+  assert.equal(plans.at(-1)?.ignoredReason, "invalid_transition");
+  assert.deepEqual(snapshot.batches.get("suffix")?.predecessor, predecessor);
+
+  const failed = live(signal(14, "batch_checks_failed", "prefix"));
+  const failurePlan = planRecordedQueueStep(snapshot, failed);
+  assert.deepEqual(brief(failurePlan), [
+    ["batch", "prefix", "testing", "failed", null],
+    ["batch", "suffix", "testing", "superseded", "predecessor_invalidated"],
+    ["item", item(2), "batched", "queued", "batch_released"],
+  ]);
+
+  const passed = live(signal(14, "batch_canary_passed", "prefix"));
+  const greenPrefix = applyQueueStep(snapshot, planRecordedQueueStep(snapshot, passed));
+  const dependentPass = live(signal(15, "batch_canary_passed", "suffix"));
+  const dependentPlan = planRecordedQueueStep(greenPrefix, dependentPass);
+  assert.equal(dependentPlan.ignoredReason, null);
+  assert.equal(applyQueueStep(greenPrefix, dependentPlan).batches.get("suffix")?.finishedAtMs, 15);
 });
