@@ -164,6 +164,7 @@ test("authorized commands bind to the current head and feed the opt-in decision"
   assert.deepEqual(await apply(command()), {
     disposition: "processed",
     reasonCode: "command_authorized",
+    headSha: head,
   });
   assert.deepEqual(paths, [
     "/repositories/20002",
@@ -242,6 +243,7 @@ test("commands fail closed on moved heads, missing subjects, and missing permiss
   assert.deepEqual(await apply(allowed.api, remove, head), {
     disposition: "processed",
     reasonCode: "command_authorized",
+    headSha: head,
   });
   assert.deepEqual(ledger.facts(7), [{ command: "remove", boundHeadSha: head }]);
 });
@@ -344,6 +346,7 @@ function commandDelivery(
   body: string,
   prNumber = 7,
   createdAt = commentAt,
+  headSha: string | null = null,
 ): QueueDeliveryRecord {
   return {
     id,
@@ -353,7 +356,7 @@ function commandDelivery(
     eventName: "issue_comment",
     action: "created",
     subjectNumber: prNumber,
-    headSha: null,
+    headSha,
     payloadDigest: `sha256:${"0".repeat(64)}`,
     payloadJson: JSON.stringify({
       comment: {
@@ -400,9 +403,54 @@ test("a restart restores the ordered commands, and restored opt-ins authorize no
   assert.deepEqual(decide(8, ["queue"], false), { eligible: false, reason: "opted_out" });
   // With command opt-in enabled, the later opt-in lifts the opt-out, so only the label decides.
   assert.deepEqual(decide(8, ["queue"]), { eligible: true, via: "label", headSha: head });
-  // A restored opt-in has no bound head, so on its own it never admits code.
+  // A restored opt-in without a persisted head still never admits code on its own.
   assert.deepEqual(decide(9, []), { eligible: false, reason: "stale_head_sha" });
   assert.deepEqual(decide(9, ["queue"]), { eligible: true, via: "label", headSha: head });
+});
+
+test("a restart preserves persisted head_sha bindings and rejects moved heads", async () => {
+  const live = new QueueCommandLedger();
+  const { api } = permissionApi("write");
+  const settlement = await live.apply({
+    api,
+    commandActors: [],
+    command: command(),
+    currentHeadSha: head,
+    headHistory: sawHead,
+  });
+  assert.deepEqual(settlement, {
+    disposition: "processed",
+    reasonCode: "command_authorized",
+    headSha: head,
+  });
+
+  const restarted = new QueueCommandLedger();
+  restarted.restore([
+    commandDelivery("1", "/grom queue", 7, commentAt, settlement.headSha ?? null),
+  ]);
+  assert.deepEqual(restarted.facts(7), [{ command: "enqueue", boundHeadSha: head }]);
+  assert.deepEqual(
+    gateQueueReadiness({
+      policy: policy({ optIn: { commands: true, label: "queue" } }),
+      open: true,
+      headSha: head,
+      labels: [],
+      commands: restarted.facts(7),
+      readiness: { status: "eligible" },
+    }).optIn,
+    { eligible: true, via: "command", headSha: head },
+  );
+  assert.deepEqual(
+    gateQueueReadiness({
+      policy: policy({ optIn: { commands: true, label: "queue" } }),
+      open: true,
+      headSha: "d".repeat(40),
+      labels: [],
+      commands: restarted.facts(7),
+      readiness: { status: "eligible" },
+    }).optIn,
+    { eligible: false, reason: "stale_head_sha" },
+  );
 });
 
 test("a retried earlier enqueue cannot supersede a later opt-out live or after restart", async () => {

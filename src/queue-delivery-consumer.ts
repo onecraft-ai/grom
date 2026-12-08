@@ -26,6 +26,7 @@ export type QueueDeliveryReasonCode =
 export interface QueueDeliverySettlement {
   readonly disposition: Exclude<QueueDeliveryDisposition, "pending">;
   readonly reasonCode: QueueDeliveryReasonCode;
+  readonly headSha?: string;
 }
 
 /** A `/grom queue` command comment, still unauthorized, as GitHub delivered it. */
@@ -336,7 +337,13 @@ export class QueueDeliveryConsumer {
       };
       const outcome = outcomes.get(id) ?? fallback;
       const processedAtMs = settledAtMs(now, this.#claimed.get(id) ?? now);
-      repository.markDeliveryProcessed(id, outcome.disposition, processedAtMs, outcome.reasonCode);
+      repository.markDeliveryProcessed(
+        id,
+        outcome.disposition,
+        processedAtMs,
+        outcome.reasonCode,
+        outcome.headSha ?? null,
+      );
       this.#claimed.delete(id);
     }
   }
@@ -352,7 +359,13 @@ export class QueueDeliveryConsumer {
       const receivedAtMs = this.#claimed.get(id);
       if (receivedAtMs === undefined) continue;
       const processedAtMs = settledAtMs(now, receivedAtMs);
-      repository.markDeliveryProcessed(id, outcome.disposition, processedAtMs, outcome.reasonCode);
+      repository.markDeliveryProcessed(
+        id,
+        outcome.disposition,
+        processedAtMs,
+        outcome.reasonCode,
+        outcome.headSha ?? null,
+      );
       this.#claimed.delete(id);
     }
   }

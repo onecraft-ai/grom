@@ -263,6 +263,28 @@ To write the file by hand instead, use this format:
 
 Registered repositories that leave the queue disabled stay dormant. GROM conditionally polls their default-branch heads and reuses the saved `.grom/grom.yaml` policy on `304 Not Modified`. A default-branch push wakes the runner to check the exact-base policy again.
 
+#### Reclaiming Queue Ledger Space
+
+The queue ledger keeps delivery IDs, digests, and metadata for redelivery and PR head history.
+Delivery payloads keep the fields used to parse queue commands or check push refs. Migration
+`0007` reduces existing payloads on the first writer startup, including old processed and ignored
+deliveries. SQLite can reuse the freed pages immediately.
+
+To measure physical space savings, make a consistent backup of the populated ledger and apply the
+upgrade to a working copy. Record the combined size of `grom-queue.sqlite` and any
+`grom-queue.sqlite-wal` before the upgrade and after compaction. With the writer and readers stopped,
+run the following against the migrated copy. Check that the first value returned by each checkpoint
+is zero.
+
+```sh
+sqlite3 /absolute/path/to/copy/queue/grom-queue.sqlite \
+  'PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);'
+GROM_HOST_STATE_PATH=/absolute/path/to/copy grom queue replay --verify
+```
+
+`VACUUM` needs temporary disk space. Use the same offline procedure for the running instance's
+ledger during a maintenance window, after taking a backup.
+
 #### Migrating from the Single-Repository Filter
 
 The optional pair `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` still limits the hosted queue to one repository. An enabled instance logs `queue.config_deprecated` when it sees the filter.

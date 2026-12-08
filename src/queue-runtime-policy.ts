@@ -116,8 +116,8 @@ export function commandSawHead(
 }
 
 /**
- * A restored opt-in keeps its position in the command sequence but no head binding, because the
- * ledger does not keep one. No pull request head equals it, so it never authorizes code.
+ * Legacy restored opt-ins without a persisted `head_sha` keep their position in the command
+ * sequence but no head binding. No pull request head equals it, so they never authorize code.
  */
 const unboundHeadSha = "";
 
@@ -133,8 +133,8 @@ export function compareQueueCommands(a: CommandOrder, b: CommandOrder): number {
 /**
  * Authorized `/grom queue` facts per pull request, in comment order. A restart
  * restores the sequence from the delivery ledger: forgetting an opt-out would let the label
- * re-admit a pull request its author withdrew. Restored opt-ins are unbound, so after a restart
- * the author repeats the command or relies on the opt-in label.
+ * re-admit a pull request its author withdrew, and persisted `head_sha` preserves exact-head
+ * authorization across restarts. Legacy rows with `head_sha = null` stay unbound.
  */
 export class QueueCommandLedger {
   readonly #facts = new Map<number, Map<string, QueueCommandFact & CommandOrder>>();
@@ -187,7 +187,7 @@ export class QueueCommandLedger {
     for (const delivery of authorized) {
       const command = parseQueueCommandDelivery(delivery);
       if (command === null || command.command === "status") continue;
-      this.#record(command, unboundHeadSha);
+      this.#record(command, delivery.headSha ?? unboundHeadSha);
     }
   }
 
@@ -238,6 +238,7 @@ export class QueueCommandLedger {
     return {
       disposition: queueDeliveryDispositions.processed,
       reasonCode: queueDeliveryReasonCodes.commandAuthorized,
+      headSha: currentHeadSha,
     };
   }
 }
