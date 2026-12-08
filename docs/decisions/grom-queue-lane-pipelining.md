@@ -23,7 +23,7 @@ T ── A ── AB
      CI   CI
 ```
 
-Canary can publish up to two speculative refs per repository and target. The usual lane and
+Both canary and active modes can publish up to two speculative refs per repository and target. The usual lane and
 batch policy picks A on the live tip T. From the remaining eligible PRs it picks B and assembles
 AB with A's exact candidate as the first-parent base. Both refs can run CI concurrently. The
 coordinator accepts AB's result only while A's required checks pass and the same base, members,
@@ -44,6 +44,10 @@ dependency from the assembly event and verifies the state transitions without co
 ## Consequences
 
 Canary provides cumulative CI evidence through ephemeral refs. Principle 8 reserves target
-writes for active mode. Any future
-active pipeline must land in order, and each step must satisfy Principle 8 against the live
-target, including a fresh authority check and compare-and-swap to the exact tested commit.
+writes for active mode. Active pipelining lands in order: once A lands via compare-and-swap
+from T to A's candidate SHA, the state machine promotes AB by updating its `baseSha` to A's
+landed SHA and clearing its predecessor dependency. AB then settles on the following cycle
+against the live target with a fresh authority check (`QueueLander`) and compare-and-swap from
+A's SHA to AB's exact tested commit. Any `receipt_pending`, `landing`, or `testing` state on A
+blocks AB from settling or landing; failed, cancelled, superseded, or externally moved targets
+invalidate AB as before.

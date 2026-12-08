@@ -720,6 +720,13 @@ class QueueStep {
         outcome: to,
       });
       if (to === "landed") {
+        if (next.batchSha !== null) {
+          for (const dependent of this.activeBatches()) {
+            if (dependent.predecessor?.batchId === next.id) {
+              this.promoteBatch(dependent, next.batchSha);
+            }
+          }
+        }
         for (const member of next.members) {
           const item = this.item(member.itemId);
           if (item !== undefined && !terminalQueueItemStates.has(item.state)) {
@@ -729,7 +736,10 @@ class QueueStep {
       }
       this.releaseMembers(next);
     }
-    if (to === "failed" || (terminal && to !== "passed")) {
+    if (
+      to === "failed" ||
+      (terminal && to !== "passed" && (to !== "landed" || next.batchSha === null))
+    ) {
       for (const dependent of this.activeBatches()) {
         if (dependent.predecessor?.batchId === batch.id) {
           this.moveBatch(
@@ -740,6 +750,26 @@ class QueueStep {
         }
       }
     }
+  }
+
+  promoteBatch(batch: QueueBatchRecord, baseSha: string): void {
+    const { predecessor: _predecessor, ...rest } = batch;
+    const next: QueueBatchRecord = {
+      ...rest,
+      baseSha,
+      stateVersion: batch.stateVersion + 1,
+    };
+    this.#batches.set(batch.id, next);
+    this.#transitions.push({
+      entityType: "batch",
+      entityId: batch.id,
+      fromState: batch.state,
+      toState: batch.state,
+      reason: "batch_landed",
+      atMs: this.#atMs,
+      expectedVersion: batch.stateVersion,
+      next,
+    });
   }
 
   // A member returns to the queue once no unfinished batch holds it any more.
@@ -877,6 +907,14 @@ function planBaseAdvanced(step: QueueStep, payload: BaseAdvancedPayload): QueueS
     if (listed.targetRef !== payload.targetRef || listed.baseSha === payload.sha) continue;
     const batch = step.batch(listed.id) ?? listed;
     if (batch.finishedAtMs !== null || landingBatchStates.has(batch.state)) continue;
+    const predecessor = batch.predecessor && step.batch(batch.predecessor.batchId);
+    if (
+      predecessor !== undefined &&
+      landingBatchStates.has(predecessor.state) &&
+      batch.predecessor?.candidateSha === payload.sha
+    ) {
+      continue;
+    }
     step.moveBatch(batch, "superseded", "base_moved");
   }
   return step.plan(null);
@@ -904,10 +942,10 @@ function planBatchAssemblyStarted(
     const predecessor = payload.predecessor && step.batch(payload.predecessor.batchId);
     if (
       event.simulated ||
-      payload.scenarioId !== "canary" ||
+      (payload.scenarioId !== "canary" && payload.scenarioId !== "active") ||
       payload.parentBatchId !== null ||
       payload.depth !== 0 ||
-      predecessor?.scenarioId !== "canary" ||
+      predecessor?.scenarioId !== payload.scenarioId ||
       predecessor.simulated ||
       predecessor.attemptKind !== speculativeQueueAttemptKinds.initial ||
       predecessor.parentBatchId !== null ||
