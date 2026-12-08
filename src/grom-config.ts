@@ -132,6 +132,9 @@ export interface GromConfig {
     readonly checkRun: {
       readonly enabled: boolean;
     };
+    readonly speculation: {
+      readonly confirmFailedSingleton: boolean;
+    };
   };
 }
 
@@ -260,6 +263,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     batch: Object.freeze({ minSize: 1, maxSize: 3 }),
     lanes: Object.freeze({ depth: 2, barrierGlobs: Object.freeze([]) }),
     checkRun: Object.freeze({ enabled: false }),
+    speculation: Object.freeze({ confirmFailedSingleton: false }),
   }),
 });
 
@@ -317,7 +321,7 @@ function queueModeOrShadow(value: unknown): QueueMode {
 
 /**
  * Either side can disable the queue, cap the mode at the safer level, or disable check-run
- * publication. The instance pays for the work and the repository owns its branch.
+ * publication and the extra CI run that confirms a failed singleton. The instance pays for the work and the repository owns its branch.
  */
 function resolveQueue(
   instanceRecord: Record<string, unknown>,
@@ -371,6 +375,11 @@ function resolveQueue(
       enabled:
         record(instanceQueue.checkRun).enabled === true &&
         record(repositoryQueue.checkRun).enabled === true,
+    },
+    speculation: {
+      confirmFailedSingleton:
+        record(instanceQueue.speculation).confirmFailedSingleton === true &&
+        record(repositoryQueue.speculation).confirmFailedSingleton === true,
     },
   };
 }

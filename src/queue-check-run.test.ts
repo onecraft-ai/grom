@@ -146,6 +146,30 @@ test("queue check run payloads are deterministic for every state", () => {
   );
 });
 
+test("queue check run explains the outcome of a failed-singleton confirmation", () => {
+  const target = { repositoryId: "20002", prNumber: 42, headSha: head };
+  const confirming = buildQueueCheckRun({
+    ...target,
+    state: "testing",
+    reasonCode: "confirming_failure",
+  });
+  assert.equal(confirming.status, "in_progress");
+  assert.match(confirming.output.summary, /Reason: `confirming_failure`\.\n\nA required check/u);
+  const flake = buildQueueCheckRun({ ...target, state: "landed", reasonCode: "flake_confirmed" });
+  assert.equal(flake.conclusion, "success");
+  assert.match(flake.output.summary, /Reason: `flake_confirmed`\./u);
+  assert.match(flake.output.summary, /recorded as a flake\.$/u);
+  const evicted = buildQueueCheckRun({
+    ...target,
+    state: "evicted",
+    reasonCode: "singleton_failure_confirmed",
+  });
+  // Unlike leaving the queue by choice, a confirmed failure is a failing conclusion.
+  assert.equal(evicted.conclusion, "failure");
+  assert.match(evicted.output.summary, /Reason: `singleton_failure_confirmed`\./u);
+  assert.match(evicted.output.summary, /new commit or, where command opt-in is enabled/u);
+});
+
 test("queue check run rejects malformed identity and reason codes", () => {
   assert.equal(
     queueCheckRunExternalId({ repositoryId: "1", prNumber: 7, headSha: head }),

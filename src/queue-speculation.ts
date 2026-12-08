@@ -12,6 +12,7 @@ import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.
 import { planSpeculativeQueueBatch } from "./queue-policy.js";
 import type { QueueModeCycle } from "./queue-runner.js";
 import {
+  confirmedQueueBatchId,
   isSpeculativeQueueBatch,
   landingBatchStates,
   type QueueBatchRecord,
@@ -240,8 +241,20 @@ export class QueueSpeculation {
       batch.parentBatchId === null
         ? undefined
         : repository.getBatch(this.#repositoryId, batch.parentBatchId);
+    const failedBatchId = confirmedQueueBatchId(batch, parent?.batch);
     if (gate.status === "passed") {
       if (!(await verifySpeculation(baseSha, members, mode))) return "stop";
+      if (failedBatchId !== null && batch.state === "testing") {
+        // The batch stays in `testing` until the verdict is recorded, so the identity keeps a
+        // repeated settlement from counting the same flake twice.
+        this.#events.append(
+          this.#events.event(
+            { kind: "batch_flake_confirmed", payload: { batchId, failedBatchId } },
+            `flake:${batchId}`,
+          ),
+        );
+        detail.speculativeFlake = { batchId, failedBatchId };
+      }
       return verdict.passed(composition, cycle);
     }
     await this.cleanBeforeFinish(batchId, detail);
@@ -255,7 +268,16 @@ export class QueueSpeculation {
           : repository.getBatch(this.#repositoryId, ancestor.parentBatchId)?.batch;
     }
     const retry = gate.status === "infra_failure" && !retryUsed;
-    const bisect = gate.status === "failed" && batch.state === "testing" && members.length > 1;
+    const failed = gate.status === "failed" && batch.state === "testing";
+    const bisect = failed && members.length > 1;
+    const [single] = members;
+    const singleton = failed && members.length === 1 ? single : undefined;
+    // Only a reported failure is confirmed. Missing checks and infrastructure failures never
+    // blame the member, so they keep their own bounded handling.
+    const confirm =
+      singleton !== undefined &&
+      failedBatchId === null &&
+      cycle.policy.speculation.confirmFailedSingleton;
     if (bisect) {
       this.record({ kind: "batch_checks_failed", payload });
       this.record({ kind: "batch_bisection_started", payload });
@@ -268,16 +290,28 @@ export class QueueSpeculation {
     } else {
       cancel(gate.reason);
     }
-    if (retry || bisect) {
+    if (singleton !== undefined && failedBatchId !== null) {
+      // Two independent candidates of the same head failed: the member leaves the queue until a
+      // new head or an explicit re-enqueue, whatever the base does meanwhile.
+      this.record({
+        kind: "item_evicted",
+        payload: { itemId: singleton.itemId, reason: "singleton_failure_confirmed" },
+      });
+      report("evicted", "singleton_failure_confirmed");
+    }
+    if (retry || bisect || confirm) {
       await this.publish(cycle, {
         batchId: randomUUID(),
         mode,
         laneKey: batch.laneKey,
         members: bisect ? members.slice(0, Math.ceil(members.length / 2)) : members,
         parent: batch,
+        // A new batch identity yields a new commit of the same tree, so CI runs from scratch.
         attemptKind: retry
           ? speculativeQueueAttemptKinds.retry
-          : speculativeQueueAttemptKinds.initial,
+          : confirm
+            ? speculativeQueueAttemptKinds.confirm
+            : speculativeQueueAttemptKinds.initial,
       });
     }
     return "stop";

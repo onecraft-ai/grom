@@ -24,6 +24,8 @@ import { QueueRunner } from "./queue-runner.js";
 import { QueueCheckRunSync, type QueuePolicy } from "./queue-runtime-policy.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { QueueSpeculation } from "./queue-speculation.js";
+import { speculativeQueueAttemptKinds } from "./queue-state-machine.js";
+import { buildQueueReport } from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 type RunnerOptions = Omit<ConstructorParameters<typeof QueueRunner>[0], "modes" | "queuePolicy"> & {
@@ -92,6 +94,10 @@ const speculativeScenarios = [
   "mode_retry_cap",
   "receipt_shadow",
   "receipt_disabled",
+  "confirm_flake",
+  "confirm_evict",
+  "confirm_missing",
+  "confirm_infra",
 ] as const;
 
 export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)[number]): void {
@@ -116,6 +122,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     await runGit(work, "commit", "--allow-empty", "-m", "base");
     const base = await runGit(work, "rev-parse", "HEAD");
     const fast = scenario === "fast_land" || scenario === "fast_opt_out" || scenario === "workflow";
+    // Singleton batches with the failed-singleton confirmation opted in.
+    const confirms = scenario.startsWith("confirm_");
     const heads = new Map<number, string>();
     for (const number of fast ? [1] : [1, 2]) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
@@ -346,7 +354,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const checkWrites: string[] = [];
     const landedHeads: string[] = [];
     const checkRuns = new QueueCheckRunSync(async ({ prNumber, state, headSha, reasonCode }) => {
-      checkWrites.push(`${prNumber}:${state}${scenario === "workflow" ? `:${reasonCode}` : ""}`);
+      const reason =
+        scenario === "workflow" || (confirms && reasonCode !== undefined) ? `:${reasonCode}` : "";
+      checkWrites.push(`${prNumber}:${state}${reason}`);
       if (state === "landed") landedHeads.push(headSha);
       return { status: "created", checkRunId: String(prNumber) };
     });
@@ -376,6 +386,10 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             enabled,
             mode,
             checkRun: { enabled: true },
+            ...(confirms && {
+              batch: { minSize: 1, maxSize: 1 },
+              speculation: { confirmFailedSingleton: true },
+            }),
           }),
         },
         refPublisher,
@@ -433,6 +447,157 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     assert.equal(first.beforeOid, zero);
     assert.equal(await readRef(first.ref), first.afterOid);
     const batch = batchFor(first.afterOid);
+    if (confirms) {
+      const items = (prNumber: number) =>
+        [...repository.loadSnapshot(String(repositoryId)).items.values()]
+          .filter((item) => item.prNumber === prNumber)
+          .sort((left, right) => left.generation - right.generation);
+      const fates = (prNumber: number) =>
+        items(prNumber).map(({ state, terminalReason }) => `${state}:${terminalReason}`);
+      const kinds = speculativeQueueAttemptKinds;
+      const batches = () => [...repository.loadSnapshot(String(repositoryId)).batches.values()];
+      const confirmed = () => batches().filter((entry) => entry.attemptKind === kinds.confirm);
+      const writesFor = (prNumber: number) =>
+        checkWrites.filter((write) => write.startsWith(`${prNumber}:`));
+      const telemetry = () => {
+        const report = buildQueueReport({ databasePath: database, since: "1d", asOfMs: now + 1 });
+        const { ci } = report.observed;
+        return [ci.speculative_flakes, ci.speculative_confirmed_failures];
+      };
+      assert.equal(batch?.state, "testing");
+      assert.equal(batch?.attemptKind, kinds.initial);
+      assert.deepEqual(
+        batch?.members.map(({ prHeadSha }) => prHeadSha),
+        [heads.get(1)],
+      );
+      assert.deepEqual(writesFor(1), ["1:testing"]);
+
+      if (scenario === "confirm_missing" || scenario === "confirm_infra") {
+        // Neither outcome is a verdict about the member, so neither is confirmed nor blamed.
+        const missing = scenario === "confirm_missing";
+        if (missing) {
+          checks.delete(first.afterOid);
+          now += 11 * 60_000;
+        } else {
+          checks.set(first.afterOid, "timed_out");
+          now += 60_000;
+        }
+        await cycle();
+        await cycle();
+        const ended = batchFor(first.afterOid);
+        assert.equal(ended?.state, missing ? "checks_missing" : "cancelled");
+        assert.equal(ended?.failureReason, missing ? "check_never_reported" : "timed_out");
+        const next = publications[1];
+        assert.ok(next);
+        assert.notEqual(next.afterOid, first.afterOid);
+        const retried = batchFor(next.afterOid)?.attemptKind;
+        assert.equal(retried, missing ? kinds.initial : kinds.retry);
+        assert.equal(publications.length, 2);
+        assert.deepEqual(confirmed(), []);
+        assert.ok(items(1).every(({ state }) => state !== "evicted"));
+        assert.ok(writesFor(1).every((write) => !write.startsWith("1:evicted")));
+        assert.deepEqual(telemetry(), [0, 0]);
+        assert.equal(await readRef(target), advancedBase);
+        assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
+        return;
+      }
+
+      // Red: the member is not blamed yet; one fresh commit of the same tree is tested.
+      checks.set(first.afterOid, "failure");
+      now += 60_000;
+      await cycle();
+      const second = publications[1];
+      assert.ok(second);
+      assert.equal(publications.length, 2);
+      assert.notEqual(second.afterOid, first.afterOid);
+      assert.notEqual(second.ref, first.ref);
+      assert.equal(await readRef(first.ref), null);
+      assert.equal(await readRef(second.ref), second.afterOid);
+      assert.equal(batchFor(first.afterOid)?.state, "cancelled");
+      assert.equal(batchFor(first.afterOid)?.failureReason, "required_check_failed");
+      const confirmation = batchFor(second.afterOid);
+      assert.equal(confirmation?.attemptKind, kinds.confirm);
+      assert.equal(confirmation?.parentBatchId, batch?.id);
+      assert.equal(confirmation?.baseSha, advancedBase);
+      assert.equal(confirmation?.treeSha, batch?.treeSha);
+      assert.equal(confirmation?.state, "testing");
+      assert.deepEqual(
+        confirmation?.members.map(({ prHeadSha }) => prHeadSha),
+        [heads.get(1)],
+      );
+      assert.deepEqual(fates(1), ["batched:null"]);
+      assert.deepEqual(writesFor(1), ["1:testing", "1:testing:confirming_failure"]);
+      assert.equal(await readRef(target), advancedBase);
+      assert.deepEqual(telemetry(), [0, 0]);
+
+      if (scenario === "confirm_flake") {
+        // Red -> green: the exact confirmed commit lands and the first failure is a flake.
+        checks.set(second.afterOid, "success");
+        now += 60_000;
+        await cycle();
+        assert.equal(await readRef(target), second.afterOid);
+        assert.equal(await readRef(second.ref), null);
+        assert.equal(batchFor(second.afterOid)?.state, "landed");
+        assert.deepEqual(
+          updates.filter(({ ref }) => ref === target),
+          [{ ref: target, beforeOid: advancedBase, afterOid: second.afterOid, force: false }],
+        );
+        assert.deepEqual(fates(1), ["landed:batch_landed"]);
+        assert.deepEqual(writesFor(1), [
+          "1:testing",
+          "1:testing:confirming_failure",
+          "1:landed:flake_confirmed",
+        ]);
+        assert.deepEqual(landedHeads, [heads.get(1)]);
+        assert.deepEqual(telemetry(), [1, 0]);
+        assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
+        return;
+      }
+
+      // Red -> red: the member is evicted with an explicit reason and nothing lands.
+      checks.set(second.afterOid, "failure");
+      now += 60_000;
+      await cycle();
+      assert.equal(batchFor(second.afterOid)?.state, "cancelled");
+      assert.equal(batchFor(second.afterOid)?.failureReason, "required_check_failed");
+      assert.equal(await readRef(second.ref), null);
+      assert.equal(await readRef(target), advancedBase);
+      assert.equal(publications.length, 2);
+      assert.deepEqual(fates(1), ["evicted:singleton_failure_confirmed"]);
+      assert.equal(writesFor(1).at(-1), "1:evicted:singleton_failure_confirmed");
+      assert.deepEqual(telemetry(), [0, 1]);
+
+      // The same head stays out while the queue moves on to the next pull request.
+      now += 60_000;
+      await cycle();
+      const third = publications[2];
+      assert.ok(third);
+      assert.deepEqual(
+        batchFor(third.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),
+        [heads.get(2)],
+      );
+
+      // A base advance supersedes the batch under test but never re-admits the evicted head.
+      await runGit(work, "commit", "--allow-empty", "-m", "newer base");
+      const newerBase = await runGit(work, "rev-parse", "HEAD");
+      await runGit(work, "push", remote, "main");
+      for (let poll = 0; poll < 3; poll++) {
+        now += 60_000;
+        await cycle();
+      }
+      assert.equal(await readRef(target), newerBase);
+      assert.equal(batchFor(third.afterOid)?.failureReason, "base_moved");
+      const rebased = batches().filter(({ baseSha }) => baseSha === newerBase);
+      const rebasedMembers = rebased.flatMap(({ members }) => members);
+      assert.ok(rebased.length > 0);
+      assert.ok(rebasedMembers.every(({ prHeadSha }) => prHeadSha === heads.get(2)));
+      assert.deepEqual(fates(1), ["evicted:singleton_failure_confirmed", "observed:null"]);
+      assert.equal(writesFor(1).at(-1), "1:evicted:singleton_failure_confirmed");
+      assert.equal(confirmed().length, 1);
+      assert.deepEqual(telemetry(), [0, 1]);
+      assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
+      return;
+    }
     if (scenario === "ref_publish_failed") {
       assert.equal(batch?.state, "cancelled");
       assert.equal(batch?.failureReason, "ref_publish_failed");

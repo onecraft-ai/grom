@@ -88,6 +88,7 @@ test("the deployment templates show valid, disabled merge queue settings", () =>
         batch: { minSize: 1, maxSize: 3 },
         lanes: { depth: 2, barrierGlobs: [] },
         checkRun: { enabled: false },
+        speculation: { confirmFailedSingleton: false },
       });
       const environment = readFileSync(envPath, "utf8");
       assert.doesNotMatch(environment, /GROM_QUEUE_REPO_(?:OWNER|NAME)/u);

@@ -303,6 +303,8 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
         attempt_duration_ms: noDistribution,
         individual_failure_rate: noRatio,
         speculative_ci_failure_rate: noRatio,
+        speculative_flakes: 0,
+        speculative_confirmed_failures: 0,
       },
       latency: {
         cohort_size: 0,
@@ -794,6 +796,8 @@ test("CI occupancy uses check intervals and scenarios calibrate against earlier 
     attempt_duration_ms: { n: 3, p50: 10 * minute, p95: 19 * minute },
     individual_failure_rate: { numerator: 1, denominator: 2, value: 0.5 },
     speculative_ci_failure_rate: noRatio,
+    speculative_flakes: 0,
+    speculative_confirmed_failures: 0,
   });
   assert.deepEqual(report.observed.latency, {
     cohort_size: 3,
@@ -1169,4 +1173,88 @@ test("the report counts recorded speculative gate verdicts and verified landings
     p95: 6 * minute,
   });
   assert.match(formatQueueReportText(report), /Speculative CI failure rate: 1\/3 = 0\.3333/u);
+  assert.match(
+    formatQueueReportText(report),
+    /Singleton confirmations: 0 flakes, 0 confirmed failures/u,
+  );
+});
+
+test("the report counts confirmed singleton flakes and confirmed failures", async (t) => {
+  const repositoryId = "41002";
+  const path = await ledger(t, (repository) => {
+    for (const pr of [1, 2]) {
+      const time = pr * 20;
+      const itemId = queueItemId(repositoryId, pr, 1);
+      const record = (offset: number, body: QueueEventBody) =>
+        commit(repository, {
+          ...queueEvent(repositoryId, at(time + offset), body),
+          simulated: false,
+        });
+      const startTesting = (offset: number, batchId: string, parentBatchId: string | null) => {
+        record(offset, {
+          kind: "batch_assembly_started",
+          payload: {
+            batchId,
+            targetRef: "main",
+            scenarioId: "canary",
+            attemptKind:
+              parentBatchId === null
+                ? speculativeQueueAttemptKinds.initial
+                : speculativeQueueAttemptKinds.confirm,
+            laneKey: "global",
+            parentBatchId,
+            baseSha: sha("0"),
+            memberItemIds: [itemId],
+            depth: parentBatchId === null ? 0 : 1,
+            authorDateMs: at(time + offset),
+          },
+        });
+        record(offset + 1, {
+          kind: "batch_built",
+          payload: { batchId, treeSha: sha("e"), batchSha: sha("d"), ortDurationMs: 1 },
+        });
+        record(offset + 2, { kind: "batch_testing_started", payload: { batchId } });
+      };
+      const failed = `failed-${String(pr)}`;
+      const confirmation = `confirmation-${String(pr)}`;
+      const red = (offset: number, batchId: string) =>
+        record(offset, {
+          kind: "batch_cancelled",
+          payload: { batchId, reason: "required_check_failed" },
+        });
+      record(0, prObserved(repositoryId, at(time), pr));
+      startTesting(1, failed, null);
+      red(4, failed);
+      startTesting(5, confirmation, failed);
+      if (pr === 1) {
+        record(8, {
+          kind: "batch_flake_confirmed",
+          payload: { batchId: confirmation, failedBatchId: failed },
+        });
+        record(9, { kind: "batch_canary_passed", payload: { batchId: confirmation } });
+      } else {
+        red(8, confirmation);
+        record(9, {
+          kind: "item_evicted",
+          payload: { itemId, reason: "singleton_failure_confirmed" },
+        });
+      }
+    }
+  });
+  const report = hourReport(path);
+  assert.equal(report.observed.ci.speculative_flakes, 1);
+  assert.equal(report.observed.ci.speculative_confirmed_failures, 1);
+  assert.deepEqual(report.observed.ci.speculative_ci_failure_rate, {
+    numerator: 3,
+    denominator: 4,
+    value: 0.75,
+  });
+  assert.match(
+    formatQueueReportText(report),
+    /Singleton confirmations: 1 flakes, 1 confirmed failures/u,
+  );
+  // Facts recorded before the window are not counted in it.
+  const later = buildQueueReport({ databasePath: path, since: "1h", asOfMs: at(180) });
+  assert.equal(later.observed.ci.speculative_flakes, 0);
+  assert.equal(later.observed.ci.speculative_confirmed_failures, 0);
 });

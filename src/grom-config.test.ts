@@ -876,10 +876,13 @@ test("queue configuration validates a closed schema", () => {
       "    barrierGlobs: [package-lock.json, migrations/**]",
       "  checkRun:",
       "    enabled: true",
+      "  speculation:",
+      "    confirmFailedSingleton: true",
       "",
     ].join("\n"),
   );
   assert.equal(valid.queue?.mode, "active");
+  assert.equal(valid.queue?.speculation.confirmFailedSingleton, true);
   assert.equal(parseGromConfig("version: 1\nqueue:\n  mode: canary\n").queue?.mode, "canary");
   assert.deepEqual(valid.queue?.lanes.barrierGlobs, ["package-lock.json", "migrations/**"]);
   const tooManyGlobs = Array.from({ length: 65 }, (_, index) => `g${String(index)}`).join(", ");
@@ -904,6 +907,8 @@ test("queue configuration validates a closed schema", () => {
     "queue:\n  lanes:\n    extra: 1\n",
     "queue:\n  checkRun:\n    enabled: 1\n",
     "queue:\n  checkRun:\n    extra: true\n",
+    "queue:\n  speculation:\n    confirmFailedSingleton: 1\n",
+    "queue:\n  speculation:\n    retries: 2\n",
   ]) {
     assert.throws(() => parseGromConfig(`version: 1\n${invalid}`), GromConfigError, invalid);
   }
@@ -917,6 +922,7 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
     batch: { minSize: 1, maxSize: 3 },
     lanes: { depth: 2, barrierGlobs: [] },
     checkRun: { enabled: false },
+    speculation: { confirmFailedSingleton: false },
   };
   assert.deepEqual(defaultGromConfig.queue, expected);
   const defaults = resolveGromConfig(undefined, undefined);
@@ -967,6 +973,18 @@ test("queue merge fails closed across instance and repository", () => {
   assert.equal(queue(undefined, check).checkRun.enabled, false);
   assert.equal(queue(check, noCheck).checkRun.enabled, false);
   assert.equal(queue(noCheck, check).checkRun.enabled, false);
+
+  // The confirmation spends an extra CI run, so it is opt-in on both sides.
+  const confirm = "  speculation:\n    confirmFailedSingleton: true\n";
+  const noConfirm = "  speculation:\n    confirmFailedSingleton: false\n";
+  const confirms = (instance: string | undefined, repository: string | undefined) =>
+    queue(instance, repository).speculation.confirmFailedSingleton;
+  assert.equal(confirms(confirm, confirm), true);
+  assert.equal(confirms(undefined, undefined), false);
+  assert.equal(confirms(confirm, undefined), false);
+  assert.equal(confirms(undefined, confirm), false);
+  assert.equal(confirms(confirm, noConfirm), false);
+  assert.equal(confirms(noConfirm, confirm), false);
 
   const noCommands = "  optIn:\n    commands: false\n";
   const commands = "  optIn:\n    commands: true\n";
@@ -1039,6 +1057,8 @@ test("queue configuration is documented in the configuration reference", () => {
     "queue.lanes.depth",
     "queue.lanes.barrierGlobs",
     "queue.checkRun.enabled",
+    "queue.speculation.confirmFailedSingleton",
+    "singleton_failure_confirmed",
     "/grom queue remove",
     "/grom queue cancel",
     "/grom queue status",
