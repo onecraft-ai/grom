@@ -13,7 +13,7 @@ import { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueLander } from "./queue-landing.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
 import { QueueCommandLedger } from "./queue-runtime-policy.js";
-import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
+import { openQueueRepository, verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
 test("a fast-path candidate that is refused or out of attempts never stalls the next one", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "queue-shadow-fast-path-"));
@@ -480,5 +480,234 @@ test("fast-path skips merge_conflict and github_merge_blocked candidates, and sp
       fl.close();
       await repo.close();
     }
+  }
+});
+
+test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-pipeline-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { remote, base, heads, now, repositoryId } = await setupFastPathRepo(root, 77);
+  const database = join(root, "queue.sqlite");
+  const repository = await openQueueRepository(database);
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const mirror = await QueueGitMirror.open(root, repositoryId);
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: base },
+    pulls: [...heads.entries()].map(([prNumber, sha]) => ({ prNumber, sha })),
+  });
+
+  let clock = now;
+  const { ActiveQueueRunner } = await import("./queue-active-runner.js");
+  const { QueueSpeculation } = await import("./queue-speculation.js");
+  const { QueueEventRecorder } = await import("./queue-flight-recorder.js");
+  const events = new QueueEventRecorder(
+    { repository, flight, repositoryId, now: () => ++clock },
+    false,
+  );
+  for (const [prNumber, priority] of [
+    [1, 10],
+    [2, 0],
+  ] as const) {
+    events.record({
+      kind: "pr_observed",
+      payload: {
+        prNumber,
+        headSha: heads.get(prNumber) ?? "",
+        baseRef: "main",
+        draft: false,
+        readiness: "eligible",
+        readinessReason: null,
+        laneKey: "global",
+        priority,
+      },
+    });
+  }
+
+  const greenShas = new Set<string>();
+  const get = async (path: string) => {
+    if (path.includes("/rules/branches/main")) {
+      return { status: 200, headers: new Headers(), body: [] };
+    }
+    if (path.includes("/branches/main")) {
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          commit: { sha: base },
+          protection: {
+            enabled: true,
+            required_status_checks: { contexts: [], checks: [{ context: "ci", app_id: 1 }] },
+          },
+        },
+      };
+    }
+    if (path.includes("/check-runs")) {
+      const match = path.match(/\/commits\/([0-9a-f]{40})\//);
+      const sha = match?.[1] ?? "";
+      const check_runs = greenShas.has(sha)
+        ? [
+            {
+              id: 1,
+              name: "ci",
+              head_sha: sha,
+              status: "completed",
+              conclusion: "success",
+              started_at: new Date(clock).toISOString(),
+              completed_at: new Date(clock).toISOString(),
+              app: { id: 1 },
+            },
+          ]
+        : [
+            {
+              id: 1,
+              name: "ci",
+              head_sha: sha,
+              status: "in_progress",
+              conclusion: null,
+              started_at: new Date(clock).toISOString(),
+              completed_at: null,
+              app: { id: 1 },
+            },
+          ];
+      return { status: 200, headers: new Headers(), body: { total_count: 1, check_runs } };
+    }
+    if (path.includes("/statuses")) {
+      return { status: 200, headers: new Headers(), body: [] };
+    }
+    throw new Error(`Unexpected GET ${path}`);
+  };
+  const pipelineApi = {
+    get,
+    async pages(path: string, parse: (body: unknown) => unknown[]) {
+      const response = await get(path);
+      return { items: parse(response.body), complete: true };
+    },
+  } as unknown as QueueGitHubPoller;
+
+  const published: { ref: string; sha: string }[] = [];
+  const deleted: string[] = [];
+  const speculation = new QueueSpeculation({
+    owner: "fixture",
+    name: "sample",
+    repositoryId,
+    repository,
+    mirror,
+    targetRef: "main",
+    api: pipelineApi,
+    flight,
+    refPublisher: {
+      async create(ref, sha) {
+        await execFileAsync("git", ["-C", mirror.path, "push", remote, `${sha}:${ref}`], {
+          env: gitEnvironment(root),
+        });
+        published.push({ ref, sha });
+      },
+      async delete(ref) {
+        deleted.push(ref);
+      },
+    },
+    now: () => ++clock,
+  });
+
+  let targetTip = base;
+  const landedCalls: { batchId: string; baseSha: string; candidateSha: string }[] = [];
+  const active = new ActiveQueueRunner({
+    repositoryId,
+    repository,
+    targetRef: "main",
+    lander: {
+      async selectFastPath() {
+        return { eligible: false, reason: "batch_size" };
+      },
+      async land(request) {
+        landedCalls.push({
+          batchId: request.batchId,
+          baseSha: request.baseSha,
+          candidateSha: request.candidateSha,
+        });
+        assert.equal(request.baseSha, targetTip);
+        targetTip = request.candidateSha;
+        return {
+          status: "landed",
+          intentId: request.batchId,
+          landedSha: request.candidateSha,
+        };
+      },
+    },
+    speculation,
+  });
+
+  const makeCycle = (tipSha: string) => {
+    const repoKey = String(repositoryId);
+    const items = [...repository.loadSnapshot(repoKey).items.values()]
+      .filter((item) => item.state !== "landed")
+      .map((item) => ({
+        ...item,
+        changedPaths: [`src/${String(item.prNumber)}.ts`],
+        barrier: false,
+        cohortLane: "global",
+      }));
+    return {
+      requiredChecks: [{ name: "ci", appId: 1 }],
+      baseSha: tipSha,
+      policy: {
+        ...defaultGromConfig.queue,
+        enabled: true,
+        mode: "active" as const,
+        batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1 },
+      },
+      startedAtMs: clock,
+      localHeads: new Set([...heads.values()]),
+      observedMembers: new Set(items.map((item) => item.prNumber)),
+      detail: {},
+      attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
+      requestWake: () => {},
+      verifySpeculation: async (checkBase: string) => checkBase === targetTip,
+      mirrorTransport: async () => ({ remote }),
+      prepareCandidates: async () => ({ paths: items, candidates: items }),
+    };
+  };
+
+  try {
+    // Cycle 1: both A and AB are published concurrently.
+    await active.advance(makeCycle(targetTip) as never);
+    assert.equal(published.length, 2);
+    const repoKey = String(repositoryId);
+    const allBatches = [...repository.loadSnapshot(repoKey).batches.values()];
+    const prefix = allBatches.find((b) => b.attemptKind === "speculative");
+    const dependent = allBatches.find((b) => b.attemptKind === "speculative_dependent");
+    assert.ok(prefix?.batchSha);
+    assert.ok(dependent?.batchSha);
+
+    // Both A and AB finish CI concurrently; Cycle 2 lands A and promotes AB.
+    greenShas.add(prefix.batchSha);
+    greenShas.add(dependent.batchSha);
+    assert.equal(await active.settle(makeCycle(targetTip) as never), false);
+    assert.equal(targetTip, prefix.batchSha);
+    assert.equal(repository.getBatch(repoKey, prefix.id)?.batch.state, "landed");
+    const promoted = repository.getBatch(repoKey, dependent.id)?.batch;
+    assert.equal(promoted?.state, "testing");
+    assert.equal(promoted?.baseSha, prefix.batchSha);
+    assert.equal(promoted?.predecessor, undefined);
+
+    // Cycle 3: promoted AB settles and lands via fresh CAS (A.batchSha -> AB.batchSha).
+    assert.equal(await active.settle(makeCycle(targetTip) as never), false);
+    assert.equal(targetTip, dependent.batchSha);
+    assert.equal(repository.getBatch(repoKey, dependent.id)?.batch.state, "landed");
+    assert.deepEqual(landedCalls, [
+      { batchId: prefix.id, baseSha: base, candidateSha: prefix.batchSha },
+      { batchId: dependent.id, baseSha: prefix.batchSha, candidateSha: dependent.batchSha },
+    ]);
+    assert.equal(deleted.length, 2);
+    assert.deepEqual(verifyStoredQueueReplay(database, repoKey).mismatches, []);
+  } finally {
+    flight.close();
+    await repository.close();
   }
 });

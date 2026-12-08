@@ -146,6 +146,7 @@ const batchColumns = `id, repository_id AS repositoryId, target_ref AS targetRef
     SELECT json_extract(e.payload_json, '$.predecessor')
     FROM queue_transitions t JOIN queue_events e ON e.seq = t.event_seq
     WHERE t.entity_type = 'batch' AND t.entity_id = queue_batches.id AND t.from_state IS NULL
+      AND queue_batches.base_sha = json_extract(e.payload_json, '$.baseSha')
   ) END AS predecessor`;
 
 // Qualified with the `m` alias so the columns can be joined against items.
@@ -674,6 +675,7 @@ export class SqliteQueueRepository implements QueueRepository {
         `UPDATE queue_batches SET
           state = ?,
           state_version = state_version + 1,
+          base_sha = ?,
           tree_sha = ?,
           batch_sha = ?,
           ort_duration_ms = ?,
@@ -683,6 +685,7 @@ export class SqliteQueueRepository implements QueueRepository {
       )
       .run(
         batch.state,
+        batch.baseSha,
         batch.treeSha,
         batch.batchSha,
         batch.ortDurationMs,

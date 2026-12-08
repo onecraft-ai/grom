@@ -806,6 +806,111 @@ test("a canary dependent binds the exact testing predecessor and settles in orde
   assert.equal(applyQueueStep(greenPrefix, dependentPlan).batches.get("suffix")?.finishedAtMs, 15);
 });
 
+test("an active dependent promotes on batch_landed and invalidates on external base move or failed predecessor", () => {
+  const live = (event: QueueEvent): QueueEvent => ({ ...event, simulated: false });
+  const built = (at: number, batchId: string, candidate: string) =>
+    live(
+      queueEvent(at, {
+        kind: "batch_built",
+        payload: { batchId, batchSha: sha(candidate), treeSha: sha("f"), ortDurationMs: 1 },
+      }),
+    );
+  const common = { scenarioId: "active" };
+  const predecessor = { batchId: "prefix", candidateSha: sha("d") };
+  const suffix = (at: number, overrides: Partial<BatchAssemblyStartedPayload> = {}) =>
+    live(
+      batchStarted(at, "suffix", [item(2)], {
+        ...common,
+        attemptKind: speculativeQueueAttemptKinds.dependent,
+        predecessor,
+        ...overrides,
+      }),
+    );
+
+  const { snapshot, plans } = fold([
+    prObserved(1, 1, "b"),
+    prObserved(2, 2, "c"),
+    live(batchStarted(3, "prefix", [item(1)], common)),
+    built(4, "prefix", "d"),
+    live(signal(5, "batch_testing_started", "prefix")),
+    suffix(6),
+    built(7, "suffix", "e"),
+    live(signal(8, "batch_testing_started", "suffix")),
+    live(signal(9, "batch_checks_passed", "suffix")),
+    live(signal(10, "batch_landing_started", "suffix")),
+  ]);
+  assert.equal(plans[8]?.ignoredReason, "invalid_transition");
+  assert.equal(plans[9]?.ignoredReason, "invalid_transition");
+  assert.deepEqual(snapshot.batches.get("suffix")?.predecessor, predecessor);
+
+  // External base_advanced (not matching prefix.batchSha) invalidates both.
+  const externalMove = planRecordedQueueStep(
+    snapshot,
+    live(queueEvent(11, { kind: "base_advanced", payload: { targetRef: "main", sha: sha("9") } })),
+  );
+  assert.deepEqual(brief(externalMove), [
+    ["batch", "prefix", "testing", "superseded", "base_moved"],
+    ["item", item(1), "batched", "queued", "batch_released"],
+    ["batch", "suffix", "testing", "superseded", "base_moved"],
+    ["item", item(2), "batched", "queued", "batch_released"],
+  ]);
+
+  // Failed predecessor invalidates dependent.
+  const failedPrefix = planRecordedQueueStep(
+    snapshot,
+    live(signal(11, "batch_checks_failed", "prefix")),
+  );
+  assert.deepEqual(brief(failedPrefix), [
+    ["batch", "prefix", "testing", "failed", null],
+    ["batch", "suffix", "testing", "superseded", "predecessor_invalidated"],
+    ["item", item(2), "batched", "queued", "batch_released"],
+  ]);
+
+  // Landing prefix promotes dependent (updates baseSha, clears predecessor) and blocks while receipt_pending.
+  const landingEvents: QueueEvent[] = [
+    live(signal(11, "batch_checks_passed", "prefix")),
+    live(signal(12, "batch_landing_started", "prefix")),
+    live(signal(13, "batch_receipt_pending", "prefix")),
+  ];
+  let current = snapshot;
+  for (const event of landingEvents) {
+    current = applyQueueStep(current, planRecordedQueueStep(current, event));
+  }
+  assert.equal(
+    planRecordedQueueStep(current, live(signal(14, "batch_checks_passed", "suffix"))).ignoredReason,
+    "invalid_transition",
+  );
+  // A push webhook matching prefix.batchSha while receipt_pending does not invalidate suffix.
+  const matchingMove = planRecordedQueueStep(
+    current,
+    live(queueEvent(14, { kind: "base_advanced", payload: { targetRef: "main", sha: sha("d") } })),
+  );
+  assert.equal(matchingMove.transitions.length, 0);
+
+  const landedPlan = planRecordedQueueStep(current, live(signal(15, "batch_landed", "prefix")));
+  assert.deepEqual(brief(landedPlan), [
+    ["batch", "prefix", "receipt_pending", "landed", null],
+    ["batch", "suffix", "testing", "testing", "batch_landed"],
+    ["item", item(1), "batched", "landed", "batch_landed"],
+  ]);
+  current = applyQueueStep(current, landedPlan);
+  const promoted = current.batches.get("suffix");
+  assert.equal(promoted?.baseSha, sha("d"));
+  assert.equal(promoted?.predecessor, undefined);
+
+  // Promoted suffix can now pass and land, and full history replays deterministically.
+  const suffixLanding: QueueEvent[] = [
+    live(signal(16, "batch_checks_passed", "suffix")),
+    live(signal(17, "batch_landing_started", "suffix")),
+    live(signal(18, "batch_landed", "suffix")),
+  ];
+  for (const event of suffixLanding) {
+    current = applyQueueStep(current, planRecordedQueueStep(current, event));
+  }
+  assert.equal(current.batches.get("suffix")?.state, "landed");
+  assert.equal(current.items.get(item(2))?.state, "landed");
+});
+
 test("batch_assembly_started increments bypassCount on matching non-terminal items and replays", () => {
   const events: QueueEvent[] = [
     prObserved(1, 1, "b"),
