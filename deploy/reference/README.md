@@ -27,7 +27,7 @@ Use a dedicated host root (for example `/srv/grom`):
    ```sh
    GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
      docker compose -f compose.claude.yaml --profile claude build claude-image
-   docker image inspect --format '{{.Id}}' grom-claude:0.21.0
+   docker image inspect --format '{{.Id}}' grom-claude:0.21.1
    ```
 5. Copy `grom.example.yaml` to `config/grom.yaml` and `repositories.example.json` to `config/repositories.json` (replace the `REPLACE` placeholders with your real numeric `installationId` and `repositoryId`). The example enables both providers: without a Claude image for the configured runtime, set `engine.providers.claude.enabled: false` in `config/grom.yaml`. Place the GitHub App private key and webhook secret at the paths declared in `.env`.
 6. Validate and start:

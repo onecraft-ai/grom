@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-08
+
+### Fixed
+- **Slow-cycle queue delivery starvation (#98):** Fixed a microtask race in `runQueueHost` / `startRepositoryQueue` where repositories whose poll cycle exceeded `pollIntervalMs` reset `wakes.readyAt` to `Infinity` before `dispatch()` could run `consumer.takeDue()`, leaving pending `queue_deliveries` (including `/grom queue` commands) unclaimed indefinitely. Due deliveries are now claimed synchronously via `dispatchDue()` before each scheduled cycle.
+- **Unauthorized queue command feedback (#98):** Unauthorized `/grom queue*` commands (`command_unauthorized`) now log `queue.command_rejected` and, in `canary` and `active` modes only (after `consumer.settleSome` commits the settlement), add a `confused` reaction to the command comment with a bounded timeout and `queue.command_rejection_notify_failed` warning on error. `dormant` and `shadow` modes continue to perform zero GitHub writes.
+- **Sibling CI check wait before `checks_missing` (#85):** Keep `evaluateQueueCiGate` pending as `required_check_pending` past `missingDeadlineMs` whenever a sibling check run from the same GitHub App `appId` is still pending (bounded by `maxWaitMs`), and allow a 2-minute `siblingGraceMs` transition window after the latest completed sibling check before declaring `checks_missing` (`check_never_reported`) on GitHub Actions aggregator jobs.
+
 ## [0.21.0] - 2026-12-07
 
 ### Added
