@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 
 export interface UnreadableQuotaPolicy {
   readonly windowMs: number;
+  readonly instanceWindowMs?: number;
   readonly repositoryLimit: number | "unlimited";
   readonly instanceLimit: number | "unlimited";
 }
@@ -52,8 +53,8 @@ interface TerminalUsageEvent {
 
 export const defaultUnreadableQuotaPolicy: UnreadableQuotaPolicy = Object.freeze({
   windowMs: 24 * 60 * 60_000,
-  repositoryLimit: 10,
-  instanceLimit: 10,
+  repositoryLimit: 12,
+  instanceLimit: 12,
 });
 
 export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
@@ -90,6 +91,8 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
     if (
       !Number.isSafeInteger(policy.windowMs) ||
       policy.windowMs < 1 ||
+      (policy.instanceWindowMs !== undefined &&
+        (!Number.isSafeInteger(policy.instanceWindowMs) || policy.instanceWindowMs < 1)) ||
       !isValidQuotaLimit(policy.repositoryLimit) ||
       !isValidQuotaLimit(policy.instanceLimit) ||
       (policy.instanceLimit !== "unlimited" &&
@@ -235,16 +238,21 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
           }),
       quotaVisibility,
       windowMs: policy.windowMs,
+      instanceWindowMs: policy.instanceWindowMs ?? policy.windowMs,
       repositoryLimit: readableQuota ? Number.MAX_SAFE_INTEGER : policy.repositoryLimit,
       instanceLimit: readableQuota ? Number.MAX_SAFE_INTEGER : policy.instanceLimit,
       executionStartedAtMs: startupFailure === null ? reservedAtMs : null,
       atMs: reservedAtMs,
     });
     if (!reservation.admitted) {
+      const retryWindowMs =
+        reservation.reason === "instance_quota_exhausted"
+          ? (policy.instanceWindowMs ?? policy.windowMs)
+          : policy.windowMs;
       throw new EngineExecutionError(
         reservation.reason,
         "budget_exhausted",
-        reservedAtMs + policy.windowMs,
+        reservedAtMs + retryWindowMs,
         reservation.reason,
       );
     }

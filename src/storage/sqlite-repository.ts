@@ -4054,7 +4054,7 @@ class SqliteCoordinatorRepository implements CoordinatorRepository {
         }
         assignmentId = assignment.id;
       }
-      const cutoff = Math.max(0, input.atMs - input.windowMs);
+      const repositoryCutoff = Math.max(0, input.atMs - input.windowMs);
       if (input.repositoryLimit !== "unlimited") {
         const repositoryCount = this.#database
           .prepare(
@@ -4062,7 +4062,7 @@ class SqliteCoordinatorRepository implements CoordinatorRepository {
         WHERE provider = ? AND installation_id = ? AND repository_id = ? AND reserved_at_ms >= ?
           AND execution_started_at_ms IS NOT NULL`,
           )
-          .get(provider, input.installationId, input.repositoryId, cutoff) as {
+          .get(provider, input.installationId, input.repositoryId, repositoryCutoff) as {
           readonly count: number;
         };
         if (repositoryCount.count >= input.repositoryLimit) {
@@ -4070,12 +4070,13 @@ class SqliteCoordinatorRepository implements CoordinatorRepository {
         }
       }
       if (input.instanceLimit !== "unlimited") {
+        const instanceCutoff = Math.max(0, input.atMs - (input.instanceWindowMs ?? input.windowMs));
         const instanceCount = this.#database
           .prepare(
             `SELECT count(*) AS count FROM model_invocations
           WHERE provider = ? AND reserved_at_ms >= ? AND execution_started_at_ms IS NOT NULL`,
           )
-          .get(provider, cutoff) as { readonly count: number };
+          .get(provider, instanceCutoff) as { readonly count: number };
         if (instanceCount.count >= input.instanceLimit) {
           return deepFreeze({ admitted: false, reason: "instance_quota_exhausted" as const });
         }
