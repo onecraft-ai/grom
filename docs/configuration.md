@@ -6,6 +6,18 @@ GROM resolves configuration by merging three layers in order of authority:
 2. **Instance configuration** (`GROM_CONFIG_PATH`, owned by the self-hosting operator)
 3. **Repository configuration** (`.grom/grom.yaml` read strictly from the **exact base SHA** of the PR or default branch for issues)
 
+## Four-Layer Limit Model
+
+GROM separates built-in safety defaults from operator policy, repository policy, and hard platform boundaries:
+
+1. **Safe built-in defaults** (`defaultGromConfig` in [`src/grom-config.ts`](../src/grom-config.ts)) — every run, container, quota, and queue setting starts with a conservative default so an unconfigured instance cannot exhaust host memory, disk, or provider spend.
+2. **Operator sovereignty** — [`schemas/grom-config.v1.schema.json`](../schemas/grom-config.v1.schema.json) imposes no arbitrary `maximum` or `maxItems` ceilings on operator settings (`review.passes`, `admission.maxConcurrentRuns*`, `admission.maxModelAttempts`, `instructions.roots`, `sandbox.*`, `queue.*`). Operators can also opt out of quota and token ceilings explicitly by setting `"unlimited"` on `quota.unreadable.maxInvocationsPerInstance`, `quota.unreadable.maxInvocationsPerRepository`, `review.budgets.maxWeightedTokens`, and `triage.budgets.deep.maxWeightedTokens`.
+3. **Strict instance-vs-repository trust boundaries** — instance and repository limits are enforced separately (`quota.unreadable.maxInvocationsPerInstance` vs `maxInvocationsPerRepository`, `admission.maxConcurrentRuns` vs `maxConcurrentRunsPerRepository`). Repository configuration can only narrow limits (for example `min(instance, repository)` on `queue.lanes.depth`, `review.passes`, `review.budgets.*`, and `triage.budgets.deep.*`), cannot widen a finite instance limit to `"unlimited"`, and cannot override instance-only settings such as `sandbox.*`.
+4. **Real platform and protocol boundaries only** — schema and runtime caps exist only where an external platform or protocol imposes a hard limit:
+   - **Node.js 32-bit signed timer limit:** `2147483647` ms on timer fields (`review.budgets.timeoutMs`, `triage.budgets.deep.timeoutMs`, `admission.*DebounceMs`, `admission.manualSettleMs`, `admission.maxRetryBackoffMs`).
+   - **GitHub platform limits:** `65,536`-character comment bodies, `25 MiB` default webhook payload size (`GROM_WEBHOOK_MAX_BODY_BYTES`), and `500` `repository_ids` per installation token scoping request.
+   - **POSIX `PATH_MAX`:** `4096` bytes per entry in `instructions.roots`.
+
 ## Precedence & Security Rules
 
 Repository config **can only narrow** operator limits—it can never expand compute, grant actor privileges, change model IDs/effort, or re-enable a disabled provider or workflow.
@@ -29,15 +41,17 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `review.publicationMode` | `shadow` | `shadow` (`COMMENT`) or `enforce` (`APPROVE` / `REQUEST_CHANGES`) |
 | `review.failureCheckConclusion` | `neutral` | Instance-only (`neutral`, `failure`, `action_required`) |
 | `review.sections.*` | `status: true`, `context: true`, `delta: true` | Either side setting `false` hides the section |
-| `review.passes` | `1` (max `4`) | `min(instance, repository)` |
-| `review.budgets.*` | `1800000ms`, `1000000` tokens, `262144` B | `min(instance, repository)` |
-| `instructions.roots` | `[]` | Union of instance and repository lists (max 32 items) |
+| `review.passes` | `1` | `min(instance, repository)` |
+| `review.budgets.*` | `1800000ms`, `1000000` tokens, `262144` B | `min(instance, repository)`; `maxWeightedTokens` accepts `"unlimited"` (repository cannot widen a finite instance limit) |
+| `triage.budgets.deep.*` | `1800000ms`, `512000` tokens, `131072` B | `min(instance, repository)`; `maxWeightedTokens` accepts `"unlimited"` (repository cannot widen a finite instance limit) |
+| `instructions.roots` | `[]` | Union of instance and repository lists (entries up to `4096` bytes) |
 | `admission.debounceMs` / `*DebounceMs` | `30000ms` review, `15000ms` triage | `max(instance, repository)` |
-| `admission.maxConcurrentRuns*` | `2` instance, `2` per repo | `min(instance, repository)` (1–10) |
-| `admission.maxModelAttempts` | `1` (max `3`) | `min(instance, repository)` |
+| `admission.maxConcurrentRuns*` | `2` instance, `2` per repo | `min(instance, repository)` (`>= 1`) |
+| `admission.maxModelAttempts` | `1` | `min(instance, repository)` (`>= 1`) |
 | `admission.commandActors` | `[]` | Instance-only (`login[bot]#id`) |
 | `admission.filters` | `[]` | Concatenation of instance + repository filters |
-| `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min` |
+| `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min`; caps accept `"unlimited"` (repository cannot widen a finite instance limit) |
+| `sandbox.*` | `512 MiB` RAM, `1` CPU, `512` PIDs, `64 MiB` tmpfs, `320 MiB` workspace, `64 MiB` stdout | Instance-only (a different repository value is rejected) |
 | `queue.enabled` | `false` | Enabled only when **both** instance and repository set `true` |
 | `queue.mode` | `shadow` | The safer mode wins (`shadow` < `canary` < `active`). An omission on either side resolves to `shadow`. |
 | `queue.optIn.commands` | `true` | Either side setting `false` disables `/grom queue` command opt-in |
@@ -61,6 +75,32 @@ Repository config **can only narrow** operator limits—it can never expand comp
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 
 `engine.providers.claude.runtime` selects how the Claude provider runs: `agent_sdk` (the default when omitted) uses `@anthropic-ai/claude-agent-sdk` in the locally built `grom-claude` image, and `messages_api` uses the Apache-2.0 `@anthropic-ai/sdk` Messages API in the published `ghcr.io/onecraft-ai/grom-claude-messages` image. `GROM_CLAUDE_IMAGE` must point to the image of the configured runtime. `messages_api` supports only `credential: api_key` and `credential: gateway`; a configuration that combines it with `credential: subscription` is rejected when it is loaded. Like `credential`, `runtime` belongs to the instance configuration, and a repository `.grom/grom.yaml` should leave it out. See [`providers.md`](providers.md) for the differences between the runtimes.
+
+## Analysis Container Resources (`sandbox`)
+
+The `sandbox` block controls the resource limits of ephemeral provider and compute analysis containers. Every field is instance-only (a repository `.grom/grom.yaml` cannot override it) and has no arbitrary upper cap:
+
+| Field | Default | Minimum | Description |
+| --- | --- | --- | --- |
+| `sandbox.memoryBytes` | `536870912` (512 MiB) | `134217728` (128 MiB) | Container memory cgroup limit in bytes |
+| `sandbox.cpus` | `1` | `> 0` | CPU quota for the analysis container |
+| `sandbox.pidsLimit` | `512` | `1` | Maximum process/thread count inside the container |
+| `sandbox.tmpBytes` | `67108864` (64 MiB) | `1048576` (1 MiB) | Size of the `/tmp` tmpfs mount in bytes |
+| `sandbox.workspaceBytes` | `335544320` (320 MiB) | `1048576` (1 MiB) | Size of the workspace tmpfs mount in bytes |
+| `sandbox.maxStdoutBufferBytes` | `67108864` (64 MiB) | `4096` (4 KiB) | Maximum stdout buffer collected from the container |
+
+Both tmpfs mounts (`tmpBytes` and `workspaceBytes`) are charged against the container's memory cgroup, so configuration validation enforces `sandbox.workspaceBytes + sandbox.tmpBytes + 134217728 <= sandbox.memoryBytes` (reserving a 128 MiB process floor).
+
+## Operational Environment Variables
+
+| Variable | Default | Constraints | Effect |
+| --- | --- | --- | --- |
+| `GROM_WEBHOOK_MAX_BODY_BYTES` | `26214400` (25 MiB) | Positive integer (`>= 1`) | Maximum accepted GitHub webhook HTTP request body in bytes |
+| `GROM_LOG_MAX_FILE_MIB` | `32` | Integer `>= 1`, uncapped | Maximum size of a single rotated JSONL log file in MiB |
+| `GROM_LOG_MAX_FILES` | `16` | Integer `>= 2`, uncapped | Maximum number of rotated JSONL log files retained |
+| `GROM_LOG_MAX_TOTAL_MIB` | `512` | Integer `>= 2` and `>= 2 * GROM_LOG_MAX_FILE_MIB`, uncapped | Maximum combined size of retained JSONL log files in MiB |
+
+The `GROM_LOG_MAX_*` rotation settings apply both to the coordinator log (`<GROM_HOST_STATE_PATH>/logs/grom.jsonl`) and to the queue flight recorder (`<GROM_HOST_STATE_PATH>/queue/logs/grom-queue.jsonl`).
 
 ## Repository `.grom/grom.yaml` Examples
 

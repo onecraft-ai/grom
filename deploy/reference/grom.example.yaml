@@ -58,8 +58,18 @@ admission:
 quota:
   unreadable:
     windowMs: 86400000
+    # Integer >= 1 or "unlimited" to disable the ceiling.
     maxInvocationsPerRepository: 200
     maxInvocationsPerInstance: 200
+
+# Instance-only resource limits for ephemeral analysis containers.
+# sandbox:
+#   memoryBytes: 536870912
+#   cpus: 1
+#   pidsLimit: 512
+#   tmpBytes: 67108864
+#   workspaceBytes: 335544320
+#   maxStdoutBufferBytes: 67108864
 
 # Merge queue defaults. Each registered repository must also opt in through
 # its exact-base .grom/grom.yaml.
