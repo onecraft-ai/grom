@@ -8,6 +8,7 @@ import { type GromConfig, resolveGromConfig } from "./grom-config.js";
 import { loadLogRotationOptions } from "./log-sink.js";
 import { createLogger } from "./logger.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
+import { cancelSupersededActionRuns, createQueueActionsCancelApi } from "./queue-actions-cancel.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
 import { publishQueueCheckRun, queueCheckRunPermissions } from "./queue-check-run.js";
 import {
@@ -497,6 +498,14 @@ async function startRepositoryQueue(
   } = { shadow: new ShadowQueueRunner(resources) };
   const logLanding = (status: string) =>
     logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
+  const actionsCancelApi = createQueueActionsCancelApi({
+    appId: config.appId,
+    installationId: config.installationId,
+    privateKey,
+    repositoryId,
+    signal,
+  });
+  let currentPolicy: GromConfig["queue"] | undefined;
   let runner: QueueRunner;
   let lander: QueueLander | undefined;
   let speculation: QueueSpeculation | undefined;
@@ -532,7 +541,32 @@ async function startRepositoryQueue(
         tokens,
       }),
     });
-    speculation = new QueueSpeculation({ ...resources, refPublisher });
+    speculation = new QueueSpeculation({
+      ...resources,
+      refPublisher,
+      onCleanBeforeFinish: async ({ batchId, batchSha, branch }) => {
+        if (currentPolicy?.speculation.cancelSupersededRuns !== true) return;
+        await cancelSupersededActionRuns({
+          enabled: true,
+          api: actionsCancelApi,
+          repositoryId,
+          owner: config.owner,
+          name: config.name,
+          ephemeralBranchName: branch,
+          batchSha,
+          signal,
+          onFailure: (error, context) => {
+            logger.warn("runtime.error", {
+              repository: `${config.owner}/${config.name}`,
+              reasonCode: "actions_cancel_failed",
+              batchId,
+              ...(context.runId === undefined ? {} : { runId: String(context.runId) }),
+              error,
+            });
+          },
+        });
+      },
+    });
     modes.canary = new CanaryQueueRunner(speculation, repository);
     modes.active = new ActiveQueueRunner({
       ...resources,
@@ -623,6 +657,7 @@ async function startRepositoryQueue(
         counts = { http200: 0, http304: 0, httpErr: 0 };
         api.resetPollInterval();
         await runner.cycle(reconcile, counts, async (policy) => {
+          currentPolicy = policy;
           if (policy.enabled) delete wakes.dormantTargetRef;
           else wakes.dormantTargetRef = identity.targetRef;
           if (commands.length === 0) return true;
@@ -693,6 +728,8 @@ async function startRepositoryQueue(
       } catch (error) {
         for (const item of due) consumer.release(item);
         throw error;
+      } finally {
+        currentPolicy = undefined;
       }
       lastStartMs = start;
       if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
