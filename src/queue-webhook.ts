@@ -34,7 +34,7 @@ const queueWebhookActions: Readonly<Record<QueueWebhookEventName, readonly strin
     "unlabeled",
   ],
   pull_request_review: ["submitted", "edited", "dismissed"],
-  check_run: checkActions,
+  check_run: [...checkActions, "requested_action"],
   check_suite: checkActions,
   status: null,
   push: null,
@@ -78,9 +78,23 @@ function sha(value: unknown): string | null {
   throw new InvalidQueueWebhookPayloadError("invalid queue webhook head SHA");
 }
 
+function parseExternalIdSubject(
+  externalId: unknown,
+  repositoryId: string,
+): { readonly prNumber: number; readonly headSha: string } | null {
+  if (typeof externalId !== "string") return null;
+  const match = /^grom-queue:([1-9][0-9]*):([1-9][0-9]*):([0-9a-f]{40})$/u.exec(externalId);
+  if (match === null || match[1] !== repositoryId) return null;
+  const prNumber = Number(match[2]);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return null;
+  const headSha = match[3];
+  return headSha === undefined ? null : { prNumber, headSha };
+}
+
 function subject(
   eventName: QueueWebhookEventName,
   payload: JsonObject,
+  repositoryId: string,
 ): { subjectNumber: number | null; headSha: string | null } {
   switch (eventName) {
     case "pull_request":
@@ -99,7 +113,18 @@ function subject(
       const pulls: unknown = check?.pull_requests;
       // The SHA can cover multiple PRs, so only bind an unambiguous association.
       const pr = Array.isArray(pulls) && pulls.length === 1 ? object(pulls[0]) : undefined;
-      return { subjectNumber: subjectNumber(pr?.number), headSha: sha(check?.head_sha) };
+      const prNum = subjectNumber(pr?.number);
+      const headSha = sha(check?.head_sha);
+      if (eventName === "check_run" && payload.action === "requested_action" && prNum === null) {
+        const fromExternalId = parseExternalIdSubject(check?.external_id, repositoryId);
+        if (fromExternalId !== null) {
+          return {
+            subjectNumber: fromExternalId.prNumber,
+            headSha: headSha ?? fromExternalId.headSha,
+          };
+        }
+      }
+      return { subjectNumber: prNum, headSha };
     }
     case "status":
       return { subjectNumber: null, headSha: sha(payload.sha) };
@@ -133,8 +158,32 @@ function commandPayload(payload: JsonObject) {
   };
 }
 
+function checkRunCommandPayload(payload: JsonObject) {
+  const checkRun = object(payload.check_run);
+  const app = object(checkRun?.app);
+  const requestedAction = object(payload.requested_action);
+  const sender = object(payload.sender);
+  return {
+    check_run: {
+      id: commentId(checkRun?.id),
+      external_id: string(checkRun?.external_id),
+      head_sha: string(checkRun?.head_sha),
+      app: { id: commentId(app?.id) },
+    },
+    requested_action: {
+      identifier: string(requestedAction?.identifier),
+    },
+    sender: {
+      id: commentId(sender?.id),
+      login: string(sender?.login),
+      type: string(sender?.type),
+    },
+  };
+}
+
 type StoredQueueWebhookPayload =
   | ReturnType<typeof commandPayload>
+  | ReturnType<typeof checkRunCommandPayload>
   | { readonly ref: string }
   | Record<string, never>;
 
@@ -144,6 +193,9 @@ function storedPayload(
   pending: boolean,
 ): StoredQueueWebhookPayload {
   if (pending && eventName === "issue_comment") return commandPayload(payload);
+  if (pending && eventName === "check_run" && payload.action === "requested_action") {
+    return checkRunCommandPayload(payload);
+  }
   if (pending && eventName === "push" && typeof payload.ref === "string") {
     return { ref: payload.ref };
   }
@@ -155,11 +207,19 @@ function digest(body: Buffer | string): string {
 }
 
 export function isQueueCommandWebhook(eventName: string | undefined, payload: JsonObject): boolean {
-  return (
+  if (
     eventName === "issue_comment" &&
     payload.action === "created" &&
     Object.hasOwn(object(payload.issue) ?? {}, "pull_request") &&
     isQueueCommandComment(object(payload.comment)?.body)
+  ) {
+    return true;
+  }
+  return (
+    eventName === "check_run" &&
+    payload.action === "requested_action" &&
+    object(payload.check_run)?.name === queueCheckRunName &&
+    object(payload.requested_action)?.identifier === "requeue"
   );
 }
 
@@ -184,7 +244,7 @@ export function recordQueueWebhookDelivery({
   ) {
     throw new InvalidQueueWebhookPayloadError("invalid queue webhook action");
   }
-  const target = subject(eventName, payload);
+  const target = subject(eventName, payload, repositoryId);
   const branchDeleted = eventName === "push" && /^0{40}$/u.test(target.headSha ?? "");
   const allowedActions = queueWebhookActions[eventName];
   let reasonCode: string | null = null;
@@ -204,6 +264,15 @@ export function recordQueueWebhookDelivery({
     // Labels and exact command lines are the only opt-in channels; other comments carry no
     // queue facts.
     reasonCode = "not_queue_command";
+  } else if (eventName === "check_run" && action === "requested_action") {
+    if (
+      object(payload.check_run)?.name !== queueCheckRunName ||
+      object(payload.requested_action)?.identifier !== "requeue"
+    ) {
+      reasonCode = "unsupported_action";
+    } else if (target.subjectNumber === null) {
+      reasonCode = "not_pull_request";
+    }
   } else if (eventName === "check_run" && object(payload.check_run)?.name === queueCheckRunName) {
     // The queue's own check run reports its state; it is never a readiness signal for the queue.
     reasonCode = "own_check_run";

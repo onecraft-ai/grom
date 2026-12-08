@@ -14,6 +14,7 @@ import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
 import { QueueRunner } from "./queue-runner.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
+import { planRecordedQueueStep } from "./queue-state-machine.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
@@ -156,6 +157,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     assert.deepEqual(readiness(), { 1: "eligible", 2: "blocked:not_opted_in" });
 
     const enqueue = (deliveryId: string, prNumber: number, commentCreatedAtMs: number) => ({
+      source: "comment" as const,
       deliveryId,
       repositoryId: String(repositoryId),
       prNumber,
@@ -510,6 +512,8 @@ test("dormant applyCommands authorizes opt-out commands so labeled PRs stay opte
       return Response.json({}, { status: 404 });
     },
   });
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  t.mock.method(QueueGitMirror.prototype, "changedPaths", async () => ["README.md"]);
   const repository = await openQueueRepository(join(root, "queue.sqlite"));
   const flight = createQueueFlightRecorder({
     directory: join(root, "logs"),
@@ -546,6 +550,7 @@ test("dormant applyCommands authorizes opt-out commands so labeled PRs stay opte
       commands,
     });
     const command = (deliveryId: string, name: "enqueue" | "remove") => ({
+      source: "comment" as const,
       deliveryId,
       repositoryId: String(repositoryId),
       prNumber: 1,
@@ -678,6 +683,8 @@ test("immediate /grom queue on PR open queues check run while CI is pending and 
       return Response.json({}, { status: 404 });
     },
   });
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  t.mock.method(QueueGitMirror.prototype, "changedPaths", async () => ["README.md"]);
   const repository = await openQueueRepository(join(root, "queue.sqlite"));
   const flight = createQueueFlightRecorder({
     directory: join(root, "logs"),
@@ -734,6 +741,7 @@ test("immediate /grom queue on PR open queues check run while CI is pending and 
     });
     const applied = await runner.applyCommands([
       {
+        source: "comment",
         deliveryId: "enqueue-immediate",
         repositoryId: String(repositoryId),
         prNumber: 1,
@@ -766,6 +774,286 @@ test("immediate /grom queue on PR open queues check run while CI is pending and 
     assert.deepEqual(published, ["1:queued:check_never_reported", "1:queued:"]);
     const items = [...repository.loadSnapshot(String(repositoryId)).items.values()];
     assert.equal(items.find((item) => item.prNumber === 1)?.state, "queued");
+  } finally {
+    flight.close();
+    await repository.close();
+  }
+});
+
+test("check_run requeue button re-queues an evicted PR, creates a new queued check run, and rejects invalid clicks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-requeue-button-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let now = Date.parse("2026-12-08T10:00:00Z");
+  const repositoryId = 53;
+  const appId = 90;
+  const repoPath = "/repos/fixture/sample";
+  const base = "c".repeat(40);
+  const head = "1".repeat(40);
+  const externalId = `grom-queue:${String(repositoryId)}:1:${head}`;
+  let latestCheckRunId = 9001;
+  let latestCheckRunStatus = "completed";
+  let currentPrHead = head;
+  const publishedStates: string[] = [];
+
+  const api = new QueueGitHubPoller({
+    appId: String(appId),
+    installationId: "93",
+    privateKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: {
+              metadata: "read",
+              contents: "read",
+              pull_requests: "read",
+              checks: "read",
+            },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      if (path === "/collaborators/maintainer/permission") {
+        return Response.json({ permission: "write", user: { id: 30003, login: "maintainer" } });
+      }
+      if (path === "/collaborators/outsider/permission") {
+        return Response.json({ permission: "read", user: { id: 30004, login: "outsider" } });
+      }
+      if (path === "/rules/branches/main") return Response.json([]);
+      if (path === "/branches/main") {
+        return Response.json({
+          name: "main",
+          commit: { sha: base },
+          protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } },
+        });
+      }
+      if (path === "/pulls" && url.searchParams.get("state") === "open") {
+        return Response.json([
+          {
+            number: 1,
+            state: "open",
+            draft: false,
+            updated_at: new Date(now).toISOString(),
+            base: { ref: "main", sha: base, repo: { id: repositoryId } },
+            head: { sha: currentPrHead },
+          },
+        ]);
+      }
+      if (path === "/pulls/1") {
+        return Response.json({
+          number: 1,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          merged_at: null,
+          merge_commit_sha: null,
+          labels: [{ name: "grom-queue" }],
+          updated_at: new Date(now).toISOString(),
+          base: { ref: "main", sha: base, repo: { id: repositoryId } },
+          head: { sha: currentPrHead },
+        });
+      }
+      if (path === `/commits/${head}/check-runs`) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            {
+              id: latestCheckRunId,
+              name: "grom/queue",
+              external_id: externalId,
+              head_sha: head,
+              status: latestCheckRunStatus,
+              conclusion: latestCheckRunStatus === "completed" ? "failure" : null,
+              started_at: null,
+              completed_at: null,
+              app: { id: appId, slug: "grom" },
+            },
+          ],
+        });
+      }
+      if (path === `/commits/${head}/statuses`) {
+        return Response.json([]);
+      }
+      if (path === "/actions/runs") {
+        return Response.json({ workflow_runs: [] });
+      }
+      if (path === "/pulls/1/reviews") {
+        return Response.json([]);
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  t.mock.method(QueueGitMirror.prototype, "changedPaths", async () => ["README.md"]);
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "flight"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  try {
+    const policy: QueuePolicy = {
+      ...defaultGromConfig.queue,
+      enabled: true,
+      mode: "active",
+      checkRun: { enabled: true },
+      optIn: { label: "grom-queue", commands: true },
+    };
+    const commands = new QueueCommandLedger();
+    const checkRuns = new QueueCheckRunSync(async (content) => {
+      publishedStates.push(
+        `${content.state}:${content.reasonCode ?? ""}:${Boolean(content.enableRequeueAction)}`,
+      );
+      if (content.state === "queued") {
+        latestCheckRunId += 1;
+        latestCheckRunStatus = "queued";
+        return { status: "created", checkRunId: String(latestCheckRunId) };
+      }
+      if (content.state === "evicted") {
+        latestCheckRunStatus = "completed";
+      }
+      return { status: "updated", checkRunId: String(latestCheckRunId) };
+    });
+    const runner = makeTestQueueRunner({
+      owner: "fixture",
+      name: "sample",
+      targetRef: "main",
+      repositoryId,
+      api,
+      repository,
+      mirror: await QueueGitMirror.open(root, repositoryId),
+      flight,
+      mirrorTransport: async () => ({
+        remote: "https://example.invalid/repo.git",
+        credentials: { owner: "fixture", name: "sample", token: "fixture-token" },
+      }),
+      recentClosedMs: 600_000,
+      now: () => now,
+      queuePolicy: { resolve: async () => policy },
+      commands,
+      commandActors: [],
+      appId,
+      checkRuns,
+    });
+
+    // Seed an evicted PR (singleton_failure_confirmed) on head at now.
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    const item = [...repository.loadSnapshot(String(repositoryId)).items.values()].find(
+      (entry) => entry.prNumber === 1,
+    );
+    assert.ok(item);
+    const evictEvent = {
+      eventId: "evict-1",
+      repositoryId: String(repositoryId),
+      observedAtMs: now + 10_000,
+      simulated: false,
+      kind: "item_evicted",
+      payload: { itemId: item.id, reason: "singleton_failure_confirmed" },
+    } as const;
+    repository.appendEvent(
+      evictEvent,
+      planRecordedQueueStep(repository.loadSnapshot(String(repositoryId)), evictEvent),
+    );
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.equal(publishedStates.at(-1), "evicted:singleton_failure_confirmed:true");
+
+    const baseClick = {
+      source: "check_run" as const,
+      deliveryId: "click-1",
+      repositoryId: String(repositoryId),
+      prNumber: 1,
+      command: "enqueue" as const,
+      checkRunId: String(latestCheckRunId),
+      checkRunExternalId: externalId,
+      checkRunHeadSha: head,
+      checkRunAppId: String(appId),
+      actorId: "30003",
+      actorLogin: "maintainer",
+      actorType: "User",
+      commentCreatedAtMs: now + 20_000,
+      headBeforeCommand: null,
+      headChangedAfterCommand: false,
+    };
+
+    // Rejection cases: disabled optIn.commands, stale checkRunId, foreign App ID, unauthorized sender, unconfigured Bot, changed head SHA.
+    const disabled = await runner.applyCommands([baseClick], true, false);
+    assert.deepEqual(disabled.settlements.get("click-1"), {
+      disposition: "ignored",
+      reasonCode: "command_unauthorized",
+    });
+
+    const stale = await runner.applyCommands([
+      { ...baseClick, deliveryId: "click-stale", checkRunId: "8999" },
+    ]);
+    assert.deepEqual(stale.settlements.get("click-stale"), {
+      disposition: "ignored",
+      reasonCode: "command_stale_head",
+    });
+
+    const foreignApp = await runner.applyCommands([
+      { ...baseClick, deliveryId: "click-foreign", checkRunAppId: "999" },
+    ]);
+    assert.deepEqual(foreignApp.settlements.get("click-foreign"), {
+      disposition: "ignored",
+      reasonCode: "command_unauthorized",
+    });
+
+    const unauthorized = await runner.applyCommands([
+      { ...baseClick, deliveryId: "click-unauth", actorId: "30004", actorLogin: "outsider" },
+    ]);
+    assert.deepEqual(unauthorized.settlements.get("click-unauth"), {
+      disposition: "ignored",
+      reasonCode: "command_unauthorized",
+    });
+
+    const unconfiguredBot = await runner.applyCommands([
+      {
+        ...baseClick,
+        deliveryId: "click-bot",
+        actorId: "40001",
+        actorLogin: "some-bot[bot]",
+        actorType: "Bot",
+      },
+    ]);
+    assert.deepEqual(unconfiguredBot.settlements.get("click-bot"), {
+      disposition: "ignored",
+      reasonCode: "command_unauthorized",
+    });
+
+    currentPrHead = "2".repeat(40);
+    const movedHead = await runner.applyCommands([{ ...baseClick, deliveryId: "click-moved" }]);
+    assert.deepEqual(movedHead.settlements.get("click-moved"), {
+      disposition: "ignored",
+      reasonCode: "command_stale_head",
+    });
+    currentPrHead = head;
+
+    // Valid click re-queues the evicted PR and creates a new queued check run.
+    now += 30_000;
+    const accepted = await runner.applyCommands([baseClick]);
+    assert.deepEqual(accepted.settlements.get("click-1"), {
+      disposition: "processed",
+      reasonCode: "command_authorized",
+      headSha: head,
+    });
+    await runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+    assert.equal(publishedStates.at(-1), "queued::true");
+    const updatedItem = [...repository.loadSnapshot(String(repositoryId)).items.values()].findLast(
+      (entry) => entry.prNumber === 1,
+    );
+    assert.equal(updatedItem?.state, "queued");
   } finally {
     flight.close();
     await repository.close();

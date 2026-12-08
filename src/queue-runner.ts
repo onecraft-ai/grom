@@ -183,6 +183,7 @@ export class QueueRunner {
       readonly commands?: QueueCommandLedger;
       readonly checkRuns?: QueueCheckRunSync;
       readonly commandActors?: readonly string[];
+      readonly appId?: number;
       readonly modes: QueueModes;
       readonly speculation?: Pick<QueueSpeculation, "cleanBeforeFinish" | "sweep">;
       readonly landingReconciler?: QueueLandingReconciler;
@@ -507,6 +508,7 @@ export class QueueRunner {
   async applyCommands(
     commands: readonly QueueCommandDelivery[],
     enabled = true,
+    commandsOptIn = true,
   ): Promise<{
     readonly settlements: Map<string, QueueDeliverySettlement>;
     readonly deferred: Set<string>;
@@ -522,6 +524,13 @@ export class QueueRunner {
         settlements.set(command.deliveryId, {
           disposition: queueDeliveryDispositions.ignored,
           reasonCode: queueDeliveryReasonCodes.queueDisabled,
+        });
+        continue;
+      }
+      if (command.source === "check_run" && !commandsOptIn) {
+        settlements.set(command.deliveryId, {
+          disposition: queueDeliveryDispositions.ignored,
+          reasonCode: queueDeliveryReasonCodes.commandUnauthorized,
         });
         continue;
       }
@@ -559,12 +568,22 @@ export class QueueRunner {
         currentHeadSha = pull.headSha;
       }
     }
+    const readOnlyApi = queueReadOnlyApi(api);
+    const { appId } = this.options;
+    if (command.source === "check_run" && appId === undefined) {
+      return {
+        disposition: queueDeliveryDispositions.ignored,
+        reasonCode: queueDeliveryReasonCodes.commandUnauthorized,
+      };
+    }
     return ledger.apply({
-      api: queueReadOnlyApi(api),
+      api: readOnlyApi,
       commandActors,
       command,
       currentHeadSha,
       headHistory: repository.listPrHeadObservations(this.#repositoryId, command.prNumber),
+      repository: { owner: this.options.owner, name: this.options.name },
+      ...(appId === undefined ? {} : { appId }),
     });
   }
 

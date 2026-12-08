@@ -281,3 +281,98 @@ test("queue webhook rejects malformed identity and extracted fields before writi
     );
   }
 });
+
+test("queue webhook accepts grom/queue check_run requested_action requeue and rejects others", () => {
+  const valid = record("check_run", {
+    ...scope,
+    action: "requested_action",
+    check_run: {
+      id: 7001,
+      name: "grom/queue",
+      external_id: `grom-queue:200:42:${head}`,
+      head_sha: head,
+      app: { id: 99 },
+      pull_requests: [{ number: 42 }],
+    },
+    requested_action: { identifier: "requeue" },
+    sender: { id: 30003, login: "maintainer", type: "User" },
+  });
+  assert.equal(valid.disposition, "pending");
+  assert.equal(valid.reasonCode, null);
+  assert.equal(valid.subjectNumber, 42);
+  assert.equal(valid.headSha, head);
+  assert.deepEqual(JSON.parse(valid.payloadJson), {
+    check_run: {
+      id: 7001,
+      external_id: `grom-queue:200:42:${head}`,
+      head_sha: head,
+      app: { id: 99 },
+    },
+    requested_action: { identifier: "requeue" },
+    sender: { id: 30003, login: "maintainer", type: "User" },
+  });
+
+  // Falls back to external_id when pull_requests is empty or ambiguous.
+  const fromExternalId = record("check_run", {
+    ...scope,
+    action: "requested_action",
+    check_run: {
+      id: 7002,
+      name: "grom/queue",
+      external_id: `grom-queue:200:55:${head}`,
+      head_sha: head,
+      app: { id: 99 },
+      pull_requests: [],
+    },
+    requested_action: { identifier: "requeue" },
+    sender: { id: 30003, login: "maintainer", type: "User" },
+  });
+  assert.equal(fromExternalId.disposition, "pending");
+  assert.equal(fromExternalId.subjectNumber, 55);
+
+  // Foreign repositoryId in external_id with empty pull_requests is not resolved.
+  const foreignRepo = record("check_run", {
+    ...scope,
+    action: "requested_action",
+    check_run: {
+      id: 7003,
+      name: "grom/queue",
+      external_id: `grom-queue:999:55:${head}`,
+      head_sha: head,
+      app: { id: 99 },
+      pull_requests: [],
+    },
+    requested_action: { identifier: "requeue" },
+    sender: { id: 30003, login: "maintainer", type: "User" },
+  });
+  assert.equal(foreignRepo.disposition, "ignored");
+  assert.equal(foreignRepo.reasonCode, "not_pull_request");
+
+  // Wrong check_run name or wrong requested_action identifier is ignored.
+  const wrongName = record("check_run", {
+    ...scope,
+    action: "requested_action",
+    check_run: { id: 7004, name: "other/check", head_sha: head, pull_requests: [{ number: 42 }] },
+    requested_action: { identifier: "requeue" },
+  });
+  assert.equal(wrongName.disposition, "ignored");
+  assert.equal(wrongName.reasonCode, "unsupported_action");
+
+  const wrongIdentifier = record("check_run", {
+    ...scope,
+    action: "requested_action",
+    check_run: { id: 7005, name: "grom/queue", head_sha: head, pull_requests: [{ number: 42 }] },
+    requested_action: { identifier: "other" },
+  });
+  assert.equal(wrongIdentifier.disposition, "ignored");
+  assert.equal(wrongIdentifier.reasonCode, "unsupported_action");
+
+  // check_suite must NOT allow requested_action.
+  const suiteAction = record("check_suite", {
+    ...scope,
+    action: "requested_action",
+    check_suite: { head_sha: head, pull_requests: [{ number: 42 }] },
+  });
+  assert.equal(suiteAction.disposition, "ignored");
+  assert.equal(suiteAction.reasonCode, "unsupported_action");
+});

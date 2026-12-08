@@ -16,12 +16,19 @@ export type QueueCheckRunState = (typeof queueCheckRunStates)[number];
 type CheckRunStatus = "queued" | "in_progress" | "completed";
 type CheckRunConclusion = "success" | "failure" | "neutral" | "action_required";
 
+export interface QueueCheckRunAction {
+  readonly label: string;
+  readonly description: string;
+  readonly identifier: string;
+}
+
 export interface QueueCheckRunPayload {
   readonly name: typeof queueCheckRunName;
   readonly external_id: string;
   readonly status: CheckRunStatus;
   readonly conclusion?: CheckRunConclusion;
   readonly output: { readonly title: string; readonly summary: string };
+  readonly actions?: readonly QueueCheckRunAction[];
 }
 
 export interface QueueCheckRunTarget {
@@ -34,6 +41,7 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly state: QueueCheckRunState;
   /** A machine reason code such as a barrier or eviction reason. */
   readonly reasonCode?: string;
+  readonly enableRequeueAction?: boolean;
 }
 
 const presentation: Readonly<
@@ -127,12 +135,19 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     (input.reasonCode === "not_opted_in" || input.reasonCode === "opted_out")
       ? "neutral"
       : view.conclusion;
+  const actions: readonly QueueCheckRunAction[] | undefined =
+    input.state === "evicted" &&
+    input.reasonCode === "singleton_failure_confirmed" &&
+    input.enableRequeueAction === true
+      ? [{ label: "Re-queue", description: "Re-enter the merge queue", identifier: "requeue" }]
+      : undefined;
   return {
     name: queueCheckRunName,
     external_id: queueCheckRunExternalId(input),
     status: view.status,
     ...(conclusion === undefined ? {} : { conclusion }),
     output: { title: view.title, summary },
+    ...(actions === undefined ? {} : { actions }),
   };
 }
 
@@ -174,8 +189,8 @@ function checkRunId(value: unknown): string {
   throw new Error("GitHub check run ID is invalid");
 }
 
-function repositoryRoot(input: PublishQueueCheckRunInput): string {
-  const { owner, name } = input.repository;
+function repositoryRoot(repository: { readonly owner: string; readonly name: string }): string {
+  const { owner, name } = repository;
   if (owner.length === 0 || name.length === 0) throw new Error("queue repository is invalid");
   return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 }
@@ -202,12 +217,16 @@ function matches(existing: Record<string, unknown>, desired: QueueCheckRunPayloa
   );
 }
 
-async function findOwnedCheckRun(
+export async function findOwnedQueueCheckRun(
   api: GitHubRestApi,
-  root: string,
-  payload: QueueCheckRunPayload,
-  input: PublishQueueCheckRunInput,
+  input: QueueCheckRunTarget & {
+    readonly repository: { readonly owner: string; readonly name: string };
+    readonly appId: number;
+    readonly appSlug?: string;
+  },
 ): Promise<Record<string, unknown> | undefined> {
+  const root = repositoryRoot(input.repository);
+  const externalId = queueCheckRunExternalId(input);
   const { headSha, appId, appSlug } = input;
   const firstPage = `${root}/commits/${encodeURIComponent(headSha)}/check-runs?check_name=grom%2Fqueue&filter=all&per_page=100`;
   let latest: { run: Record<string, unknown>; id: bigint } | undefined;
@@ -222,7 +241,7 @@ async function findOwnedCheckRun(
       const app = record(check?.app);
       if (
         check !== undefined &&
-        check.external_id === payload.external_id &&
+        check.external_id === externalId &&
         check.name === queueCheckRunName &&
         app?.id === appId &&
         (appSlug === undefined || app.slug === appSlug)
@@ -274,8 +293,8 @@ async function publishSerialized(
   input: PublishQueueCheckRunInput,
   payload: QueueCheckRunPayload,
 ): Promise<PublishQueueCheckRunResult> {
-  const root = repositoryRoot(input);
-  const owned = await findOwnedCheckRun(api, root, payload, input);
+  const root = repositoryRoot(input.repository);
+  const owned = await findOwnedQueueCheckRun(api, input);
   if (owned === undefined) {
     if (input.createIfMissing === false) return { status: "skipped", reason: "check_run_absent" };
     return createCheckRun(api, root, input, payload);
