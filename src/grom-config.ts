@@ -131,16 +131,29 @@ export interface GromConfig {
       readonly maxSize: number;
       /** Ceiling on how long a batch below `minSize` waits; `0` waits without one. */
       readonly minWaitSeconds: number;
+      readonly maxBypass: number;
+      readonly agingStepMs: number;
     };
     readonly lanes: {
       readonly depth: number;
       readonly barrierGlobs: readonly string[];
+      readonly includeDefaultBarriers: boolean;
     };
     readonly checkRun: {
       readonly enabled: boolean;
     };
     readonly speculation: {
       readonly confirmFailedSingleton: boolean;
+      readonly maxWaitMs: number;
+      readonly missingCheckWaitMs: number;
+      readonly siblingTransitionGraceMs: number;
+      readonly speculativeAttempts: number;
+    };
+    readonly landing: {
+      readonly fastPathAttempts: number;
+    };
+    readonly poller: {
+      readonly maxPages: number;
     };
   };
   readonly sandbox: AnalysisContainerResources;
@@ -268,10 +281,28 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     enabled: false,
     mode: "shadow",
     optIn: Object.freeze({ commands: true, label: "queue" }),
-    batch: Object.freeze({ minSize: 1, maxSize: 3, minWaitSeconds: 0 }),
-    lanes: Object.freeze({ depth: 2, barrierGlobs: Object.freeze([]) }),
+    batch: Object.freeze({
+      minSize: 1,
+      maxSize: 3,
+      minWaitSeconds: 0,
+      maxBypass: 3,
+      agingStepMs: 60_000,
+    }),
+    lanes: Object.freeze({
+      depth: 2,
+      barrierGlobs: Object.freeze([]),
+      includeDefaultBarriers: true,
+    }),
     checkRun: Object.freeze({ enabled: false }),
-    speculation: Object.freeze({ confirmFailedSingleton: false }),
+    speculation: Object.freeze({
+      confirmFailedSingleton: false,
+      maxWaitMs: 60 * 60_000,
+      missingCheckWaitMs: 10 * 60_000,
+      siblingTransitionGraceMs: 2 * 60_000,
+      speculativeAttempts: 3,
+    }),
+    landing: Object.freeze({ fastPathAttempts: 3 }),
+    poller: Object.freeze({ maxPages: 100 }),
   }),
   sandbox: defaultAnalysisContainerResources,
 });
@@ -410,6 +441,12 @@ function resolveQueue(
   const repositoryBatch = record(repositoryQueue.batch);
   const instanceLanes = record(instanceQueue.lanes);
   const repositoryLanes = record(repositoryQueue.lanes);
+  const instanceSpeculation = record(instanceQueue.speculation);
+  const repositorySpeculation = record(repositoryQueue.speculation);
+  const instanceLanding = record(instanceQueue.landing);
+  const repositoryLanding = record(repositoryQueue.landing);
+  const instancePoller = record(instanceQueue.poller);
+  const repositoryPoller = record(repositoryQueue.poller);
   const minSize = Math.max(
     Number(instanceBatch.minSize ?? defaults.batch.minSize),
     Number(repositoryBatch.minSize ?? 1),
@@ -440,7 +477,18 @@ function resolveQueue(
       commands: instanceOptIn.commands !== false && repositoryOptIn.commands !== false,
       label: String(repositoryOptIn.label ?? instanceOptIn.label ?? defaults.optIn.label),
     },
-    batch: { minSize, maxSize, minWaitSeconds },
+    batch: {
+      minSize,
+      maxSize,
+      minWaitSeconds,
+      maxBypass: Math.min(
+        Number(instanceBatch.maxBypass ?? defaults.batch.maxBypass),
+        Number(repositoryBatch.maxBypass ?? Number.MAX_SAFE_INTEGER),
+      ),
+      agingStepMs: Number(
+        repositoryBatch.agingStepMs ?? instanceBatch.agingStepMs ?? defaults.batch.agingStepMs,
+      ),
+    },
     lanes: {
       depth: Math.min(
         Number(instanceLanes.depth ?? defaults.lanes.depth),
@@ -452,6 +500,12 @@ function resolveQueue(
           ...((repositoryLanes.barrierGlobs ?? []) as string[]),
         ]),
       ],
+      includeDefaultBarriers:
+        typeof repositoryLanes.includeDefaultBarriers === "boolean"
+          ? repositoryLanes.includeDefaultBarriers
+          : typeof instanceLanes.includeDefaultBarriers === "boolean"
+            ? instanceLanes.includeDefaultBarriers
+            : defaults.lanes.includeDefaultBarriers,
     },
     checkRun: {
       enabled:
@@ -460,8 +514,38 @@ function resolveQueue(
     },
     speculation: {
       confirmFailedSingleton:
-        record(instanceQueue.speculation).confirmFailedSingleton === true &&
-        record(repositoryQueue.speculation).confirmFailedSingleton === true,
+        instanceSpeculation.confirmFailedSingleton === true &&
+        repositorySpeculation.confirmFailedSingleton === true,
+      maxWaitMs: Math.min(
+        Number(instanceSpeculation.maxWaitMs ?? defaults.speculation.maxWaitMs),
+        Number(repositorySpeculation.maxWaitMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      missingCheckWaitMs: Math.min(
+        Number(instanceSpeculation.missingCheckWaitMs ?? defaults.speculation.missingCheckWaitMs),
+        Number(repositorySpeculation.missingCheckWaitMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      siblingTransitionGraceMs: Math.min(
+        Number(
+          instanceSpeculation.siblingTransitionGraceMs ??
+            defaults.speculation.siblingTransitionGraceMs,
+        ),
+        Number(repositorySpeculation.siblingTransitionGraceMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      speculativeAttempts: Math.min(
+        Number(instanceSpeculation.speculativeAttempts ?? defaults.speculation.speculativeAttempts),
+        Number(repositorySpeculation.speculativeAttempts ?? Number.MAX_SAFE_INTEGER),
+      ),
+    },
+    landing: {
+      fastPathAttempts: Math.min(
+        Number(instanceLanding.fastPathAttempts ?? defaults.landing.fastPathAttempts),
+        Number(repositoryLanding.fastPathAttempts ?? Number.MAX_SAFE_INTEGER),
+      ),
+    },
+    poller: {
+      maxPages: Number(
+        repositoryPoller.maxPages ?? instancePoller.maxPages ?? defaults.poller.maxPages,
+      ),
     },
   };
 }

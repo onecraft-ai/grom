@@ -415,6 +415,16 @@
               "description": "Ceiling in seconds on how long a speculative batch below minSize waits for more pull requests, counted from when its leading pull request became eligible. 0 or an omission waits without a ceiling. The longer of the instance and repository values wins.",
               "type": "integer",
               "minimum": 0
+            },
+            "maxBypass": {
+              "description": "Maximum number of times a queued pull request may be bypassed before being pinned at the front of the batch.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "agingStepMs": {
+              "description": "Age interval in milliseconds that adds one effective priority point to waiting pull requests.",
+              "type": "integer",
+              "minimum": 1
             }
           }
         },
@@ -430,6 +440,10 @@
               "type": "array",
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+            },
+            "includeDefaultBarriers": {
+              "description": "Whether built-in lockfiles, barrier directories, and default barrier globs apply alongside barrierGlobs.",
+              "type": "boolean"
             }
           }
         },
@@ -449,6 +463,48 @@
             "confirmFailedSingleton": {
               "description": "When a single-member speculative batch fails a required check, test one freshly assembled commit of the same tree before removing the pull request. Applies only when both the instance and the repository set true.",
               "type": "boolean"
+            },
+            "maxWaitMs": {
+              "description": "Maximum time in milliseconds to wait for speculative CI checks before timing out.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "missingCheckWaitMs": {
+              "description": "Time in milliseconds to wait for expected CI checks to be reported before marking them missing.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "siblingTransitionGraceMs": {
+              "description": "Grace period in milliseconds after a sibling check completes before a pending check is considered missing.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "speculativeAttempts": {
+              "description": "Maximum number of speculative batch attempts for the same composition before skipping.",
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "landing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fastPathAttempts": {
+              "description": "Maximum number of fast-path landing attempts for the same (base, PR, head) before skipping.",
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "poller": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxPages": {
+              "description": "Maximum number of GitHub API pagination pages to fetch per list request; 0 disables the page limit.",
+              "type": "integer",
+              "minimum": 0
             }
           }
         }

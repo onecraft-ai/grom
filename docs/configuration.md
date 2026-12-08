@@ -42,12 +42,21 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.mode` | `shadow` | The safer mode wins (`shadow` < `canary` < `active`). An omission on either side resolves to `shadow`. |
 | `queue.optIn.commands` | `true` | Either side setting `false` disables `/grom queue` command opt-in |
 | `queue.optIn.label` | `queue` | Repository value replaces the instance value (1–100 characters) |
-| `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–16) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
-| `queue.batch.minWaitSeconds` | `0` (range 0–86400) | `max(instance, repository)`; `0` or an omission places no ceiling from that side |
-| `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
-| `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
+| `queue.batch.minSize` / `maxSize` | `1` / `3` | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
+| `queue.batch.minWaitSeconds` | `0` | `max(instance, repository)`; `0` or an omission places no ceiling from that side |
+| `queue.batch.maxBypass` | `3` | `min(instance, repository)`; maximum bypasses before a PR is pinned at the front |
+| `queue.batch.agingStepMs` | `60000` | Repository value replaces the instance value; age interval per priority step |
+| `queue.lanes.depth` | `2` | `min(instance, repository)` |
+| `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists |
+| `queue.lanes.includeDefaultBarriers` | `true` | Repository value replaces the instance value; `false` disables built-in lockfile, barrier directory, and default glob barriers |
 | `queue.checkRun.enabled` | `false` | `true` only when **both** instance and repository set `true`; publication additionally requires `canary` or `active` mode |
 | `queue.speculation.confirmFailedSingleton` | `false` | `true` only when **both** instance and repository set `true`; a failed single-PR batch is tested once more on a fresh commit before the PR is removed |
+| `queue.speculation.maxWaitMs` | `3600000` | `min(instance, repository)`; maximum CI wait for a speculative batch |
+| `queue.speculation.missingCheckWaitMs` | `600000` | `min(instance, repository)`; wait before unreported required checks are treated as missing |
+| `queue.speculation.siblingTransitionGraceMs` | `120000` | `min(instance, repository)`; grace period after a sibling check completes |
+| `queue.speculation.speculativeAttempts` | `3` | `min(instance, repository)`; maximum speculative batch attempts for the same composition |
+| `queue.landing.fastPathAttempts` | `3` | `min(instance, repository)`; maximum fast-path landing attempts for the same candidate |
+| `queue.poller.maxPages` | `100` | Repository value replaces the instance value; `0` disables the GitHub pagination page limit |
 
 An omitted `credential` resolves to the built-in `api_key` default for both providers, the same value that `grom init` and `deploy/reference/grom.example.yaml` write. `subscription`, and for Claude `gateway`, apply only when the instance configuration sets `credential: subscription` or `credential: gateway` explicitly; an instance upgraded from `0.17.0` or earlier that relied on the omitted value for `subscription` must add it (see [Upgrading from `0.17.0` or Earlier](self-hosting.md#upgrading-from-0170-or-earlier-credential-default-change)). Because a repository value that differs from the instance value is rejected, a repository `.grom/grom.yaml` should leave `credential` to the instance configuration. For a shared GitHub App deployment (`grom serve`), use `api_key` or, for Claude, an operator-controlled Anthropic-compatible `gateway`; read [`compliance.md`](compliance.md) before configuring `subscription`. The API key itself (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) comes from the coordinator environment, never from YAML. `quota.unreadable.*` limits apply to Claude in every mode and to Codex in `api_key` mode. See [`providers.md`](providers.md) for each mode's environment variables.
 

@@ -422,16 +422,30 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             ...defaultGromConfig.queue,
             enabled,
             mode,
-            batch: pipeline ? { minSize: 1, maxSize: 1, minWaitSeconds: 0 } : batchPolicy,
+            batch: pipeline
+              ? { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1, minWaitSeconds: 0 }
+              : batchPolicy,
             checkRun: { enabled: true },
             ...(confirms && {
               batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1 },
-              speculation: { confirmFailedSingleton: true },
+              speculation: { ...defaultGromConfig.queue.speculation, confirmFailedSingleton: true },
             }),
             // Two pull requests share the lane: a minimum of three leaves the batch undersized.
-            ...(scenario === "min_wait" && { batch: { minSize: 3, maxSize: 3, minWaitSeconds } }),
+            ...(scenario === "min_wait" && {
+              batch: {
+                ...defaultGromConfig.queue.batch,
+                minSize: 3,
+                maxSize: 3,
+                minWaitSeconds,
+              },
+            }),
             ...(scenario === "min_wait_full" && {
-              batch: { minSize: 2, maxSize: 3, minWaitSeconds },
+              batch: {
+                ...defaultGromConfig.queue.batch,
+                minSize: 2,
+                maxSize: 3,
+                minWaitSeconds,
+              },
             }),
           }),
         },
