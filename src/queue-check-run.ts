@@ -38,6 +38,14 @@ export interface QueueCheckRunTarget {
   readonly headSha: string;
 }
 
+export interface QueueCheckRunConflictContext {
+  readonly kind: "target_base" | "batch_composition";
+  readonly baseSha: string;
+  readonly batchId?: string;
+  readonly conflictPaths?: readonly string[];
+  readonly prefixMembers?: readonly { readonly prNumber: number; readonly headSha: string }[];
+}
+
 export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly state: QueueCheckRunState;
   /** A machine reason code such as a barrier or eviction reason. */
@@ -46,6 +54,7 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly startedAt?: string;
   readonly enableRequeueAction?: boolean;
   readonly rejectionNote?: string;
+  readonly conflictContext?: QueueCheckRunConflictContext;
 }
 
 const presentation: Readonly<
@@ -122,6 +131,66 @@ export function queueCheckRunExternalId(target: QueueCheckRunTarget): string {
   return `grom-queue:${target.repositoryId}:${String(target.prNumber)}:${target.headSha}`;
 }
 
+const maxCheckRunSummaryChars = 65_535;
+
+function escapeInlineCode(value: string): string {
+  const sanitized = value.replaceAll("\r", " ").replaceAll("\n", " ");
+  if (!sanitized.includes("`")) return `\`${sanitized}\``;
+  const maxRun = Math.max(...[...sanitized.matchAll(/`+/gu)].map((m) => m[0].length));
+  const fence = "`".repeat(maxRun + 1);
+  return `${fence} ${sanitized} ${fence}`;
+}
+
+function omittedPathsFooter(count: number): string {
+  const noun = count === 1 ? "path" : "paths";
+  return `\n(${String(count)} additional conflicting ${noun} omitted due to GitHub summary size limit)`;
+}
+
+function renderConflictContext(
+  context: QueueCheckRunConflictContext,
+  budgetChars: number,
+): string | undefined {
+  const headerLines: string[] = [];
+  if (context.kind === "target_base") {
+    headerLines.push(`Conflicts with target base \`${context.baseSha.slice(0, 12)}\`.`);
+  } else {
+    const batchPart =
+      context.batchId === undefined ? "" : ` in batch \`${context.batchId.slice(0, 12)}\``;
+    headerLines.push(`Merge conflict${batchPart} at base \`${context.baseSha.slice(0, 12)}\`.`);
+    if (context.prefixMembers !== undefined && context.prefixMembers.length > 0) {
+      const membersList = context.prefixMembers
+        .map(({ prNumber, headSha }) => `#${String(prNumber)} (\`${headSha.slice(0, 12)}\`)`)
+        .join(", ");
+      headerLines.push(`Prefix PRs ahead of this step: ${membersList}.`);
+    }
+  }
+  const headerOnly = headerLines.join("\n\n");
+  if (headerOnly.length > budgetChars) return undefined;
+  const paths = context.conflictPaths ?? [];
+  if (paths.length === 0) return headerOnly;
+
+  const header = `${headerOnly}\n\nConflicting paths:\n`;
+  if (header.length >= budgetChars) return headerOnly;
+
+  const lines: string[] = [];
+  let used = header.length;
+  for (let i = 0; i < paths.length; i++) {
+    const raw = paths[i];
+    if (raw === undefined) continue;
+    const line = `- ${escapeInlineCode(raw)}\n`;
+    const remainingCount = paths.length - i;
+    const footer = omittedPathsFooter(remainingCount);
+    if (used + line.length + (remainingCount > 1 ? footer.length : 0) > budgetChars) {
+      if (lines.length === 0) return headerOnly;
+      lines.push(footer);
+      break;
+    }
+    lines.push(line);
+    used += line.length;
+  }
+  return `${header}${lines.join("").trimEnd()}`;
+}
+
 export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPayload {
   const view = presentation[input.state];
   if (view === undefined) throw new Error("queue check run state is invalid");
@@ -138,7 +207,7 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     throw new Error("queue check run startedAt is invalid");
   }
   const hint = input.reasonCode === undefined ? undefined : reasonHints.get(input.reasonCode);
-  const summary = [
+  const baseParts = [
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
     ...(input.state === "testing" && input.batchId !== undefined
       ? [`Batch: \`${input.batchId.slice(0, 12)}\`.`]
@@ -148,7 +217,14 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
       ? []
       : [input.rejectionNote]),
-  ].join("\n\n");
+  ];
+  const baseText = baseParts.join("\n\n");
+  const conflictBudget = maxCheckRunSummaryChars - baseText.length - 2;
+  const conflictSection =
+    input.conflictContext !== undefined && conflictBudget > 80
+      ? renderConflictContext(input.conflictContext, conflictBudget)
+      : undefined;
+  const summary = conflictSection === undefined ? baseText : `${baseText}\n\n${conflictSection}`;
   const conclusion =
     input.state === "evicted" &&
     (input.reasonCode === "not_opted_in" || input.reasonCode === "opted_out")
@@ -403,10 +479,20 @@ export async function publishQueueCheckRunRejectionNote(
     if (existingSummary.includes(input.rejectionNote)) {
       return { status: "unchanged", checkRunId: id };
     }
-    const updatedSummary =
+    const combined =
       existingSummary.length > 0
         ? `${existingSummary}\n\n${input.rejectionNote}`
         : input.rejectionNote;
+    let updatedSummary = combined;
+    if (updatedSummary.length > maxCheckRunSummaryChars) {
+      const conflictMarker = existingSummary.search(
+        /\n\n(?:Conflicts with target base |Merge conflict(?: in batch | at base ))/u,
+      );
+      const trimmedBase =
+        conflictMarker >= 0 ? existingSummary.slice(0, conflictMarker) : existingSummary;
+      updatedSummary =
+        trimmedBase.length > 0 ? `${trimmedBase}\n\n${input.rejectionNote}` : input.rejectionNote;
+    }
     await assertRepositoryIdentity(api, root, input.repositoryId);
     await api.request("PATCH", `${root}/check-runs/${encodeURIComponent(id)}`, {
       output: { title: existingTitle, summary: updatedSummary },

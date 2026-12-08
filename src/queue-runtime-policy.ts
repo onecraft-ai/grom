@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { type GitHubRestApi, GitHubRestError } from "./github-publication.js";
 import { resolveGitHubRepositoryConfig } from "./github-repository-snapshot.js";
 import type { GromConfig } from "./grom-config.js";
@@ -10,6 +11,7 @@ import {
 import {
   findOwnedQueueCheckRun,
   type PublishQueueCheckRunResult,
+  type QueueCheckRunConflictContext,
   type QueueCheckRunContent,
   type QueueCheckRunState,
   queueCheckRunExternalId,
@@ -519,6 +521,7 @@ export class QueueCheckRunSync {
     readonly confirming?: boolean;
     readonly batchId?: string;
     readonly startedAt?: string;
+    readonly conflictContext?: QueueCheckRunConflictContext;
     /**
      * Re-reads live GitHub state immediately before a write and confirms it still matches the
      * decision. Internal state never overrides fresher GitHub state.
@@ -547,7 +550,14 @@ export class QueueCheckRunSync {
       input.policy.optIn.commands;
     const batchTag = view.state === "testing" ? (input.batchId ?? "") : "";
     const rejectionNote = this.#rejectionNotes.get(key);
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}`;
+    const conflictDigest =
+      input.conflictContext === undefined
+        ? ""
+        : createHash("sha256")
+            .update(JSON.stringify(input.conflictContext))
+            .digest("hex")
+            .slice(0, 16);
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}:${conflictDigest}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -565,6 +575,7 @@ export class QueueCheckRunSync {
         : {}),
       enableRequeueAction: input.policy.optIn.commands,
       ...(rejectionNote === undefined ? {} : { rejectionNote }),
+      ...(input.conflictContext === undefined ? {} : { conflictContext: input.conflictContext }),
       createIfMissing: optedIn,
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {

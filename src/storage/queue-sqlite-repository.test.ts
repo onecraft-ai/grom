@@ -1569,3 +1569,202 @@ test("new queue databases use incremental auto_vacuum and maintain() reclaims fr
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("getLatestBatchConflict returns conflictPaths and prefixMembers for the latest conflicted batch", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-queue-conflict-ctx-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const repository = await openQueueRepository(join(directory, "queue.sqlite"));
+  t.after(() => repository.close());
+  const baseSha = "a".repeat(40);
+  const head1 = "b".repeat(40);
+  const head2 = "c".repeat(40);
+  let ts = 1_700_000_000_000;
+  const { QueueEventRecorder } = await import("../queue-flight-recorder.js");
+  const recorder = new QueueEventRecorder(
+    {
+      repository,
+      repositoryId: 200,
+      flight: { record() {}, async close() {} } as never,
+      now: () => (ts += 100),
+    },
+    false,
+  );
+  recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: baseSha } });
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 10,
+      headSha: head1,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "root",
+      priority: 0,
+    },
+  });
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 11,
+      headSha: head2,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "root",
+      priority: 0,
+    },
+  });
+  const snap = repository.loadSnapshot("200");
+  const item1 = [...snap.items.values()].find((i) => i.prNumber === 10);
+  const item2 = [...snap.items.values()].find((i) => i.prNumber === 11);
+  assert.ok(item1 !== undefined && item2 !== undefined);
+  recorder.record({
+    kind: "batch_assembly_started",
+    payload: {
+      batchId: "batch-c1",
+      scenarioId: "active",
+      targetRef: "main",
+      baseSha,
+      laneKey: "root",
+      attemptKind: "initial",
+      parentBatchId: null,
+      memberItemIds: [item1.id, item2.id],
+      depth: 2,
+      authorDateMs: 1_700_000_000_000,
+    },
+  });
+  recorder.record({
+    kind: "batch_conflicted",
+    payload: {
+      batchId: "batch-c1",
+      ortDurationMs: 12,
+      steps: [
+        { outcome: "clean", ortDurationMs: 5 },
+        { outcome: "conflict", ortDurationMs: 7, conflictPaths: ["src/a.ts", "src/b.ts"] },
+      ],
+    },
+  });
+
+  const ctx = repository.getLatestBatchConflict("200", "main", baseSha, "active", 11, head2);
+  assert.deepEqual(ctx, {
+    batchId: "batch-c1",
+    baseSha,
+    conflictPaths: ["src/a.ts", "src/b.ts"],
+    prefixMembers: [{ prNumber: 10, headSha: head1 }],
+  });
+  assert.equal(
+    repository.getLatestBatchConflict("200", "main", baseSha, "active", 10, head1),
+    undefined,
+  );
+  assert.equal(
+    repository.getLatestBatchConflict("200", "main", baseSha, "shadow", 11, head2),
+    undefined,
+  );
+
+  // Dependent batch inherits clean predecessor members and supersedes when a newer clean batch runs.
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 12,
+      headSha: "d".repeat(40),
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "root",
+      priority: 0,
+    },
+  });
+  const snap2 = repository.loadSnapshot("200");
+  const item3 = [...snap2.items.values()].find((i) => i.prNumber === 12);
+  assert.ok(item3 !== undefined);
+  recorder.record({
+    kind: "batch_assembly_started",
+    payload: {
+      batchId: "batch-parent",
+      scenarioId: "active",
+      targetRef: "main",
+      baseSha,
+      laneKey: "root",
+      attemptKind: "speculative",
+      parentBatchId: null,
+      memberItemIds: [item1.id],
+      depth: 0,
+      authorDateMs: 1_700_000_000_020,
+    },
+  });
+  recorder.record({
+    kind: "batch_built",
+    payload: {
+      batchId: "batch-parent",
+      treeSha: "e".repeat(40),
+      batchSha: "f".repeat(40),
+      ortDurationMs: 4,
+      steps: [{ outcome: "clean", ortDurationMs: 4 }],
+    },
+  });
+  recorder.record({
+    kind: "batch_testing_started",
+    payload: { batchId: "batch-parent" },
+  });
+  recorder.record({
+    kind: "batch_assembly_started",
+    payload: {
+      batchId: "batch-child",
+      scenarioId: "active",
+      targetRef: "main",
+      baseSha,
+      laneKey: "root",
+      attemptKind: "speculative_dependent",
+      parentBatchId: null,
+      predecessor: { batchId: "batch-parent", candidateSha: "f".repeat(40) },
+      memberItemIds: [item3.id],
+      depth: 0,
+      authorDateMs: 1_700_000_000_030,
+    },
+  });
+  recorder.record({
+    kind: "batch_conflicted",
+    payload: {
+      batchId: "batch-child",
+      ortDurationMs: 5,
+      steps: [{ outcome: "conflict", ortDurationMs: 5, conflictPaths: ["src/dep.ts"] }],
+    },
+  });
+  const childCtx = repository.getLatestBatchConflict(
+    "200",
+    "main",
+    baseSha,
+    "active",
+    12,
+    "d".repeat(40),
+  );
+  assert.deepEqual(childCtx, {
+    batchId: "batch-child",
+    baseSha,
+    conflictPaths: ["src/dep.ts"],
+    prefixMembers: [{ prNumber: 10, headSha: head1 }],
+  });
+
+  recorder.record({
+    kind: "batch_assembly_started",
+    payload: {
+      batchId: "batch-clean-later",
+      scenarioId: "active",
+      targetRef: "main",
+      baseSha,
+      laneKey: "root",
+      attemptKind: "initial",
+      parentBatchId: null,
+      memberItemIds: [item3.id],
+      depth: 1,
+      authorDateMs: 1_700_000_000_040,
+    },
+  });
+  assert.equal(
+    repository.getLatestBatchConflict("200", "main", baseSha, "active", 12, "d".repeat(40)),
+    undefined,
+  );
+});
