@@ -1323,3 +1323,104 @@ test("dormant and shadow queues settle unauthorized commands without minting wri
     await host.close();
   }
 });
+
+test("authorized /grom queue command persists head_sha across host restarts", {
+  timeout: 10_000,
+}, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(QueueGitMirror.prototype, "fetch", async () => ({ status: "fetched" }) as const);
+  const shadowInstance = parseGromConfig("version: 1\nqueue:\n  enabled: true\n  mode: shadow\n");
+  const { host, root } = await openRegisteredQueue(t, [sample], "60", shadowInstance, "1");
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const settled = Promise.withResolvers<void>();
+  const markProcessed = host.repository.markDeliveryProcessed.bind(host.repository);
+  t.mock.method(
+    host.repository,
+    "markDeliveryProcessed",
+    (...args: Parameters<typeof markProcessed>) => {
+      const result = markProcessed(...args);
+      if (args[0] === "cmd-1" && args[3] === "command_authorized") settled.resolve();
+      return result;
+    },
+  );
+  mockQueueReads(t, [sample], (_reg, resource) => {
+    if (resource === "/contents/.grom/grom.yaml") {
+      return Response.json({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from("version: 1\nqueue:\n  enabled: true\n  mode: shadow\n").toString(
+          "base64",
+        ),
+        sha: base,
+      });
+    }
+    if (resource === "/pulls/1") {
+      return Response.json({
+        number: 1,
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        merged_at: null,
+        merge_commit_sha: null,
+        labels: [],
+        updated_at: new Date().toISOString(),
+        base: { ref: "main", sha: base, repo: { id: Number(sample.repositoryId) } },
+        head: { sha: head, repo: { id: Number(sample.repositoryId) } },
+      });
+    }
+    if (resource === "/collaborators/maintainer/permission") {
+      return Response.json({ permission: "write", user: { id: 30003, login: "maintainer" } });
+    }
+    return undefined;
+  });
+  const now = Date.now();
+  recordQueueWebhookDelivery({
+    repository: host.repository,
+    deliveryId: "pr-open-1",
+    eventName: "pull_request",
+    payload: {
+      action: "opened",
+      installation: { id: Number(sample.installationId) },
+      repository: { id: Number(sample.repositoryId), full_name: `${sample.owner}/${sample.name}` },
+      pull_request: { number: 1, head: { sha: head } },
+    },
+    receivedAtMs: now - 2_000,
+    nextId: () => "pr-open-1",
+  });
+  recordQueueWebhookDelivery({
+    repository: host.repository,
+    deliveryId: "cmd-1",
+    eventName: "issue_comment",
+    payload: {
+      action: "created",
+      installation: { id: Number(sample.installationId) },
+      repository: { id: Number(sample.repositoryId), full_name: `${sample.owner}/${sample.name}` },
+      issue: { number: 1, pull_request: {} },
+      comment: {
+        id: 9001,
+        body: "/grom queue",
+        created_at: new Date(now - 1_000).toISOString(),
+        user: { id: 30003, login: "maintainer", type: "User" },
+      },
+    },
+    receivedAtMs: now,
+    nextId: () => "cmd-1",
+  });
+  const stopped = Promise.withResolvers<never>();
+  try {
+    host.start(stopped.reject);
+    await Promise.race([settled.promise, stopped.promise]);
+  } finally {
+    await host.close();
+  }
+  const reopened = await openQueueRepository(join(root, "queue", "grom-queue.sqlite"));
+  try {
+    const authorized = reopened.listDeliveriesWithReason(sample.repositoryId, "command_authorized");
+    assert.equal(authorized.length, 1);
+    assert.equal(authorized[0]?.headSha, head);
+  } finally {
+    await reopened.close();
+  }
+});

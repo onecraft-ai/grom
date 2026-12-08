@@ -220,6 +220,7 @@ export interface QueueRepository {
     disposition: QueueDeliveryDisposition,
     processedAtMs: number,
     reasonCode?: string | null,
+    headSha?: string | null,
   ): boolean;
   // Deliveries of one repository settled with the given reason, in receipt order.
   listDeliveriesWithReason(repositoryId: string, reasonCode: string): QueueDeliveryRecord[];

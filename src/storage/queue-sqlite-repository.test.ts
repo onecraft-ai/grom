@@ -281,9 +281,17 @@ test("pending queue deliveries are ordered and only decided once", async () => {
     assert.throws(() => repository.markDeliveryProcessed("first", "processed", 99), {
       code: "SQLITE_CONSTRAINT_CHECK",
     });
+    const shaB = "b".repeat(40);
     assert.equal(repository.markDeliveryProcessed("first", "processed", 110), true);
     assert.equal(repository.markDeliveryProcessed("first", "ignored", 120), false);
-    assert.equal(repository.markDeliveryProcessed("second", "ignored", 120, "out_of_scope"), true);
+    assert.throws(
+      () => repository.markDeliveryProcessed("second", "ignored", 120, "out_of_scope", "bad-sha"),
+      RangeError,
+    );
+    assert.equal(
+      repository.markDeliveryProcessed("second", "ignored", 120, "out_of_scope", shaB),
+      true,
+    );
     assert.equal(repository.markDeliveryProcessed("missing", "processed", 120), false);
     assert.deepEqual(pendingIds(), ["later"]);
     assert.deepEqual(repository.recordDelivery(delivery("first")), {
@@ -295,16 +303,23 @@ test("pending queue deliveries are ordered and only decided once", async () => {
       assert.deepEqual(
         database
           .prepare(
-            "SELECT id, disposition, reason_code, processed_at_ms FROM queue_deliveries WHERE processed_at_ms IS NOT NULL ORDER BY rowid",
+            "SELECT id, disposition, reason_code, processed_at_ms, head_sha FROM queue_deliveries WHERE processed_at_ms IS NOT NULL ORDER BY rowid",
           )
           .all(),
         [
-          { id: "first", disposition: "processed", reason_code: null, processed_at_ms: 110 },
+          {
+            id: "first",
+            disposition: "processed",
+            reason_code: null,
+            processed_at_ms: 110,
+            head_sha: "a".repeat(40),
+          },
           {
             id: "second",
             disposition: "ignored",
             reason_code: "out_of_scope",
             processed_at_ms: 120,
+            head_sha: shaB,
           },
         ],
       );

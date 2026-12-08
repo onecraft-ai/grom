@@ -436,17 +436,22 @@ export class SqliteQueueRepository implements QueueRepository {
     disposition: QueueDeliveryDisposition,
     processedAtMs: number,
     reasonCode: string | null = null,
+    headSha: string | null = null,
   ): boolean {
     this.#assertWritable();
     if (disposition === queueDeliveryDispositions.pending) {
       throw new Error("a processed queue delivery cannot remain pending");
     }
+    if (headSha !== null && !/^[0-9a-f]{40}$/u.test(headSha)) {
+      throw new RangeError("Invalid queue delivery head SHA");
+    }
     const result = this.#database
       .prepare(
-        `UPDATE queue_deliveries SET disposition = ?, processed_at_ms = ?, reason_code = ?
+        `UPDATE queue_deliveries
+          SET disposition = ?, processed_at_ms = ?, reason_code = ?, head_sha = COALESCE(?, head_sha)
         WHERE id = ? AND disposition = ?`,
       )
-      .run(disposition, processedAtMs, reasonCode, id, queueDeliveryDispositions.pending);
+      .run(disposition, processedAtMs, reasonCode, headSha, id, queueDeliveryDispositions.pending);
     return result.changes === 1;
   }
 

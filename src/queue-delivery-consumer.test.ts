@@ -26,6 +26,7 @@ interface Marked {
   readonly id: string;
   readonly disposition: QueueDeliveryDisposition;
   readonly reasonCode: string | null;
+  readonly headSha?: string;
 }
 
 function ledger() {
@@ -34,11 +35,11 @@ function ledger() {
   let sequence = 0;
   const repository: Pick<QueueRepository, "listPendingDeliveries" | "markDeliveryProcessed"> = {
     listPendingDeliveries: (limit) => pending.slice(0, limit ?? pending.length),
-    markDeliveryProcessed(id, disposition, _processedAtMs, reasonCode = null) {
+    markDeliveryProcessed(id, disposition, _processedAtMs, reasonCode = null, headSha = null) {
       const index = pending.findIndex((delivery) => delivery.id === id);
       if (index === -1) return false;
       pending.splice(index, 1);
-      marked.push({ id, disposition, reasonCode });
+      marked.push({ id, disposition, reasonCode, ...(headSha === null ? {} : { headSha }) });
       return true;
     },
   };
@@ -549,4 +550,53 @@ test("the SQLite ledger records settled deliveries with structured reason codes"
   } finally {
     db.close();
   }
+});
+
+test("settle and settleSome forward settlement headSha to markDeliveryProcessed", () => {
+  const { repository, add, marked } = ledger();
+  const payloadJson = JSON.stringify({
+    comment: {
+      id: 1,
+      body: "/grom queue",
+      created_at: "2026-12-08T10:00:00.000Z",
+      user: { id: 2, login: "maintainer", type: "User" },
+    },
+  });
+  const id1 = add({ eventName: "issue_comment", action: "created", headSha: null, payloadJson });
+  const id2 = add({ eventName: "issue_comment", action: "created", headSha: null, payloadJson });
+  const clock = { now: 0 };
+  const queue = consumer(repository, clock);
+  assert.deepEqual(queue.poll(), { claimed: 2, ignored: 0 });
+  clock.now = 1_000;
+  const [wake] = queue.takeDue();
+  assert.ok(wake);
+  queue.settleSome(
+    new Map([
+      [
+        id1,
+        {
+          disposition: "processed",
+          reasonCode: "command_authorized",
+          headSha: headA,
+        },
+      ],
+    ]),
+  );
+  queue.settle(
+    wake,
+    new Map([
+      [
+        id2,
+        {
+          disposition: "processed",
+          reasonCode: "command_authorized",
+          headSha: headB,
+        },
+      ],
+    ]),
+  );
+  assert.deepEqual(marked, [
+    { id: id1, disposition: "processed", reasonCode: "command_authorized", headSha: headA },
+    { id: id2, disposition: "processed", reasonCode: "command_authorized", headSha: headB },
+  ]);
 });
