@@ -42,7 +42,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.mode` | `shadow` | The safer mode wins (`shadow` < `canary` < `active`). An omission on either side resolves to `shadow`. |
 | `queue.optIn.commands` | `true` | Either side setting `false` disables `/grom queue` command opt-in |
 | `queue.optIn.label` | `queue` | Repository value replaces the instance value (1–100 characters) |
-| `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–3) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
+| `queue.batch.minSize` / `maxSize` | `1` / `3` (range 1–16) | `max(instance, repository)` / `min(instance, repository)`; a resolved `minSize` above `maxSize` is rejected |
 | `queue.batch.minWaitSeconds` | `0` (range 0–86400) | `max(instance, repository)`; `0` or an omission places no ceiling from that side |
 | `queue.lanes.depth` | `2` (range 1–8) | Repository value replaces the instance value |
 | `queue.lanes.barrierGlobs` | `[]` | Union of instance and repository lists (max 64 items) |
@@ -95,6 +95,8 @@ admission:
 Set `queue.enabled: true` in the instance configuration to host queues for repositories in `repositories.json`. Each repository participates only when its `.grom/grom.yaml` at the exact default-branch head also sets `queue.enabled: true`. The less permissive configured mode wins independently for each repository.
 
 During migration, set both deprecated variables `GROM_QUEUE_REPO_OWNER` and `GROM_QUEUE_REPO_NAME` to restrict the hosted queue to one repository. When the instance queue is enabled, `grom serve` logs `queue.config_deprecated` if either variable is present. Remove both after following the [migration steps](self-hosting.md#migrating-from-the-single-repository-filter).
+
+To allow batches larger than three, raise `queue.batch.maxSize` in the instance configuration. A repository can accept that maximum by omitting the setting or set a lower maximum.
 
 ```yaml
 version: 1

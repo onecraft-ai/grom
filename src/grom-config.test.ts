@@ -869,8 +869,8 @@ test("queue configuration validates a closed schema", () => {
       "    commands: false",
       "    label: merge-queue",
       "  batch:",
-      "    minSize: 2",
-      "    maxSize: 3",
+      "    minSize: 16",
+      "    maxSize: 16",
       "    minWaitSeconds: 600",
       "  lanes:",
       "    depth: 8",
@@ -881,6 +881,8 @@ test("queue configuration validates a closed schema", () => {
     ].join("\n"),
   );
   assert.equal(valid.queue?.mode, "active");
+  assert.equal(valid.queue?.batch.minSize, 16);
+  assert.equal(valid.queue?.batch.maxSize, 16);
   assert.equal(valid.queue?.batch.minWaitSeconds, 600);
   for (const seconds of [0, 86_400]) {
     const text = `version: 1\nqueue:\n  batch:\n    minWaitSeconds: ${String(seconds)}\n`;
@@ -897,8 +899,9 @@ test("queue configuration validates a closed schema", () => {
     `queue:\n  optIn:\n    label: ${"x".repeat(101)}\n`,
     "queue:\n  optIn:\n    extra: 1\n",
     "queue:\n  batch:\n    minSize: 0\n",
-    "queue:\n  batch:\n    minSize: 4\n",
-    "queue:\n  batch:\n    maxSize: 4\n",
+    "queue:\n  batch:\n    minSize: 17\n",
+    "queue:\n  batch:\n    maxSize: 0\n",
+    "queue:\n  batch:\n    maxSize: 17\n",
     "queue:\n  batch:\n    maxSize: 1.5\n",
     "queue:\n  batch:\n    minWaitSeconds: -1\n",
     "queue:\n  batch:\n    minWaitSeconds: 1.5\n",
@@ -1002,6 +1005,10 @@ test("queue merge fails closed across instance and repository", () => {
   assert.deepEqual(sizes(batch(1, 3), batch(3, 3)), { minSize: 3, maxSize: 3 });
   assert.deepEqual(sizes(undefined, "  batch:\n    maxSize: 2\n"), { minSize: 1, maxSize: 2 });
   assert.deepEqual(sizes(undefined, "  batch:\n    minSize: 2\n"), { minSize: 2, maxSize: 3 });
+  assert.deepEqual(sizes(undefined, batch(1, 16)), { minSize: 1, maxSize: 3 });
+  assert.deepEqual(sizes(batch(4, 16), undefined), { minSize: 4, maxSize: 16 });
+  assert.deepEqual(sizes(batch(4, 16), batch(6, 8)), { minSize: 6, maxSize: 8 });
+  assert.deepEqual(sizes(batch(6, 8), batch(4, 16)), { minSize: 6, maxSize: 8 });
 
   // The longer ceiling wins; zero or an omission on one side leaves the other side's ceiling.
   const wait = (seconds: number | undefined) =>
@@ -1054,6 +1061,10 @@ test("queue merge rejects a resolved batch minimum above the resolved maximum", 
   assert.throws(
     () => resolve("  batch:\n    minSize: 3\n    maxSize: 2\n", undefined),
     GromConfigError,
+  );
+  assert.throws(
+    () => resolve(undefined, "  batch:\n    minSize: 4\n    maxSize: 8\n"),
+    /\/queue\/batch\/minSize 4 exceeds \/queue\/batch\/maxSize 3/u,
   );
 });
 

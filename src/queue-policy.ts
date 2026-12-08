@@ -72,6 +72,7 @@ export interface QueueCandidate {
 
 export const shadowBatchSizes = [1, 3] as const;
 export const shadowBatchScenarioIds = { 1: "b1", 3: "b3" } as const;
+const maxSpeculativeBatchSize = 16;
 
 export function orderQueueCandidates<T extends QueueCandidate>(
   candidates: readonly T[],
@@ -156,7 +157,7 @@ export function planSpeculativeQueueBatch<T extends QueueCandidate & QueueLaneIt
     !Number.isSafeInteger(maxSize) ||
     minSize < 1 ||
     minSize > maxSize ||
-    maxSize > 3
+    maxSize > maxSpeculativeBatchSize
   ) {
     throw new RangeError("Invalid speculative batch size");
   }

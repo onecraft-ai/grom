@@ -4,8 +4,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
-import { defaultGromConfig } from "./grom-config.js";
+import { defaultGromConfig, parseGromConfig, resolveGromConfig } from "./grom-config.js";
 import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { CanaryQueueRunner } from "./queue-canary-runner.js";
 import type { QueueRefPublisher } from "./queue-ephemeral-ref.js";
@@ -24,6 +25,7 @@ import { QueueRunner } from "./queue-runner.js";
 import { QueueCheckRunSync, type QueuePolicy } from "./queue-runtime-policy.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { QueueSpeculation } from "./queue-speculation.js";
+import { buildQueueReport } from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 type RunnerOptions = Omit<ConstructorParameters<typeof QueueRunner>[0], "modes" | "queuePolicy"> & {
@@ -82,6 +84,7 @@ const speculativeScenarios = [
   "preempt",
   "opt_out",
   "bisect",
+  "bisect_eight",
   "interaction",
   "retry",
   "missing",
@@ -120,8 +123,10 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     await runGit(work, "commit", "--allow-empty", "-m", "base");
     const base = await runGit(work, "rev-parse", "HEAD");
     const fast = scenario === "fast_land" || scenario === "fast_opt_out" || scenario === "workflow";
+    const largeBatch = scenario === "bisect_eight";
+    const prCount = largeBatch ? 8 : fast ? 1 : 2;
     const heads = new Map<number, string>();
-    for (const number of fast ? [1] : [1, 2]) {
+    for (let number = 1; number <= prCount; number++) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
       const directory = scenario === "workflow" ? ".github/workflows" : "src";
       await mkdir(join(work, directory), { recursive: true });
@@ -177,7 +182,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const repositoryId = 54;
     const repoPath = "/repos/fixture/sample";
     const checks = new Map([...heads.values()].map((head) => [head, "success"]));
-    const optedIn = new Set([1, 2]);
+    const optedIn = new Set(heads.keys());
     let merged = false;
     let ruleType: string | null = null;
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -267,7 +272,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         throw new Error(`Unexpected fixture endpoint: ${path}`);
       },
     });
-    const database = join(root, "queue.sqlite");
+    await mkdir(join(root, "queue"));
+    const database = join(root, "queue", "grom-queue.sqlite");
     let repository = await openQueueRepository(database);
     const recordIntent = t.mock.method(
       repository,
@@ -358,6 +364,12 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     let mode: QueuePolicy["mode"] = "shadow";
     let mirrorReads = 0;
     const landingOutcomes: QueueLandingOutcome[] = [];
+    const batchPolicy = largeBatch
+      ? resolveGromConfig(
+          parseGromConfig("version: 1\nqueue:\n  batch:\n    maxSize: 16\n"),
+          parseGromConfig("version: 1\nqueue:\n  batch:\n    minSize: 8\n    maxSize: 8\n"),
+        ).config.queue.batch
+      : defaultGromConfig.queue.batch;
     const makeRunner = () =>
       makeTestQueueRunner({
         owner: "fixture",
@@ -379,6 +391,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             ...defaultGromConfig.queue,
             enabled,
             mode,
+            batch: batchPolicy,
             checkRun: { enabled: true },
             // Two pull requests share the lane: a minimum of three leaves the batch undersized.
             ...(scenario === "min_wait" && { batch: { minSize: 3, maxSize: 3, minWaitSeconds } }),
@@ -409,6 +422,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       scenario === "preempt" ||
       scenario === "opt_out" ||
       scenario === "bisect" ||
+      largeBatch ||
       scenario === "retry" ||
       scenario === "missing" ||
       scenario === "min_wait" ||
@@ -546,7 +560,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       batch?.members.map(({ prHeadSha }) => prHeadSha),
       [...heads.values()],
     );
-    assert.deepEqual(checkWrites, ["1:testing", "2:testing"]);
+    const testingWrites = [...heads.keys()].map((prNumber) => `${prNumber}:testing`);
+    assert.deepEqual(checkWrites, testingWrites);
     assert.equal(await readRef(target), advancedBase);
     assert.equal(updates.length, 0);
 
@@ -556,8 +571,81 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     await cycle();
     assert.equal(batchFor(first.afterOid)?.state, "testing");
     assert.equal(publications.length, 1);
-    assert.deepEqual(checkWrites, ["1:testing", "2:testing"]);
+    assert.deepEqual(checkWrites, testingWrites);
     assert.equal(updates.length, 0);
+
+    if (largeBatch) {
+      let parentId = null;
+      const members = [...heads];
+      // The leading PR fails candidate CI on the advanced base, so each investigated prefix fails.
+      for (const [depth, size] of [8, 4, 2, 1].entries()) {
+        const published = publications[depth];
+        assert.ok(published);
+        assert.equal(publications.length, depth + 1);
+        const attempt = batchFor(published.afterOid);
+        assert.ok(attempt);
+        assert.equal(attempt.state, "testing");
+        assert.equal(attempt.parentBatchId, parentId);
+        assert.equal(attempt.depth, depth);
+        assert.equal(attempt.baseSha, advancedBase);
+        const expected = members.slice(0, size);
+        assert.deepEqual(
+          attempt.members.map(({ prHeadSha }) => prHeadSha),
+          expected.map(([, headSha]) => headSha),
+        );
+        const paths = (
+          await runGit(remote, "ls-tree", "-r", "--name-only", published.afterOid)
+        ).split("\n");
+        assert.deepEqual(
+          paths,
+          expected.map(([number]) => `src/feature-${number}.txt`),
+        );
+        checks.set(published.afterOid, paths.includes("src/feature-1.txt") ? "failure" : "success");
+        await cycle();
+        assert.equal(batchFor(published.afterOid)?.state, size === 1 ? "cancelled" : "split");
+        assert.equal(batchFor(published.afterOid)?.failureReason, "required_check_failed");
+        assert.equal(await readRef(published.ref), null);
+        parentId = attempt.id;
+      }
+      assert.equal(publications.length, 4);
+      assert.equal(await readRef(target), advancedBase);
+
+      const { observed } = buildQueueReport({
+        databasePath: database,
+        since: "1h",
+        asOfMs: now + 1,
+      });
+      assert.deepEqual(
+        observed.assembly.by_member_count.filter(({ member_count }) => member_count >= 4),
+        [4, 8].map((member_count) => ({
+          member_count,
+          batches: 1,
+          clean: 1,
+          conflicts: 0,
+          technical_errors: 0,
+        })),
+      );
+      assert.deepEqual(observed.ci.speculative_ci_failure_rate, {
+        numerator: 4,
+        denominator: 4,
+        value: 1,
+      });
+
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          fileURLToPath(new URL("./cli.js", import.meta.url)),
+          "queue",
+          "replay",
+          "--verify",
+          "--repo",
+          String(repositoryId),
+        ],
+        { encoding: "utf8", env: { ...process.env, GROM_HOST_STATE_PATH: root } },
+      );
+      assert.match(stdout, /[1-9]\d* events, [1-9]\d* transitions, 0 mismatches/u);
+      return;
+    }
 
     if (scenario === "shadow_downgrade" || scenario === "disabled_downgrade") {
       if (scenario === "shadow_downgrade") mode = "shadow";
