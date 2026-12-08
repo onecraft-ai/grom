@@ -1229,8 +1229,8 @@ export class LiveReviewProcessor {
       };
       let structuralConflict = false;
       let instructionContextGap = false;
-      let modelConcurrencyLimit = 2;
-      let repositoryConcurrencyLimit = 1;
+      let modelConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRuns;
+      let repositoryConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRunsPerRepository;
       let acknowledgementReaction = defaultGromConfig.output.acknowledgementReaction;
       let reviewBudgets = defaultGromConfig.review.budgets;
       let reviewPasses = defaultGromConfig.review.passes;
@@ -1262,9 +1262,10 @@ export class LiveReviewProcessor {
           }
           return;
         }
+        const instanceOnlyConfig = resolveGromConfig(this.#instanceConfig, undefined).config;
         structuralConflict = environment.instructionManifest.structural_conflicts.length > 0;
         instructionContextGap = environment.instructionManifest.omissions.length > 0;
-        modelConcurrencyLimit = environment.config.admission.maxConcurrentRuns;
+        modelConcurrencyLimit = instanceOnlyConfig.admission.maxConcurrentRuns;
         repositoryConcurrencyLimit = environment.config.admission.maxConcurrentRunsPerRepository;
         acknowledgementReaction = environment.config.output.acknowledgementReaction;
         reviewBudgets = environment.config.review.budgets;
@@ -1280,11 +1281,12 @@ export class LiveReviewProcessor {
         policy = createReviewPolicy(environment.configurationDigest);
         registerEngineQuotaPolicy(engine, policy.configurationHash, {
           windowMs: environment.config.quota.unreadable.windowMs,
+          instanceWindowMs: instanceOnlyConfig.quota.unreadable.windowMs,
           repositoryLimit: Math.min(
             environment.config.quota.unreadable.maxInvocationsPerRepository,
             environment.config.quota.unreadable.maxInvocationsPerInstance,
           ),
-          instanceLimit: environment.config.quota.unreadable.maxInvocationsPerInstance,
+          instanceLimit: instanceOnlyConfig.quota.unreadable.maxInvocationsPerInstance,
         });
         registerEngineRoutingPolicy(engine, policy.configurationHash, environment.config.engine);
         effectiveObserved = {

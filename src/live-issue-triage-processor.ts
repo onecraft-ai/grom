@@ -64,7 +64,7 @@ import {
   issueCommentStaleReason,
 } from "./github-triage-publication.js";
 import type { GromConfig } from "./grom-config.js";
-import { defaultGromConfig, resolveOutputLanguage } from "./grom-config.js";
+import { defaultGromConfig, resolveGromConfig, resolveOutputLanguage } from "./grom-config.js";
 import {
   duplicateDecision,
   renderIssueAnalysis,
@@ -1633,11 +1633,15 @@ export class LiveIssueTriageProcessor {
       | undefined;
     let effectiveConfig = defaultGromConfig;
     let instructionStructuralConflict: string | undefined;
-    let modelConcurrencyLimit = 2;
-    let repositoryConcurrencyLimit = 1;
+    let modelConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRuns;
+    let repositoryConcurrencyLimit = defaultGromConfig.admission.maxConcurrentRunsPerRepository;
     let promptOverrides: Readonly<Partial<Record<"triage" | "specification", string>>> = {};
     let sourcesAdvisory: string | undefined;
     let instructionManifestDigest = digestJson({ instructions: [] });
+    const instanceOnlyConfig =
+      this.#instanceConfig === undefined
+        ? defaultGromConfig
+        : resolveGromConfig(this.#instanceConfig, undefined).config;
     if (this.#instanceConfig !== undefined) {
       const environment = await resolveGitHubRepositoryEnvironment({
         api: this.#api,
@@ -1664,7 +1668,7 @@ export class LiveIssueTriageProcessor {
       }
       effectiveConfig = environment.config;
       instructionStructuralConflict = environment.instructionManifest.structural_conflicts[0];
-      modelConcurrencyLimit = environment.config.admission.maxConcurrentRuns;
+      modelConcurrencyLimit = instanceOnlyConfig.admission.maxConcurrentRuns;
       repositoryConcurrencyLimit = environment.config.admission.maxConcurrentRunsPerRepository;
       effectiveConfigurationHash = environment.configurationDigest;
       instructionManifestDigest = digestJson(environment.instructionManifest);
@@ -1708,11 +1712,12 @@ export class LiveIssueTriageProcessor {
     }
     registerEngineQuotaPolicy(this.#engine, effectiveConfigurationHash, {
       windowMs: effectiveConfig.quota.unreadable.windowMs,
+      instanceWindowMs: instanceOnlyConfig.quota.unreadable.windowMs,
       repositoryLimit: Math.min(
         effectiveConfig.quota.unreadable.maxInvocationsPerRepository,
         effectiveConfig.quota.unreadable.maxInvocationsPerInstance,
       ),
-      instanceLimit: effectiveConfig.quota.unreadable.maxInvocationsPerInstance,
+      instanceLimit: instanceOnlyConfig.quota.unreadable.maxInvocationsPerInstance,
     });
     registerEngineRoutingPolicy(this.#engine, effectiveConfigurationHash, effectiveConfig.engine);
     if (!isValidGitHubTriageContext(context)) {
