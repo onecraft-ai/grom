@@ -18,9 +18,11 @@
 | Replay inputs and decisions | `queue_events`, `queue_transitions` |
 | Current item and batch projections | `queue_items`, `queue_batches`, `queue_batch_members` |
 | Observations and coverage | `pr_snapshots`, `ci_observations`, `poll_cycles` |
-| Webhook delivery receipts | `queue_deliveries` |
+| Webhook delivery receipts and command bindings | `queue_deliveries` |
 | Landing intent and receipt | `queue_outbox` |
 | Ephemeral ref cleanup obligations | `queue_pending_refs` |
+
+`queue_deliveries` hashes the raw HTTP body for deduplication and conflict detection, retains only the reduced typed payload needed for command recovery and `push` ref checks, and persists `head_sha` when a `/grom queue` command is authorized so exact-head bindings survive coordinator restarts.
 
 Before publishing an ephemeral ref, the testing transition records the cleanup obligation. Before landing, the coordinator records the expected old SHA, candidate SHA, and request identity in the outbox. Recovery compares an unresolved landing intent to the live target. Ref cleanup clears an obligation after deletion is verified.
 

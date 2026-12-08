@@ -187,7 +187,7 @@ export function policyCitationEvidence(
       contentDigest: item.content_digest,
       claim: item.claim,
       digestKnown: instruction !== undefined,
-      pathMatched: instruction !== undefined && instruction.paths.has(bareSource(item.source)),
+      pathMatched: instruction?.paths.has(bareSource(item.source)) ?? false,
     };
   });
 }

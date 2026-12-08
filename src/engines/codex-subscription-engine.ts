@@ -315,7 +315,7 @@ const volatileRequestKeys = [
 // comes earlier, and a boundary there would cut the prefix long before the first volatile byte.
 function stablePrefixLength(envelope: string): number {
   const requestAt = envelope.indexOf('"request":');
-  const from = requestAt < 0 ? 0 : requestAt;
+  const from = Math.max(requestAt, 0);
   let boundary = envelope.length;
   for (const key of [...volatileRequestKeys, "base_sha", "exact_output_identity"]) {
     const at = envelope.indexOf(`"${key}":`, from);
