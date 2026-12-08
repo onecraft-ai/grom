@@ -48,18 +48,20 @@ test("CI runs an enforced sharded gate after a dependency-free preflight", () =>
   }
   const agentContract = /^ {2}agent-contract:\n([\s\S]*?)(?=^ {2}[a-z-]+:)/m.exec(workflow)?.[1];
   assert.ok(agentContract);
-  assert.doesNotMatch(agentContract, /npm ci|npm run build|cache:/);
+  assert.doesNotMatch(agentContract, /npm ci|npm run build|^\s*cache:/m);
   assert.match(agentContract, /node-version: 26$/m);
+  assert.match(agentContract, /package-manager-cache: false$/m);
   const smoke = /^ {2}smoke:\n([\s\S]*?)(?=^ {2}[a-z-]+:)/m.exec(workflow)?.[1];
   assert.ok(smoke);
-  assert.match(smoke, /needs: agent-contract/);
+  assert.doesNotMatch(smoke, /needs:/);
   assert.match(smoke, /shard: \[1, 2\]/);
   assert.match(smoke, /--test-shard=\$\{\{ matrix\.shard \}\}\/2/);
   assert.equal((smoke.match(/npm run build/g) ?? []).length, 1);
   assert.doesNotMatch(smoke, /npm test/);
   const security = /^ {2}security-container:\n([\s\S]*)$/m.exec(workflow)?.[1];
   assert.ok(security);
-  assert.match(security, /^ {4}needs: agent-contract$/m);
+  assert.doesNotMatch(security, /needs:/);
+  assert.doesNotMatch(workflow, /ubuntu-latest/);
   assert.doesNotMatch(workflow, /actions\/checkout@11d5960|actions\/setup-node@a0853c/);
   assert.doesNotMatch(workflow, /npm ci(?! --no-audit --no-fund)/);
 });
