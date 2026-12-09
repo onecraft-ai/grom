@@ -1062,6 +1062,9 @@ export async function runClaudeMessagesTurn(input: {
   }
   let tools: Anthropic.ToolUnion[];
   try {
+    const hasCompletionChallenge = request.tools.some(
+      ({ name }) => name === "request_review_completion",
+    );
     tools = [
       ...request.tools.map(
         (spec): Anthropic.Tool => ({
@@ -1078,8 +1081,9 @@ export async function runClaudeMessagesTurn(input: {
           ]),
       {
         name: structuredOutputTool,
-        description:
-          "Return the complete typed terminal result. GROM accepts it only after the review completion challenge authorizes completion.",
+        description: hasCompletionChallenge
+          ? "Return the complete typed terminal result. GROM accepts it only after the review completion challenge authorizes completion."
+          : "Return the complete typed terminal result once your inspection is complete.",
         input_schema: anthropicOutputSchema(
           request.outputSchema,
         ) as unknown as Anthropic.Tool.InputSchema,
