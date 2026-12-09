@@ -9,6 +9,7 @@ import {
   codexAgenticReviewOutputSchema,
   codexIssueAnalysisOutputSchema,
   codexIssueSpecificationOutputSchema,
+  codexPlanReviewOutputSchema,
   promptFor,
 } from "./codex-subscription-engine.js";
 import {
@@ -20,6 +21,9 @@ import {
   issueSpecificationContractVersion,
   issueSpecificationSchemaId,
   type JsonValue,
+  type PlanReviewEngineRequest,
+  planReviewContractVersion,
+  planReviewSchemaId,
   type ReviewEngineRequest,
   reviewContractVersion,
   reviewSchemaId,
@@ -33,6 +37,7 @@ import {
   canonicalIssueSpecificationOutputSchema,
   canonicalReviewSchema,
   modelReviewSchema,
+  planReviewTurnOutputSchema,
 } from "./review-schemas.js";
 
 function assertOpenAiStrictObjectSchema(value: JsonValue): void {
@@ -69,6 +74,56 @@ test("Codex review schema stays inside the OpenAI Structured Outputs subset", ()
   assert.equal(JSON.stringify(codexAgenticReviewOutputSchema).includes('"oneOf"'), false);
   assert.match(JSON.stringify(canonicalAgenticReviewOutputSchema), /\(\?[=!<]/u);
   assert.doesNotMatch(JSON.stringify(codexAgenticReviewOutputSchema), /\(\?[=!<]/u);
+});
+
+test("Codex plan-review schema stays inside the OpenAI Structured Outputs subset", () => {
+  assertOpenAiStrictObjectSchema(codexPlanReviewOutputSchema);
+  assert.equal(JSON.stringify(codexPlanReviewOutputSchema).includes('"oneOf"'), false);
+  assert.doesNotMatch(JSON.stringify(codexPlanReviewOutputSchema), /\(\?[=!<]/u);
+
+  const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
+  const providerValidate = ajv.compile(codexPlanReviewOutputSchema as AnySchemaObject);
+  const canonicalValidate = ajv.compile(planReviewTurnOutputSchema as AnySchemaObject);
+  const validTurn = {
+    verdict: "revise",
+    findings: [
+      {
+        severity: "high",
+        category: "correctness",
+        target_section_or_path: "src/example.ts",
+        evidence: [
+          {
+            kind: "repository",
+            path: "src/example.ts",
+            evidence_id: "ev-1",
+            content_digest: `sha256:${"a".repeat(64)}`,
+            start_line: 1,
+            end_line: 2,
+            quote: "export const x = 1;",
+          },
+          {
+            kind: "plan",
+            quote: "Edit src/example.ts",
+          },
+        ],
+        recommendation: "Fix the reference.",
+      },
+    ],
+    missing_prerequisites: [],
+    open_questions: [],
+    scope_assessment: "Bounded to src/example.ts.",
+    coverage: {
+      verified_claims: [],
+      unverified_claims: [],
+    },
+  };
+  assert.equal(providerValidate(validTurn), true);
+  assert.equal(canonicalValidate(validTurn), true);
+
+  const invalidTurn = structuredClone(validTurn);
+  (invalidTurn.findings[0]?.evidence[0] as Record<string, unknown>).kind = "invalid";
+  assert.equal(providerValidate(invalidTurn), false);
+  assert.equal(canonicalValidate(invalidTurn), false);
 });
 
 test("only the published schema contains coordinator-owned coverage digests", () => {
@@ -944,6 +999,85 @@ test("Codex subscription adapter selects the issue specification contract and en
   assert.deepEqual(outputSchema, codexIssueSpecificationOutputSchema);
   assert.match(agenticPrompt, /issue-specification\.v2/);
   assert.doesNotMatch(agenticPrompt, /issue_specification_json/);
+});
+
+test("Codex plan_review passes the normalized OpenAI strict output schema", async () => {
+  const nowMs = 1_000;
+  let outputSchema: JsonValue | undefined;
+  const planOutput = {
+    verdict: "approve",
+    findings: [],
+    missing_prerequisites: [],
+    open_questions: [],
+    scope_assessment: "Aligned with base.",
+    coverage: { verified_claims: [], unverified_claims: [] },
+  };
+  const baseRequest = request(nowMs);
+  const promptContent = JSON.stringify({ plan: "Update src/example.ts" });
+  const planRequest: PlanReviewEngineRequest = {
+    protocolVersion: baseRequest.protocolVersion,
+    workflow: "plan_review",
+    invocationId: "inv-plan-1",
+    runId: baseRequest.runId,
+    attemptId: baseRequest.attemptId,
+    attemptNumber: baseRequest.attemptNumber,
+    idempotencyKey: baseRequest.idempotencyKey,
+    outputContractVersion: planReviewContractVersion,
+    outputSchemaId: planReviewSchemaId,
+    baseSha: baseRequest.baseSha,
+    policyHash: baseRequest.policyHash,
+    configurationHash: baseRequest.configurationHash,
+    outputLanguage: "en",
+    contextManifestDigest: baseRequest.contextManifestDigest,
+    contextManifest: baseRequest.contextManifest,
+    prompt: {
+      content: promptContent,
+      digest: digestJson(promptContent),
+    },
+    snapshot: { kind: "read_only_checkout", path: baseRequest.snapshot.path },
+    requestedEngine: {
+      adapterId: "codex-subscription",
+      model: "gpt-6.2-sol",
+      credentialMode: "chatgpt_subscription",
+    },
+    budgets: baseRequest.budgets,
+  };
+  const adapter = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    codexHomePath: "/operator/codex-home",
+    credential: "subscription",
+    model: "gpt-6.2-sol",
+    effort: "low",
+    forbiddenCredentialValues: [],
+    agenticReviewRunner: {
+      async run(_request, _prompt, _signal, turnOptions) {
+        outputSchema = turnOptions?.outputSchema;
+        return {
+          rawOutput: planOutput,
+          observations: [],
+          toolTrace: [],
+          toolTraceDigest: digestJson([]),
+          toolCalls: 0,
+          usage: {
+            inputTokens: 100,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 50,
+            reasoningTokens: 0,
+          },
+        };
+      },
+    },
+    now: () => nowMs,
+  });
+  const result = await executeEngine(
+    adapter,
+    planRequest,
+    new AbortController().signal,
+    () => nowMs,
+  );
+  assert.equal(result.workflow, "plan_review");
+  assert.deepEqual(outputSchema, codexPlanReviewOutputSchema);
 });
 
 test("Codex subscription mode keeps the readable quota contract and a credential home", () => {
