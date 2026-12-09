@@ -1584,3 +1584,37 @@ test("queue advisor stays read-only, log-scoped, and isolated from queue state m
   const messagesRunner = readFileSync("src/engines/claude-messages-runner.ts", "utf8");
   assert.match(messagesRunner, /disableHostedWeb/u);
 });
+
+function migrationFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    return entry.isDirectory() ? migrationFiles(path) : path.endsWith(".sql") ? [path] : [];
+  });
+}
+
+test("SQLite migrations never use SELECT * except the immutable 0002_effort_low baseline", () => {
+  const publishedEffortLowSha256 =
+    "73b37f9873bbaa30db96b88effa080d60b939543f90e4fe54617854a253aa839";
+  const violations: string[] = [];
+  for (const file of migrationFiles("migrations")) {
+    const normalizedPath = relative(".", file).replaceAll("\\", "/");
+    const raw = readFileSync(file, "utf8");
+    if (normalizedPath === "migrations/0002_effort_low.sql") {
+      const actualSha256 = createHash("sha256").update(raw).digest("hex");
+      assert.equal(
+        actualSha256,
+        publishedEffortLowSha256,
+        "published migrations/0002_effort_low.sql must remain byte-identical",
+      );
+      continue;
+    }
+    const stripped = raw
+      .replace(/--[^\n]*/gu, "")
+      .replace(/'(?:''|[^'])*'/gu, "''")
+      .replace(/\bCOUNT\s*\(\s*\*\s*\)/giu, "COUNT()");
+    if (/\bSELECT\b[^;]*?(?:^|[,\s.])\*/iu.test(stripped)) {
+      violations.push(normalizedPath);
+    }
+  }
+  assert.deepEqual(violations, []);
+});
