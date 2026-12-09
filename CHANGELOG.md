@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-10
+
+### Changed
+- **Redesigned `grom review-plan` around model freedom and coordinator-owned citation binding (#214):**
+  - Added the in-process `repo_tree` tool to `AGENTIC_TOOL_REGISTRY` and exposed `repo_tree`, `repo_read`, and `repo_search` to `plan_review` runs.
+  - Replaced manual transcription of `evidence_id`, `content_digest`, verbatim quotes, and `coverage.verified_claims` with simple line-coordinate citations (`{ kind: "repository", path, start_line, end_line }` and line-numbered `{ kind: "plan" | "task", start_line, end_line }`), backed by `RepositoryToolBroker.deliveredRanges()` (preserving line indices across multiline secret redactions).
+  - Replaced field-subtracted turn schemas and `codexPlanReviewOutputSchema` with a native OpenAI-strict and Claude-compatible `planReviewTurnOutputSchema` whose enums derive directly from `schemas/plan-review.v1.schema.json`.
+  - Switched `validatePlanReviewResult` to per-item citation degradation (`verified: false` without discarding the review) and model-verdict guardrails: `revise` is trusted when confirmed findings or `missing_prerequisites` are present even alongside `unverified_claims` or `instructionManifest.omissions`, while `structural_conflicts` force `insufficient_evidence` and coverage gaps/omissions/unverified citations block `approve`.
+  - Aligned `grom review-plan` credential handling with `grom review-local` (`--credential gateway` and instance config inheritance) and recorded `engine`, `model`, and `effort` in `diagnostics`.
+
 ## [0.26.3] - 2026-12-09
 
 ### Fixed
