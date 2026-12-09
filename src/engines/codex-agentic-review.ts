@@ -52,6 +52,8 @@ interface CodexAgenticReviewOptions {
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly outputSchema: JsonValue;
   readonly sandboxResources?: AnalysisContainerResources;
+  readonly localOwnerPid?: number;
+  readonly profileLockOwner?: string;
   readonly turnDriver?: AgenticTurnDriver;
   readonly openSession?: typeof openAnalysisContainerSession;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
@@ -146,6 +148,7 @@ export function codexApiKeyBootstrapCommand(): readonly string[] {
 function containerDiagnostic(completion: AnalysisContainerResult): string {
   return (
     `container_outcome=${completion.outcome}; exit_code=${String(completion.exitCode)}; ` +
+    `${completion.oomKilled === true ? "oom_killed=true; " : ""}` +
     `stderr_bytes=${String(Buffer.byteLength(completion.stderr))}; ` +
     `stderr_digest=${digestJson(completion.stderr)}`
   );
@@ -214,6 +217,12 @@ export class CodexTurnDriver implements AgenticTurnDriver {
         ...(this.#options.sandboxResources === undefined
           ? {}
           : { resources: this.#options.sandboxResources }),
+        ...(this.#options.localOwnerPid === undefined
+          ? {}
+          : { localOwnerPid: this.#options.localOwnerPid }),
+        ...(this.#options.profileLockOwner === undefined
+          ? {}
+          : { profileLockOwner: this.#options.profileLockOwner }),
         signal: input.signal,
         providerControlPlane: this.#session.providerControlPlane,
       };
@@ -409,6 +418,9 @@ export class CodexAgenticReviewRunner {
       ...(this.#options.sandboxResources === undefined
         ? {}
         : { sandboxResources: this.#options.sandboxResources }),
+      ...(this.#options.localOwnerPid === undefined
+        ? {}
+        : { localOwnerPid: this.#options.localOwnerPid }),
       ...(this.#options.brokerFactory === undefined
         ? {}
         : { brokerFactory: this.#options.brokerFactory }),

@@ -27,6 +27,7 @@ export interface RepositoryToolBrokerOptions {
   readonly maxCommandOutputBytes: number;
   readonly maxWorkspaceBytes?: number;
   readonly sandboxResources?: AnalysisContainerResources;
+  readonly localOwnerPid?: number;
   readonly maxReadBytes?: number | "unlimited";
   readonly maxReadLines?: number | "unlimited";
   readonly maxSearchResults?: number;
@@ -562,6 +563,9 @@ export class RepositoryToolBroker {
       ...(this.#options.sandboxResources === undefined
         ? {}
         : { resources: this.#options.sandboxResources }),
+      ...(this.#options.localOwnerPid === undefined
+        ? {}
+        : { localOwnerPid: this.#options.localOwnerPid }),
       ...(signal === undefined ? {} : { signal }),
     });
     const output = visibleText(

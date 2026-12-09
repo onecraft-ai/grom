@@ -230,7 +230,8 @@ function harness(
       assertImageRuntime: (input) => {
         runtimeChecks.push(input);
       },
-      createAdapter: (input) => {
+      sweepLocalContainers: () => 0,
+      createAdapter: async (input) => {
         adapterInputs.push(input);
         stateRoots.push(input.stateRoot);
         return {
@@ -347,6 +348,8 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--repository", "acme"],
     ["main", "feature", "--repository", "acme/service/extra"],
     ["main", "feature", "--repository", "/service"],
+    ["main", "feature", "--lock-wait", "-1"],
+    ["main", "feature", "--lock-wait", "abc"],
   ]) {
     assert.equal(parseReviewLocalArguments(argv), null, JSON.stringify(argv));
   }
@@ -947,7 +950,7 @@ test("review-local ignores subscription credential from --config unless --creden
   mkdirSync(codexHome, { mode: 0o700 });
   writeFileSync(join(codexHome, "auth.json"), "{}\n", { mode: 0o600 });
   const hExplicit = harness(new InProcessReviewAdapter(cleanOutput), {
-    CODEX_HOME: codexHome,
+    GROM_LOCAL_CODEX_PROFILE: codexHome,
   });
   const explicitResult = await run(hExplicit, {
     engine: "codex",

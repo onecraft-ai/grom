@@ -28,7 +28,7 @@ In `api_key` and `gateway` modes the credential variables reach only the network
 
 ### Codex
 
-GROM runs Codex through `@openai/codex` (`codex app-server`) inside the Codex provider container. In `subscription` mode that container runs with a pre-authenticated Codex home mounted read/write, because Codex writes rotated tokens back to `auth.json`. For `grom serve` the home is the operator-supplied `GROM_CODEX_HOME`, and GROM reads the ChatGPT quota from it. For `grom review-local` GROM copies only `auth.json` from `$CODEX_HOME` (falling back to `~/.codex`) into a temporary isolated home and writes a rotated token back to the source file on exit.
+GROM runs Codex through `@openai/codex` (`codex app-server`) inside the Codex provider container. In `subscription` mode that container runs with a pre-authenticated Codex home mounted read/write, because Codex writes rotated tokens back to `auth.json`. For `grom serve` the home is the operator-supplied `GROM_CODEX_HOME`, and GROM reads the ChatGPT quota from it. For `grom review-local` GROM mounts a dedicated auth-only profile (`--codex-profile` or `GROM_LOCAL_CODEX_PROFILE`, mode `0700` with `auth.json` and no `config.toml`) under an exclusive lock held until the provider container stops.
 
 Two uses of this mode differ in substance:
 

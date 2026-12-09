@@ -5,10 +5,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -124,9 +126,79 @@ export function createAnalysisSnapshotDirectory(
 
 // Operator diagnostics are not analysis, and their directory need not share a parent with cleanup;
 // they clean up after themselves because `sweepAbandonedSnapshots` does not reach here.
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function writeLocalOwnerMarker(directory: string, pid: number = process.pid): void {
+  writeFileSync(
+    join(directory, ".grom-owner.json"),
+    JSON.stringify({ pid, startedAtMs: Date.now() }),
+    { mode: 0o600 },
+  );
+}
+
 export function createOperatorProbeDirectory(
   prefix: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): string {
-  return createStateDirectory("operator", prefix, environment);
+  const path = createStateDirectory("operator", prefix, environment);
+  writeLocalOwnerMarker(path);
+  return path;
+}
+
+export function sweepAbandonedLocalDirectories(
+  environment: NodeJS.ProcessEnv = process.env,
+): number {
+  const hostStatePath = resolveHostStatePath(environment);
+  const roots =
+    hostStatePath === null
+      ? [tmpdir()]
+      : [join(hostStatePath, "operator"), join(hostStatePath, "snapshots")];
+  let removed = 0;
+  for (const parent of roots) {
+    let entries: readonly string[];
+    try {
+      entries = existsSync(parent) ? readdirSync(parent) : [];
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (
+        !entry.startsWith("grom-review-local-") &&
+        !entry.startsWith("grom-git-review-") &&
+        !entry.startsWith("grom-git-snapshot-") &&
+        !entry.startsWith("grom-provider-control-") &&
+        !entry.startsWith("grom-claude-control-")
+      ) {
+        continue;
+      }
+      const directory = join(parent, entry);
+      const markerPath = join(directory, ".grom-owner.json");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(markerPath, "utf8"));
+      } catch {
+        continue;
+      }
+      const pid =
+        parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>).pid
+          : undefined;
+      if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) continue;
+      if (isProcessAlive(pid)) continue;
+      try {
+        rmSync(directory, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // Best-effort sweep for orphaned local probe directories.
+      }
+    }
+  }
+  return removed;
 }

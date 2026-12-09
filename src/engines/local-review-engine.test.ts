@@ -140,15 +140,45 @@ test("api_key credentials require non-empty provider keys", () => {
   );
 });
 
-test("Codex subscription requires a regular auth.json in CODEX_HOME", () => {
+test("Codex subscription requires a dedicated 0700 auth-only profile directory with auth.json", () => {
   const home = codexHome();
+  // `codexHome()` includes `config.toml`; a dedicated review-local profile must be auth-only.
+  assert.throws(
+    () =>
+      resolveLocalReviewProvider({
+        engine: "codex",
+        credential: "subscription",
+        environment: { GROM_LOCAL_CODEX_PROFILE: home },
+      }),
+    setupError(/must not contain config\.toml/u),
+  );
+  rmSync(join(home, "config.toml"));
   assert.deepEqual(
     resolveLocalReviewProvider({
       engine: "codex",
       credential: "subscription",
-      environment: { CODEX_HOME: home },
+      environment: { GROM_LOCAL_CODEX_PROFILE: home },
     }),
     { provider: "codex", credential: "subscription" },
+  );
+  assert.deepEqual(
+    resolveLocalReviewProvider({
+      engine: "codex",
+      credential: "subscription",
+      codexProfile: home,
+      environment: {},
+    }),
+    { provider: "codex", credential: "subscription" },
+  );
+  // Bare CODEX_HOME and GROM_CODEX_HOME are not accepted automatically.
+  assert.throws(
+    () =>
+      resolveLocalReviewProvider({
+        engine: "codex",
+        credential: "subscription",
+        environment: { CODEX_HOME: home, GROM_CODEX_HOME: home },
+      }),
+    setupError(/--codex-profile.*GROM_LOCAL_CODEX_PROFILE/u),
   );
   const empty = directory();
   assert.throws(
@@ -156,9 +186,9 @@ test("Codex subscription requires a regular auth.json in CODEX_HOME", () => {
       resolveLocalReviewProvider({
         engine: "codex",
         credential: "subscription",
-        environment: { CODEX_HOME: empty },
+        environment: { GROM_LOCAL_CODEX_PROFILE: empty },
       }),
-    setupError(/auth\.json.*codex login/su),
+    setupError(/auth\.json/u),
   );
   const authDirectory = directory();
   mkdirSync(join(authDirectory, "auth.json"));
@@ -167,10 +197,23 @@ test("Codex subscription requires a regular auth.json in CODEX_HOME", () => {
       resolveLocalReviewProvider({
         engine: "codex",
         credential: "subscription",
-        environment: { CODEX_HOME: authDirectory },
+        environment: { GROM_LOCAL_CODEX_PROFILE: authDirectory },
       }),
     setupError(/auth\.json/u),
   );
+  if (process.getuid?.() !== 0) {
+    const loose = directory(0o755);
+    writeFileSync(join(loose, "auth.json"), "{}\n");
+    assert.throws(
+      () =>
+        resolveLocalReviewProvider({
+          engine: "codex",
+          credential: "subscription",
+          environment: { GROM_LOCAL_CODEX_PROFILE: loose },
+        }),
+      setupError(/chmod 700/u),
+    );
+  }
 });
 
 test("Claude subscription requires GROM_CLAUDE_HOME as a private existing directory", () => {
@@ -272,8 +315,10 @@ test("gateway header credentials are listed as secrets and a malformed variable 
   );
 });
 
-test("the messages_api runtime refuses a subscription before any container starts", () => {
+test("the messages_api runtime refuses a subscription before any container starts", async () => {
   const home = directory();
+  const authOnly = directory();
+  writeFileSync(join(authOnly, "auth.json"), '{"tokens":"fixture"}\n');
   assert.throws(
     () =>
       resolveLocalReviewProvider({
@@ -285,9 +330,9 @@ test("the messages_api runtime refuses a subscription before any container start
     setupError(/messages_api runtime does not support --credential subscription/u),
   );
   const stateRoot = directory();
-  assert.throws(
-    () =>
-      createLocalReviewAdapter({
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
         provider: "claude",
         credential: "subscription",
         runtime: "messages_api",
@@ -307,7 +352,7 @@ test("the messages_api runtime refuses a subscription before any container start
       engine: "codex",
       credential: "subscription",
       runtime: "messages_api",
-      environment: { CODEX_HOME: codexHome() },
+      environment: { GROM_LOCAL_CODEX_PROFILE: authOnly },
     }),
     { provider: "codex", credential: "subscription" },
   );
@@ -626,97 +671,128 @@ test("hostile image references are rejected before any Docker call", () => {
   assert.deepEqual(calls, []);
 });
 
-test("Codex subscription adapter isolates only auth.json and cleans up idempotently", () => {
-  const home = codexHome();
+test("Codex subscription mounts dedicated profile directly and holds an exclusive lock until cleanup", async () => {
+  const home = directory();
+  writeFileSync(join(home, "auth.json"), '{"tokens":"fixture"}\n');
   const stateRoot = directory();
-  const created = createLocalReviewAdapter({
+  const stoppedOwners: string[] = [];
+  const created = await createLocalReviewAdapter({
     provider: "codex",
     credential: "subscription",
     providerImage: imageA,
     computeImage: imageB,
     model: "gpt-fixture",
     effort: "high",
-    environment: { CODEX_HOME: home },
+    environment: { GROM_LOCAL_CODEX_PROFILE: home },
+    ensureContainersStopped: (owner) => stoppedOwners.push(owner),
     stateRoot,
   });
-  const entries = readdirSync(stateRoot);
-  assert.equal(entries.length, 1);
-  const isolated = join(stateRoot, entries[0] as string);
-  assert.match(entries[0] as string, /^codex-home-/u);
-  assert.deepEqual(readdirSync(isolated), ["auth.json"]);
-  assert.equal(statSync(isolated).mode & 0o777, 0o700);
-  assert.equal(statSync(join(isolated, "auth.json")).mode & 0o777, 0o600);
+  // No tmpdir copy is created inside stateRoot; lockfile lives in the profile directory.
+  assert.deepEqual(readdirSync(stateRoot), []);
+  assert.equal(statSync(join(home, ".grom-profile.lock")).isFile(), true);
   assert.equal(created.adapter.descriptor.adapterId, "codex-subscription");
   assert.equal(created.adapter.descriptor.credentialMode, "chatgpt_subscription");
   assert.equal(created.adapter.descriptor.model, "gpt-fixture");
+  assert.equal(typeof created.adapter.observeQuota, "function");
   assert.deepEqual(created.toolCallCounts(), {});
+
+  // A second concurrent process/adapter on the same profile fails fast.
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
+        provider: "codex",
+        credential: "subscription",
+        providerImage: imageA,
+        computeImage: imageB,
+        model: "gpt-fixture",
+        effort: "high",
+        codexProfile: home,
+        lockWaitSeconds: 0,
+        ensureContainersStopped: (owner) => stoppedOwners.push(owner),
+        stateRoot,
+      }),
+    setupError(/currently locked by PID/u),
+  );
+
+  // --lock-wait is interruptible via AbortSignal.
+  const controller = new AbortController();
+  const waitPromise = createLocalReviewAdapter({
+    provider: "codex",
+    credential: "subscription",
+    providerImage: imageA,
+    computeImage: imageB,
+    model: "gpt-fixture",
+    effort: "high",
+    codexProfile: home,
+    lockWaitSeconds: 10,
+    signal: controller.signal,
+    ensureContainersStopped: (owner) => stoppedOwners.push(owner),
+    stateRoot,
+  });
+  controller.abort();
+  await assert.rejects(waitPromise, setupError(/Cancelled while waiting/u));
+
   created.cleanup();
-  assert.deepEqual(readdirSync(stateRoot), []);
+  assert.equal(statSync(join(home, ".grom-profile.lock"), { throwIfNoEntry: false }), undefined);
   created.cleanup();
-  assert.deepEqual(readdirSync(stateRoot), []);
+  assert.deepEqual(stoppedOwners, []);
 });
 
-test("Codex subscription cleanup persists rotated auth.json and skips invalid updates", () => {
-  const home = codexHome();
+test("Codex subscription recovers stale local dead-PID lock but refuses cross-host locks", async () => {
+  const { hostname } = await import("node:os");
+  const home = directory();
+  writeFileSync(join(home, "auth.json"), '{"tokens":"fixture"}\n');
   const stateRoot = directory();
-  const sourceAuth = join(home, "auth.json");
-  const first = createLocalReviewAdapter({
+  const staleOwner = "stale-owner-uuid";
+  writeFileSync(
+    join(home, ".grom-profile.lock"),
+    JSON.stringify({ pid: 999_999_999, hostId: hostname(), owner: staleOwner, startedAtMs: 1 }),
+    { mode: 0o600 },
+  );
+  const stoppedOwners: string[] = [];
+  const created = await createLocalReviewAdapter({
     provider: "codex",
     credential: "subscription",
     providerImage: imageA,
     computeImage: imageB,
     model: "gpt-fixture",
     effort: "high",
-    environment: { CODEX_HOME: home },
+    codexProfile: home,
+    ensureContainersStopped: (owner) => stoppedOwners.push(owner),
     stateRoot,
   });
-  const firstIso = join(stateRoot, readdirSync(stateRoot)[0] as string, "auth.json");
-  const rotated = JSON.stringify({ tokens: { access_token: "fresh", refresh_token: "rotated" } });
-  writeFileSync(firstIso, rotated, { mode: 0o600 });
-  first.cleanup();
-  assert.equal(readFileSync(sourceAuth, "utf8"), rotated);
+  assert.deepEqual(stoppedOwners, [staleOwner]);
+  created.cleanup();
 
-  const second = createLocalReviewAdapter({
-    provider: "codex",
-    credential: "subscription",
-    providerImage: imageA,
-    computeImage: imageB,
-    model: "gpt-fixture",
-    effort: "high",
-    environment: { CODEX_HOME: home },
-    stateRoot,
-  });
-  const secondIso = join(stateRoot, readdirSync(stateRoot)[0] as string, "auth.json");
-  writeFileSync(secondIso, "{corrupt json", { mode: 0o600 });
-  second.cleanup();
-  assert.equal(readFileSync(sourceAuth, "utf8"), rotated);
-
-  if (process.getuid?.() !== 0) {
-    const third = createLocalReviewAdapter({
-      provider: "codex",
-      credential: "subscription",
-      providerImage: imageA,
-      computeImage: imageB,
-      model: "gpt-fixture",
-      effort: "high",
-      environment: { CODEX_HOME: home },
-      stateRoot,
-    });
-    const thirdIso = join(stateRoot, readdirSync(stateRoot)[0] as string, "auth.json");
-    writeFileSync(thirdIso, JSON.stringify({ tokens: { refresh_token: "newer" } }), {
-      mode: 0o600,
-    });
-    chmodSync(sourceAuth, 0o400);
-    try {
-      assert.throws(() => third.cleanup(), setupError(/rotated auth\.json.*stale.*codex login/u));
-      assert.deepEqual(readdirSync(stateRoot), []);
-    } finally {
-      chmodSync(sourceAuth, 0o600);
-    }
-  }
+  // Cross-host lock must never be deleted even if the numeric PID does not exist locally.
+  writeFileSync(
+    join(home, ".grom-profile.lock"),
+    JSON.stringify({
+      pid: 999_999_999,
+      hostId: "other-container-hostname",
+      owner: "other-owner",
+      startedAtMs: 1,
+    }),
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
+        provider: "codex",
+        credential: "subscription",
+        providerImage: imageA,
+        computeImage: imageB,
+        model: "gpt-fixture",
+        effort: "high",
+        codexProfile: home,
+        ensureContainersStopped: (owner) => stoppedOwners.push(owner),
+        stateRoot,
+      }),
+    setupError(/other-container-hostname/u),
+  );
 });
 
-test("adapter descriptors match every supported provider and credential pair", () => {
+test("adapter descriptors match every supported provider and credential pair", async () => {
   const claudeHome = directory();
   const cases = [
     {
@@ -750,7 +826,7 @@ test("adapter descriptors match every supported provider and credential pair", (
   ] as const;
   for (const item of cases) {
     const stateRoot = directory();
-    const created = createLocalReviewAdapter({
+    const created = await createLocalReviewAdapter({
       provider: item.provider,
       credential: item.credential,
       providerImage: imageA,
@@ -770,7 +846,7 @@ test("adapter descriptors match every supported provider and credential pair", (
   }
 });
 
-test("adapter construction re-validates credentials and pinned images", () => {
+test("adapter construction re-validates credentials and pinned images", async () => {
   const stateRoot = directory();
   const base = {
     provider: "codex",
@@ -781,31 +857,31 @@ test("adapter construction re-validates credentials and pinned images", () => {
     effort: "xhigh",
     stateRoot,
   } as const;
-  assert.throws(
-    () => createLocalReviewAdapter({ ...base, environment: {} }),
+  await assert.rejects(
+    async () => await createLocalReviewAdapter({ ...base, environment: {} }),
     setupError(/OPENAI_API_KEY/u),
   );
-  assert.throws(
-    () =>
-      createLocalReviewAdapter({
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
         ...base,
         credential: "subscription",
-        environment: { CODEX_HOME: directory() },
+        environment: { GROM_LOCAL_CODEX_PROFILE: directory() },
       }),
     setupError(/auth\.json/u),
   );
-  assert.throws(
-    () =>
-      createLocalReviewAdapter({
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
         ...base,
         providerImage: "ghcr.io/onecraft-ai/grom-codex:0.16.0",
         environment: { OPENAI_API_KEY: "sk-openai" },
       }),
     setupError(/provider image must be pinned/u),
   );
-  assert.throws(
-    () =>
-      createLocalReviewAdapter({
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
         ...base,
         computeImage: "latest",
         environment: { OPENAI_API_KEY: "sk-openai" },
@@ -881,7 +957,7 @@ test("a local Claude review accepts only an image whose label fits the runtime",
   );
 });
 
-test("every local Claude engine receives the selected runtime", () => {
+test("every local Claude engine receives the selected runtime", async () => {
   const source = readFileSync("src/engines/local-review-engine.ts", "utf8");
   const constructions = [...source.matchAll(/new ClaudeSubscriptionEngine\(\{([\s\S]*?)\}\)/gu)];
   assert.equal(constructions.length, 3);
@@ -894,7 +970,7 @@ test("every local Claude engine receives the selected runtime", () => {
       { ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_CUSTOM_HEADERS: "x-api-key: k" },
     ],
   ] as const) {
-    const created = createLocalReviewAdapter({
+    const created = await createLocalReviewAdapter({
       provider: "claude",
       credential,
       runtime: "messages_api",
