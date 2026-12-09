@@ -22,10 +22,12 @@ Usage:
   grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
   grom queue replay --verify [--repo <owner/name|id>]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
-  grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
-      [--credential api_key|subscription|gateway] [--model <id>]
+  grom review-local <base> [<head>] [--head <rev> | --staged] [--repo-root <path>]
+      [--engine codex|claude] [--credential api_key|subscription|gateway]
+      [--codex-profile <dir>] [--lock-wait <seconds>] [--model <id>]
       [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]
-      [--task-file <path>] [--author-notes-file <path>]
+      [--language en|ru] [--task-file <path>] [--author-notes-file <path>]
+      [--memory-mb <n>] [--cpus <n>] [--pids-limit <n>]
       [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
 
 Options:

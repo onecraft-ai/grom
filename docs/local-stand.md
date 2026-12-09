@@ -14,7 +14,7 @@ The differences that matter:
 
 With `--format json`, `grom review-local` writes a single JSON object to stdout on exit code `0` conforming to [`schemas/local-review.v1.schema.json`](../schemas/local-review.v1.schema.json) (`src/review-local.ts`), including:
 
-1. `schemaVersion`: `"local-review.v1"`, `round` (`1`+ integer), `headKind` (`"commit" | "staged" | "working_tree"`).
+1. `schemaVersion`: `"local-review.v1"`, `round` (`1`+ integer), `headKind` (`"commit" | "staged" | "working_tree"`). With `--staged`, `headKind` is `"staged"` and `syntheticSnapshot` carries the snapshot's `parentSha` (the checkout's HEAD) and `treeSha` (the index tree). Its `headSha` identifies the synthetic snapshot outside repository history.
 2. `verdict`: final review verdict string (for example, `CHANGES_REQUIRED`).
 3. `reasonCodes`: array of verdict reason codes (for example, `rejected_candidate`, which also forces `INSUFFICIENT_EVIDENCE`).
 4. `repository`: `<owner>/<name>` label from `--repository` (default `local/repository`).

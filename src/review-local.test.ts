@@ -262,6 +262,10 @@ async function run(
     repository: { owner: "acme", name: "service" },
     ...overrides,
   };
+  return await runWithOptions(h, options);
+}
+
+async function runWithOptions(h: Harness, options: ReviewLocalOptions) {
   const code = await runReviewLocal(
     options,
     { stdout: (text) => h.stdout.push(text), stderr: (text) => h.stderr.push(text) },
@@ -317,6 +321,8 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
   const joined = pairs.map(([flag, value]) => `${flag}=${value}`);
   for (const argv of [
     ["HEAD~1", "HEAD", ...separate, "--pull"],
+    ["HEAD~1", "--head", "HEAD", ...separate, "--pull"],
+    ["HEAD~1", "--head=HEAD", ...joined, "--pull"],
     [...joined, "--pull", "HEAD~1", "HEAD"],
     [...separate.slice(0, 6), "HEAD~1", "--pull", ...joined.slice(3), "HEAD"],
   ]) {
@@ -332,6 +338,9 @@ test("argument parsing reports help and rejects every usage error class", () => 
     [],
     ["main"],
     ["main", "feature", "extra"],
+    ["main", "feature", "--head", "other"],
+    ["main", "--staged", "--staged"],
+    ["main", "--staged=true"],
     ["main", ""],
     ["main", "feature", "--unknown", "value"],
     ["main", "feature", "--unknown=value"],
@@ -363,6 +372,160 @@ test("argument parsing reports help and rejects every usage error class", () => 
   ]) {
     assert.equal(parseReviewLocalArguments(argv), null, JSON.stringify(argv));
   }
+});
+
+test("staged local review uses a shallow linked worktree's split index without changing the checkout", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "grom-review-local-staged-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const origin = join(root, "origin");
+  const repository = join(root, "repository");
+  const worktree = join(root, "worktree");
+  git(root, ["init", "-q", "-b", "main", origin]);
+  writeFileSync(join(origin, "mixed.txt"), "base\n");
+  writeFileSync(join(origin, "other.txt"), "tracked\n");
+  git(origin, ["add", "."]);
+  git(origin, ["commit", "-q", "-m", "initial"]);
+  git(origin, ["commit", "-q", "--allow-empty", "-m", "base"]);
+  git(root, ["clone", "-q", "--depth=1", `file://${origin}`, repository]);
+  git(repository, ["worktree", "add", "-qb", "feature", worktree]);
+  const parentSha = git(worktree, ["rev-parse", "HEAD"]).trim();
+  const headRef = git(worktree, ["symbolic-ref", "HEAD"]);
+  const refs = git(worktree, ["show-ref"]);
+  writeFileSync(join(worktree, "mixed.txt"), "staged edit\n");
+  writeFileSync(join(worktree, "added.txt"), "staged new file\n");
+  git(worktree, ["add", "mixed.txt", "added.txt"]);
+  git(worktree, ["update-index", "--split-index"]);
+  const indexPath = git(worktree, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "index",
+  ]).trim();
+  const indexBefore = readFileSync(indexPath);
+  const workingFiles = {
+    "mixed.txt": "staged edit\nunstaged edit in same file\n",
+    "other.txt": "unstaged edit in other file\n",
+    "added.txt": "unstaged replacement of staged addition\n",
+    "untracked.txt": "untracked file\n",
+  };
+  for (const [path, content] of Object.entries(workingFiles)) {
+    writeFileSync(join(worktree, path), content);
+  }
+  const sourceObjects = git(repository, ["count-objects", "-v"]);
+  const seen: { headSha: string; treeSha: string }[] = [];
+  for (const format of ["markdown", "json"]) {
+    const h = harness(
+      new InProcessReviewAdapter((request) => {
+        const { path, controllerRepositoryPath, reviewArtifacts } = request.snapshot;
+        assert.ok(controllerRepositoryPath && reviewArtifacts);
+        assert.equal(readFileSync(join(path, "mixed.txt"), "utf8"), "staged edit\n");
+        assert.equal(readFileSync(join(path, "added.txt"), "utf8"), "staged new file\n");
+        assert.equal(readFileSync(join(path, "other.txt"), "utf8"), "tracked\n");
+        assert.equal(existsSync(join(path, "untracked.txt")), false);
+        assert.equal(
+          git(controllerRepositoryPath, ["rev-parse", `${request.headSha}^1`]).trim(),
+          parentSha,
+        );
+        const treeSha = git(controllerRepositoryPath, [
+          "rev-parse",
+          `${request.headSha}^{tree}`,
+        ]).trim();
+        seen.push({ headSha: request.headSha, treeSha });
+        assert.deepEqual(
+          reviewArtifacts.inventory.map(({ path }) => path),
+          ["added.txt", "mixed.txt"],
+        );
+        const diff = readFileSync(reviewArtifacts.path, "utf8");
+        assert.match(diff, /^\+staged edit$/mu);
+        assert.match(diff, /^\+staged new file$/mu);
+        assert.doesNotMatch(diff, /unstaged|untracked|other\.txt/u);
+        return {
+          ...cleanOutput(request),
+          overview: {
+            purpose: "Review the staged edits.",
+            changes: [],
+            files: [{ path: "mixed.txt", role: "A file with staged and unstaged edits." }],
+          },
+          coverage: {
+            status: "complete",
+            context_manifest_digest: request.contextManifestDigest,
+            inventory_digest: reviewArtifacts.inventoryDigest,
+            reviewed: { count: 2, digest: digestJson(["added.txt", "mixed.txt"]) },
+            omitted: { count: 0, digest: digestJson([]) },
+          },
+        };
+      }),
+    );
+    const options = parseReviewLocalArguments([
+      "HEAD",
+      "--staged",
+      "--repo-root",
+      worktree,
+      "--format",
+      format,
+    ]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(h.adapter.requests.length, 1);
+    if (format === "json") {
+      const doc = JSON.parse(result.stdout) as Record<string, unknown>;
+      const schema = JSON.parse(
+        readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
+      );
+      const validate = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(schema);
+      assert.equal(validate(doc), true, JSON.stringify(validate.errors));
+      assert.equal(doc.headKind, "staged");
+      assert.deepEqual(doc.syntheticSnapshot, { parentSha, treeSha: seen[0]?.treeSha });
+      assert.equal(doc.headSha, seen[0]?.headSha);
+      assert.equal(doc.mergeBaseSha, parentSha);
+      assert.equal(typeof doc.markdown, "string");
+      assert.match(doc.markdown as string, /synthetic snapshot of the staged Git index/u);
+    } else {
+      assert.match(result.stdout, /synthetic snapshot of the staged Git index/u);
+    }
+    assertStateRemoved(h);
+    assert.equal(git(worktree, ["rev-parse", "HEAD"]).trim(), parentSha);
+    assert.equal(git(worktree, ["symbolic-ref", "HEAD"]), headRef);
+    assert.equal(git(worktree, ["show-ref"]), refs);
+    assert.deepEqual(readFileSync(indexPath), indexBefore);
+    assert.equal(git(repository, ["count-objects", "-v"]), sourceObjects);
+    for (const [path, content] of Object.entries(workingFiles)) {
+      assert.equal(readFileSync(join(worktree, path), "utf8"), content);
+    }
+  }
+  assert.deepEqual(seen[0], seen[1]);
+});
+
+test("--staged rejects both the explicit and positional head before setup", async () => {
+  for (const args of [["--head", "HEAD"], ["HEAD"]]) {
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const options = parseReviewLocalArguments(["HEAD", "--staged", ...args, "--format=json"]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /review-local failed: --staged is mutually exclusive with --head/u);
+    assert.match(result.stderr, /"code":"local_review_failed"/u);
+    assert.equal(h.imageRequests.length, 0);
+    assertStateRemoved(h);
+  }
+});
+
+test("--staged rejects an empty index diff even when the base differs from HEAD", async () => {
+  const h = harness(new InProcessReviewAdapter(cleanOutput));
+  const options = parseReviewLocalArguments(["HEAD~1", "--staged", "--format=json"]);
+  assert.ok(options && options !== "help");
+  const result = await runWithOptions(h, options);
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /review-local failed: --staged found no staged changes relative to HEAD/u,
+  );
+  assert.match(result.stderr, /"code":"local_review_failed"/u);
+  assert.equal(h.imageRequests.length, 0);
+  assertStateRemoved(h);
 });
 
 test("a local review prints Markdown with the plan body and the local run footer", async () => {
