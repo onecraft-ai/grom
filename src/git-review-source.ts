@@ -9,6 +9,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   rmSync,
@@ -605,7 +606,7 @@ function scanWorkspace(
             path,
           });
         }
-        if (!inside(root, resolved)) {
+        if (isAbsolute(readlinkSync(absolute)) || !inside(root, resolved)) {
           throw workspaceRejection(`exact-head workspace contains an unsafe symlink: ${path}`, {
             kind: "unsafe_symlink",
             path,

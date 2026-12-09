@@ -1,0 +1,357 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:local-review:v1",
+  "title": "GROM Local Review v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "round",
+        "headKind",
+        "verdict",
+        "reasonCodes",
+        "repository",
+        "baseSha",
+        "headSha",
+        "mergeBaseSha",
+        "policyHash",
+        "configurationHash",
+        "engine",
+        "usage",
+        "toolCalls",
+        "durationMs",
+        "passes",
+        "context",
+        "findings",
+        "suppressedFindings",
+        "carriedPriorFindings",
+        "delta",
+        "inlineComments",
+        "markdown",
+        "diagnostics"
+      ],
+      "properties": {
+        "schemaVersion": { "const": "local-review.v1" },
+        "round": { "type": "integer", "minimum": 1 },
+        "headKind": { "enum": ["commit", "staged", "working_tree"] },
+        "verdict": {
+          "enum": [
+            "CLEAN",
+            "NO_BLOCKERS",
+            "CHANGES_SUGGESTED",
+            "CHANGES_REQUIRED",
+            "INSUFFICIENT_EVIDENCE"
+          ]
+        },
+        "reasonCodes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "repository": { "type": "string", "minLength": 3 },
+        "baseSha": { "$ref": "#/$defs/gitObjectId" },
+        "headSha": { "$ref": "#/$defs/gitObjectId" },
+        "mergeBaseSha": { "$ref": "#/$defs/gitObjectId" },
+        "policyHash": { "$ref": "#/$defs/digest" },
+        "configurationHash": { "$ref": "#/$defs/digest" },
+        "engine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "provider",
+            "adapterId",
+            "model",
+            "effort",
+            "credentialMode",
+            "providerImage",
+            "computeImage"
+          ],
+          "properties": {
+            "provider": { "enum": ["codex", "claude"] },
+            "adapterId": { "type": "string", "minLength": 1 },
+            "model": { "type": "string", "minLength": 1 },
+            "effort": { "enum": ["medium", "high", "xhigh"] },
+            "credentialMode": { "type": "string", "minLength": 1 },
+            "providerImage": { "type": "string", "minLength": 1 },
+            "computeImage": { "type": "string", "minLength": 1 }
+          }
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weightedTokens", "toolCalls", "costMicrounits", "costMeasured"],
+          "properties": {
+            "weightedTokens": { "type": "integer", "minimum": 0 },
+            "toolCalls": { "type": "integer", "minimum": 0 },
+            "uncachedInputTokens": { "type": "integer", "minimum": 0 },
+            "cacheReadInputTokens": { "type": "integer", "minimum": 0 },
+            "cacheWriteInputTokens": { "type": "integer", "minimum": 0 },
+            "outputTokens": { "type": "integer", "minimum": 0 },
+            "reasoningTokens": { "type": "integer", "minimum": 0 },
+            "ttftMs": { "type": "integer", "minimum": 0 },
+            "providerDurationMs": { "type": "integer", "minimum": 0 },
+            "wallDurationMs": { "type": "integer", "minimum": 0 },
+            "promptChars": { "type": "integer", "minimum": 0 },
+            "stablePrefixChars": { "type": "integer", "minimum": 0 },
+            "costMicrounits": { "type": "null" },
+            "costMeasured": { "const": false }
+          }
+        },
+        "toolCalls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "byTool"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "byTool": {
+              "type": "object",
+              "additionalProperties": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "passes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["configured", "executed"],
+          "properties": {
+            "configured": { "type": "integer", "minimum": 1 },
+            "executed": { "const": 1 }
+          }
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["intent", "omissions"],
+          "properties": {
+            "intent": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status", "source_ids"],
+                  "properties": {
+                    "status": { "const": "linked_issues" },
+                    "source_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status", "source_id"],
+                  "properties": {
+                    "status": { "enum": ["pull_request_body", "operator_task"] },
+                    "source_id": { "type": "string", "minLength": 1 }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status", "reason"],
+                  "properties": {
+                    "status": { "const": "missing" },
+                    "reason": { "type": "string", "minLength": 1 }
+                  }
+                }
+              ]
+            },
+            "omissions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["subject", "reason", "material"],
+                "properties": {
+                  "subject": { "type": "string", "minLength": 1 },
+                  "reason": { "type": "string", "minLength": 1 },
+                  "material": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/publishedFinding" }
+        },
+        "suppressedFindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason", "finding"],
+            "properties": {
+              "reason": { "type": "string", "minLength": 1 },
+              "finding": { "$ref": "#/$defs/publishedFinding" }
+            }
+          }
+        },
+        "carriedPriorFindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["fingerprint", "category", "title", "location", "claim"],
+            "properties": {
+              "fingerprint": { "type": "string", "minLength": 1 },
+              "category": { "type": "string", "minLength": 1 },
+              "title": { "type": "string", "minLength": 1 },
+              "location": { "type": "object" },
+              "claim": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "delta": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["priorHeadSha", "closed", "open", "previouslyMissed"],
+              "properties": {
+                "priorHeadSha": {
+                  "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/gitObjectId" }]
+                },
+                "closed": { "type": "integer", "minimum": 0 },
+                "open": { "type": "integer", "minimum": 0 },
+                "previouslyMissed": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        "inlineComments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "line", "side", "body"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "line": { "type": "integer", "minimum": 1 },
+              "side": { "enum": ["LEFT", "RIGHT"] },
+              "body": { "type": "string" }
+            }
+          }
+        },
+        "markdown": { "type": "string" },
+        "diagnostics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["analysisCondition", "materialCoverage", "toolTrace", "phaseTimingsMs"],
+          "properties": {
+            "analysisCondition": {
+              "oneOf": [{ "type": "null" }, { "enum": ["complete", "budget_exhausted"] }]
+            },
+            "materialCoverage": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "complete",
+                "structuralConflict",
+                "instructionOmissions",
+                "sourceOmissions",
+                "materialContextGap"
+              ],
+              "properties": {
+                "complete": { "type": "boolean" },
+                "structuralConflict": { "type": "boolean" },
+                "instructionOmissions": { "type": "integer", "minimum": 0 },
+                "sourceOmissions": { "type": "integer", "minimum": 0 },
+                "materialContextGap": { "type": "boolean" }
+              }
+            },
+            "toolTrace": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "ordinal",
+                  "callId",
+                  "tool",
+                  "argumentsDigest",
+                  "responseDigest",
+                  "success"
+                ],
+                "properties": {
+                  "ordinal": { "type": "integer", "minimum": 0 },
+                  "callId": { "type": "string", "minLength": 1 },
+                  "tool": { "type": "string", "minLength": 1 },
+                  "argumentsDigest": { "$ref": "#/$defs/digest" },
+                  "responseDigest": { "$ref": "#/$defs/digest" },
+                  "success": { "type": "boolean" },
+                  "arguments": { "type": "object" },
+                  "observation": { "type": "object" }
+                }
+              }
+            },
+            "phaseTimingsMs": { "$ref": "#/$defs/phaseTimingsMs" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "status", "code", "message", "phaseTimingsMs"],
+      "properties": {
+        "schemaVersion": { "const": "local-review.v1" },
+        "status": { "const": "failed" },
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 },
+        "phaseTimingsMs": { "$ref": "#/$defs/phaseTimingsMs" }
+      }
+    }
+  ],
+  "$defs": {
+    "gitObjectId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "phaseTimingsMs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resolveMs",
+        "fetchAndSnapshotMs",
+        "contextMs",
+        "inferenceMs",
+        "validationMs",
+        "totalMs"
+      ],
+      "properties": {
+        "resolveMs": { "type": "integer", "minimum": 0 },
+        "fetchAndSnapshotMs": { "type": "integer", "minimum": 0 },
+        "contextMs": { "type": "integer", "minimum": 0 },
+        "inferenceMs": { "type": "integer", "minimum": 0 },
+        "validationMs": { "type": "integer", "minimum": 0 },
+        "totalMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "publishedFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "actionability", "category", "title", "body", "location"],
+      "properties": {
+        "severity": { "enum": ["low", "medium", "high", "critical"] },
+        "actionability": { "enum": ["informational", "suggested", "required"] },
+        "category": {
+          "enum": [
+            "correctness",
+            "security",
+            "reliability",
+            "performance",
+            "maintainability",
+            "testing",
+            "documentation",
+            "policy"
+          ]
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "body": { "type": "string", "minLength": 1 },
+        "suggestion": { "type": "string", "minLength": 1 },
+        "location": { "type": "object" },
+        "evidence": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  }
+}

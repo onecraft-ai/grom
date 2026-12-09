@@ -12,24 +12,27 @@ The differences that matter:
 
 ### `review-local` JSON output
 
-With `--format json`, `grom review-local` writes a single JSON object to stdout on exit code `0` with these 16 top-level keys in emitter order (`src/review-local.ts`):
+With `--format json`, `grom review-local` writes a single JSON object to stdout on exit code `0` conforming to [`schemas/local-review.v1.schema.json`](../schemas/local-review.v1.schema.json) (`src/review-local.ts`), including:
 
-1. `verdict`: final review verdict string (for example, `CHANGES_REQUIRED`).
-2. `reasonCodes`: array of verdict reason codes (for example, `rejected_candidate`, which also forces `INSUFFICIENT_EVIDENCE`).
-3. `repository`: `<owner>/<name>` label from `--repository` (default `local/repository`).
-4. `baseSha`, `headSha`, `mergeBaseSha`: resolved Git SHAs for the reviewed range.
-5. `engine`: `{ provider, adapterId, model, effort, credentialMode, providerImage, computeImage }`.
-6. `usage`: engine-reported `EngineUsage` with `weightedTokens`, `toolCalls`, `costMicrounits: null`, and `costMeasured: false` always present. Optional fields (`uncachedInputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens`, `outputTokens`, `reasoningTokens`, `ttftMs`, `providerDurationMs`, `wallDurationMs`, `promptChars`, `stablePrefixChars`) appear only when the provider reports them. Cost is never measured locally; the adapter's zero is never emitted as a measured free run.
-7. `toolCalls`: `{ total, byTool }` counted by the controller across every agentic tool call the run observed (repository, hosted web, and finding/completion protocol tools; distinct from engine-reported `usage.toolCalls`). Zero counts are dropped, and `byTool` entries are sorted by count descending, then by name.
-8. `durationMs`: elapsed run duration in milliseconds.
-9. `passes`: `{ configured, executed }`.
-10. `context`: `{ intent, omissions }`, where `intent` has `{ status: "missing", reason }` and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
-11. `findings`: non-rejected findings from `evaluated.decision.findings` that entered the verdict, with `confidence` removed (`withoutConfidence`). See [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for the finding object shape.
-12. `suppressedFindings`: quarantined `{ reason, finding }` entries (also without `confidence`): first policy-citation rejections (`policy_citation_missing`, `policy_citation_digest_unknown`, `policy_citation_path_mismatch`, `policy_citation_not_verbatim`, `policy_citation_too_short`), then validation rejections with `reason: "rejected_candidate"`. `findings` and `suppressedFindings` never overlap.
-13. `inlineComments`: array of `{ path, line, side, body }`.
-14. `markdown`: the full rendered review text (including `## Inline findings` when `inlineComments` is non-empty and the `## Local run` footer), identical to `--format markdown`.
+1. `schemaVersion`: `"local-review.v1"`, `round` (`1`+ integer), `headKind` (`"commit" | "staged" | "working_tree"`).
+2. `verdict`: final review verdict string (for example, `CHANGES_REQUIRED`).
+3. `reasonCodes`: array of verdict reason codes (for example, `rejected_candidate`, which also forces `INSUFFICIENT_EVIDENCE`).
+4. `repository`: `<owner>/<name>` label from `--repository` (default `local/repository`).
+5. `baseSha`, `headSha`, `mergeBaseSha`, `policyHash`, `configurationHash`: resolved Git SHAs and exact-base policy/configuration digests.
+6. `engine`: `{ provider, adapterId, model, effort, credentialMode, providerImage, computeImage }`.
+7. `usage`: engine-reported `EngineUsage` with `weightedTokens`, `toolCalls`, `costMicrounits: null`, and `costMeasured: false` always present. Optional fields (`uncachedInputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens`, `outputTokens`, `reasoningTokens`, `ttftMs`, `providerDurationMs`, `wallDurationMs`, `promptChars`, `stablePrefixChars`) appear only when the provider reports them. Cost is never measured locally; the adapter's zero is never emitted as a measured free run.
+8. `toolCalls`: `{ total, byTool }` counted by the controller across every agentic tool call the run observed (repository, hosted web, and finding/completion protocol tools; distinct from engine-reported `usage.toolCalls`). Zero counts are dropped, and `byTool` entries are sorted by count descending, then by name.
+9. `durationMs`: elapsed run duration in milliseconds.
+10. `passes`: `{ configured, executed }`.
+11. `context`: `{ intent, omissions }`, where `intent` has `{ status: "missing", reason }` when no local brief is supplied, and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
+12. `findings`: non-rejected findings from `evaluated.decision.findings` that entered the verdict, with `confidence` removed (`withoutConfidence`). See [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for the finding object shape.
+13. `suppressedFindings`: quarantined `{ reason, finding }` entries (also without `confidence`): first policy-citation rejections (`policy_citation_missing`, `policy_citation_digest_unknown`, `policy_citation_path_mismatch`, `policy_citation_not_verbatim`, `policy_citation_too_short`), then validation rejections with `reason: "rejected_candidate"`. `findings` and `suppressedFindings` never overlap.
+14. `carriedPriorFindings`, `delta`: prior findings carried forward and delta summary (`[]` and `null` in round 1).
+15. `inlineComments`: array of `{ path, line, side, body }`.
+16. `markdown`: the full rendered review text (including `## Inline findings` when `inlineComments` is non-empty and the `## Local run` footer), identical to `--format markdown`.
+17. `diagnostics`: `{ analysisCondition, materialCoverage, toolTrace, phaseTimingsMs }` (redacted tool trace, 4-part coverage breakdown, and per-phase timings).
 
-On exit code `1`, `review-local` writes nothing to stdout and prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value).
+On exit code `1`, `review-local` writes nothing to stdout and prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value), followed by `review-local failure-json: {...}` when `--format json` was requested.
 
 **Illustrative example** (placeholder SHAs, image IDs, and counts; `findings[]` element abbreviated — see [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for all finding fields):
 
