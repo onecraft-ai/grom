@@ -365,6 +365,33 @@ test("effort migration preserves existing invocations, their referenced events a
   });
 });
 
+test("effort migration tolerates an extra trailing column and non-empty legacy workflows", () => {
+  withDatabase((database) => {
+    applyMigrations(database, [loadMigration(1, "initial")]);
+    database.exec("ALTER TABLE model_invocations ADD COLUMN extra_legacy_col TEXT;");
+    database
+      .prepare(`INSERT INTO model_invocations (
+        id, run_id, installation_id, repository_id, workflow, state, quota_visibility,
+        usage_status, reserved_at_ms, provider, effort, extra_legacy_col
+      ) VALUES ('legacy-extra', 'run-1', ?, ?, 'pull_request_review', 'reserved', 'readable',
+        'pending', 1, 'codex', 'high', 'kept-before-drop')`)
+      .run(installationId, repositoryId);
+    assert.deepEqual(applyMigrations(database), [2]);
+    assert.equal(database.pragma("user_version", { simple: true }), 2);
+    const migrated = database
+      .prepare("SELECT id, effort FROM model_invocations WHERE id = 'legacy-extra'")
+      .get() as { id: string; effort: string } | undefined;
+    assert.deepEqual(migrated, { id: "legacy-extra", effort: "high" });
+    database
+      .prepare(`INSERT INTO model_invocations (
+        id, run_id, installation_id, repository_id, workflow, state, quota_visibility,
+        usage_status, reserved_at_ms, provider, effort
+      ) VALUES ('historical-workflow', 'run-2', ?, ?, 'historical_workflow', 'reserved', 'readable',
+        'pending', 1, 'codex', 'low')`)
+      .run(installationId, repositoryId);
+  });
+});
+
 test("migration is idempotent and checksum-verified after reopen", () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-migration-"));
   const path = join(directory, "grom.sqlite");

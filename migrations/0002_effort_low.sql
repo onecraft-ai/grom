@@ -4,9 +4,7 @@ CREATE TABLE model_invocations_new (
   run_id TEXT,
   installation_id TEXT NOT NULL CHECK (length(installation_id) > 0),
   repository_id TEXT NOT NULL CHECK (length(repository_id) > 0),
-  workflow TEXT NOT NULL CHECK (workflow IN (
-    'pull_request_review', 'issue_triage', 'issue_triage_preflight', 'issue_specification'
-  )),
+  workflow TEXT NOT NULL CHECK (length(workflow) > 0),
   state TEXT NOT NULL CHECK (state IN ('reserved', 'completed', 'failed', 'cancelled')),
   quota_visibility TEXT NOT NULL CHECK (
     quota_visibility IN ('readable', 'unreadable', 'not_applicable')
@@ -68,7 +66,82 @@ CREATE TABLE model_invocations_new (
   CHECK (usage_status = 'measured' OR usage_json IS NULL)
 ) STRICT;
 
-INSERT INTO model_invocations_new SELECT * FROM model_invocations;
+INSERT INTO model_invocations_new (
+  id,
+  run_id,
+  installation_id,
+  repository_id,
+  workflow,
+  state,
+  quota_visibility,
+  usage_status,
+  usage_json,
+  response_digest,
+  failure_code,
+  terminal_reason,
+  reserved_at_ms,
+  execution_started_at_ms,
+  cancel_requested_at_ms,
+  finished_at_ms,
+  assignment_id,
+  provider,
+  model,
+  effort,
+  invocation_role,
+  primary_invocation_id,
+  fallback_reason,
+  usage_version,
+  prompt_chars,
+  stable_prefix_chars,
+  ttft_ms,
+  provider_duration_ms,
+  wall_duration_ms,
+  attempt_id,
+  output_contract_version,
+  tool_trace_digest,
+  tool_trace_json,
+  evidence_observations_json,
+  analysis_condition,
+  accepted_output_json
+)
+SELECT
+  id,
+  run_id,
+  installation_id,
+  repository_id,
+  workflow,
+  state,
+  quota_visibility,
+  usage_status,
+  usage_json,
+  response_digest,
+  failure_code,
+  terminal_reason,
+  reserved_at_ms,
+  execution_started_at_ms,
+  cancel_requested_at_ms,
+  finished_at_ms,
+  assignment_id,
+  provider,
+  model,
+  effort,
+  invocation_role,
+  primary_invocation_id,
+  fallback_reason,
+  usage_version,
+  prompt_chars,
+  stable_prefix_chars,
+  ttft_ms,
+  provider_duration_ms,
+  wall_duration_ms,
+  attempt_id,
+  output_contract_version,
+  tool_trace_digest,
+  tool_trace_json,
+  evidence_observations_json,
+  analysis_condition,
+  accepted_output_json
+FROM model_invocations;
 DROP TABLE model_invocations;
 ALTER TABLE model_invocations_new RENAME TO model_invocations;
 
