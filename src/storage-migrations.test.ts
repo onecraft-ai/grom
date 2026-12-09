@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -912,4 +912,197 @@ test("a migration directory URL without a trailing slash still loads from that d
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+function schemaSnapshot(database: Database.Database) {
+  const normalizeSql = (sql: string | null) =>
+    sql === null ? null : sql.replace(/\s+/gu, " ").trim();
+  const tables = (
+    database
+      .prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as Array<{ name: string; sql: string | null }>
+  ).map(({ name, sql }) => ({
+    name,
+    sql: normalizeSql(sql),
+    columns: database.prepare(`PRAGMA table_info(${name})`).all(),
+  }));
+  const indexes = (
+    database
+      .prepare(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as Array<{ name: string; tbl_name: string; sql: string | null }>
+  ).map(({ name, tbl_name, sql }) => ({
+    name,
+    tbl_name,
+    sql: normalizeSql(sql),
+  }));
+  const triggersAndViews = (
+    database
+      .prepare(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') ORDER BY type, name",
+      )
+      .all() as Array<{ type: string; name: string; tbl_name: string; sql: string | null }>
+  ).map(({ type, name, tbl_name, sql }) => ({
+    type,
+    name,
+    tbl_name,
+    sql: normalizeSql(sql),
+  }));
+  return { tables, indexes, triggersAndViews };
+}
+
+function insertLegacyModelInvocation(
+  database: Database.Database,
+  options: {
+    readonly id: string;
+    readonly workflow: "pull_request_review" | "issue_implementation";
+    readonly legacyPassValue: "reference_repair" | null;
+  },
+): void {
+  database
+    .prepare(
+      `INSERT INTO model_invocations (
+        id, run_id, installation_id, repository_id, workflow, state,
+        quota_visibility, usage_status, usage_json, response_digest,
+        reserved_at_ms, finished_at_ms, provider, effort, correction_pass
+      ) VALUES (
+        ?, 'run-1', ?, ?, ?, 'completed',
+        'readable', 'measured', '{}', ?,
+        1, 2, 'codex', 'high', ?
+      )`,
+    )
+    .run(
+      options.id,
+      installationId,
+      repositoryId,
+      options.workflow,
+      digest("4"),
+      options.legacyPassValue,
+    );
+}
+
+test("migration 0002 upgrades legacy pre-0.16 databases to match a fresh schema", () => {
+  const legacySchema = readFileSync(
+    new URL("../fixtures/migrations/legacy-pre-0.16/schema.sql", import.meta.url),
+    "utf8",
+  );
+  const fresh = new Database(":memory:");
+  const legacy = new Database(":memory:");
+  try {
+    applyMigrations(fresh);
+    legacy.exec(legacySchema);
+    insertLegacyModelInvocation(legacy, {
+      id: "inv-keep",
+      workflow: "pull_request_review",
+      legacyPassValue: "reference_repair",
+    });
+    legacy
+      .prepare(
+        `INSERT INTO review_analysis_records (
+          invocation_id, run_id, context_manifest_json, context_manifest_digest,
+          inventory_json, inventory_digest, changed_count, diff_digest,
+          request_prompt_digest, provider_prompt_digest, tool_trace_digest,
+          analysis_status, created_at_ms, finished_at_ms
+        ) VALUES ('inv-keep', 'run-1', '{}', ?, '[]', ?, 0, ?, ?, ?, ?, 'complete', 1, 2)`,
+      )
+      .run(digest("1"), digest("2"), digest("3"), digest("4"), digest("5"), digest("6"));
+    insertLegacyModelInvocation(legacy, {
+      id: "inv-retired",
+      workflow: "issue_implementation",
+      legacyPassValue: null,
+    });
+
+    assert.deepEqual(applyMigrations(legacy), [2]);
+    assert.deepEqual(applyMigrations(legacy), []);
+    assert.equal(legacy.pragma("user_version", { simple: true }), latestMigrationVersion);
+    assert.deepEqual(legacy.pragma("foreign_key_check"), []);
+    assert.deepEqual(schemaSnapshot(legacy), schemaSnapshot(fresh));
+
+    const kept = legacy
+      .prepare("SELECT id, workflow, provider, model, effort FROM model_invocations ORDER BY id")
+      .all() as Array<{
+      id: string;
+      workflow: string;
+      provider: string;
+      model: string | null;
+      effort: string | null;
+    }>;
+    assert.deepEqual(kept, [
+      {
+        id: "inv-keep",
+        workflow: "pull_request_review",
+        provider: "codex",
+        model: null,
+        effort: "high",
+      },
+    ]);
+    assert.equal(legacy.prepare("SELECT COUNT(*) FROM review_analysis_records").pluck().get(), 1);
+  } finally {
+    fresh.close();
+    legacy.close();
+  }
+});
+
+test("migration 0002 rolls back cleanly when a retired issue_implementation row is referenced by FK", () => {
+  const legacySchema = readFileSync(
+    new URL("../fixtures/migrations/legacy-pre-0.16/schema.sql", import.meta.url),
+    "utf8",
+  );
+  withDatabase((database) => {
+    database.exec(legacySchema);
+    insertLegacyModelInvocation(database, {
+      id: "inv-retired-fk",
+      workflow: "issue_implementation",
+      legacyPassValue: null,
+    });
+    database
+      .prepare(
+        `INSERT INTO review_analysis_records (
+          invocation_id, run_id, context_manifest_json, context_manifest_digest,
+          inventory_json, inventory_digest, changed_count, diff_digest,
+          request_prompt_digest, provider_prompt_digest, tool_trace_digest,
+          analysis_status, created_at_ms, finished_at_ms
+        ) VALUES ('inv-retired-fk', 'run-1', '{}', ?, '[]', ?, 0, ?, ?, ?, ?, 'complete', 1, 2)`,
+      )
+      .run(digest("1"), digest("2"), digest("3"), digest("4"), digest("5"), digest("6"));
+
+    assert.throws(() => applyMigrations(database), /violated foreign keys/u);
+    assert.throws(() => applyMigrations(database), /violated foreign keys/u);
+    assert.equal(database.pragma("user_version", { simple: true }), 1);
+    assert.equal(database.pragma("foreign_keys", { simple: true }), 1);
+    assert.equal(database.prepare("SELECT COUNT(*) FROM schema_migrations").pluck().get(), 1);
+    assert.equal(database.prepare("SELECT COUNT(*) FROM model_invocations").pluck().get(), 1);
+    const columns = (
+      database.prepare("PRAGMA table_info(model_invocations)").all() as Array<{ name: string }>
+    ).map(({ name }) => name);
+    assert.equal(columns.includes("correction_pass"), true);
+  });
+});
+
+test("migration 0002 fails closed when model_invocations has an unknown or missing column", () => {
+  const legacySchema = readFileSync(
+    new URL("../fixtures/migrations/legacy-pre-0.16/schema.sql", import.meta.url),
+    "utf8",
+  );
+  withDatabase((database) => {
+    database.exec(legacySchema);
+    database.exec("ALTER TABLE model_invocations ADD COLUMN unknown_extra TEXT;");
+    assert.throws(
+      () => applyMigrations(database),
+      /cannot normalize model_invocations.*unknown_extra/u,
+    );
+    assert.equal(database.pragma("user_version", { simple: true }), 1);
+  });
+  withDatabase((database) => {
+    database.exec(legacySchema);
+    database.exec("ALTER TABLE model_invocations DROP COLUMN accepted_output_json;");
+    assert.throws(
+      () => applyMigrations(database),
+      /cannot normalize model_invocations.*missing: \[accepted_output_json\]/u,
+    );
+    assert.equal(database.pragma("user_version", { simple: true }), 1);
+  });
 });

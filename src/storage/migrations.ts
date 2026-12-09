@@ -122,6 +122,77 @@ function verifyAppliedMigrations(
   }
 }
 
+const initialModelInvocationColumns: readonly string[] = [
+  "id",
+  "run_id",
+  "installation_id",
+  "repository_id",
+  "workflow",
+  "state",
+  "quota_visibility",
+  "usage_status",
+  "usage_json",
+  "response_digest",
+  "failure_code",
+  "terminal_reason",
+  "reserved_at_ms",
+  "execution_started_at_ms",
+  "cancel_requested_at_ms",
+  "finished_at_ms",
+  "assignment_id",
+  "provider",
+  "model",
+  "effort",
+  "invocation_role",
+  "primary_invocation_id",
+  "fallback_reason",
+  "usage_version",
+  "prompt_chars",
+  "stable_prefix_chars",
+  "ttft_ms",
+  "provider_duration_ms",
+  "wall_duration_ms",
+  "attempt_id",
+  "output_contract_version",
+  "tool_trace_digest",
+  "tool_trace_json",
+  "evidence_observations_json",
+  "analysis_condition",
+  "accepted_output_json",
+];
+
+// Legacy pre-0.16 databases carried a retired `correction_pass` column and `issue_implementation`
+// rows; normalize both before running `0002_effort_low.sql` without altering its published SQL.
+function normalizeLegacyModelInvocationsBeforeEffortLow(database: Database.Database): void {
+  const columns = (
+    database.prepare("PRAGMA table_info(model_invocations)").all() as Array<{ name: string }>
+  ).map(({ name }) => name);
+  const expectedSet = new Set(initialModelInvocationColumns);
+  const actualSet = new Set(columns);
+  const missing = initialModelInvocationColumns.filter((name) => !actualSet.has(name));
+  const extra = columns.filter((name) => !expectedSet.has(name));
+  if (missing.length > 0 || extra.some((name) => name !== "correction_pass")) {
+    throw new Error(
+      `migration 2 cannot normalize model_invocations (missing: [${missing.join(", ")}], unexpected: [${extra.join(", ")}])`,
+    );
+  }
+  if (extra.includes("correction_pass")) {
+    database.exec("ALTER TABLE model_invocations DROP COLUMN correction_pass;");
+  }
+  const normalizedColumns = (
+    database.prepare("PRAGMA table_info(model_invocations)").all() as Array<{ name: string }>
+  ).map(({ name }) => name);
+  if (
+    normalizedColumns.length !== initialModelInvocationColumns.length ||
+    normalizedColumns.some((name, index) => name !== initialModelInvocationColumns[index])
+  ) {
+    throw new Error(
+      "migration 2 cannot normalize model_invocations because column order does not match 0001_initial.sql",
+    );
+  }
+  database.prepare("DELETE FROM model_invocations WHERE workflow = 'issue_implementation'").run();
+}
+
 function applyMigration(
   database: Database.Database,
   migration: Migration,
@@ -132,6 +203,9 @@ function applyMigration(
   if (rebuildsReferencedTable) database.pragma("foreign_keys = OFF");
   try {
     database.exec("BEGIN EXCLUSIVE");
+    if (rebuildsReferencedTable) {
+      normalizeLegacyModelInvocationsBeforeEffortLow(database);
+    }
     database.exec(migration.sql);
     if (
       rebuildsReferencedTable &&
