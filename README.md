@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
-    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.26.3-0969DA?style=flat-square" alt="Version 0.26.3" /></a>
+    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.27.0-0969DA?style=flat-square" alt="Version 0.27.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2DA44E?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-26-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 26" />
     <img src="https://img.shields.io/badge/containers-Docker%20hardened-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker hardened" />
@@ -203,14 +203,14 @@ docker build -t grom:dev .
 docker build -t grom-codex:dev -f docker/codex.Dockerfile .
 ```
 
-Once a release (such as `0.26.3`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.26.3` and `--image ghcr.io/onecraft-ai/grom-codex:0.26.3` wherever the commands below say `grom:dev` and `grom-codex:dev`:
+Once a release (such as `0.27.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.27.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.27.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
 
 ```bash
-docker pull ghcr.io/onecraft-ai/grom:0.26.3
-docker pull ghcr.io/onecraft-ai/grom-codex:0.26.3   # or pass --pull to review-local
+docker pull ghcr.io/onecraft-ai/grom:0.27.0
+docker pull ghcr.io/onecraft-ai/grom-codex:0.27.0   # or pass --pull to review-local
 ```
 
-Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.26.3` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.26.3`:
+Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.27.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.27.0`:
 
 ```bash
 GROM_CLAUDE_CONTEXT="$PWD" \
@@ -246,7 +246,7 @@ rm -rf "$state"
 - `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
 - `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
 
-Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.26.3` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.27.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
 
 Codex with your own ChatGPT subscription, for a personal local run on your own machine only: create a dedicated auth-only profile directory (`chmod 700 "$codex_profile"`, containing only `auth.json` and no `config.toml` so user MCP servers never enter the review sandbox), replace `-e OPENAI_API_KEY` with the two lines below (mounted at the same path on host and in the coordinator container), and add `--engine codex --credential subscription` after `review-local main HEAD`. `review-local` mounts that directory directly and holds an exclusive lock (`.grom-profile.lock`) until the provider container stops, preventing single-use refresh-token races (`--lock-wait <seconds>` waits instead of failing fast). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
@@ -331,7 +331,7 @@ From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t gr
 node dist/cli.js review-local <base> <head> --engine codex --credential subscription --codex-profile <auth-only-dir> --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
-Once `0.26.3` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.26.3` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.26.3`.
+Once `0.27.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.27.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.27.0`.
 
 | Revision range (`onecraft-ai/grom`) | Change under review | Outcome | Tool calls | Duration | Weighted tokens (uncached input / cache-read input / output / reasoning) | Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -360,7 +360,7 @@ To try a review on your own repository before installing the GitHub App, see [5-
 
 ### 1. Scaffold an Instance Directory
 
-The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.26.3` for release `v0.26.3`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
+The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.27.0` for release `v0.27.0`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
 
 ```bash
 mkdir -p grom-instance
@@ -404,7 +404,7 @@ The optional Claude provider runs in one of two images, and `GROM_CLAUDE_IMAGE` 
 ```bash
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.26.3
+docker image inspect --format '{{.Id}}' grom-claude:0.27.0
 ```
 
 ### 3. Configure & Start the Stack
