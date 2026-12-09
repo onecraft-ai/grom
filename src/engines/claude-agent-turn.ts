@@ -34,6 +34,7 @@ interface ClaudeAgentTurnOptions {
   readonly effort: "medium" | "high" | "xhigh";
   readonly forbiddenCredentialValues: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
+  readonly localOwnerPid?: number;
   readonly openSession?: typeof openAnalysisContainerSession;
   readonly now?: () => number;
 }
@@ -167,10 +168,16 @@ function completedUsage(value: unknown): AgenticTurnResult["usage"] | null {
   };
 }
 
-function containerDiagnostics(outcome: string, exitCode: number | null, stderr: string): string {
+function containerDiagnostics(
+  outcome: string,
+  exitCode: number | null,
+  stderr: string,
+  oomKilled = false,
+): string {
   return (
     `Claude review container ended as ${outcome}; ` +
-    `exit_code=${String(exitCode)}; stderr_bytes=${String(Buffer.byteLength(stderr))}; ` +
+    `exit_code=${String(exitCode)}; ${oomKilled ? "oom_killed=true; " : ""}` +
+    `stderr_bytes=${String(Buffer.byteLength(stderr))}; ` +
     `stderr_digest=${digestJson(stderr)}`
   );
 }
@@ -207,7 +214,7 @@ function messagesInterruption(
     timedOut ? "Claude review turn deadline elapsed" : "Claude review turn was cancelled",
     timedOut ? "timeout" : "cancelled",
     null,
-    `${containerDiagnostics(completion.outcome, completion.exitCode, completion.stderr)}${partialSuffix}`,
+    `${containerDiagnostics(completion.outcome, completion.exitCode, completion.stderr, completion.oomKilled === true)}${partialSuffix}`,
     fullMeasured ? measuredAgenticUsage(usage, toolCalls, "claude") : null,
   );
 }
@@ -302,6 +309,9 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
       ...(this.#options.sandboxResources === undefined
         ? {}
         : { resources: this.#options.sandboxResources }),
+      ...(this.#options.localOwnerPid === undefined
+        ? {}
+        : { localOwnerPid: this.#options.localOwnerPid }),
       signal: input.signal,
       providerControlPlane: this.#access.controlPlane,
     };
@@ -537,7 +547,12 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
         : undefined;
       if (interruption !== undefined) throw interruption;
       throw new Error(
-        containerDiagnostics(completion.outcome, completion.exitCode, completion.stderr),
+        containerDiagnostics(
+          completion.outcome,
+          completion.exitCode,
+          completion.stderr,
+          completion.oomKilled === true,
+        ),
       );
     }
     if (terminal === undefined) throw new Error("Claude review container returned no terminal");

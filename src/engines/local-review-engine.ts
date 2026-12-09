@@ -1,12 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { linkSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   AnalysisContainerNotStartedError,
+  ensureOwnerContainersStopped,
   trustedDockerExecutable,
 } from "../analysis-container.js";
 import { createAnalysisEnvironment } from "../analysis-process.js";
+import { isProcessAlive } from "../runtime-paths.js";
 import { GROM_VERSION } from "../version.js";
 import type { ClaudeRuntimeMode } from "./claude-agent-turn.js";
 import { claudeMessagesGatewayReady, parseAnthropicCustomHeaders } from "./claude-auth-status.js";
@@ -46,15 +50,184 @@ function present(environment: NodeJS.ProcessEnv, name: string): boolean {
   return (environment[name] ?? "").trim().length > 0;
 }
 
-function codexHomeDirectory(environment: NodeJS.ProcessEnv): string {
-  const configured = environment.CODEX_HOME;
-  return configured !== undefined && configured.trim().length > 0
-    ? configured
-    : join(homedir(), ".codex");
-}
-
 function isRegularFile(path: string): boolean {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+function resolveCodexProfileDirectory(
+  environment: NodeJS.ProcessEnv,
+  codexProfile?: string,
+): string {
+  const raw =
+    codexProfile !== undefined && codexProfile.trim().length > 0
+      ? codexProfile.trim()
+      : (environment.GROM_LOCAL_CODEX_PROFILE ?? "").trim();
+  if (raw.length === 0) {
+    throw new LocalReviewSetupError(
+      "Codex subscription review requires a dedicated auth-only profile directory via " +
+        "--codex-profile <dir> or GROM_LOCAL_CODEX_PROFILE (mode 0700 with auth.json and no " +
+        "config.toml); ~/.codex and GROM_CODEX_HOME are not shared automatically.",
+    );
+  }
+  const stat = statSync(raw, { throwIfNoEntry: false });
+  if (stat === undefined || !stat.isDirectory()) {
+    throw new LocalReviewSetupError(
+      `Codex subscription profile directory does not exist or is not a directory: ${raw}`,
+    );
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new LocalReviewSetupError(
+      `Codex subscription profile ${raw} must not be accessible to group or others; run \`chmod 700\` on it.`,
+    );
+  }
+  const canonical = realpathSync(raw);
+  const authFile = join(canonical, "auth.json");
+  if (!isRegularFile(authFile)) {
+    throw new LocalReviewSetupError(
+      `Codex subscription review requires a signed-in auth.json in ${canonical}; none was found at ${authFile}.`,
+    );
+  }
+  if (statSync(join(canonical, "config.toml"), { throwIfNoEntry: false }) !== undefined) {
+    throw new LocalReviewSetupError(
+      `Codex subscription profile ${canonical} must be auth-only and must not contain config.toml; ` +
+        "use a dedicated profile directory so user MCP servers and settings cannot enter the review sandbox.",
+    );
+  }
+  return canonical;
+}
+
+function tryPublishLockFile(lockPath: string, payload: string): boolean {
+  const staging = `${lockPath}.tmp-${String(process.pid)}-${randomUUID()}`;
+  writeFileSync(staging, payload, { flag: "wx", mode: 0o600 });
+  try {
+    linkSync(staging, lockPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  } finally {
+    rmSync(staging, { force: true });
+  }
+}
+
+async function acquireCodexProfileLock(input: {
+  readonly profileDir: string;
+  readonly lockWaitSeconds: number;
+  readonly signal?: AbortSignal;
+  readonly onStaleOwner: (owner: string) => void;
+}): Promise<{ readonly lockPath: string; readonly lockOwner: string }> {
+  const lockPath = join(input.profileDir, ".grom-profile.lock");
+  const lockOwner = randomUUID();
+  const hostId = hostname();
+  const payload = JSON.stringify({
+    pid: process.pid,
+    hostId,
+    owner: lockOwner,
+    startedAtMs: Date.now(),
+  });
+  const deadline = Date.now() + Math.max(0, input.lockWaitSeconds) * 1000;
+  for (;;) {
+    if (input.signal?.aborted) {
+      throw new LocalReviewSetupError(
+        `Cancelled while waiting for Codex subscription profile lock ${input.profileDir}.`,
+      );
+    }
+    if (tryPublishLockFile(lockPath, payload)) {
+      return { lockPath, lockOwner };
+    }
+    let holderPid: number | null = null;
+    let holderHostId: string | null = null;
+    let holderOwner: string | null = null;
+    let readable = false;
+    try {
+      const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+      readable = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+      if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+        holderPid = parsed.pid;
+      }
+      if (typeof parsed.hostId === "string" && parsed.hostId.length > 0) {
+        holderHostId = parsed.hostId;
+      }
+      if (typeof parsed.owner === "string" && parsed.owner.length > 0) {
+        holderOwner = parsed.owner;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      // Corrupt/unreadable lockfile: fail closed unless waiting clears it.
+    }
+    const staleLocal =
+      readable &&
+      holderHostId === hostId &&
+      holderPid !== null &&
+      !isProcessAlive(holderPid) &&
+      holderOwner !== null;
+    if (staleLocal) {
+      const reclaimLockPath = `${lockPath}.reclaim`;
+      if (tryPublishLockFile(reclaimLockPath, payload)) {
+        try {
+          // Confirm no Docker container from that owner is still running before reclaiming.
+          input.onStaleOwner(holderOwner as string);
+          try {
+            const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+            if (current.owner === holderOwner) {
+              rmSync(lockPath, { force: true });
+            }
+          } catch {
+            // Another process already removed or replaced it.
+          }
+        } finally {
+          rmSync(reclaimLockPath, { force: true });
+        }
+        continue;
+      }
+      // If `.reclaim` is held by a dead local process, remove it; otherwise fall through to wait/fail-fast.
+      try {
+        const reclaimParsed = JSON.parse(readFileSync(reclaimLockPath, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        if (
+          reclaimParsed.hostId === hostId &&
+          typeof reclaimParsed.pid === "number" &&
+          Number.isSafeInteger(reclaimParsed.pid) &&
+          reclaimParsed.pid > 0 &&
+          !isProcessAlive(reclaimParsed.pid)
+        ) {
+          rmSync(reclaimLockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // Unreadable/missing `.reclaim` falls through to the bounded wait/fail-fast path.
+      }
+    }
+    const remaining = deadline - Date.now();
+    if (remaining > 0) {
+      try {
+        await delay(Math.min(200, remaining), undefined, {
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+      } catch {
+        throw new LocalReviewSetupError(
+          `Cancelled while waiting for Codex subscription profile lock ${input.profileDir}.`,
+        );
+      }
+      continue;
+    }
+    const holderDetail =
+      holderPid === null
+        ? "another process"
+        : holderHostId !== null && holderHostId !== hostId
+          ? `PID ${String(holderPid)} on host ${holderHostId}`
+          : `PID ${String(holderPid)}`;
+    const crossHostHint =
+      holderHostId !== null && holderHostId !== hostId
+        ? ` If that containerized run already exited, remove ${lockPath} manually after confirming its container stopped.`
+        : "";
+    throw new LocalReviewSetupError(
+      `Codex subscription profile ${input.profileDir} is currently locked by ${holderDetail}; ` +
+        `wait for it to finish, pass --lock-wait <seconds>, use a separate --codex-profile, or use --credential api_key.${crossHostHint}`,
+    );
+  }
 }
 
 function assertLocalReviewCredential(
@@ -62,6 +235,7 @@ function assertLocalReviewCredential(
   credential: LocalReviewCredential,
   environment: NodeJS.ProcessEnv,
   runtime: ClaudeRuntimeMode,
+  codexProfile?: string,
 ): void {
   if (!providers.includes(provider)) {
     throw new LocalReviewSetupError("Unknown engine; use --engine codex|claude.");
@@ -81,13 +255,7 @@ function assertLocalReviewCredential(
       return;
     }
     if (credential === "subscription") {
-      const authFile = join(codexHomeDirectory(environment), "auth.json");
-      if (!isRegularFile(authFile)) {
-        throw new LocalReviewSetupError(
-          `Codex subscription review requires a signed-in auth.json in $CODEX_HOME or ~/.codex; ` +
-            `none was found at ${authFile}. Run \`codex login\` or set CODEX_HOME.`,
-        );
-      }
+      resolveCodexProfileDirectory(environment, codexProfile);
       return;
     }
     throw new LocalReviewSetupError(
@@ -155,6 +323,7 @@ export function resolveLocalReviewProvider(input: {
   readonly engine?: LocalReviewProvider;
   readonly credential?: LocalReviewCredential;
   readonly runtime?: ClaudeRuntimeMode;
+  readonly codexProfile?: string;
   readonly environment?: NodeJS.ProcessEnv;
 }): { readonly provider: LocalReviewProvider; readonly credential: LocalReviewCredential } {
   const environment = input.environment ?? process.env;
@@ -182,7 +351,13 @@ export function resolveLocalReviewProvider(input: {
     }
     provider = openai ? "codex" : "claude";
   }
-  assertLocalReviewCredential(provider, credential, environment, input.runtime ?? "agent_sdk");
+  assertLocalReviewCredential(
+    provider,
+    credential,
+    environment,
+    input.runtime ?? "agent_sdk",
+    input.codexProfile,
+  );
   return Object.freeze({ provider, credential });
 }
 
@@ -419,7 +594,7 @@ export function assertClaudeImageRuntime(input: {
   if (mismatch !== undefined) throw new LocalReviewSetupError(`Image ${input.image}: ${mismatch}`);
 }
 
-export function createLocalReviewAdapter(input: {
+export async function createLocalReviewAdapter(input: {
   readonly provider: LocalReviewProvider;
   readonly credential: LocalReviewCredential;
   readonly runtime?: ClaudeRuntimeMode;
@@ -427,19 +602,30 @@ export function createLocalReviewAdapter(input: {
   readonly computeImage: string;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
+  readonly codexProfile?: string;
+  readonly lockWaitSeconds?: number;
+  readonly localOwnerPid?: number;
+  readonly signal?: AbortSignal;
+  readonly ensureContainersStopped?: (owner: string) => void;
   readonly environment?: NodeJS.ProcessEnv;
   readonly stateRoot: string;
-}): {
+}): Promise<{
   readonly adapter: EngineAdapter;
   readonly toolCallCounts: () => Readonly<Record<string, number>>;
   readonly cleanup: () => void;
-} {
+}> {
   // The engines read provider variables from process.env themselves when they start containers;
   // `environment` drives validation, secret lists, and credential paths only, so passing a custom
   // object does not isolate the engines from the process environment.
   const environment = input.environment ?? process.env;
   const runtime = input.runtime ?? "agent_sdk";
-  assertLocalReviewCredential(input.provider, input.credential, environment, runtime);
+  assertLocalReviewCredential(
+    input.provider,
+    input.credential,
+    environment,
+    runtime,
+    input.codexProfile,
+  );
   for (const [name, image] of [
     ["provider", input.providerImage],
     ["compute", input.computeImage],
@@ -459,44 +645,34 @@ export function createLocalReviewAdapter(input: {
         [...counts.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
       ),
     );
-  let isolatedCodexHome: string | null = null;
-  let sourceCodexAuthPath: string | null = null;
-  let initialCodexAuthBytes: Buffer | null = null;
-  const syncRotatedCodexAuth = (): Error | null => {
-    if (
-      isolatedCodexHome === null ||
-      sourceCodexAuthPath === null ||
-      initialCodexAuthBytes === null
-    ) {
-      return null;
-    }
-    let current: Buffer;
-    try {
-      current = readFileSync(join(isolatedCodexHome, "auth.json"));
-      if (Buffer.compare(current, initialCodexAuthBytes) === 0) return null;
-      const parsed: unknown = JSON.parse(current.toString("utf8"));
-      if (parsed === null || Array.isArray(parsed) || typeof parsed !== "object") return null;
-    } catch {
-      return null;
-    }
-    try {
-      writeFileSync(sourceCodexAuthPath, current, { mode: 0o600 });
-      return null;
-    } catch (error) {
-      return error instanceof Error ? error : new Error(String(error));
-    }
-  };
+  const ensureStopped =
+    input.ensureContainersStopped ??
+    ((owner: string) => ensureOwnerContainersStopped(owner, environment));
+  let acquiredLock: { readonly lockPath: string; readonly lockOwner: string } | null = null;
+  let executionStarted = false;
   const cleanup = (): void => {
-    if (isolatedCodexHome === null) return;
-    const sourcePath = sourceCodexAuthPath;
-    const writeError = syncRotatedCodexAuth();
-    rmSync(isolatedCodexHome, { recursive: true, force: true });
-    isolatedCodexHome = null;
-    sourceCodexAuthPath = null;
-    initialCodexAuthBytes = null;
-    if (writeError !== null) {
+    if (acquiredLock === null) return;
+    const { lockPath, lockOwner } = acquiredLock;
+    acquiredLock = null;
+    try {
+      if (executionStarted) {
+        ensureStopped(lockOwner);
+      }
+      try {
+        const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+        if (current.owner === lockOwner) {
+          rmSync(lockPath, { force: true });
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          rmSync(lockPath, { force: true });
+        }
+      }
+    } catch (error) {
       throw new LocalReviewSetupError(
-        `Codex rotated auth.json during the run, but writing the updated token back to ${sourcePath ?? "auth.json"} failed (${writeError.message}); the host refresh token is now stale — run \`codex login\` and keep auth.json mounted read-write`,
+        `Failed to verify container shutdown before releasing Codex profile lock ${lockPath}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
       );
     }
   };
@@ -507,27 +683,39 @@ export function createLocalReviewAdapter(input: {
     effort: input.effort,
     forbiddenCredentialValues: secrets.controlPlaneForbiddenCredentials,
     computeForbiddenCredentialValues: secrets.computeForbiddenCredentials,
+    ...(input.localOwnerPid === undefined ? {} : { localOwnerPid: input.localOwnerPid }),
     onToolEvent,
   };
   try {
     let adapter: EngineAdapter;
     if (input.provider === "codex") {
       if (input.credential === "subscription") {
-        // Only auth.json is copied: the operator's Codex home may hold config, history, and other
-        // sessions that the provider container must never see. Codex ChatGPT refresh tokens are
-        // single-use, so any rotated token written to the isolated copy is persisted back on exit.
-        sourceCodexAuthPath = join(codexHomeDirectory(environment), "auth.json");
-        initialCodexAuthBytes = readFileSync(sourceCodexAuthPath);
-        isolatedCodexHome = mkdtempSync(join(input.stateRoot, "codex-home-"));
-        chmodSync(isolatedCodexHome, 0o700);
-        const target = join(isolatedCodexHome, "auth.json");
-        writeFileSync(target, initialCodexAuthBytes, { mode: 0o600 });
-        chmodSync(target, 0o600);
-        adapter = new CodexSubscriptionEngine({
+        // Mount the dedicated auth-only profile directory directly so rotated refresh tokens
+        // persist atomically without copying or overwriting an interactive ~/.codex/auth.json,
+        // and hold an exclusive lock across the entire run until Docker confirms container shutdown.
+        const profileDir = resolveCodexProfileDirectory(environment, input.codexProfile);
+        acquiredLock = await acquireCodexProfileLock({
+          profileDir,
+          lockWaitSeconds: input.lockWaitSeconds ?? 0,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          onStaleOwner: ensureStopped,
+        });
+        const rawAdapter = new CodexSubscriptionEngine({
           ...shared,
           credential: "subscription",
-          codexHomePath: isolatedCodexHome,
+          codexHomePath: profileDir,
+          profileLockOwner: acquiredLock.lockOwner,
         });
+        adapter = {
+          descriptor: rawAdapter.descriptor,
+          ...(rawAdapter.observeQuota === undefined
+            ? {}
+            : { observeQuota: rawAdapter.observeQuota.bind(rawAdapter) }),
+          execute: async (request, signal) => {
+            executionStarted = true;
+            return await rawAdapter.execute(request, signal);
+          },
+        };
       } else {
         adapter = new CodexSubscriptionEngine({ ...shared, credential: "api_key" });
       }

@@ -1,9 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { assertNoGitHubCredentialMaterial, createAnalysisEnvironment } from "./analysis-process.js";
+import { isProcessAlive } from "./runtime-paths.js";
 
 /** Thrown only before `docker start`, so the provider process is proven never to have consumed anything. */
 export class AnalysisContainerNotStartedError extends Error {
@@ -27,6 +29,10 @@ const macOsOrbStackPrefix = "/Applications/OrbStack.app/Contents/MacOS/xbin/";
 const orbStackTeamRequirement =
   '=anchor apple generic and certificate leaf[subject.OU] = "HUAQ24HBR6"';
 const ownerLabel = "dev.grom.analysis.owner";
+const profileOwnerLabel = "dev.grom.analysis.profile_owner";
+const kindLabel = "dev.grom.analysis.kind";
+const pidLabel = "dev.grom.analysis.pid";
+const hostLabel = "dev.grom.analysis.host";
 
 // Pages of both tmpfs mounts are charged to the same cgroup as the process, so the workspace only
 // gets the remainder: otherwise the container is OOM-killed before tmpfs reports ENOSPC.
@@ -140,6 +146,8 @@ export type AnalysisContainerRequest = {
   readonly resources?: AnalysisContainerResources;
   readonly signal?: AbortSignal;
   readonly stdin?: string;
+  readonly localOwnerPid?: number;
+  readonly profileLockOwner?: string;
   readonly providerControlPlane?:
     | { readonly kind: "codex" | "claude"; readonly credentialDirectory: string }
     | { readonly kind: "claude_gateway"; readonly caCertificatePath?: string }
@@ -151,6 +159,7 @@ export type AnalysisContainerResult = {
   readonly containerName: string;
   readonly outcome: "completed" | "failed" | "timed_out" | "output_limit" | "cancelled";
   readonly exitCode: number | null;
+  readonly oomKilled?: boolean;
   readonly stdout: string;
   readonly stderr: string;
 };
@@ -434,6 +443,149 @@ function ownedContainerDocker(
   };
 }
 
+function inspectContainerOomKilled(
+  dockerExecutable: string,
+  environment: Readonly<Record<string, string>>,
+  id: string,
+  startedAtSec: number,
+): boolean {
+  const inspected = spawnSync(
+    dockerExecutable,
+    ["container", "inspect", "--format", "{{.State.OOMKilled}}", id],
+    { encoding: "utf8", env: environment, shell: false, timeout: dockerCallTimeoutMs },
+  );
+  if (inspected.status === 0) {
+    return inspected.stdout.trim() === "true";
+  }
+  // With `--rm`, the daemon may remove the container before `close` runs; query Docker's event
+  // stream up to the current second (never a future timestamp, which would block `docker events`).
+  const untilSec = Math.max(startedAtSec, Math.floor(Date.now() / 1000));
+  const events = spawnSync(
+    dockerExecutable,
+    [
+      "events",
+      "--filter",
+      `container=${id}`,
+      "--filter",
+      "event=oom",
+      "--since",
+      String(startedAtSec),
+      "--until",
+      String(untilSec),
+      "--format",
+      "{{.Action}}",
+    ],
+    { encoding: "utf8", env: environment, shell: false, timeout: dockerCallTimeoutMs },
+  );
+  return (
+    events.status === 0 &&
+    events.stdout
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .some((line) => line === "oom")
+  );
+}
+
+export function ensureOwnerContainersStopped(
+  profileLockOwner: string,
+  environmentSource: Readonly<Record<string, string | undefined>> = process.env,
+): void {
+  const dockerExecutable = trustedDockerExecutable();
+  const environment = createAnalysisEnvironment(
+    environmentSource,
+    ["DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_HOST", "HOME", "TMPDIR"],
+    [],
+  );
+  const docker: OwnedContainerDocker = {
+    list: (timeoutMs) => {
+      const listed = spawnSync(
+        dockerExecutable,
+        [
+          "container",
+          "ls",
+          "--all",
+          "--quiet",
+          "--no-trunc",
+          "--filter",
+          `label=${profileOwnerLabel}=${profileLockOwner}`,
+        ],
+        { encoding: "utf8", env: environment, shell: false, timeout: timeoutMs },
+      );
+      if (listed.status !== 0 || listed.error !== undefined) {
+        return { ok: false, diagnostic: dockerCallDiagnostic(listed) };
+      }
+      const ids = listed.stdout.split(/\s+/).filter(Boolean);
+      if (ids.some((id) => !containerId.test(id))) {
+        return { ok: false, diagnostic: "reason=invalid_container_id" };
+      }
+      return { ok: true, ids };
+    },
+    remove: (id, timeoutMs) => {
+      spawnSync(dockerExecutable, ["container", "rm", "--force", id], {
+        env: environment,
+        shell: false,
+        stdio: "ignore",
+        timeout: timeoutMs,
+      });
+    },
+    sleep: (ms) => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    },
+    now: Date.now,
+  };
+  settleOwnedContainers(docker);
+}
+
+export function sweepAbandonedLocalContainers(
+  environmentSource: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  let dockerExecutable: string;
+  try {
+    dockerExecutable = trustedDockerExecutable();
+  } catch {
+    return 0;
+  }
+  const environment = createAnalysisEnvironment(
+    environmentSource,
+    ["DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_HOST", "HOME", "TMPDIR"],
+    [],
+  );
+  const listed = spawnSync(
+    dockerExecutable,
+    [
+      "container",
+      "ls",
+      "--all",
+      "--no-trunc",
+      "--filter",
+      `label=${kindLabel}=local`,
+      "--filter",
+      `label=${hostLabel}=${hostname()}`,
+      "--format",
+      `{{.ID}}\t{{.Label "${pidLabel}"}}`,
+    ],
+    { encoding: "utf8", env: environment, shell: false, timeout: dockerCallTimeoutMs },
+  );
+  if (listed.status !== 0 || listed.error !== undefined) return 0;
+  let removed = 0;
+  for (const line of listed.stdout.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    const [id, pidText] = trimmed.split("\t");
+    if (!id || !containerId.test(id) || !pidText || !/^[1-9][0-9]*$/u.test(pidText)) continue;
+    const pid = Number(pidText);
+    if (!Number.isSafeInteger(pid) || isProcessAlive(pid)) continue;
+    const rm = spawnSync(dockerExecutable, ["container", "rm", "--force", id], {
+      env: environment,
+      shell: false,
+      stdio: "ignore",
+      timeout: dockerCallTimeoutMs,
+    });
+    if (rm.status === 0) removed += 1;
+  }
+  return removed;
+}
+
 function removeOwnedContainers(
   dockerExecutable: string,
   environment: Readonly<Record<string, string>>,
@@ -512,6 +664,19 @@ export function analysisContainerCreateArguments(
     name,
     "--label",
     `${ownerLabel}=${owner}`,
+    ...(request.profileLockOwner === undefined
+      ? []
+      : ["--label", `${profileOwnerLabel}=${request.profileLockOwner}`]),
+    ...(request.localOwnerPid === undefined
+      ? []
+      : [
+          "--label",
+          `${kindLabel}=local`,
+          "--label",
+          `${pidLabel}=${String(request.localOwnerPid)}`,
+          "--label",
+          `${hostLabel}=${hostname()}`,
+        ]),
     "--pull",
     "never",
     "--network",
@@ -654,6 +819,7 @@ export async function runAnalysisContainer(
       stderr: "",
     };
   }
+  const startedAtSec = Math.floor(Date.now() / 1000);
   const { dockerExecutable, environment, owner, name, id } = createAnalysisContainer(
     request,
     request.stdin !== undefined,
@@ -747,6 +913,10 @@ export async function runAnalysisContainer(
         reject(cleanupFailure);
         return;
       }
+      const oomKilled =
+        forcedOutcome === undefined && exitCode === 137
+          ? inspectContainerOomKilled(dockerExecutable, environment, id, startedAtSec)
+          : false;
       try {
         removeOwnedContainers(dockerExecutable, environment, owner);
       } catch (error) {
@@ -757,6 +927,7 @@ export async function runAnalysisContainer(
         containerName: name,
         outcome: forcedOutcome ?? (exitCode === 0 ? "completed" : "failed"),
         exitCode,
+        ...(oomKilled ? { oomKilled: true } : {}),
         stdout: stdout.toString("utf8"),
         stderr: stderr.toString("utf8"),
       });
@@ -858,6 +1029,7 @@ export function openAnalysisContainerSession(
     throw new AnalysisContainerNotStartedError("analysis container session was cancelled");
   }
   const resources = resolveAnalysisContainerResources(request.resources);
+  const startedAtSec = Math.floor(Date.now() / 1000);
   const { dockerExecutable, environment, owner, name, id } = createAnalysisContainer(request, true);
   const child = spawn(dockerExecutable, ["start", "--attach", "--interactive", id], {
     env: environment,
@@ -987,6 +1159,10 @@ export function openAnalysisContainerSession(
       rejectCompletion(cleanupFailure);
       return;
     }
+    const oomKilled =
+      forcedOutcome === undefined && exitCode === 137
+        ? inspectContainerOomKilled(dockerExecutable, environment, id, startedAtSec)
+        : false;
     try {
       removeOwnedContainers(dockerExecutable, environment, owner);
     } catch (error) {
@@ -1006,6 +1182,7 @@ export function openAnalysisContainerSession(
       containerName: name,
       outcome: forcedOutcome ?? (exitCode === 0 ? "completed" : "failed"),
       exitCode,
+      ...(oomKilled ? { oomKilled: true } : {}),
       stdout: stdout.toString("utf8"),
       stderr: stderr.toString("utf8"),
     });

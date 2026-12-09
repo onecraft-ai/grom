@@ -28,7 +28,7 @@ import {
 } from "./git-process.js";
 import type { GitHubInstallationTokenSource } from "./github-app.js";
 import type { InstructionSnapshot, SnapshotTreeEntry } from "./instruction-manifest.js";
-import { createAnalysisSnapshotDirectory } from "./runtime-paths.js";
+import { createAnalysisSnapshotDirectory, writeLocalOwnerMarker } from "./runtime-paths.js";
 
 const gitObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const repositoryCoordinate = /^[A-Za-z0-9_.-]{1,100}$/u;
@@ -708,6 +708,7 @@ async function materializeSource(input: {
   readonly headSha: string;
   readonly priorHeadSha?: string;
   readonly knownSecrets: readonly string[];
+  readonly localOwnerPid?: number;
   readonly signal: AbortSignal;
   readonly acquire: (
     repositoryPath: string,
@@ -720,6 +721,9 @@ async function materializeSource(input: {
   if (input.priorHeadSha !== undefined) assertObjectId(input.priorHeadSha, "prior head SHA");
   const root = createAnalysisSnapshotDirectory("grom-git-review-");
   chmodSync(root, 0o700);
+  if (input.localOwnerPid !== undefined) {
+    writeLocalOwnerMarker(root, input.localOwnerPid);
+  }
   try {
     const repositoryPath = await initializeBareRepository(root, input.signal);
     const ephemeralSecrets: string[] = [];
@@ -890,6 +894,7 @@ export async function createLocalGitReviewSource(input: {
     headSha: input.headSha,
     ...(input.priorHeadSha === undefined ? {} : { priorHeadSha: input.priorHeadSha }),
     knownSecrets: input.knownSecrets ?? [],
+    localOwnerPid: process.pid,
     signal,
     acquire: async (repositoryPath, root) => {
       await git(

@@ -246,11 +246,11 @@ rm -rf "$state"
 
 Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.25.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
 
-Codex with your own ChatGPT subscription, for a personal local run on your own machine only: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
+Codex with your own ChatGPT subscription, for a personal local run on your own machine only: create a dedicated auth-only profile directory (`chmod 700 "$codex_profile"`, containing only `auth.json` and no `config.toml` so user MCP servers never enter the review sandbox), replace `-e OPENAI_API_KEY` with the two lines below (mounted at the same path on host and in the coordinator container), and add `--engine codex --credential subscription` after `review-local main HEAD`. `review-local` mounts that directory directly and holds an exclusive lock (`.grom-profile.lock`) until the provider container stops, preventing single-use refresh-token races (`--lock-wait <seconds>` waits instead of failing fast). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
 ```bash
-  -v "$HOME/.codex/auth.json:/codex/auth.json" \
-  -e CODEX_HOME=/codex \
+  -v "$codex_profile:$codex_profile" \
+  -e GROM_LOCAL_CODEX_PROFILE="$codex_profile" \
 ```
 
 ### Run from a Source Checkout
@@ -272,7 +272,9 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | :--- | :--- | :--- |
 | `--repo-root <path>` | current directory | Local Git repository to review |
 | `--engine codex\|claude` | from the environment | Provider. Without the flag (API-key mode only): Codex when only `OPENAI_API_KEY` is set, Claude when only `ANTHROPIC_API_KEY` is set, an error when neither or both are set |
-| `--credential api_key\|subscription\|gateway` | `api_key` (or with `--engine` and `--config`, the config's `gateway`/`api_key`; `subscription` always requires `--credential subscription`) | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: `auth.json` in `$CODEX_HOME` or `~/.codex`. Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` of an operator-controlled Anthropic-compatible gateway plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`); with the `agent_sdk` runtime `review-local` also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of it, but that variable is not a substitute for a gateway-issued credential (see [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md)), and with the `messages_api` runtime an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the token's place. The `messages_api` runtime has no `subscription`. Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
+| `--credential api_key\|subscription\|gateway` | `api_key` (or with `--engine` and `--config`, the config's `gateway`/`api_key`; `subscription` always requires `--credential subscription`) | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: dedicated auth-only profile (`--codex-profile` or `GROM_LOCAL_CODEX_PROFILE`, mode `0700` with `auth.json` and no `config.toml`). Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` of an operator-controlled Anthropic-compatible gateway plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`); with the `agent_sdk` runtime `review-local` also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of it, but that variable is not a substitute for a gateway-issued credential (see [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md)), and with the `messages_api` runtime an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the token's place. The `messages_api` runtime has no `subscription`. Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
+| `--codex-profile <dir>` | `GROM_LOCAL_CODEX_PROFILE` | Dedicated auth-only Codex profile directory for `--credential subscription` (locked exclusively until container shutdown) |
+| `--lock-wait <seconds>` | `0` (fail fast) | Seconds to wait when the Codex subscription profile is locked by another run |
 | `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
 | `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
 | `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH`; also the source of the Claude `runtime` |
@@ -302,7 +304,7 @@ These are eight sequential single-pass `grom review-local` runs over historical 
 From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t grom-codex:dev -f docker/codex.Dockerfile .`):
 
 ```bash
-node dist/cli.js review-local <base> <head> --engine codex --credential subscription --model gpt-6-sol --image grom-codex:dev --format json
+node dist/cli.js review-local <base> <head> --engine codex --credential subscription --codex-profile <auth-only-dir> --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
 Once `0.25.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.25.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.25.0`.

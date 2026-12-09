@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
+import { sweepAbandonedLocalContainers } from "./analysis-container.js";
 import {
   digestJson,
   EngineExecutionError,
@@ -42,12 +43,12 @@ import {
   validateContextManifest,
   validateReviewOutput,
 } from "./review-validation.js";
-import { createOperatorProbeDirectory } from "./runtime-paths.js";
+import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
 export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
-    [--credential api_key|subscription|gateway] [--model <id>] [--effort medium|high|xhigh]
-    [--config <path>] [--format markdown|json] [--image <ref>] [--compute-image <ref>]
-    [--pull] [--repository <owner/name>]
+    [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
+    [--model <id>] [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]
+    [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
   grom review-local --help
 
 Runs one exact-head agentic review of merge-base(<base>, <head>)..<head> in a local Git
@@ -60,15 +61,18 @@ Options:
   --engine codex|claude      Provider; with the default api_key credential it may be inferred
                              when exactly one of OPENAI_API_KEY / ANTHROPIC_API_KEY is set
   --credential <mode>        api_key (default; OPENAI_API_KEY or ANTHROPIC_API_KEY),
-                             subscription (Codex auth.json in $CODEX_HOME or ~/.codex — rotated
-                             tokens are written back when writable, keep host mounts read-write;
-                             Claude GROM_CLAUDE_HOME, agent_sdk runtime only), gateway (Claude
-                             only; ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN, or with the
-                             agent_sdk runtime CLAUDE_CODE_OAUTH_TOKEN, or with the messages_api
-                             runtime an x-api-key or authorization header in
-                             ANTHROPIC_CUSTOM_HEADERS); with --engine and --config, an omitted
-                             --credential inherits gateway or api_key from the config, while
-                             subscription always requires explicit --credential subscription
+                             subscription (Codex dedicated auth-only profile via --codex-profile or
+                             GROM_LOCAL_CODEX_PROFILE, mode 0700 with auth.json and no config.toml;
+                             Claude GROM_CLAUDE_HOME, agent_sdk runtime only), gateway (Claude only; ANTHROPIC_BASE_URL plus
+                             ANTHROPIC_AUTH_TOKEN, or with the agent_sdk runtime
+                             CLAUDE_CODE_OAUTH_TOKEN, or with the messages_api runtime an x-api-key
+                             or authorization header in ANTHROPIC_CUSTOM_HEADERS); with --engine
+                             and --config, an omitted --credential inherits gateway or api_key from
+                             the config, while subscription always requires explicit --credential
+                             subscription
+  --codex-profile <dir>      Dedicated auth-only Codex profile directory for --credential
+                             subscription (overrides GROM_LOCAL_CODEX_PROFILE; locked exclusively)
+  --lock-wait <seconds>      Seconds to wait if the Codex profile is locked (default: 0, fail fast)
   --model <id>               Model (default: engine.providers.<provider>.models.review)
   --effort <level>           medium, high, or xhigh (default: .effort.review)
   --config <path>            Instance configuration YAML (default: built-in defaults); the
@@ -94,6 +98,8 @@ export interface ReviewLocalOptions {
   readonly repoRoot?: string;
   readonly engine?: LocalReviewProvider;
   readonly credential?: LocalReviewCredential;
+  readonly codexProfile?: string;
+  readonly lockWaitSeconds?: number;
   readonly model?: string;
   readonly effort?: Effort;
   readonly config?: string;
@@ -108,6 +114,8 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--repo-root",
   "--engine",
   "--credential",
+  "--codex-profile",
+  "--lock-wait",
   "--model",
   "--effort",
   "--config",
@@ -164,6 +172,14 @@ export function parseReviewLocalArguments(
   if (positionals.length !== 2 || base === undefined || head === undefined) return null;
   const repository = parseRepositoryLabel(flags.get("--repository") ?? "local/repository");
   if (repository === null) return null;
+  const rawLockWait = flags.get("--lock-wait");
+  let lockWaitSeconds: number | undefined;
+  if (rawLockWait !== undefined) {
+    if (!/^(?:0|[1-9][0-9]*)$/u.test(rawLockWait)) return null;
+    const parsed = Number(rawLockWait);
+    if (!Number.isSafeInteger(parsed)) return null;
+    lockWaitSeconds = parsed;
+  }
   const optional = <K extends string>(key: K, flag: string) => {
     const value = flags.get(flag);
     return value === undefined ? {} : ({ [key]: value } as Record<K, string>);
@@ -174,6 +190,8 @@ export function parseReviewLocalArguments(
     ...optional("repoRoot", "--repo-root"),
     ...(optional("engine", "--engine") as { engine?: LocalReviewProvider }),
     ...(optional("credential", "--credential") as { credential?: LocalReviewCredential }),
+    ...optional("codexProfile", "--codex-profile"),
+    ...(lockWaitSeconds === undefined ? {} : { lockWaitSeconds }),
     ...optional("model", "--model"),
     ...(optional("effort", "--effort") as { effort?: Effort }),
     ...optional("config", "--config"),
@@ -207,6 +225,7 @@ export interface ReviewLocalDependencies {
   readonly resolveImage?: typeof resolveDigestPinnedImage;
   readonly assertImageRuntime?: typeof assertClaudeImageRuntime;
   readonly createAdapter?: typeof createLocalReviewAdapter;
+  readonly sweepLocalContainers?: typeof sweepAbandonedLocalContainers;
 }
 
 const defaultIo: ReviewLocalIo = {
@@ -329,6 +348,8 @@ export async function runReviewLocal(
   let knownSecrets: readonly string[] = [];
   const cleanups: (() => void)[] = [];
   try {
+    sweepAbandonedLocalDirectories(environment);
+    (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
     const secrets = localReviewSecrets(environment);
     knownSecrets = secrets.computeForbiddenCredentials;
     const repositoryPath = repositoryTopLevel(
@@ -357,6 +378,7 @@ export async function runReviewLocal(
     const { provider, credential } = resolveLocalReviewProvider({
       ...(options.engine === undefined ? {} : { engine: options.engine }),
       ...(credentialOption === undefined ? {} : { credential: credentialOption }),
+      ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
       runtime,
       environment,
     });
@@ -448,7 +470,7 @@ export async function runReviewLocal(
     cleanups.push(() => rmSync(stateRoot, { recursive: true, force: true }));
     const model = options.model ?? config.engine.providers[provider].models.review;
     const effort = options.effort ?? config.engine.providers[provider].effort.review;
-    const local = createAdapter({
+    const local = await createAdapter({
       provider,
       credential,
       runtime,
@@ -456,11 +478,23 @@ export async function runReviewLocal(
       computeImage,
       model,
       effort,
+      ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
+      ...(options.lockWaitSeconds === undefined
+        ? {}
+        : { lockWaitSeconds: options.lockWaitSeconds }),
+      localOwnerPid: process.pid,
+      signal: controller.signal,
       environment,
       stateRoot,
     });
     // Runs before the state directory removal, which was registered earlier.
-    cleanups.push(() => local.cleanup());
+    let adapterCleaned = false;
+    const cleanupAdapter = (): void => {
+      if (adapterCleaned) return;
+      adapterCleaned = true;
+      local.cleanup();
+    };
+    cleanups.push(cleanupAdapter);
     const adapter = local.adapter;
 
     const budgets = config.review.budgets;
@@ -528,6 +562,7 @@ export async function runReviewLocal(
       request,
       AbortSignal.any([controller.signal, AbortSignal.timeout(budgets.timeoutMs)]),
     );
+    cleanupAdapter();
 
     progress("validating the review");
     const validation = validateReviewOutput({

@@ -468,6 +468,7 @@ interface AgenticReviewOptions {
   readonly computeImage: string;
   readonly forbiddenCredentialValues: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
+  readonly localOwnerPid?: number;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
   readonly now?: () => number;
   readonly onToolEvent?: (event: AgenticToolEventV1) => Promise<void>;
@@ -641,6 +642,7 @@ export async function runAgenticReview(
     ...(options.sandboxResources === undefined
       ? {}
       : { sandboxResources: options.sandboxResources }),
+    ...(options.localOwnerPid === undefined ? {} : { localOwnerPid: options.localOwnerPid }),
     commandTimeoutMs: request.budgets.deadlineAtMs - now(),
     maxCommandOutputBytes: request.budgets.maxOutputBytes,
     now,

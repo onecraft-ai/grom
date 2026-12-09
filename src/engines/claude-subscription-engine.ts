@@ -52,6 +52,7 @@ interface ClaudeSubscriptionEngineOptions {
   readonly forbiddenCredentialValues: readonly string[];
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
+  readonly localOwnerPid?: number;
   readonly runner?: AnalysisContainerRunner;
   readonly turnDriver?: AgenticTurnDriver;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
@@ -181,6 +182,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
             ...(options.sandboxResources === undefined
               ? {}
               : { sandboxResources: options.sandboxResources }),
+            ...(options.localOwnerPid === undefined
+              ? {}
+              : { localOwnerPid: options.localOwnerPid }),
             ...(options.now === undefined ? {} : { now: options.now }),
           }),
         tools: repositoryDynamicTools,
@@ -204,6 +208,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
         ...(options.sandboxResources === undefined
           ? {}
           : { sandboxResources: options.sandboxResources }),
+        ...(options.localOwnerPid === undefined ? {} : { localOwnerPid: options.localOwnerPid }),
         ...(options.brokerFactory === undefined ? {} : { brokerFactory: options.brokerFactory }),
         ...(options.now === undefined ? {} : { now: options.now }),
         ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),

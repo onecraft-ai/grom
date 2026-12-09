@@ -58,6 +58,8 @@ interface CodexSubscriptionEngineOptions {
   readonly now?: () => number;
   readonly computeImage?: string;
   readonly sandboxResources?: AnalysisContainerResources;
+  readonly localOwnerPid?: number;
+  readonly profileLockOwner?: string;
   readonly inputCharacterLimit?: number | "unlimited";
   readonly agenticReviewRunner?: Pick<CodexAgenticReviewRunner, "run">;
   readonly onToolEvent?: (event: AgenticToolEventV1) => Promise<void>;
@@ -555,6 +557,10 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
         ...(options.sandboxResources === undefined
           ? {}
           : { sandboxResources: options.sandboxResources }),
+        ...(options.localOwnerPid === undefined ? {} : { localOwnerPid: options.localOwnerPid }),
+        ...(options.profileLockOwner === undefined
+          ? {}
+          : { profileLockOwner: options.profileLockOwner }),
         now: this.#now,
         ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),
       });
