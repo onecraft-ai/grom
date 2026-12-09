@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.3] - 2026-12-09
+
+### Fixed
+- **Constrained `prior_finding_statuses[*].fingerprint` enum for Codex and Claude `agent_sdk`:** When `prior_findings` are supplied (hosted PR reviews and `grom review-local --prior-review`), `CodexSubscriptionEngine` and `ClaudeSubscriptionEngine` (`agent_sdk` runtime) dynamically narrow `prior_finding_statuses[*].fingerprint` to an `enum` of the supplied SHA-256 digests (up to 100 entries to stay well within OpenAI strict-mode limits), preventing model hex typos that triggered `unknown_fingerprint` rejections (#212). Claude `messages_api` keeps the canonical schema so coordinator `unknown_fingerprint` diagnostics remain intact under Review Invariant 26.
+
+### Changed
+- **`grom review-local --format json` failure output on `stdout`:** On exit code `1` with `--format json`, `grom review-local` now prints the `local-review.v1` `status: "failed"` JSON envelope to `stdout` (matching `review-plan --json`) with non-empty `code`/`message` fallbacks, instead of emitting `review-local failure-json:` to `stderr` (#211). `review-local failed: <reason>` continues to be printed to `stderr`, and `--format markdown` continues to leave `stdout` empty.
+
 ## [0.26.2] - 2026-12-09
 
 ### Fixed
