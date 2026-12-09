@@ -12,7 +12,11 @@ import type {
   CodexDynamicToolResult,
   CodexDynamicToolSpec,
 } from "./engines/codex-app-server-client.js";
-import type { JsonValue, LocalReviewArtifact } from "./engines/contract.js";
+import type {
+  DeliveredRepositoryRange,
+  JsonValue,
+  LocalReviewArtifact,
+} from "./engines/contract.js";
 import type { GitDiffStore } from "./git-review-source.js";
 import type { TrustedEvidenceObservation } from "./review-policy.js";
 
@@ -37,6 +41,20 @@ export interface RepositoryToolBrokerOptions {
 }
 
 export const repositoryDynamicTools: readonly CodexDynamicToolSpec[] = Object.freeze([
+  {
+    name: "repo_tree",
+    description:
+      "List repository directories and files on the exact-head. Supports optional path prefix, maxDepth (1..10, default 3), and cursor pagination.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", minLength: 1, maxLength: 4096 },
+        maxDepth: { type: "integer", minimum: 1, maximum: 10 },
+        cursor: { type: "integer", minimum: 0 },
+      },
+    },
+  },
   {
     name: "repo_changes",
     description:
@@ -295,6 +313,7 @@ export class RepositoryToolBroker {
   readonly #now: () => number;
   readonly #runContainer: NonNullable<RepositoryToolBrokerOptions["runContainer"]>;
   readonly #viewedArtifactIds = new Set<string>();
+  readonly #deliveredRanges: DeliveredRepositoryRange[] = [];
   #indexedFiles?: ReturnType<typeof walk>;
 
   constructor(options: RepositoryToolBrokerOptions) {
@@ -308,6 +327,10 @@ export class RepositoryToolBroker {
     if (!statSync(this.#sourcePath).isDirectory()) throw new Error("exact-head source is invalid");
   }
 
+  deliveredRanges(): readonly DeliveredRepositoryRange[] {
+    return Object.freeze([...this.#deliveredRanges]);
+  }
+
   async execute(input: {
     readonly callId: string;
     readonly tool: string;
@@ -318,6 +341,7 @@ export class RepositoryToolBroker {
       throw new Error("tool call id is invalid");
     }
     if (input.tool === "artifact_view") return this.#artifact(input.callId, input.arguments);
+    if (input.tool === "repo_tree") return this.#tree(input.callId, input.arguments);
     if (input.tool === "repo_changes") return this.#changes(input.callId, input.arguments);
     if (input.tool === "repo_read") return this.#read(input.callId, input.arguments);
     if (input.tool === "repo_search") return this.#search(input.callId, input.arguments);
@@ -439,11 +463,32 @@ export class RepositoryToolBroker {
       contentDigest: digest(raw),
       support: "supports",
     });
+    const rawLines = lines.slice(startLine - 1, endLine);
     const delivered = visibleText(excerpt, this.#options.knownSecrets);
-    const deliveredContent = visibleText(
-      lines.slice(startLine - 1, endLine).join("\n"),
+    const deliveredContent = visibleText(rawLines.join("\n"), this.#options.knownSecrets);
+    const preservedLines = visibleText(
+      rawLines.join("\n").replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gu, (match) =>
+        match
+          .split("\n")
+          .map(() => "[REDACTED PEM]")
+          .join("\n"),
+      ),
       this.#options.knownSecrets,
-    );
+    ).split("\n");
+    const clampedEndLine = Math.min(endLine, lines.length);
+    if (startLine <= clampedEndLine) {
+      this.#deliveredRanges.push({
+        path,
+        startLine,
+        endLine: clampedEndLine,
+        evidenceId: observation.evidenceId,
+        contentDigest: observation.contentDigest,
+        lines:
+          preservedLines.length === rawLines.length
+            ? preservedLines
+            : rawLines.map((line) => visibleText(line, this.#options.knownSecrets)),
+      });
+    }
     return this.#response(
       observation,
       delivered,
@@ -451,11 +496,81 @@ export class RepositoryToolBroker {
       completionContentIdentity(deliveredContent),
       {
         start_line: startLine,
-        end_line: Math.min(endLine, lines.length),
+        end_line: clampedEndLine,
         total_lines: lines.length,
         next_start_line: endLine < lines.length ? endLine + 1 : null,
       },
     );
+  }
+
+  #tree(callId: string, argumentsValue: JsonValue): CodexDynamicToolResult {
+    const argumentsRecord = object(argumentsValue, "repo_tree arguments");
+    exactKeys(argumentsRecord, ["path", "maxDepth", "cursor"], "repo_tree arguments");
+    const prefix =
+      argumentsRecord.path === undefined ? "" : text(argumentsRecord.path, "repo_tree path", 4_096);
+    if (prefix !== "") pathParts(prefix);
+    const maxDepthRaw = argumentsRecord.maxDepth;
+    let maxDepth = 3;
+    if (maxDepthRaw !== undefined) {
+      if (
+        !Number.isSafeInteger(maxDepthRaw) ||
+        Number(maxDepthRaw) < 1 ||
+        Number(maxDepthRaw) > 10
+      ) {
+        throw new Error("repo_tree maxDepth must be between 1 and 10");
+      }
+      maxDepth = Number(maxDepthRaw);
+    }
+    const cursor = optionalCursor(argumentsRecord.cursor, "repo_tree cursor");
+    let startDir = this.#sourcePath;
+    if (prefix !== "") {
+      let current = this.#sourcePath;
+      for (const part of pathParts(prefix)) {
+        current = join(current, part);
+        const entry = lstatSync(current);
+        if (entry.isSymbolicLink() && !pathInside(this.#sourcePath, realpathSync(current))) {
+          throw new Error("repository path is outside exact head");
+        }
+      }
+      const resolved = realpathSync(current);
+      if (!pathInside(this.#sourcePath, resolved) || !statSync(resolved).isDirectory()) {
+        throw new Error("repository path is not a directory");
+      }
+      startDir = resolved;
+    }
+    const entries: string[] = [];
+    const visit = (dir: string, depth: number): void => {
+      if (depth > maxDepth) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === ".git" || entry.isSymbolicLink()) continue;
+        const absolute = join(dir, entry.name);
+        const rel = relative(this.#sourcePath, absolute);
+        if (entry.isDirectory()) {
+          entries.push(`${rel}/`);
+          visit(absolute, depth + 1);
+        } else if (entry.isFile()) {
+          entries.push(rel);
+        }
+      }
+    };
+    visit(startDir, 1);
+    entries.sort();
+    const pageSize = 500;
+    const page = entries.slice(cursor, cursor + pageSize);
+    const nextCursor = entries.length > cursor + pageSize ? cursor + pageSize : null;
+    const content = visibleText(page.join("\n"), this.#options.knownSecrets);
+    const observation = this.#observation({
+      callId,
+      provenanceClass: "repository_observation",
+      source: `repo_tree:${digest(JSON.stringify({ prefix: prefix || ".", maxDepth, cursor }))}`,
+      contentDigest: digest(content),
+      support: "supports",
+    });
+    return this.#response(observation, content, true, undefined, {
+      total: entries.length,
+      cursor,
+      next_cursor: nextCursor,
+    });
   }
 
   #search(callId: string, argumentsValue: JsonValue): CodexDynamicToolResult {
@@ -469,6 +584,12 @@ export class RepositoryToolBroker {
     if (prefix !== "") pathParts(prefix);
     const cursor = optionalCursor(argumentsRecord.cursor, "repo_search cursor");
     const matches: string[] = [];
+    const matchedEntries: {
+      readonly path: string;
+      readonly lineNumber: number;
+      readonly line: string;
+      readonly fileDigest: string;
+    }[] = [];
     const collectLimit = cursor + this.#maxSearchResults + 1;
     if (this.#indexedFiles === undefined) {
       this.#indexedFiles = walk(this.#sourcePath, this.#sourcePath, this.#maxReadBytes);
@@ -482,14 +603,17 @@ export class RepositoryToolBroker {
     for (const path of files) {
       const raw = readFileSync(join(this.#sourcePath, path));
       if (raw.subarray(0, 8_192).includes(0)) continue;
+      const fileDigest = digest(raw);
       for (const [index, line] of raw.toString("utf8").split("\n").entries()) {
         if (!line.includes(query)) continue;
         matches.push(`${path}:${String(index + 1)}:${line}`);
+        matchedEntries.push({ path, lineNumber: index + 1, line, fileDigest });
         if (matches.length >= collectLimit) break;
       }
       if (matches.length >= collectLimit) break;
     }
     const pageMatches = matches.slice(cursor, cursor + this.#maxSearchResults);
+    const pageMatchedEntries = matchedEntries.slice(cursor, cursor + this.#maxSearchResults);
     const nextCursor =
       matches.length > cursor + this.#maxSearchResults ? cursor + this.#maxSearchResults : null;
     // A silently truncated search is indistinguishable from proven absence: under invariant 19 a class
@@ -513,6 +637,16 @@ export class RepositoryToolBroker {
       contentDigest: digest(result),
       support: "supports",
     });
+    for (const entry of pageMatchedEntries) {
+      this.#deliveredRanges.push({
+        path: entry.path,
+        startLine: entry.lineNumber,
+        endLine: entry.lineNumber,
+        evidenceId: observation.evidenceId,
+        contentDigest: entry.fileDigest,
+        lines: [visibleText(entry.line, this.#options.knownSecrets)],
+      });
+    }
     return this.#response(observation, result, true, undefined, {
       cursor,
       next_cursor: nextCursor,

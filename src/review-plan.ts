@@ -49,7 +49,7 @@ import { secretFreeReviewOutput } from "./review-validation.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
 export const reviewPlanUsage = `Usage: grom review-plan --plan-file <path> [--repo <path>] [--base <ref>]
-    [--task-file <path>] [--engine codex|claude] [--credential api_key|subscription]
+    [--task-file <path>] [--engine codex|claude] [--credential api_key|subscription|gateway]
     [--codex-profile <dir>] [--lock-wait <sec>] [--model <name>]
     [--effort low|medium|high|xhigh] [--language en|ru|auto] [--config <path>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--json]
@@ -69,7 +69,7 @@ interface ReviewPlanOptions extends LocalReviewLimits {
   readonly repo: string;
   readonly base: string | undefined;
   readonly engine: LocalReviewProvider | undefined;
-  readonly credential: "api_key" | "subscription" | undefined;
+  readonly credential: "api_key" | "subscription" | "gateway" | undefined;
   readonly codexProfile: string | undefined;
   readonly model: string | undefined;
   readonly effort: EngineEffort | undefined;
@@ -84,7 +84,7 @@ interface ReviewPlanOptions extends LocalReviewLimits {
 
 const enumFlags = {
   "--engine": ["codex", "claude"],
-  "--credential": ["api_key", "subscription"],
+  "--credential": ["api_key", "subscription", "gateway"],
   "--effort": engineEfforts,
   "--language": ["en", "ru", "auto"],
 } as const;
@@ -212,12 +212,20 @@ export async function runReviewPlan(
       instruction_manifest_digest: repo.instructionManifestDigest,
       source_omissions: source.omissions,
     };
+    const numberLines = (text: string): string =>
+      text
+        .split("\n")
+        .map((line, index) => `${String(index + 1)}:${line}`)
+        .join("\n");
     const prompt = {
       authoritative_instructions: instructionManifest,
       authoritative_configuration: snapshot.tree.some(({ path }) => path === ".grom/grom.yaml")
         ? (await snapshot.read(".grom/grom.yaml")).content
         : null,
-      operator_input: { plan, task: task ?? null },
+      operator_input: {
+        plan: numberLines(plan),
+        task: task === undefined ? null : numberLines(task),
+      },
     };
     if (!secretFreeReviewOutput({ contextManifest, prompt }, knownSecrets)) {
       throw new EngineExecutionError(
@@ -225,11 +233,16 @@ export async function runReviewPlan(
         "invalid_output",
       );
     }
-    const runtime = resolveGromConfig(instanceConfig, undefined).config.engine.providers.claude
-      .runtime;
+    const instanceProviders = resolveGromConfig(instanceConfig, undefined).config.engine.providers;
+    const runtime = instanceProviders.claude.runtime;
+    const configuredCredential =
+      options.engine === undefined ? undefined : instanceProviders[options.engine].credential;
+    const credentialOption =
+      options.credential ??
+      (configuredCredential === "subscription" ? undefined : configuredCredential);
     const { provider, credential } = resolveLocalReviewProvider({
       ...(options.engine === undefined ? {} : { engine: options.engine }),
-      ...(options.credential === undefined ? {} : { credential: options.credential }),
+      ...(credentialOption === undefined ? {} : { credential: credentialOption }),
       ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
       runtime,
       environment,
@@ -310,10 +323,14 @@ export async function runReviewPlan(
       result,
       snapshot,
       instructionManifest,
+      sourceOmissions: source.omissions,
       plan,
       task,
       knownSecrets,
       durationMs: duration(),
+      engine: provider,
+      model,
+      effort: options.effort ?? config.engine.providers[provider].effort.review,
     });
     io.stdout(
       options.json ? `${JSON.stringify(report, null, 2)}\n` : renderPlanReview(report, language),

@@ -99,24 +99,104 @@ export const canonicalIssueSpecificationOutputSchema = dereferenceOutputSchema(
   canonicalIssueSpecificationSchema as JsonValue,
 );
 
-const planReviewSchema = JSON.parse(
+export const canonicalPlanReviewSchema: JsonValue = JSON.parse(
   readFileSync(new URL("../../schemas/plan-review.v1.schema.json", import.meta.url), "utf8"),
-) as { readonly $defs: { readonly success: { readonly properties: Record<string, JsonValue> } } };
+) as JsonValue;
 
-export const canonicalPlanReviewSchema: JsonValue = planReviewSchema;
-export const planReviewTurnOutputSchema: JsonValue = (() => {
-  const { schema_version, status, base_sha, usage, diagnostics, ...properties } =
-    planReviewSchema.$defs.success.properties;
-  return dereferenceOutputSchema(
-    {
-      type: "object",
-      additionalProperties: false,
-      required: Object.keys(properties),
-      properties,
+const planReviewSuccessProperties = (
+  canonicalPlanReviewSchema as {
+    readonly $defs: { readonly success: { readonly properties: Record<string, JsonValue> } };
+  }
+).$defs.success.properties;
+const planReviewVerdictEnum = (planReviewSuccessProperties.verdict as { readonly enum: JsonValue })
+  .enum;
+const planReviewFindingProperties = (
+  planReviewSuccessProperties.findings as {
+    readonly items: { readonly properties: Record<string, JsonValue> };
+  }
+).items.properties;
+
+// Written directly in the OpenAI-strict and Claude subset so no provider rewriter is needed.
+export const planReviewTurnOutputSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "verdict",
+    "findings",
+    "missing_prerequisites",
+    "open_questions",
+    "scope_assessment",
+    "unverified_claims",
+  ],
+  properties: {
+    verdict: {
+      type: "string",
+      enum: planReviewVerdictEnum,
     },
-    canonicalPlanReviewSchema,
-  );
-})();
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["severity", "category", "target_section_or_path", "evidence", "recommendation"],
+        properties: {
+          severity: {
+            type: "string",
+            enum: (planReviewFindingProperties.severity as { readonly enum: JsonValue }).enum,
+          },
+          category: {
+            type: "string",
+            enum: (planReviewFindingProperties.category as { readonly enum: JsonValue }).enum,
+          },
+          target_section_or_path: { type: "string", minLength: 1 },
+          evidence: {
+            type: "array",
+            minItems: 1,
+            items: {
+              anyOf: [
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["kind", "path", "start_line", "end_line"],
+                  properties: {
+                    kind: { type: "string", const: "repository" },
+                    path: { type: "string", minLength: 1 },
+                    start_line: { type: "integer", minimum: 1 },
+                    end_line: { type: "integer", minimum: 1 },
+                  },
+                },
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["kind", "start_line", "end_line"],
+                  properties: {
+                    kind: { type: "string", enum: ["plan", "task"] },
+                    start_line: { type: "integer", minimum: 1 },
+                    end_line: { type: "integer", minimum: 1 },
+                  },
+                },
+              ],
+            },
+          },
+          recommendation: { type: "string", minLength: 1 },
+        },
+      },
+    },
+    missing_prerequisites: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+    },
+    open_questions: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+    },
+    scope_assessment: { type: "string", minLength: 1 },
+    unverified_claims: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+    },
+  },
+};
 
 // 100 * 4 anyOf variants = 400 enum values (+ 397 base = 797, below OpenAI's 1,000 total enum
 // value limit, ~37 KB total string/name/enum chars vs 120,000 limit).

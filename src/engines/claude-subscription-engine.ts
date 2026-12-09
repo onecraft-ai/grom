@@ -298,6 +298,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
       responseDigest: digestJson(rawOutput),
       rawOutput,
       evidenceObservations: result.observations,
+      ...(result.deliveredRanges === undefined ? {} : { deliveredRanges: result.deliveredRanges }),
       toolTrace: result.toolTrace,
       toolTraceDigest: result.toolTraceDigest,
       analysisCondition: budgetExhausted ? "budget_exhausted" : "complete",

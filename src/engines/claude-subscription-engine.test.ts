@@ -38,7 +38,14 @@ const rawOutput = JSON.parse(
   ),
 ) as JsonValue;
 
-const agenticToolNames = ["repo_changes", "repo_read", "repo_search", "repo_diff", "repo_shell"];
+const agenticToolNames = [
+  "repo_tree",
+  "repo_changes",
+  "repo_read",
+  "repo_search",
+  "repo_diff",
+  "repo_shell",
+];
 
 function reviewRequest(nowMs: number): ReviewEngineRequest {
   return {
