@@ -311,7 +311,8 @@ type EvidenceMode =
   | "wrong_digest"
   | "wrong_read"
   | "uncited_policy"
-  | "incomplete";
+  | "incomplete"
+  | "past_eof";
 
 function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
   return async (input) => {
@@ -362,7 +363,12 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
         const search = await call("repo_search", { query: "dispatch = " });
         assert.match(search.content, /'base'/u);
         assert.doesNotMatch(search.content, /'head'|'dirty'/u);
-        const read = await call("repo_read", { endLine: 1, path: "src/dispatch.ts", startLine: 1 });
+        const read = await call(
+          "repo_read",
+          mode === "past_eof"
+            ? { path: "src/dispatch.ts", startLine: 1 }
+            : { endLine: 1, path: "src/dispatch.ts", startLine: 1 },
+        );
         assert.equal(read.success, true);
         assert.match(read.content, /'base'/u);
         const observed = JSON.parse(read.content) as {
@@ -380,7 +386,7 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
           content_digest: mode === "wrong_read" ? searched.content_digest : observed.content_digest,
           ...(mode === "wrong_digest" ? { content_digest: `sha256:${"0".repeat(64)}` } : {}),
           start_line: 1,
-          end_line: mode === "wrong_range" ? 2 : 1,
+          end_line: mode === "wrong_range" ? 2 : mode === "past_eof" ? 999_999 : 1,
           quote: mode === "fabricated_symbol" ? "imaginary()" : "dispatch = () => 'base'",
         };
         return {
@@ -494,6 +500,7 @@ test("invalid citations and falsely complete verdicts fail closed", async (t) =>
     "wrong_read",
     "uncited_policy",
     "incomplete",
+    "past_eof",
   ] as const) {
     const result = await run(
       setup,
@@ -514,7 +521,9 @@ test("invalid citations and falsely complete verdicts fail closed", async (t) =>
           ? /verdict disagrees/u
           : mode === "fabricated_symbol"
             ? /quote is absent/u
-            : /not bound to a successful exact-base read/u;
+            : mode === "past_eof"
+              ? /exceeds exact-base file bounds/u
+              : /not bound to a successful exact-base read/u;
     assert.match(report.diagnostics.message, expected);
     assert.doesNotMatch(result.stdout, /imaginary\(\)|src\/missing.ts/u);
   }

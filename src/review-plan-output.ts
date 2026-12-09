@@ -161,6 +161,9 @@ export async function validatePlanReviewResult(input: {
       };
       files.set(citation.path, file);
     }
+    if (citation.start_line < 1 || citation.end_line > file.lines.length) {
+      invalid("repository citation exceeds exact-base file bounds");
+    }
     if (
       file.digest !== citation.content_digest ||
       !visibleText(
