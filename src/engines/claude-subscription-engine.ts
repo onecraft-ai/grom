@@ -208,7 +208,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
                 : issueSpecificationInstructions,
         outputSchema:
           request.workflow === "pull_request_review"
-            ? runtime === "messages_api"
+            ? // Messages uses non-strict StructuredOutput with local Ajv validation, so narrowing
+              // here would mask coordinator `unknown_fingerprint` behind generic `invalid_output`.
+              runtime === "messages_api"
               ? canonicalAgenticReviewTurnOutputSchema
               : withPriorFindingFingerprintEnum(
                   canonicalAgenticReviewTurnOutputSchema,

@@ -1083,7 +1083,7 @@ test("Codex plan_review passes the normalized OpenAI strict output schema", asyn
   assert.deepEqual(outputSchema, codexPlanReviewOutputSchema);
 });
 
-test("extractPriorFindingFingerprints collects unique sha256 fingerprints and ignores invalid input", () => {
+test("extractPriorFindingFingerprints collects unique sha256 fingerprints and rejects malformed entries all-or-nothing", () => {
   const fp1 = `sha256:${"1".repeat(64)}`;
   const fp2 = `sha256:${"2".repeat(64)}`;
   assert.deepEqual(extractPriorFindingFingerprints("not json"), []);
@@ -1091,13 +1091,15 @@ test("extractPriorFindingFingerprints collects unique sha256 fingerprints and ig
   assert.deepEqual(
     extractPriorFindingFingerprints(
       JSON.stringify({
-        prior_findings: [
-          { fingerprint: fp1 },
-          { fingerprint: "invalid-fp" },
-          { fingerprint: fp1 },
-          null,
-          { fingerprint: fp2 },
-        ],
+        prior_findings: [{ fingerprint: fp1 }, { fingerprint: "invalid-fp" }, { fingerprint: fp2 }],
+      }),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    extractPriorFindingFingerprints(
+      JSON.stringify({
+        prior_findings: [{ fingerprint: fp1 }, { fingerprint: fp1 }, { fingerprint: fp2 }],
       }),
     ),
     [fp1, fp2],
@@ -1182,6 +1184,57 @@ test("withPriorFindingFingerprintEnum narrows Codex prior_finding_statuses finge
     validate({
       ...turnOutput,
       prior_finding_statuses: [{ fingerprint: mistyped, status: "still_open" }],
+    }),
+    false,
+  );
+  // Every anyOf variant must reject a mistyped fingerprint (with reason and/or evidence).
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [
+        { fingerprint: mistyped, status: "withdrawn", reason: "Not reproducible." },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [
+        {
+          fingerprint: mistyped,
+          status: "fixed",
+          evidence: [
+            {
+              provenance_class: "repository_observation",
+              source: "src/example.ts:1",
+              claim: "Fixed.",
+              content_digest: fp2,
+            },
+          ],
+        },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [
+        {
+          fingerprint: mistyped,
+          status: "fixed",
+          reason: "Fixed.",
+          evidence: [
+            {
+              provenance_class: "repository_observation",
+              source: "src/example.ts:1",
+              claim: "Fixed.",
+              content_digest: fp2,
+            },
+          ],
+        },
+      ],
     }),
     false,
   );

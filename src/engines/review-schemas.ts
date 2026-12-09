@@ -118,8 +118,8 @@ export const planReviewTurnOutputSchema: JsonValue = (() => {
   );
 })();
 
-// 100 * 4 anyOf variants = 400 enum values (well below OpenAI's 1,000 total enum-value cap and
-// 120 KB schema size cap; 100 * 71 chars = 7,100 chars per enum, below the 15,000-char limit).
+// 100 * 4 anyOf variants = 400 enum values (+ 397 base = 797, below OpenAI's 1,000 total enum
+// value limit, ~37 KB total string/name/enum chars vs 120,000 limit).
 export const priorFindingFingerprintEnumLimit = 100;
 const sha256FingerprintPattern = /^sha256:[0-9a-f]{64}$/u;
 
@@ -136,9 +136,10 @@ export function extractPriorFindingFingerprints(promptContent: string): readonly
   const fingerprints: string[] = [];
   const seen = new Set<string>();
   for (const item of priorFindings) {
-    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return [];
     const fp = (item as Record<string, unknown>).fingerprint;
-    if (typeof fp === "string" && sha256FingerprintPattern.test(fp) && !seen.has(fp)) {
+    if (typeof fp !== "string" || !sha256FingerprintPattern.test(fp)) return [];
+    if (!seen.has(fp)) {
       seen.add(fp);
       fingerprints.push(fp);
     }

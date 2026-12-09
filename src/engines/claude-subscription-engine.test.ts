@@ -212,17 +212,7 @@ test("Claude usage counts cache writes and treats cache reads separately from in
     effort: "xhigh",
     forbiddenCredentialValues: [],
     turnDriver,
-    brokerFactory: () =>
-      ({
-        async execute(input: { tool: string }) {
-          assert.equal(input.tool, "repo_read");
-          return {
-            content: "fresh evidence",
-            success: true,
-            completionEvidenceIdentity: "read:fresh-evidence",
-          };
-        },
-      }) as never,
+    brokerFactory: () => ({ execute: async () => assert.fail("unexpected tool call") }) as never,
     now: () => nowMs,
   });
   const output = await executeEngine(
@@ -323,17 +313,7 @@ test("Claude issue specification receives the assembled canonical schema", async
     effort: "xhigh",
     forbiddenCredentialValues: [],
     turnDriver,
-    brokerFactory: () =>
-      ({
-        async execute(input: { tool: string }) {
-          assert.equal(input.tool, "repo_read");
-          return {
-            content: "fresh evidence",
-            success: true,
-            completionEvidenceIdentity: "read:fresh-evidence",
-          };
-        },
-      }) as never,
+    brokerFactory: () => ({ execute: async () => assert.fail("unexpected tool call") }) as never,
     now: () => nowMs,
   });
   const output = await executeEngine(
