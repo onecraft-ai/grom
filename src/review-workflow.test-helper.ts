@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import {
+  type EngineEffort,
   digestJson,
   engineAdapterProtocolVersion,
   type ReviewEngineRequest,
@@ -92,7 +93,7 @@ interface TestReviewCaseOptions {
   readonly humanReviewNeeds?: readonly { readonly area: string; readonly reason: string }[];
   readonly checks?: ReviewV5["checks"];
   readonly obligationIds?: readonly string[];
-  readonly modelEffort?: "medium" | "high" | "xhigh";
+  readonly modelEffort?: EngineEffort;
   readonly priorFindingStatuses?: ReviewV5["prior_finding_statuses"];
 }
 

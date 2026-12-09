@@ -152,7 +152,7 @@ test("Claude issue analysis is one repository-aware directly typed agentic sessi
     claudeHomePath: "/operator/claude-home",
     credential: "subscription",
     model: "claude-opus-4-7",
-    effort: "xhigh",
+    effort: "low",
     forbiddenCredentialValues: [],
     turnDriver,
     brokerFactory: () => ({ execute: async () => assert.fail("unexpected tool call") }) as never,
@@ -164,6 +164,7 @@ test("Claude issue analysis is one repository-aware directly typed agentic sessi
     new AbortController().signal,
     () => nowMs,
   );
+  assert.equal(output.engine.effort, "low");
   assert.deepEqual(output.rawOutput, rawOutput);
   assert.equal(output.usage.cacheReadInputTokens, 40);
   assert.equal(output.usage.toolCalls, 1);

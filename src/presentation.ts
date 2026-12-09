@@ -40,6 +40,7 @@ interface ReviewPresentationInput {
   };
   readonly covered: string;
   readonly iteration?: number;
+  readonly local?: boolean;
   readonly agent?: { readonly provider: string; readonly model: string; readonly effort: string };
   readonly passes?: number;
   readonly read: readonly string[];
@@ -477,12 +478,14 @@ export function renderReviewPresentation(input: ReviewPresentationInput): string
   const passes = input.passes;
   const multiPassNote =
     passes === undefined ? [] : [`> **${locale.multiPass}:** ${locale.multiPassNote(passes)}`, ""];
-  // Round number lives outside templates so every repository always shows how many GROM rounds
-  // ran on this PR.
-  const iterationNote =
-    input.iteration === undefined
-      ? []
-      : [`> **${locale.iteration}:** ${locale.iterationOrdinal(input.iteration)}`, ""];
+  // Every review shows its round even when the repository supplies a custom template.
+  const iterationNote = [];
+  if (input.iteration !== undefined) {
+    const ordinal = input.local
+      ? `#${String(input.iteration)}`
+      : locale.iterationOrdinal(input.iteration);
+    iterationNote.push(`> **${locale.iteration}:** ${ordinal}`, "");
+  }
   const sections = input.sections ?? { status: true, context: true, delta: true };
   const deltaRow = (
     { title, location, commentUrl, reason }: ReviewDeltaFinding,

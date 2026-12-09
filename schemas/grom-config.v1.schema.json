@@ -614,13 +614,13 @@
       "additionalProperties": false,
       "properties": {
         "triage": {
-          "enum": ["medium", "high", "xhigh"]
+          "enum": ["low", "medium", "high", "xhigh"]
         },
         "specification": {
-          "enum": ["medium", "high", "xhigh"]
+          "enum": ["low", "medium", "high", "xhigh"]
         },
         "review": {
-          "enum": ["medium", "high", "xhigh"]
+          "enum": ["low", "medium", "high", "xhigh"]
         }
       }
     },

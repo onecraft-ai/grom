@@ -51,6 +51,11 @@ const stateRoot = mkdtempSync(join(tmpdir(), "grom-review-local-state-"));
 process.env.GROM_HOST_STATE_PATH = stateRoot;
 test.after(() => rmSync(stateRoot, { recursive: true, force: true }));
 
+const validateLocalReview = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(
+  JSON.parse(
+    readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
+  ),
+);
 const imageId = `sha256:${"a".repeat(64)}`;
 const credentialValue = "sk-review-local-test-credential-0123456789";
 const intentReason = "Local CLI review has no GitHub pull request body or linked issue context.";
@@ -101,7 +106,7 @@ class InProcessReviewAdapter implements EngineAdapter {
         adapterVersion: descriptor.adapterVersion,
         model: descriptor.model,
         credentialMode: descriptor.credentialMode,
-        effort: "high",
+        effort: "low",
         quotaVisibility: descriptor.quotaVisibility,
       },
       usage: {
@@ -297,8 +302,9 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
     engine: "claude",
     credential: "gateway",
     model: "model-x",
-    effort: "xhigh",
+    effort: "low",
     config: "/srv/grom/config/grom.yaml",
+    priorReview: "/tmp/previous.json",
     format: "json",
     image: "grom-claude:local",
     computeImage: `repo@sha256:${"b".repeat(64)}`,
@@ -310,8 +316,9 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
     ["--engine", "claude"],
     ["--credential", "gateway"],
     ["--model", "model-x"],
-    ["--effort", "xhigh"],
+    ["--effort", "low"],
     ["--config", "/srv/grom/config/grom.yaml"],
+    ["--prior-review", "/tmp/previous.json"],
     ["--format", "json"],
     ["--image", "grom-claude:local"],
     ["--compute-image", `repo@sha256:${"b".repeat(64)}`],
@@ -346,6 +353,7 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--unknown=value"],
     ["main", "feature", "-x"],
     ["main", "feature", "--model"],
+    ["main", "feature", "--prior-review"],
     ["main", "feature", "--model="],
     ["main", "feature", "--model", ""],
     ["main", "feature", "--model", "--pull"],
@@ -355,7 +363,7 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--pull=yes"],
     ["main", "feature", "--engine", "gemini"],
     ["main", "feature", "--credential=token"],
-    ["main", "feature", "--effort", "low"],
+    ["main", "feature", "--effort", "minimal"],
     ["main", "feature", "--format", "yaml"],
     ["main", "feature", "--repository", "acme"],
     ["main", "feature", "--repository", "acme/service/extra"],
@@ -532,7 +540,7 @@ test("a local review prints Markdown with the plan body and the local run footer
   const h = harness(
     new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
   );
-  const result = await run(h);
+  const result = await run(h, { effort: "low" });
   assert.equal(result.code, 0, result.stderr);
   assert.equal(h.adapter.requests.length, 1);
   assert.match(result.stdout, /\n## Inline findings\n\n### `src\/publisher\.ts:12` \(RIGHT\)\n/u);
@@ -542,7 +550,8 @@ test("a local review prints Markdown with the plan body and the local run footer
     result.stdout,
     /\n- Revision: [0-9a-f]{40}\.\.[0-9a-f]{40} \(merge base [0-9a-f]{40}\)\n/u,
   );
-  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, high, none\n/u);
+  assert.equal(h.adapterInputs[0]?.effort, "low");
+  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, low, none\n/u);
   assert.match(
     result.stdout,
     new RegExp(`\\n- Images: provider ${imageId}, compute ${imageId}\\n`, "u"),
@@ -567,12 +576,6 @@ test("JSON output is one document with every frozen key and no published confide
   const result = await run(h, { format: "json" });
   assert.equal(result.code, 0, result.stderr);
   const document = JSON.parse(result.stdout) as Record<string, unknown>;
-  const localReviewSchema = JSON.parse(
-    readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
-  );
-  const validateLocalReview = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(
-    localReviewSchema,
-  );
   assert.equal(validateLocalReview(document), true, JSON.stringify(validateLocalReview.errors));
   assert.deepEqual(Object.keys(document), [
     "schemaVersion",
@@ -624,7 +627,7 @@ test("JSON output is one document with every frozen key and no published confide
     provider: "codex",
     adapterId: "fixture",
     model: "deterministic-fixture",
-    effort: "high",
+    effort: "low",
     credentialMode: "none",
     providerImage: imageId,
     computeImage: imageId,
@@ -1347,5 +1350,367 @@ test("symlinked .grom/grom.yaml on base and absolute symlinks in workspace are r
     }
   } finally {
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("local rounds replay typed findings from JSON while inspecting the full merge-base diff", async () => {
+  const repository = createRepository();
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-rounds-"));
+  try {
+    const base = git(repository, ["rev-parse", "HEAD~1"]).trim();
+    writeFileSync(join(repository, "src", "other.ts"), "export const retryLimit = 1;\n");
+    git(repository, ["add", "."]);
+    git(repository, ["commit", "-qm", "add another reviewed file"]);
+    const firstHead = git(repository, ["rev-parse", "HEAD"]).trim();
+    const r1Path = join(inputs, "round-1.json");
+    const r2Path = join(inputs, "round-2.json");
+
+    const stillOpen = (request: ReviewEngineRequest) => ({
+      ...diffFinding(request),
+      category: "reliability",
+      title: "Retry state remains incomplete",
+    });
+    const first = harness(
+      new InProcessReviewAdapter((request) =>
+        fixtureReviewOutput(request, [
+          diffFinding(request),
+          stillOpen(request),
+          { ...diffFinding(request), category: "testing", title: "Overstated test gap" },
+          { ...diffFinding(request), category: "documentation", title: "Unexamined documentation" },
+        ]),
+      ),
+    );
+    const options = { base, repoRoot: repository, format: "json" as const };
+    const r1 = await run(first, options);
+    assert.equal(r1.code, 0, r1.stderr);
+    const firstDocument = JSON.parse(r1.stdout);
+    assert.match(firstDocument.markdown, /\*\*Round:\*\* #1/u);
+    assert.equal(firstDocument.delta, null);
+    const [fixed, open, withdrawn, unexamined] = firstDocument.findings.map(
+      ({ fingerprint }: { fingerprint: string }) => fingerprint,
+    );
+    assert.equal(new Set([fixed, open, withdrawn, unexamined]).size, 4);
+    // Older v1 output had no per-finding fingerprint. It must yield the same coordinator key.
+    delete firstDocument.findings[0].fingerprint;
+    writeFileSync(r1Path, JSON.stringify(firstDocument));
+
+    const publisher = join(repository, "src", "publisher.ts");
+    writeFileSync(
+      publisher,
+      readFileSync(publisher, "utf8").replace("publishBeforeOutbox()", "publishWithOutbox()"),
+    );
+    git(repository, ["commit", "-qam", "fix the outbox ordering"]);
+    const secondHead = git(repository, ["rev-parse", "HEAD"]).trim();
+    const r2Output = (request: ReviewEngineRequest) => ({
+      ...fixtureReviewOutput(request, [
+        stillOpen(request),
+        {
+          ...diffFinding(request),
+          title: "Retry limit can drop a pending attempt",
+          location: { type: "diff", path: "src/other.ts", side: "RIGHT", line: 1 },
+        },
+      ]),
+      prior_finding_statuses: [
+        { fingerprint: fixed, status: "fixed", evidence: diffFinding(request).evidence },
+        { fingerprint: open, status: "still_open" },
+        { fingerprint: withdrawn, status: "withdrawn", reason: "The test exercises the branch." },
+        { fingerprint: unexamined, status: "not_examined" },
+      ],
+    });
+    const second = harness(new InProcessReviewAdapter(r2Output));
+    const r2 = await run(second, { ...options, priorReview: r1Path });
+    assert.equal(r2.code, 0, r2.stderr);
+    const secondDocument = JSON.parse(r2.stdout);
+    assert.equal(
+      validateLocalReview(secondDocument),
+      true,
+      JSON.stringify(validateLocalReview.errors),
+    );
+    assert.equal(secondDocument.round, 2);
+    assert.equal(secondDocument.headSha, secondHead);
+    assert.equal(secondDocument.delta.priorHeadSha, firstHead);
+    assert.equal(secondDocument.delta.closed, 3);
+    assert.equal(secondDocument.delta.open, 1);
+    assert.equal(secondDocument.delta.previouslyMissed, 1);
+    assert.equal(secondDocument.delta.degradedReason, undefined);
+    assert.deepEqual(secondDocument.delta.priorFindingStatuses, [
+      { fingerprint: fixed, status: "fixed" },
+      { fingerprint: open, status: "still_open" },
+      { fingerprint: withdrawn, status: "withdrawn", reason: "The test exercises the branch." },
+      { fingerprint: unexamined, status: "not_examined" },
+    ]);
+    assert.deepEqual(
+      secondDocument.carriedPriorFindings.map(
+        ({ fingerprint }: { fingerprint: string }) => fingerprint,
+      ),
+      [unexamined],
+    );
+    assert.match(secondDocument.markdown, /\*\*Round:\*\* #2/u);
+    assert.match(secondDocument.markdown, /What changed since the previous run/u);
+    assert.match(secondDocument.markdown, /Closed 3 · Open 1 · Previously missed 1/u);
+    assert.match(
+      secondDocument.markdown,
+      /withdrawn by the model\. The test exercises the branch\./u,
+    );
+    assert.match(secondDocument.markdown, /not examined in this run/u);
+
+    const r2Request = second.adapter.requests[0];
+    assert.ok(r2Request);
+    assert.equal(r2Request.mergeBaseSha, base);
+    assert.deepEqual(
+      r2Request.snapshot.reviewArtifacts.inventory.map(({ path }) => path),
+      ["src/other.ts", "src/publisher.ts"],
+    );
+    const r2Prompt = JSON.parse(r2Request.prompt.content);
+    assert.equal(r2Prompt.local_review_round, 2);
+    assert.deepEqual(
+      r2Prompt.prior_findings.map(
+        ({
+          fingerprint,
+          point_unchanged_since_prior_head,
+        }: {
+          fingerprint: string;
+          point_unchanged_since_prior_head: boolean;
+        }) => [fingerprint, point_unchanged_since_prior_head],
+      ),
+      [
+        [fixed, false],
+        [open, false],
+        [withdrawn, false],
+        [unexamined, false],
+      ],
+    );
+    assert.equal(r2Prompt.pull_request.body, "");
+    const manifest = r2Request.contextManifest as {
+      sources: readonly { kind: string; trust: string; provenance: { provider: string } }[];
+    };
+    const priorSource = manifest.sources.find(({ kind }) => kind === "operator_prior_review");
+    assert.equal(priorSource?.trust, "untrusted");
+    assert.equal(priorSource?.provenance.provider, "operator_input");
+    writeFileSync(r2Path, r2.stdout);
+
+    for (const [entry, reason] of [
+      [{ fingerprint: digestJson("never supplied"), status: "still_open" }, "unknown_fingerprint"],
+      [{ fingerprint: fixed, status: "fixed" }, "fixed_without_evidence"],
+      [
+        {
+          fingerprint: fixed,
+          status: "fixed",
+          evidence: [
+            {
+              provenance_class: "repository_observation",
+              source: "src/publisher.ts",
+              claim: "The issue has been fixed.",
+              content_digest: digestJson("never observed"),
+            },
+          ],
+        },
+        "fixed_evidence_untrusted",
+      ],
+      [{ fingerprint: withdrawn, status: "withdrawn" }, "withdrawn_without_reason"],
+    ] as const) {
+      const bad = harness(
+        new InProcessReviewAdapter((request) => ({
+          ...cleanOutput(request),
+          prior_finding_statuses: [entry],
+        })),
+      );
+      const rejected = await run(bad, { ...options, priorReview: r1Path });
+      assert.equal(rejected.code, 1, rejected.stderr);
+      assert.equal(rejected.stdout, "");
+      assert.ok(rejected.stderr.includes(reason), rejected.stderr);
+      assertStateRemoved(bad);
+    }
+
+    const markdown = await run(harness(new InProcessReviewAdapter(r2Output)), {
+      ...options,
+      priorReview: r1Path,
+      format: "markdown",
+    });
+    assert.equal(markdown.code, 0, markdown.stderr);
+    const runMarker = /<!-- grom:review:v1 review-local-[a-z0-9-]+ -->/u;
+    assert.equal(
+      markdown.stdout.replace(runMarker, ""),
+      `${String(secondDocument.markdown).replace(runMarker, "")}\n`,
+    );
+
+    writeFileSync(join(repository, "src", "other.ts"), "export const retryLimit = 2;\n");
+    git(repository, ["commit", "-qam", "raise the retry limit"]);
+    const third = harness(
+      new InProcessReviewAdapter((request) =>
+        fixtureReviewOutput(request, [
+          {
+            ...diffFinding(request),
+            title: "A distinct ordering issue at the former outbox location",
+            location: { type: "file", path: "src/publisher.ts", line: 13 },
+          },
+        ]),
+      ),
+    );
+    const r3 = await run(third, { ...options, priorReview: r2Path });
+    assert.equal(r3.code, 0, r3.stderr);
+    const thirdDocument = JSON.parse(r3.stdout);
+    assert.equal(
+      validateLocalReview(thirdDocument),
+      true,
+      JSON.stringify(validateLocalReview.errors),
+    );
+    assert.equal(thirdDocument.round, 3);
+    assert.equal(thirdDocument.delta.priorHeadSha, secondHead);
+    assert.equal(
+      thirdDocument.delta.previouslyMissed,
+      0,
+      "R1 already displayed this category in this file",
+    );
+    assert.match(thirdDocument.markdown, /\*\*Round:\*\* #3/u);
+    const r3Request = third.adapter.requests[0];
+    assert.ok(r3Request);
+    const r3Prompt = JSON.parse(r3Request.prompt.content);
+    assert.deepEqual(
+      r3Prompt.prior_findings.map(({ fingerprint }: { fingerprint: string }) => fingerprint),
+      [
+        ...secondDocument.findings.map(({ fingerprint }: { fingerprint: string }) => fingerprint),
+        unexamined,
+      ],
+    );
+    assert.ok(
+      thirdDocument.delta.priorFindingStatuses.every(
+        ({ status }: { status: string }) => status === "not_examined",
+      ),
+    );
+    for (const h of [first, second, third]) assertStateRemoved(h);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(inputs, { recursive: true, force: true });
+  }
+});
+
+test("an unreachable prior head keeps the full review and leaves missed attribution unavailable", async () => {
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-unreachable-"));
+  try {
+    const path = join(inputs, "prior.json");
+    const baseSha = git(repositoryRoot, ["rev-parse", "HEAD~1"]).trim();
+    const headSha = "f".repeat(40);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        schemaVersion: "local-review.v1",
+        repository: "acme/service",
+        baseSha,
+        headSha,
+        round: 1,
+        findings: [
+          {
+            fingerprint: digestJson("old finding"),
+            category: "testing",
+            title: "Old finding",
+            claim: "A claim that still needs examination.",
+            location: { type: "file", path: "src/publisher.ts", line: 12 },
+          },
+        ],
+      }),
+    );
+    const h = harness(
+      new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
+    );
+    const result = await run(h, { priorReview: path, format: "json" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /delta\.degraded \(prior_head_unreachable\)/u);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.round, 2);
+    assert.equal(output.delta.priorHeadSha, headSha);
+    assert.equal(output.delta.degradedReason, "prior_head_unreachable");
+    assert.equal(output.delta.previouslyMissed, 0);
+    assert.equal(output.delta.open, 1);
+    assert.match(output.markdown, /Closed 1 · Open 1 · Previously missed 0/u);
+    const request = h.adapter.requests[0];
+    assert.ok(request);
+    assert.equal(request.mergeBaseSha, baseSha);
+    assert.deepEqual(
+      request.snapshot.reviewArtifacts.inventory.map(({ path }) => path),
+      ["src/publisher.ts"],
+    );
+    assert.equal(
+      JSON.parse(request.prompt.content).prior_findings[0].point_unchanged_since_prior_head,
+      null,
+    );
+    assertStateRemoved(h);
+  } finally {
+    rmSync(inputs, { recursive: true, force: true });
+  }
+});
+
+test("invalid prior reviews fail cleanly before images or inference", {
+  timeout: 5000,
+}, async () => {
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-invalid-"));
+  try {
+    const path = join(inputs, "prior.json");
+    const fifo = join(inputs, "pipe");
+    execFileSync("mkfifo", [fifo]);
+    const fixture = JSON.parse(
+      readFileSync(new URL("../fixtures/local-review/valid/minimal.json", import.meta.url), "utf8"),
+    );
+    const envelope = {
+      ...fixture,
+      repository: "acme/service",
+      baseSha: git(repositoryRoot, ["rev-parse", "HEAD~1"]).trim(),
+    };
+    for (const [contents, reason] of [
+      ["{ broken", /not valid JSON/u],
+      [JSON.stringify({ ...envelope, headSha: "--wrong" }), /does not match local-review\.v1/u],
+      [JSON.stringify({ ...envelope, round: Number.MAX_SAFE_INTEGER }), /incremented safely/u],
+      [
+        JSON.stringify({ ...envelope, repository: "other/service" }),
+        /repository label and base commit/u,
+      ],
+      [
+        JSON.stringify({ ...envelope, baseSha: "c".repeat(40) }),
+        /repository label and base commit/u,
+      ],
+      [
+        JSON.stringify({
+          ...envelope,
+          findings: [
+            {
+              severity: "low",
+              actionability: "informational",
+              category: "testing",
+              title: "Test",
+              body: "Claim",
+              location: {},
+            },
+          ],
+        }),
+        /invalid finding location/u,
+      ],
+      [
+        JSON.stringify({
+          schemaVersion: "local-review.v1",
+          status: "failed",
+          code: "test",
+          message: "Failed",
+          phaseTimingsMs: envelope.diagnostics.phaseTimingsMs,
+        }),
+        /must be a successful review/u,
+      ],
+      ["directory", /not a regular file/u],
+      ["fifo", /not a regular file/u],
+    ] as const) {
+      writeFileSync(path, contents);
+      const h = harness(new InProcessReviewAdapter(cleanOutput));
+      const result = await run(h, {
+        priorReview: contents === "directory" ? inputs : contents === "fifo" ? fifo : path,
+        format: "json",
+      });
+      assert.equal(result.code, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, reason);
+      assert.match(result.stderr, /"code":"local_review_failed"/u);
+      assert.equal(h.imageRequests.length, 0);
+      assert.equal(h.adapter.requests.length, 0);
+    }
+  } finally {
+    rmSync(inputs, { recursive: true, force: true });
   }
 });

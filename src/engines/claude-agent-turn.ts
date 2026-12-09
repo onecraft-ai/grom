@@ -16,6 +16,7 @@ import {
 } from "./agentic-review-runner.js";
 import type { CodexDynamicToolTrace } from "./codex-app-server-client.js";
 import {
+  type EngineEffort,
   digestJson,
   EngineExecutionError,
   isEngineFailureCode,
@@ -31,7 +32,7 @@ interface ClaudeAgentTurnOptions {
   readonly runtime?: ClaudeRuntimeMode;
   readonly gatewayCaPath?: string;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly forbiddenCredentialValues: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
   readonly localOwnerPid?: number;
