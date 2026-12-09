@@ -13,6 +13,13 @@ export const triageContractVersion = "issue-analysis.v1" as const;
 export const triageSchemaId = "urn:grom:schema:issue-analysis:v1" as const;
 export const issueSpecificationContractVersion = "issue-specification.v2" as const;
 export const issueSpecificationSchemaId = "urn:grom:schema:issue-specification:v2" as const;
+export const engineEfforts = ["low", "medium", "high", "xhigh"] as const;
+export type EngineEffort = (typeof engineEfforts)[number];
+
+export function isEngineEffort(value: unknown): value is EngineEffort {
+  return engineEfforts.some((effort) => effort === value);
+}
+
 export type EngineWorkflow = "pull_request_review" | "issue_triage" | "issue_specification";
 type EngineOutputSchemaId =
   | typeof reviewSchemaId
@@ -162,7 +169,7 @@ interface EngineRoutingAssignment {
   readonly mode: "fixed" | "weighted";
   readonly provider: "codex" | "claude";
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly weights: { readonly codex: number; readonly claude: number };
   readonly role: "primary" | "fallback";
   readonly primaryInvocationId?: string;
@@ -339,7 +346,7 @@ export interface EngineAdapterResult {
     readonly model: string;
     readonly credentialMode: string;
     readonly quotaVisibility: EngineDescriptor["quotaVisibility"];
-    readonly effort?: "medium" | "high" | "xhigh";
+    readonly effort?: EngineEffort;
   };
   readonly usage: EngineUsage;
   readonly responseDigest: string;
@@ -732,7 +739,7 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       !["codex", "claude"].includes(String(value.routingAssignment.provider)) ||
       typeof value.routingAssignment.model !== "string" ||
       value.routingAssignment.model.length === 0 ||
-      !["medium", "high", "xhigh"].includes(String(value.routingAssignment.effort)) ||
+      !isEngineEffort(value.routingAssignment.effort) ||
       !isRecord(value.routingAssignment.weights) ||
       Object.keys(value.routingAssignment.weights).sort().join(",") !== "claude,codex" ||
       !Number.isSafeInteger(value.routingAssignment.weights.codex) ||
@@ -999,8 +1006,7 @@ export function assertEngineAdapterResult(
     result.workflow !== request.workflow ||
     result.outputContractVersion !== request.outputContractVersion ||
     result.outputSchemaId !== request.outputSchemaId ||
-    (result.engine.effort !== undefined &&
-      !["medium", "high", "xhigh"].includes(String(result.engine.effort))) ||
+    (result.engine.effort !== undefined && !isEngineEffort(result.engine.effort)) ||
     (!descriptor.delegatedResultIdentity &&
       (result.engine.adapterId !== descriptor.adapterId ||
         result.engine.adapterVersion !== descriptor.adapterVersion ||

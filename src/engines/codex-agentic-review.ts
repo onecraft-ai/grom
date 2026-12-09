@@ -27,6 +27,7 @@ import {
 } from "./codex-app-server-client.js";
 import { CodexAppServerContainerTransport } from "./codex-app-server-container-transport.js";
 import {
+  type EngineEffort,
   type AgenticToolEventV1,
   digestJson,
   EngineExecutionError,
@@ -44,7 +45,7 @@ interface CodexAgenticReviewOptions {
   readonly codexHomePath?: string;
   readonly credential?: CodexCredentialMode;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   // Controller secrets only: provider keys enter the control plane through the environment
   // allowlist, and the container layer refuses an allowed variable whose value is forbidden.
   readonly forbiddenCredentialValues: readonly string[];

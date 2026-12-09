@@ -6,8 +6,12 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { z } from "zod";
 import { repositoryDynamicTools } from "../repository-tool-broker.js";
 import { toolInputShape } from "./claude-output-channel.js";
-import { runClaudeReviewTurn, serveClaudeReviewSession } from "./claude-review-runner.js";
-import { ToolBridge } from "./claude-tool-bridge.js";
+import {
+  queryWithEffort,
+  runClaudeReviewTurn,
+  serveClaudeReviewSession,
+} from "./claude-review-runner.js";
+import { ToolBridge, zeroTurnUsage } from "./claude-tool-bridge.js";
 
 function shapeOf(name: string) {
   const spec = repositoryDynamicTools.find((tool) => tool.name === name);
@@ -173,6 +177,56 @@ function messages(overrides: {
     yield result as never;
   })();
 }
+
+test("Claude SDK releases the low-effort prompt only when the catalog supports it", async () => {
+  for (const supported of [true, false]) {
+    let closed = false;
+    let dispatched: Promise<IteratorResult<unknown>> | undefined;
+    const terminal = await runClaudeReviewTurn({
+      request: { ...reviewRequest, effort: "low" },
+      bridge: new ToolBridge(() => undefined),
+      executable: "/opt/grom/claude",
+      query: (parameters) =>
+        queryWithEffort(parameters, ({ prompt, options }) => {
+          assert.equal(options?.effort, "low");
+          assert.notEqual(typeof prompt, "string");
+          if (typeof prompt === "string") assert.fail("prompt was sent before validation");
+          dispatched = prompt[Symbol.asyncIterator]().next();
+          return {
+            [Symbol.asyncIterator]: () => messages({})[Symbol.asyncIterator](),
+            close: () => {
+              closed = true;
+            },
+            supportedModels: async () => [
+              {
+                value: "opus",
+                resolvedModel: reviewRequest.model,
+                displayName: "Opus",
+                description: "",
+                supportedEffortLevels: supported ? ["low", "high"] : ["high"],
+              },
+            ],
+          };
+        }),
+    });
+    assert.equal(closed, !supported);
+    if (supported) {
+      assert.equal(terminal.outcome, "completed");
+      assert.deepEqual(await dispatched, {
+        done: false,
+        value: {
+          type: "user",
+          message: { role: "user", content: reviewRequest.prompt },
+          parent_tool_use_id: null,
+        },
+      });
+    } else {
+      assert.equal(terminal.failureCode, "unsupported_contract");
+      assert.deepEqual(terminal.usage, zeroTurnUsage);
+      assert.equal((await dispatched)?.done, true);
+    }
+  }
+});
 
 test("the model receives repository tools through MCP and only the two native hosted web tools", async () => {
   let captured: Record<string, unknown> | undefined;

@@ -276,7 +276,7 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | `--codex-profile <dir>` | `GROM_LOCAL_CODEX_PROFILE` | Dedicated auth-only Codex profile directory for `--credential subscription` (locked exclusively until container shutdown) |
 | `--lock-wait <seconds>` | `0` (fail fast) | Seconds to wait when the Codex subscription profile is locked by another run |
 | `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
-| `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
+| `--effort low\|medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
 | `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH`; also the source of the Claude `runtime` |
 | `--format markdown\|json` | `markdown` | Output format on stdout |
 | `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` (Claude `agent_sdk`) / `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (Claude `messages_api`) | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>`. A Claude image must fit the configured runtime by its `org.onecraft-ai.grom.claude-runtime` label |

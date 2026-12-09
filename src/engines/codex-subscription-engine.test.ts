@@ -182,12 +182,12 @@ test("promptFor injects the actual engine identity into an envelope that carries
   const effortEnvelope = promptFor(
     { ...input, prompt: { content: identityFreeEnvelope, digest: digestJson("prompt") } },
     descriptor,
-    "medium",
+    "low",
   );
   const effortParsed = JSON.parse(effortEnvelope) as {
     request: { prompt: { exact_output_identity: { engine: Record<string, unknown> } } };
   };
-  assert.equal(effortParsed.request.prompt.exact_output_identity.engine.effort, "medium");
+  assert.equal(effortParsed.request.prompt.exact_output_identity.engine.effort, "low");
 });
 
 const rawOutput = JSON.parse(
@@ -432,7 +432,7 @@ test("Codex issue analysis is agentic, repository-aware, and directly typed", as
     codexHomePath: "/operator/codex-home",
     credential: "subscription",
     model: "gpt-6.2-sol",
-    effort: "high",
+    effort: "low",
     forbiddenCredentialValues: ["github-secret-value"],
     runner: {
       async run() {
@@ -469,6 +469,7 @@ test("Codex issue analysis is agentic, repository-aware, and directly typed", as
     () => nowMs,
   );
 
+  assert.equal(result.engine.effort, "low");
   assert.equal(result.usage.weightedTokens, 700);
   assert.equal(result.usage.toolCalls, 1);
   assert.deepEqual(result.rawOutput, triageRawOutput);

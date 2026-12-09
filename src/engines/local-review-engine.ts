@@ -17,7 +17,7 @@ import type { ClaudeRuntimeMode } from "./claude-agent-turn.js";
 import { claudeMessagesGatewayReady, parseAnthropicCustomHeaders } from "./claude-auth-status.js";
 import { ClaudeSubscriptionEngine } from "./claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "./codex-subscription-engine.js";
-import type { AgenticToolEventV1, EngineAdapter } from "./contract.js";
+import type { EngineEffort, AgenticToolEventV1, EngineAdapter } from "./contract.js";
 
 export type LocalReviewProvider = "codex" | "claude";
 export type LocalReviewCredential = "api_key" | "subscription" | "gateway";
@@ -573,7 +573,7 @@ export async function createLocalReviewAdapter(input: {
   readonly providerImage: string;
   readonly computeImage: string;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly sandboxResources?: AnalysisContainerResources;
   readonly codexProfile?: string;
   readonly lockWaitSeconds?: number;

@@ -6,6 +6,8 @@ import Ajv2020Module, {
   type ValidateFunction,
 } from "ajv/dist/2020.js";
 import {
+  type EngineEffort,
+  isEngineEffort,
   digestJson,
   type EngineAdapterResult,
   type ReviewEngineRequest,
@@ -95,7 +97,7 @@ interface ReviewBase {
     readonly adapter_version: string;
     readonly model: string;
     readonly credential_mode: string;
-    readonly effort?: string;
+    readonly effort?: EngineEffort;
     readonly provider?: string;
   };
   readonly conclusion: ReviewConclusion;
@@ -885,7 +887,7 @@ function isEngineSnapshot(value: unknown): value is EngineAdapterResult["engine"
       (item) => typeof item === "string" && item.length > 0,
     ) &&
     ["readable", "unreadable", "not_applicable"].includes(String(value.quotaVisibility)) &&
-    (value.effort === undefined || ["medium", "high", "xhigh"].includes(String(value.effort)))
+    (value.effort === undefined || isEngineEffort(value.effort))
   );
 }
 
