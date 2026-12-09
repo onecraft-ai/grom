@@ -42,12 +42,17 @@ On exit code `1`, `review-local` writes nothing to stdout and prints `review-loc
 
 ```json
 {
+  "schemaVersion": "local-review.v1",
+  "round": 1,
+  "headKind": "commit",
   "verdict": "CHANGES_REQUIRED",
   "reasonCodes": ["required_finding"],
   "repository": "acme/service",
   "baseSha": "0000000000000000000000000000000000000001",
   "headSha": "0000000000000000000000000000000000000002",
   "mergeBaseSha": "0000000000000000000000000000000000000001",
+  "policyHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "configurationHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
   "engine": {
     "provider": "codex",
     "adapterId": "codex-subscription",
@@ -98,6 +103,8 @@ On exit code `1`, `review-local` writes nothing to stdout and prints `review-loc
     }
   ],
   "suppressedFindings": [],
+  "carriedPriorFindings": [],
+  "delta": null,
   "inlineComments": [
     {
       "path": "src/publisher.ts",
@@ -106,7 +113,26 @@ On exit code `1`, `review-local` writes nothing to stdout and prints `review-loc
       "body": "Persist the outbox row before publishing."
     }
   ],
-  "markdown": "...\n\n## Local run\n\n- Verdict: CHANGES_REQUIRED"
+  "markdown": "...\n\n## Local run\n\n- Verdict: CHANGES_REQUIRED",
+  "diagnostics": {
+    "analysisCondition": "complete",
+    "materialCoverage": {
+      "complete": true,
+      "structuralConflict": false,
+      "instructionOmissions": 0,
+      "sourceOmissions": 0,
+      "materialContextGap": false
+    },
+    "toolTrace": [],
+    "phaseTimingsMs": {
+      "resolveMs": 10,
+      "fetchAndSnapshotMs": 50,
+      "contextMs": 10,
+      "inferenceMs": 400,
+      "validationMs": 30,
+      "totalMs": 500
+    }
+  }
 }
 ```
 
