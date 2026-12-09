@@ -790,6 +790,57 @@ test("Codex subscription recovers stale local dead-PID lock but refuses cross-ho
       }),
     setupError(/other-container-hostname/u),
   );
+  rmSync(join(home, ".grom-profile.lock"), { force: true });
+
+  // Orphaned `.reclaim` file or throwing `onStaleOwner` must never spin infinitely.
+  writeFileSync(
+    join(home, ".grom-profile.lock"),
+    JSON.stringify({ pid: 999_999_999, hostId: hostname(), owner: "dead-owner-2", startedAtMs: 1 }),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    join(home, ".grom-profile.lock.reclaim"),
+    JSON.stringify({ pid: process.pid, hostId: hostname(), owner: "live-reclaimer" }),
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
+        provider: "codex",
+        credential: "subscription",
+        providerImage: imageA,
+        computeImage: imageB,
+        model: "gpt-fixture",
+        effort: "high",
+        codexProfile: home,
+        lockWaitSeconds: 0,
+        ensureContainersStopped: (owner) => stoppedOwners.push(owner),
+        stateRoot,
+      }),
+    setupError(/currently locked/u),
+  );
+  rmSync(join(home, ".grom-profile.lock.reclaim"), { force: true });
+  await assert.rejects(
+    async () =>
+      await createLocalReviewAdapter({
+        provider: "codex",
+        credential: "subscription",
+        providerImage: imageA,
+        computeImage: imageB,
+        model: "gpt-fixture",
+        effort: "high",
+        codexProfile: home,
+        ensureContainersStopped: () => {
+          throw new Error("docker daemon unavailable");
+        },
+        stateRoot,
+      }),
+    /docker daemon unavailable/u,
+  );
+  assert.equal(
+    statSync(join(home, ".grom-profile.lock.reclaim"), { throwIfNoEntry: false }),
+    undefined,
+  );
 });
 
 test("adapter descriptors match every supported provider and credential pair", async () => {
