@@ -51,7 +51,8 @@ import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./
 export const reviewPlanUsage = `Usage: grom review-plan --plan-file <path> [--repo <path>] [--base <ref>]
     [--task-file <path>] [--engine codex|claude] [--credential api_key|subscription]
     [--codex-profile <dir>] [--lock-wait <sec>] [--model <name>]
-    [--effort low|medium|high|xhigh] [--language en|ru|auto] [--config <path>] [--json]
+    [--effort low|medium|high|xhigh] [--language en|ru|auto] [--config <path>]
+    [--image <ref>] [--compute-image <ref>] [--pull] [--json]
     [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>] [--timeout-seconds <int>]
 
 Reviews a proposed plan against a single committed base using read-only repository tools.
@@ -74,6 +75,9 @@ interface ReviewPlanOptions extends LocalReviewLimits {
   readonly effort: EngineEffort | undefined;
   readonly language: "en" | "ru" | "auto" | undefined;
   readonly config?: string | undefined;
+  readonly image?: string | undefined;
+  readonly computeImage?: string | undefined;
+  readonly pull: boolean;
   readonly json: boolean;
   readonly timeoutMs: number | undefined;
 }
@@ -93,6 +97,8 @@ const valueFlags = new Set([
   "--codex-profile",
   "--model",
   "--config",
+  "--image",
+  "--compute-image",
   "--lock-wait",
   "--memory-mb",
   "--cpus",
@@ -104,7 +110,7 @@ export function parseReviewPlanArguments(
   values: readonly string[],
 ): ReviewPlanOptions | "help" | null {
   if (values.some((value) => value === "--help" || value === "-h")) return "help";
-  const parsed = parseLocalReviewFlags(values, valueFlags, enumFlags, ["--json"]);
+  const parsed = parseLocalReviewFlags(values, valueFlags, enumFlags, ["--json", "--pull"]);
   if (parsed === null || parsed.positionals.length !== 0) return null;
   const { flags, switches } = parsed;
   const planFile = flags.get("--plan-file");
@@ -133,6 +139,11 @@ export function parseReviewPlanArguments(
     effort: flags.get("--effort") as ReviewPlanOptions["effort"],
     language: flags.get("--language") as ReviewPlanOptions["language"],
     ...(flags.get("--config") === undefined ? {} : { config: flags.get("--config") }),
+    ...(flags.get("--image") === undefined ? {} : { image: flags.get("--image") }),
+    ...(flags.get("--compute-image") === undefined
+      ? {}
+      : { computeImage: flags.get("--compute-image") }),
+    pull: switches.has("--pull"),
     json: switches.has("--json"),
     timeoutMs,
   };
@@ -223,7 +234,16 @@ export async function runReviewPlan(
       runtime,
       environment,
     });
-    const images = resolveLocalReviewImages(provider, runtime, { pull: false }, dependencies);
+    const images = resolveLocalReviewImages(
+      provider,
+      runtime,
+      {
+        ...(options.image === undefined ? {} : { image: options.image }),
+        ...(options.computeImage === undefined ? {} : { computeImage: options.computeImage }),
+        pull: options.pull,
+      },
+      dependencies,
+    );
     const stateRoot = createOperatorProbeDirectory("grom-review-plan-", environment);
     cleanups.push(() => rmSync(stateRoot, { recursive: true, force: true }));
     const local = await (dependencies.createAdapter ?? createLocalReviewAdapter)({

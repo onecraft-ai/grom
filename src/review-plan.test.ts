@@ -138,6 +138,7 @@ test("review-plan supports all documented flags and rejects ambiguous or invalid
       model: "test-model",
       effort: "low",
       language: "auto",
+      pull: false,
       json: true,
       memoryMb: 4096,
       cpus: 1.5,
@@ -312,7 +313,8 @@ type EvidenceMode =
   | "wrong_read"
   | "uncited_policy"
   | "incomplete"
-  | "past_eof";
+  | "past_eof"
+  | "approve_with_open_questions";
 
 function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
   return async (input) => {
@@ -399,13 +401,13 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
           },
           rawOutput: {
             verdict:
-              mode === "approve"
+              mode === "approve" || mode === "approve_with_open_questions"
                 ? "approve"
                 : mode === "uncertain"
                   ? "insufficient_evidence"
                   : "revise",
             findings:
-              mode === "approve" || mode === "uncertain"
+              mode === "approve" || mode === "approve_with_open_questions" || mode === "uncertain"
                 ? []
                 : [
                     {
@@ -419,8 +421,11 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
                       recommendation: "Add a compatibility test for the existing return value.",
                     },
                   ],
-            missing_prerequisites: mode === "approve" ? [] : ["A compatibility test case"],
-            open_questions: ["Is the new input optional?"],
+            missing_prerequisites:
+              mode === "approve" || mode === "approve_with_open_questions"
+                ? []
+                : ["A compatibility test case"],
+            open_questions: mode === "approve" ? [] : ["Is the new input optional?"],
             scope_assessment: "The dispatcher is the relevant boundary.",
             coverage: {
               verified_claims: [
@@ -501,6 +506,7 @@ test("invalid citations and falsely complete verdicts fail closed", async (t) =>
     "uncited_policy",
     "incomplete",
     "past_eof",
+    "approve_with_open_questions",
   ] as const) {
     const result = await run(
       setup,
@@ -517,7 +523,7 @@ test("invalid citations and falsely complete verdicts fail closed", async (t) =>
     const expected =
       mode === "uncited_policy"
         ? /authoritative instruction/u
-        : mode === "incomplete"
+        : mode === "incomplete" || mode === "approve_with_open_questions"
           ? /verdict disagrees/u
           : mode === "fabricated_symbol"
             ? /quote is absent/u
@@ -612,4 +618,11 @@ test("renderPlanReview strips terminal control characters while preserving tabs 
   assert.equal(rendered.includes("\u0007"), false);
   assert.equal(rendered.includes("\u009b"), false);
   assert.equal(rendered.includes("\r"), false);
+});
+
+test("parseReviewPlanArguments parses --image, --compute-image, and --pull", () => {
+  const parsed = args("--image=provider:v1", "--compute-image=compute:v1", "--pull");
+  assert.equal(parsed.image, "provider:v1");
+  assert.equal(parsed.computeImage, "compute:v1");
+  assert.equal(parsed.pull, true);
 });

@@ -209,7 +209,8 @@ export async function validatePlanReviewResult(input: {
     instructionManifest.structural_conflicts.length > 0;
   const needsRevision =
     output.findings.some(({ severity }) => severity !== "info") ||
-    output.missing_prerequisites.length > 0;
+    output.missing_prerequisites.length > 0 ||
+    output.open_questions.length > 0;
   if (
     (output.verdict !== "insufficient_evidence" && materialGap) ||
     (output.verdict === "approve" && needsRevision) ||
