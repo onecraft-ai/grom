@@ -1,0 +1,71 @@
+{
+  "schemaVersion": "local-review.v1",
+  "round": 1,
+  "headKind": "working_tree",
+  "verdict": "CLEAN",
+  "reasonCodes": [],
+  "repository": "local/repository",
+  "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "mergeBaseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "policyHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "configurationHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "engine": {
+    "provider": "codex",
+    "adapterId": "codex-subscription",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "credentialMode": "openai_api_key",
+    "providerImage": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "computeImage": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "usage": {
+    "weightedTokens": 100,
+    "toolCalls": 1,
+    "costMicrounits": null,
+    "costMeasured": false
+  },
+  "toolCalls": {
+    "total": 1,
+    "byTool": {
+      "repo_read": 1
+    }
+  },
+  "durationMs": 500,
+  "passes": {
+    "configured": 1,
+    "executed": 1
+  },
+  "context": {
+    "intent": {
+      "status": "missing",
+      "reason": "Local CLI review has no GitHub pull request body or linked issue context."
+    },
+    "omissions": []
+  },
+  "findings": [],
+  "suppressedFindings": [],
+  "carriedPriorFindings": [],
+  "delta": null,
+  "inlineComments": [],
+  "markdown": "## Review\n\nClean.\n",
+  "diagnostics": {
+    "analysisCondition": "complete",
+    "materialCoverage": {
+      "complete": true,
+      "structuralConflict": false,
+      "instructionOmissions": 0,
+      "sourceOmissions": 0,
+      "materialContextGap": false
+    },
+    "toolTrace": [],
+    "phaseTimingsMs": {
+      "resolveMs": 10,
+      "fetchAndSnapshotMs": 50,
+      "contextMs": 10,
+      "inferenceMs": 400,
+      "validationMs": 30,
+      "totalMs": 500
+    }
+  }
+}

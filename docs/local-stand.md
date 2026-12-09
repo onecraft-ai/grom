@@ -10,11 +10,13 @@ The differences that matter:
 - **Images.** The stand requires digest-pinned `GROM_STAND_*_IMAGE` variables. `review-local` accepts a tag, `<repo>@sha256:<digest>`, or an image ID and resolves it to the local image ID, pulling only with `--pull`.
 - **Output.** The stand prints stage JSON (`source`, `context`, `review`, `eval`, and others). `review-local` prints the rendered Review with a local run footer, or one JSON document with `--format json` (see [`review-local` JSON output](#review-local-json-output)).
 
+`review-local --staged` snapshots the index. `review-local --working-tree` starts with the index and captures on-disk changes and deletions to tracked files, including edits to staged additions. Add `--include-untracked` to include non-ignored untracked files. Working-tree mode preserves the index gitlink for each submodule. Stage a submodule revision to include a gitlink update. Submodule checkout contents are unavailable to the review.
+
 ### `review-local` JSON output
 
 With `--format json`, `grom review-local` writes a single JSON object to stdout on exit code `0` conforming to [`schemas/local-review.v1.schema.json`](../schemas/local-review.v1.schema.json) (`src/review-local.ts`), including:
 
-1. `schemaVersion`: `"local-review.v1"`, `round` (`1`+ integer), `headKind` (`"commit" | "staged" | "working_tree"`). With `--staged`, `headKind` is `"staged"` and `syntheticSnapshot` carries the snapshot's `parentSha` (the checkout's HEAD) and `treeSha` (the index tree). Its `headSha` identifies the synthetic snapshot outside repository history.
+1. `schemaVersion`: `"local-review.v1"`, `round` (`1`+ integer), `headKind` (`"commit" | "staged" | "working_tree"`). Both synthetic modes report `syntheticSnapshot` with `parentSha` (the checkout's HEAD) and `treeSha` (the index tree for `--staged`, the captured working-tree snapshot's tree for `--working-tree`). Their `headSha` identifies the synthetic snapshot outside repository history.
 2. `verdict`: final review verdict string (for example, `CHANGES_REQUIRED`).
 3. `reasonCodes`: array of verdict reason codes (for example, `rejected_candidate`, which also forces `INSUFFICIENT_EVIDENCE`).
 4. `repository`: `<owner>/<name>` label from `--repository` (default `local/repository`).

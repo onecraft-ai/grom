@@ -9,12 +9,15 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Ajv2020Module from "ajv/dist/2020.js";
+import { maxAnalysisWorkspaceBytes } from "./analysis-container.js";
 import {
   digestJson,
   type EngineAdapter,
@@ -31,6 +34,7 @@ import {
   type createLocalReviewAdapter,
   type resolveDigestPinnedImage,
 } from "./engines/local-review-engine.js";
+import { createLocalSyntheticSnapshot } from "./git-review-source.js";
 import {
   fixtureEngineIdentity,
   fixtureEvidenceId,
@@ -341,6 +345,10 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--head", "other"],
     ["main", "--staged", "--staged"],
     ["main", "--staged=true"],
+    ["main", "--working-tree", "--working-tree"],
+    ["main", "--working-tree=true"],
+    ["main", "--working-tree", "--include-untracked", "--include-untracked"],
+    ["main", "--working-tree", "--include-untracked=true"],
     ["main", ""],
     ["main", "feature", "--unknown", "value"],
     ["main", "feature", "--unknown=value"],
@@ -528,6 +536,369 @@ test("--staged rejects an empty index diff even when the base differs from HEAD"
   assertStateRemoved(h);
 });
 
+test("working-tree snapshots include tracked on-disk changes and opt in to non-ignored untracked files", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const parentDirectory = mkdtempSync(join(tmpdir(), "grom-working-tree-"));
+  t.after(() => rmSync(parentDirectory, { recursive: true, force: true }));
+  const worktree = join(parentDirectory, "checkout");
+  git(repository, ["worktree", "add", "-qb", "feature", worktree]);
+  const files = {
+    "modified.txt": "original\n",
+    "deleted.txt": "to be removed\n",
+    "reverted.txt": "original\n",
+    "assumed.txt": "original\n",
+    ".gitignore": "*.ignored\n",
+  };
+  for (const [path, content] of Object.entries(files)) writeFileSync(join(worktree, path), content);
+  git(worktree, ["add", "."]);
+  git(worktree, ["commit", "-qm", "Add tracked files"]);
+  const excludePath = git(worktree, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "info/exclude",
+  ]).trim();
+  writeFileSync(excludePath, "*.local\n");
+  writeFileSync(join(worktree, "modified.txt"), "staged edit\n");
+  writeFileSync(join(worktree, "added.txt"), "staged addition\n");
+  writeFileSync(join(worktree, "reverted.txt"), "staged edit to be reverted\n");
+  git(worktree, ["add", "modified.txt", "added.txt", "reverted.txt"]);
+  git(worktree, ["update-index", "--assume-unchanged", "assumed.txt"]);
+  git(worktree, ["update-index", "--split-index"]);
+  const workingFiles = {
+    "modified.txt": "working edit\n",
+    "added.txt": "working version of staged addition\n",
+    "reverted.txt": files["reverted.txt"],
+    "assumed.txt": "working edit despite assume-unchanged\n",
+    "-untracked file.txt": "untracked\n",
+    "untracked.ignored": "ignored by .gitignore\n",
+    "untracked.local": "ignored by info/exclude\n",
+  };
+  for (const [path, content] of Object.entries(workingFiles)) {
+    writeFileSync(join(worktree, path), content);
+  }
+  rmSync(join(worktree, "deleted.txt"));
+  const parentSha = git(worktree, ["rev-parse", "HEAD"]).trim();
+  const headRef = git(worktree, ["symbolic-ref", "HEAD"]);
+  const refs = git(worktree, ["show-ref"]);
+  const sourceObjects = git(repository, ["count-objects", "-v"]);
+  const indexPath = git(worktree, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "index",
+  ]).trim();
+  const index = readFileSync(indexPath);
+  const seen: string[] = [];
+  for (const [includeUntracked, format] of [
+    [false, "json"],
+    [true, "json"],
+    [true, "markdown"],
+  ] as const) {
+    const expectedPaths = [
+      ...(includeUntracked ? ["-untracked file.txt"] : []),
+      "added.txt",
+      "assumed.txt",
+      "deleted.txt",
+      "modified.txt",
+    ];
+    let treeSha: string | undefined;
+    const h = harness(
+      new InProcessReviewAdapter((request) => {
+        const { path, controllerRepositoryPath, reviewArtifacts } = request.snapshot;
+        assert.ok(controllerRepositoryPath && reviewArtifacts);
+        for (const name of ["deleted.txt", "untracked.ignored", "untracked.local"]) {
+          assert.equal(existsSync(join(path, name)), false, name);
+        }
+        for (const name of ["modified.txt", "added.txt", "reverted.txt", "assumed.txt"] as const) {
+          assert.equal(readFileSync(join(path, name), "utf8"), workingFiles[name]);
+        }
+        assert.equal(existsSync(join(path, "-untracked file.txt")), includeUntracked);
+        if (includeUntracked) {
+          assert.equal(readFileSync(join(path, "-untracked file.txt"), "utf8"), "untracked\n");
+        }
+        treeSha = git(controllerRepositoryPath, ["rev-parse", `${request.headSha}^{tree}`]).trim();
+        assert.equal(
+          git(controllerRepositoryPath, ["rev-parse", `${request.headSha}^1`]).trim(),
+          parentSha,
+        );
+        assert.deepEqual(
+          reviewArtifacts.inventory.map(({ path }) => path),
+          expectedPaths,
+        );
+        const diff = readFileSync(reviewArtifacts.path, "utf8");
+        assert.match(diff, /^\+working edit$/mu);
+        assert.match(diff, /^-to be removed$/mu);
+        assert.doesNotMatch(diff, /^\+staged (edit|addition)$|untracked\.(ignored|local)/mu);
+        return {
+          ...cleanOutput(request),
+          overview: {
+            purpose: "Review the working tree.",
+            changes: [],
+            files: [{ path: "modified.txt", role: "A modified tracked file." }],
+          },
+          coverage: {
+            status: "complete",
+            context_manifest_digest: request.contextManifestDigest,
+            inventory_digest: reviewArtifacts.inventoryDigest,
+            reviewed: { count: expectedPaths.length, digest: digestJson(expectedPaths) },
+            omitted: { count: 0, digest: digestJson([]) },
+          },
+        };
+      }),
+    );
+    const options = parseReviewLocalArguments([
+      "HEAD",
+      "--working-tree",
+      "--repo-root",
+      worktree,
+      `--format=${format}`,
+      ...(includeUntracked ? ["--include-untracked"] : []),
+    ]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(h.adapter.requests.length, 1);
+    const request = h.adapter.requests[0];
+    assert.ok(request);
+    if (format === "json") {
+      const doc = JSON.parse(result.stdout);
+      assert.equal(doc.headKind, "working_tree");
+      assert.deepEqual(doc.syntheticSnapshot, { parentSha, treeSha });
+      assert.equal(doc.headSha, request.headSha);
+      assert.equal(doc.mergeBaseSha, parentSha);
+      assert.match(doc.markdown, /synthetic snapshot of the working tree/u);
+    } else {
+      assert.match(result.stdout, /synthetic snapshot of the working tree/u);
+    }
+    seen.push(request.headSha);
+    assertStateRemoved(h);
+    assert.equal(git(worktree, ["rev-parse", "HEAD"]).trim(), parentSha);
+    assert.equal(git(worktree, ["symbolic-ref", "HEAD"]), headRef);
+    assert.equal(git(worktree, ["show-ref"]), refs);
+    assert.equal(git(repository, ["count-objects", "-v"]), sourceObjects);
+    assert.deepEqual(readFileSync(indexPath), index);
+    assert.equal(existsSync(join(worktree, "deleted.txt")), false);
+    for (const [path, content] of Object.entries(workingFiles)) {
+      assert.equal(readFileSync(join(worktree, path), "utf8"), content);
+    }
+  }
+  assert.notEqual(seen[0], seen[1]);
+  assert.equal(seen[1], seen[2]);
+});
+
+test("working-tree snapshots detect racy edits with the same mtime and size", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  git(repository, ["config", "core.trustctime", "false"]);
+  const file = join(repository, "racy.txt");
+  const timestamp = new Date("2020-01-01T00:00:00Z");
+  writeFileSync(file, "old\n");
+  utimesSync(file, timestamp, timestamp);
+  git(repository, ["add", "racy.txt"]);
+  git(repository, ["commit", "-qm", "Add file with cached stat data"]);
+  // Repeat with a rewritten split index and another entry whose assume-unchanged bit is cleared.
+  for (const splitIndex of [false, true]) {
+    if (splitIndex) {
+      git(repository, ["update-index", "--assume-unchanged", "src/publisher.ts"]);
+      git(repository, ["update-index", "--split-index"]);
+    }
+    const index = join(repository, ".git", "index");
+    utimesSync(index, timestamp, timestamp);
+    writeFileSync(file, "new\n");
+    utimesSync(file, timestamp, timestamp);
+    assert.equal(git(repository, ["ls-files", "--modified", "-z"]), "racy.txt\0");
+
+    const snapshot = await createLocalSyntheticSnapshot({
+      repositoryPath: repository,
+      parentSha: git(repository, ["rev-parse", "HEAD"]).trim(),
+      workingTree: { includeUntracked: false },
+      signal: t.signal,
+    });
+    t.after(() => snapshot?.dispose());
+    assert.ok(snapshot);
+    assert.equal(
+      git(repository, [
+        `--git-dir=${snapshot.repositoryPath}`,
+        "show",
+        `${snapshot.headSha}:racy.txt`,
+      ]),
+      "new\n",
+    );
+    snapshot.dispose();
+    writeFileSync(file, "old\n");
+    utimesSync(file, timestamp, timestamp);
+  }
+});
+
+test("working-tree snapshots capture tracked relative symlinks inside the checkout", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const linkPath = "src/link";
+  writeFileSync(join(repository, "target.txt"), "target\n");
+  symlinkSync("publisher.ts", join(repository, linkPath));
+  git(repository, ["add", linkPath, "target.txt"]);
+  git(repository, ["commit", "-qm", "Add a relative symlink"]);
+  rmSync(join(repository, linkPath));
+  symlinkSync("../target.txt", join(repository, linkPath));
+
+  const snapshot = await createLocalSyntheticSnapshot({
+    repositoryPath: repository,
+    parentSha: git(repository, ["rev-parse", "HEAD"]).trim(),
+    workingTree: { includeUntracked: false },
+    signal: t.signal,
+  });
+  t.after(() => snapshot?.dispose());
+  assert.ok(snapshot);
+  const snapshotGitDir = `--git-dir=${snapshot.repositoryPath}`;
+  assert.match(
+    git(repository, [snapshotGitDir, "ls-tree", snapshot.headSha, linkPath]),
+    /^120000 /u,
+  );
+  assert.equal(
+    git(repository, [snapshotGitDir, "show", `${snapshot.headSha}:${linkPath}`]),
+    "../target.txt",
+  );
+});
+
+test("working-tree flag conflicts fail before setup", async () => {
+  for (const [args, message] of [
+    [["--working-tree", "--staged"], /--working-tree is mutually exclusive/u],
+    [["--working-tree", "--head", "HEAD"], /--working-tree is mutually exclusive/u],
+    [["--working-tree", "HEAD"], /--working-tree is mutually exclusive/u],
+    [["--include-untracked", "HEAD"], /--include-untracked requires --working-tree/u],
+    [["--include-untracked", "--staged"], /--include-untracked requires --working-tree/u],
+    [["--include-untracked"], /--include-untracked requires --working-tree/u],
+  ] as const) {
+    const options = parseReviewLocalArguments(["HEAD", ...args, "--format=json"]);
+    assert.ok(options && options !== "help");
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
+    assert.match(result.stderr, /"code":"local_review_failed"/u);
+    assert.equal(h.imageRequests.length, 0);
+    assertStateRemoved(h);
+  }
+});
+
+test("working-tree mode compares against HEAD even with a different review base and ignored files", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const tracked = join(repository, "src", "publisher.ts");
+  const headContent = readFileSync(tracked);
+  writeFileSync(tracked, "staged change\n");
+  git(repository, ["add", "src/publisher.ts"]);
+  writeFileSync(tracked, headContent);
+  writeFileSync(join(repository, ".git", "info", "exclude"), "ignored.txt\n");
+  writeFileSync(join(repository, "ignored.txt"), "ignored\n");
+  for (const includeUntracked of [false, true]) {
+    if (!includeUntracked) writeFileSync(join(repository, "untracked.txt"), "untracked\n");
+    else rmSync(join(repository, "untracked.txt"));
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const options = parseReviewLocalArguments([
+      "HEAD~1",
+      "--working-tree",
+      "--repo-root",
+      repository,
+      "--format=json",
+      ...(includeUntracked ? ["--include-untracked"] : []),
+    ]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /--working-tree found no working-tree changes relative to HEAD/u);
+    assert.match(result.stderr, /"code":"local_review_failed"/u);
+    assert.equal(h.imageRequests.length, 0);
+    assertStateRemoved(h);
+  }
+});
+
+test("including untracked files can supply the only difference from HEAD", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  writeFileSync(join(repository, "new.txt"), "new content\n");
+  const h = harness(
+    new InProcessReviewAdapter((request) => {
+      const { path, reviewArtifacts } = request.snapshot;
+      assert.equal(readFileSync(join(path, "new.txt"), "utf8"), "new content\n");
+      assert.deepEqual(
+        reviewArtifacts.inventory.map(({ path }) => path),
+        ["new.txt"],
+      );
+      return {
+        ...cleanOutput(request),
+        overview: {
+          purpose: "Review the new file.",
+          changes: [],
+          files: [{ path: "new.txt", role: "A new file." }],
+        },
+        coverage: {
+          status: "complete",
+          context_manifest_digest: request.contextManifestDigest,
+          inventory_digest: reviewArtifacts.inventoryDigest,
+          reviewed: { count: 1, digest: digestJson(["new.txt"]) },
+          omitted: { count: 0, digest: digestJson([]) },
+        },
+      };
+    }),
+  );
+  const options = parseReviewLocalArguments([
+    "HEAD",
+    "--working-tree",
+    "--include-untracked",
+    "--repo-root",
+    repository,
+  ]);
+  assert.ok(options && options !== "help");
+  const result = await runWithOptions(h, options);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(h.adapter.requests.length, 1);
+  assertStateRemoved(h);
+});
+
+test("working-tree snapshots reject unsafe entries, known credentials and oversized files", async (t) => {
+  for (const [kind, message] of [
+    ["symlink", /unsupported entry|broken symlink/u],
+    ["secret", /contains controller credential material/u],
+    ["oversize", /exceeds the review workspace capacity/u],
+  ] as const) {
+    for (const tracked of [false, true]) {
+      const repository = createRepository();
+      t.after(() => rmSync(repository, { recursive: true, force: true }));
+      const path = join(repository, tracked ? "src/publisher.ts" : "untracked.txt");
+      if (kind === "symlink") {
+        rmSync(path, { force: true });
+        symlinkSync("/outside-checkout", path);
+      } else {
+        writeFileSync(path, kind === "secret" ? credentialValue : "");
+        if (kind === "oversize") truncateSync(path, maxAnalysisWorkspaceBytes + 1);
+      }
+      const h = harness(new InProcessReviewAdapter(cleanOutput));
+      const options = parseReviewLocalArguments([
+        "HEAD",
+        "--working-tree",
+        "--repo-root",
+        repository,
+        "--format=json",
+        ...(tracked ? [] : ["--include-untracked"]),
+      ]);
+      assert.ok(options && options !== "help");
+      const result = await runWithOptions(h, options);
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, message);
+      assert.match(result.stderr, /"code":"workspace_content_rejected"/u);
+      assert.equal(result.stderr.includes(credentialValue), false);
+      assert.equal(h.adapter.requests.length, 0);
+      assertStateRemoved(h);
+    }
+  }
+});
+
 test("a local review prints Markdown with the plan body and the local run footer", async () => {
   const h = harness(
     new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
@@ -614,6 +985,27 @@ test("JSON output is one document with every frozen key and no published confide
   );
   assert.equal(validateLocalReview(validFixture), true, JSON.stringify(validateLocalReview.errors));
   assert.equal(validateLocalReview(invalidFixture), false);
+  const workingTreeFixture = JSON.parse(
+    readFileSync(
+      new URL("../fixtures/local-review/valid/working-tree.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  for (const headKind of ["staged", "working_tree"]) {
+    assert.equal(validateLocalReview({ ...workingTreeFixture, headKind }), true);
+  }
+  assert.equal(validateLocalReview({ ...workingTreeFixture, headKind: "commit" }), false);
+  assert.equal(validateLocalReview({ ...validFixture, headKind: "staged" }), false);
+  const missingSnapshot = JSON.parse(
+    readFileSync(
+      new URL(
+        "../fixtures/local-review/invalid/working-tree-without-snapshot.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(validateLocalReview(missingSnapshot), false);
   const request = h.adapter.requests[0];
   assert.ok(request !== undefined);
   assert.equal(document.verdict, "CHANGES_REQUIRED");

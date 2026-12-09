@@ -34,7 +34,7 @@ import {
 } from "./engines/local-review-engine.js";
 import {
   createLocalGitReviewSource,
-  createLocalStagedSnapshot,
+  createLocalSyntheticSnapshot,
   localGitEnvironment,
 } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
@@ -62,7 +62,7 @@ import {
 } from "./review-validation.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
-export const reviewLocalUsage = `Usage: grom review-local <base> (<head> | --head <rev> | --staged)
+export const reviewLocalUsage = `Usage: grom review-local <base> (<head> | --head <rev> | --staged | --working-tree [--include-untracked])
     [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
     [--model <id>] [--effort medium|high|xhigh] [--language en|ru] [--config <path>]
@@ -79,6 +79,8 @@ go to stderr. Without --task-file the review declares the change intent as missi
 Options:
   --head <rev>               Committed head (alternative to positional <head>)
   --staged                   Review a synthetic snapshot of the staged Git index
+  --working-tree             Review tracked working-tree changes relative to HEAD
+  --include-untracked        Include non-ignored untracked files with --working-tree
   --repo-root <path>         Local Git checkout (default: the current directory)
   --engine codex|claude      Provider; with the default api_key credential it may be inferred
                              when exactly one of OPENAI_API_KEY / ANTHROPIC_API_KEY is set
@@ -132,6 +134,8 @@ export interface ReviewLocalOptions {
   readonly base: string;
   readonly head?: string;
   readonly staged?: boolean;
+  readonly workingTree?: boolean;
+  readonly includeUntracked?: boolean;
   readonly repoRoot?: string;
   readonly engine?: LocalReviewProvider;
   readonly credential?: LocalReviewCredential;
@@ -175,6 +179,13 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--repository",
 ]);
 
+const switchFlags: ReadonlySet<string> = new Set([
+  "--pull",
+  "--staged",
+  "--working-tree",
+  "--include-untracked",
+]);
+
 const enumFlags: Readonly<Record<string, readonly string[]>> = {
   "--engine": ["codex", "claude"],
   "--credential": ["api_key", "subscription", "gateway"],
@@ -190,8 +201,7 @@ export function parseReviewLocalArguments(
   if (values.some((value) => value === "--help" || value === "-h")) return "help";
   const flags = new Map<string, string>();
   const positionals: string[] = [];
-  let pull = false;
-  let staged = false;
+  const switches = new Set<string>();
   for (let index = 0; index < values.length; index += 1) {
     const token = values[index] ?? "";
     if (!token.startsWith("-")) {
@@ -199,14 +209,9 @@ export function parseReviewLocalArguments(
       positionals.push(token);
       continue;
     }
-    if (token === "--pull") {
-      if (pull) return null;
-      pull = true;
-      continue;
-    }
-    if (token === "--staged") {
-      if (staged) return null;
-      staged = true;
+    if (switchFlags.has(token)) {
+      if (switches.has(token)) return null;
+      switches.add(token);
       continue;
     }
     const separator = token.indexOf("=");
@@ -230,7 +235,9 @@ export function parseReviewLocalArguments(
   const head = explicitHead ?? positionalHead;
   if (positionals.length > 2 || base === undefined) return null;
   if (
-    !staged &&
+    !switches.has("--staged") &&
+    !switches.has("--working-tree") &&
+    !switches.has("--include-untracked") &&
     (head === undefined || (positionalHead !== undefined && explicitHead !== undefined))
   ) {
     return null;
@@ -270,7 +277,9 @@ export function parseReviewLocalArguments(
   return {
     base,
     ...(head === undefined ? {} : { head }),
-    ...(staged ? { staged } : {}),
+    ...(switches.has("--staged") ? { staged: true } : {}),
+    ...(switches.has("--working-tree") ? { workingTree: true } : {}),
+    ...(switches.has("--include-untracked") ? { includeUntracked: true } : {}),
     ...optional("repoRoot", "--repo-root"),
     ...(optional("engine", "--engine") as { engine?: LocalReviewProvider }),
     ...(optional("credential", "--credential") as { credential?: LocalReviewCredential }),
@@ -288,7 +297,7 @@ export function parseReviewLocalArguments(
     ...(pidsLimit === undefined ? {} : { pidsLimit }),
     ...optional("image", "--image"),
     ...optional("computeImage", "--compute-image"),
-    pull,
+    pull: switches.has("--pull"),
     repository,
   };
 }
@@ -535,15 +544,26 @@ export async function runReviewLocal(
     totalMs: Math.max(0, now() - startedAtMs),
   });
   try {
-    const { head, staged } = options;
+    const { head, staged, workingTree, includeUntracked } = options;
+    if (workingTree && (staged || head !== undefined)) {
+      throw new ReviewLocalFailure(
+        "--working-tree is mutually exclusive with --staged, --head and positional <head>",
+      );
+    }
+    if (includeUntracked && !workingTree) {
+      throw new ReviewLocalFailure("--include-untracked requires --working-tree");
+    }
     if (staged && head !== undefined) {
       throw new ReviewLocalFailure(
         "--staged is mutually exclusive with --head and positional <head>",
       );
     }
-    if (!staged && head === undefined) {
-      throw new ReviewLocalFailure("specify a head revision or --staged");
+    if (!staged && !workingTree && head === undefined) {
+      throw new ReviewLocalFailure("specify a head revision, --staged or --working-tree");
     }
+    const headKind = workingTree ? "working_tree" : staged ? "staged" : "commit";
+    const snapshotFlag = workingTree ? "--working-tree" : "--staged";
+    const snapshotLabel = workingTree ? "working tree" : "staged Git index";
     const resolveStartedMs = now();
     let provider!: LocalReviewProvider;
     let credential!: LocalReviewCredential;
@@ -554,7 +574,7 @@ export async function runReviewLocal(
     let repositoryPath!: string;
     let baseSha!: string;
     let headSha!: string;
-    let stagedSourcePath: string | undefined;
+    let syntheticSourcePath: string | undefined;
     let syntheticSnapshot: { readonly parentSha: string; readonly treeSha: string } | undefined;
     let providerImage!: string;
     let computeImage!: string;
@@ -567,7 +587,9 @@ export async function runReviewLocal(
       repositoryPath = repositoryTopLevel(
         resolve(dependencies.cwd ?? process.cwd(), options.repoRoot ?? "."),
       );
-      progress(`resolving ${options.base} and ${head ?? "the staged index"} in ${repositoryPath}`);
+      progress(
+        `resolving ${options.base} and ${head ?? `the ${snapshotLabel}`} in ${repositoryPath}`,
+      );
       baseSha = resolveCommit(repositoryPath, options.base);
       if (head !== undefined) {
         headSha = resolveCommit(repositoryPath, head);
@@ -577,19 +599,22 @@ export async function runReviewLocal(
           parentSha = resolveCommit(repositoryPath, "HEAD");
         } catch {
           throw new ReviewLocalFailure(
-            `--staged requires an existing HEAD commit in ${repositoryPath}`,
+            `${snapshotFlag} requires an existing HEAD commit in ${repositoryPath}`,
           );
         }
-        const snapshot = await createLocalStagedSnapshot({
+        const snapshot = await createLocalSyntheticSnapshot({
           repositoryPath,
           parentSha,
+          ...(workingTree ? { workingTree: { includeUntracked: includeUntracked === true } } : {}),
           signal: controller.signal,
         });
         if (snapshot === null) {
-          throw new ReviewLocalFailure("--staged found no staged changes relative to HEAD");
+          throw new ReviewLocalFailure(
+            `${snapshotFlag} found no ${workingTree ? "working-tree" : "staged"} changes relative to HEAD`,
+          );
         }
         cleanups.push(snapshot.dispose);
-        stagedSourcePath = snapshot.repositoryPath;
+        syntheticSourcePath = snapshot.repositoryPath;
         syntheticSnapshot = { parentSha, treeSha: snapshot.treeSha };
         headSha = snapshot.headSha;
       }
@@ -658,7 +683,7 @@ export async function runReviewLocal(
     let repositoryEnvironment!: Awaited<ReturnType<typeof resolveRepositoryEnvironment>>;
     try {
       source = await createLocalGitReviewSource({
-        repositoryPath: stagedSourcePath ?? repositoryPath,
+        repositoryPath: syntheticSourcePath ?? repositoryPath,
         baseSha,
         headSha,
         knownSecrets,
@@ -688,11 +713,9 @@ export async function runReviewLocal(
       repository,
       installationId: "1",
       pullRequestNumber: 1,
-      title: staged
-        ? `Local review of staged index snapshot ${headSha}`
-        : `Local review of ${headSha}`,
+      title: `Local review of ${head === undefined ? `${snapshotLabel} snapshot ` : ""}${headSha}`,
       baseRef: options.base,
-      headRef: head ?? "staged index snapshot",
+      headRef: head ?? `${snapshotLabel} snapshot`,
       baseSha,
       headSha,
       runId,
@@ -987,7 +1010,7 @@ export async function runReviewLocal(
       ...(syntheticSnapshot === undefined
         ? []
         : [
-            `- Reviewed head: synthetic snapshot of the staged Git index (parent ${syntheticSnapshot.parentSha}). This snapshot is outside repository history.`,
+            `- Reviewed head: synthetic snapshot of the ${snapshotLabel} (parent ${syntheticSnapshot.parentSha}). This snapshot is outside repository history.`,
           ]),
       `- Engine: ${provider}, ${engine.model}, ${engine.effort}, ${engine.credentialMode}`,
       `- Images: provider ${providerImage}, compute ${computeImage}`,
@@ -1026,7 +1049,7 @@ export async function runReviewLocal(
             {
               schemaVersion: "local-review.v1",
               round: 1,
-              headKind: staged ? "staged" : "commit",
+              headKind,
               ...(syntheticSnapshot === undefined ? {} : { syntheticSnapshot }),
               verdict: plan.value.verdict,
               reasonCodes: plan.value.reasonCodes,

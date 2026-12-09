@@ -15,11 +15,13 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { pipeline } from "node:stream/promises";
+import { maxAnalysisWorkspaceBytes } from "./analysis-container.js";
 import {
   execFileAsync,
   git,
@@ -893,9 +895,241 @@ async function materializeSnapshot(input: {
   }
 }
 
-export async function createLocalStagedSnapshot(input: {
+async function workingTreeGitEnvironment(
+  originalGitDir: string,
+  checkout: readonly string[],
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<NodeJS.ProcessEnv> {
+  // Resolve includes and command-line overrides in the original checkout. Only settings for
+  // stat comparisons and content conversion belong in the temporary repository.
+  const config = await git(
+    originalGitDir,
+    [
+      ...checkout,
+      "config",
+      "--null",
+      "--get-regexp",
+      "^(core\\.(attributesfile|autocrlf|checkroundtripencoding|checkstat|eol|filemode|ignorecase|precomposeunicode|safecrlf|symlinks|trustctime)|filter\\.lfs\\..+)$",
+    ],
+    { env: localGitEnvironment(process.env), signal },
+  ).catch((error: unknown) => {
+    const failure = error as { code?: unknown; operatorDiagnostic?: string };
+    if (failure.code === 1 && failure.operatorDiagnostic === undefined) return "";
+    throw error;
+  });
+  const entries = splitNul(config);
+  const workingEnv: NodeJS.ProcessEnv = {
+    ...env,
+    // Keep the user's default attributes file available while keeping unrelated config isolated.
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_COUNT: String(entries.length),
+  };
+  for (const [index, entry] of entries.entries()) {
+    const separator = entry.indexOf("\n");
+    workingEnv[`GIT_CONFIG_KEY_${index}`] = separator === -1 ? entry : entry.slice(0, separator);
+    workingEnv[`GIT_CONFIG_VALUE_${index}`] =
+      separator === -1 ? "true" : entry.slice(separator + 1);
+  }
+  return workingEnv;
+}
+
+async function updateWorkingTreeIndex(input: {
+  readonly repositoryPath: string;
+  readonly workTree: string;
+  readonly originalGitDir: string;
+  readonly includeUntracked: boolean;
+  readonly env: NodeJS.ProcessEnv;
+  readonly signal: AbortSignal;
+}): Promise<void> {
+  const { repositoryPath, workTree, originalGitDir, includeUntracked, env, signal } = input;
+  const checkout = [
+    "-C",
+    workTree,
+    `--work-tree=${workTree}`,
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.splitIndex=false",
+  ];
+  const workingEnv = await workingTreeGitEnvironment(originalGitDir, checkout, env, signal);
+  const copiedIndex = join(repositoryPath, "index");
+  const indexStat = statSync(copiedIndex);
+  // A split index in the original Git directory could refresh the shared index's mtime. Flatten
+  // the copied index before letting Git read it with the original checkout's ignore configuration.
+  await git(repositoryPath, ["update-index", "--no-split-index"], { env, signal });
+  const staged = await git(repositoryPath, ["ls-files", "--unmerged", "-z"], { env, signal });
+  if (staged !== "") {
+    throw new Error(
+      "working tree has unmerged paths; resolve conflicts before reviewing --working-tree",
+    );
+  }
+  const indexEntries = splitNul(
+    await git(repositoryPath, ["ls-files", "--stage", "-v", "-z"], { env, signal }),
+  );
+  const gitlinks = new Set<string>();
+  const assumedUnchanged: string[] = [];
+  for (const entry of indexEntries) {
+    const tab = entry.indexOf("\t");
+    const path = entry.slice(tab + 1);
+    if (entry.startsWith("160000 ", 2)) gitlinks.add(path);
+    else if (entry.startsWith("h ")) assumedUnchanged.push(path);
+  }
+  // Clear the hint on the copy so Git can compare these paths before deciding what to re-index.
+  if (assumedUnchanged.length > 0) {
+    await updateIndexPaths(
+      repositoryPath,
+      checkout,
+      ["--no-assume-unchanged"],
+      assumedUnchanged,
+      workingEnv,
+      signal,
+    );
+  }
+  // Index rewrites can advance the timestamp and hide same-mtime, same-size edits.
+  utimesSync(copiedIndex, indexStat.atime, indexStat.mtime);
+  const modified = await git(repositoryPath, [...checkout, "ls-files", "--modified", "-z"], {
+    env: workingEnv,
+    signal,
+  });
+  const tracked = new Set(splitNul(modified).filter((path) => !gitlinks.has(path)));
+  const untracked = includeUntracked
+    ? await git(originalGitDir, [...checkout, "ls-files", "--others", "--exclude-standard", "-z"], {
+        env: {
+          ...localGitEnvironment(process.env),
+          GIT_INDEX_FILE: env.GIT_INDEX_FILE,
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+        signal,
+      })
+    : "";
+  const paths = [...new Set([...tracked, ...splitNul(untracked)])];
+  if (paths.length === 0) return;
+  for (const path of paths) {
+    const absolute = join(workTree, path);
+    if (!inside(workTree, absolute) || path.endsWith("/") || path.includes("\ufffd")) {
+      throw workspaceRejection(
+        `working tree contains an unsupported path: ${JSON.stringify(path)}`,
+      );
+    }
+    try {
+      // Inspect the parent before touching the file. A tracked directory can have been replaced
+      // by a symlink, and a new path can be a symlink, device, named pipe, or nested repository.
+      let parent = workTree;
+      for (const component of path.split("/").slice(0, -1)) {
+        parent = join(parent, component);
+        if (lstatSync(parent).isSymbolicLink()) {
+          throw workspaceRejection(
+            `working tree path traverses a symlink: ${JSON.stringify(path)}`,
+          );
+        }
+      }
+      const entry = lstatSync(absolute);
+      if (entry.isSymbolicLink() && tracked.has(path)) {
+        let resolved: string;
+        try {
+          resolved = realpathSync(absolute);
+        } catch {
+          throw workspaceRejection(
+            `working tree contains a broken symlink: ${JSON.stringify(path)}`,
+          );
+        }
+        if (isAbsolute(readlinkSync(absolute)) || !inside(workTree, resolved)) {
+          throw workspaceRejection(
+            `working tree contains an unsafe symlink: ${JSON.stringify(path)}`,
+          );
+        }
+        continue;
+      }
+      if (entry.isDirectory() && !lstatSync(join(absolute, ".git"), { throwIfNoEntry: false })) {
+        continue; // Git removes a tracked file that was replaced by a plain directory.
+      }
+      if (!entry.isFile()) {
+        throw workspaceRejection(
+          `working tree contains an unsupported entry: ${JSON.stringify(path)}`,
+        );
+      }
+      if (entry.size > maxAnalysisWorkspaceBytes) {
+        throw workspaceRejection(
+          `working tree file exceeds the review workspace capacity: ${JSON.stringify(path)}`,
+        );
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    }
+  }
+  await updateIndexPaths(
+    repositoryPath,
+    checkout,
+    ["--add", "--remove", "--replace"],
+    paths,
+    workingEnv,
+    signal,
+  );
+}
+
+async function updateIndexPaths(
+  repositoryPath: string,
+  checkout: readonly string[],
+  flags: readonly string[],
+  paths: readonly string[],
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  const args = [...checkout, "update-index", ...flags, "-z", "--stdin"];
+  // Git consumes the NUL-delimited list from a file to avoid command line limits and pathspecs.
+  const pathList = join(dirname(repositoryPath), "working-tree-paths");
+  writeFileSync(pathList, `${paths.join("\0")}\0`, { mode: 0o600 });
+  const fd = openSync(pathList, "r");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("git", gitArguments(repositoryPath, args), {
+        stdio: [fd, "ignore", "ignore"],
+        env,
+        signal,
+      });
+      let failure: Error | undefined;
+      child.once("error", (error) => {
+        failure = error;
+      });
+      child.once("close", (code, exitSignal) => {
+        if (failure !== undefined) reject(gitFailure(["update-index"], failure));
+        else if (code === 0) resolve();
+        else reject(new Error(`git update-index failed (${String(code ?? exitSignal)})`));
+      });
+    });
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A file already staged can bypass the on-disk size check. Check the resulting tree before
+// fetching it or generating a patch so oversized blobs fail before materialization.
+async function assertWorkingTreeBlobSizes(
+  repositoryPath: string,
+  treeSha: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  const entries = await git(repositoryPath, ["ls-tree", "-rlz", treeSha], { env, signal });
+  for (const entry of splitNul(entries)) {
+    const tab = entry.indexOf("\t");
+    const size = Number(entry.slice(0, tab).split(" ").at(-1));
+    if (size > maxAnalysisWorkspaceBytes) {
+      throw workspaceRejection(
+        `working tree file exceeds the review workspace capacity: ${JSON.stringify(entry.slice(tab + 1))}`,
+      );
+    }
+  }
+}
+
+export async function createLocalSyntheticSnapshot(input: {
   readonly repositoryPath: string;
   readonly parentSha: string;
+  readonly workingTree?: { readonly includeUntracked: boolean };
   readonly signal: AbortSignal;
 }): Promise<{
   readonly repositoryPath: string;
@@ -904,7 +1138,7 @@ export async function createLocalStagedSnapshot(input: {
   dispose(): void;
 } | null> {
   const { parentSha, signal } = input;
-  assertObjectId(parentSha, "staged parent SHA");
+  assertObjectId(parentSha, "snapshot parent SHA");
   const root = createAnalysisSnapshotDirectory("grom-git-review-");
   const dispose = () => rmSync(root, { recursive: true, force: true });
   try {
@@ -927,27 +1161,38 @@ export async function createLocalStagedSnapshot(input: {
         "objects",
         "--git-path",
         "shallow",
+        "--git-path",
+        "info/attributes",
       ],
       { cwd: input.repositoryPath, env: localGitEnvironment(process.env), signal },
     ).catch((error: unknown) => {
       throw gitFailure(["rev-parse"], error);
     });
-    const [gitDir, indexPath, objectsPath, shallowPath] = paths.stdout.trimEnd().split("\n");
-    if (!gitDir || !indexPath || !objectsPath || !shallowPath) {
-      throw new Error("could not locate the staged Git index and objects");
+    const [gitDir, indexPath, objectsPath, shallowPath, attributesPath] = paths.stdout
+      .trimEnd()
+      .split("\n");
+    if (!gitDir || !indexPath || !objectsPath || !shallowPath || !attributesPath) {
+      throw new Error("could not locate the local Git index and objects");
     }
 
     // write-tree can update the index cache. Copy the index (including split-index backing
     // files) and make the checkout's existing objects readable through an alternate.
-    for (const [source, destination] of [
-      [indexPath, "index"],
-      [shallowPath, "shallow"],
-    ] as const) {
+    const copiedIndex = join(repositoryPath, "index");
+    const copyOptional = (source: string, destination: string): void => {
       try {
-        copyFileSync(source, join(repositoryPath, destination));
+        copyFileSync(source, destination);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+    };
+    const indexStat = statSync(indexPath, { throwIfNoEntry: false });
+    if (indexStat !== undefined) {
+      copyFileSync(indexPath, copiedIndex);
+      utimesSync(copiedIndex, indexStat.atime, indexStat.mtime);
+    }
+    copyOptional(shallowPath, join(repositoryPath, "shallow"));
+    if (input.workingTree !== undefined) {
+      copyOptional(attributesPath, join(repositoryPath, "info", "attributes"));
     }
     for (const name of readdirSync(gitDir)) {
       if (/^sharedindex\.[0-9a-f]+$/u.test(name)) {
@@ -956,7 +1201,23 @@ export async function createLocalStagedSnapshot(input: {
     }
     writeFileSync(join(repositoryPath, "objects", "info", "alternates"), `${objectsPath}\n`);
 
-    const env = localGitEnvironment(gitEnvironment(root));
+    const env = {
+      ...localGitEnvironment(gitEnvironment(root)),
+      GIT_INDEX_FILE: copiedIndex,
+    };
+    if (input.workingTree !== undefined) {
+      if (!lstatSync(env.GIT_INDEX_FILE, { throwIfNoEntry: false })) {
+        await git(repositoryPath, ["read-tree", parentSha], { env, signal });
+      }
+      await updateWorkingTreeIndex({
+        repositoryPath,
+        workTree: realpathSync(input.repositoryPath),
+        originalGitDir: gitDir,
+        includeUntracked: input.workingTree.includeUntracked,
+        env,
+        signal,
+      });
+    }
     const treeSha = await git(repositoryPath, ["write-tree"], { env, signal }).then(
       (output) => output.trim(),
       async (error: unknown) => {
@@ -982,10 +1243,22 @@ export async function createLocalStagedSnapshot(input: {
       dispose();
       return null;
     }
+    if (input.workingTree !== undefined) {
+      await assertWorkingTreeBlobSizes(repositoryPath, treeSha, env, signal);
+    }
     const headSha = (
       await git(
         repositoryPath,
-        ["commit-tree", treeSha, "-p", parentSha, "-m", "GROM staged index snapshot"],
+        [
+          "commit-tree",
+          treeSha,
+          "-p",
+          parentSha,
+          "-m",
+          input.workingTree === undefined
+            ? "GROM staged index snapshot"
+            : "GROM working tree snapshot",
+        ],
         {
           signal,
           env: {

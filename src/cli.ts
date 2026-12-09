@@ -22,7 +22,7 @@ Usage:
   grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
   grom queue replay --verify [--repo <owner/name|id>]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
-  grom review-local <base> [<head>] [--head <rev> | --staged] [--repo-root <path>]
+  grom review-local <base> [<head>] [--head <rev> | --staged | --working-tree [--include-untracked]] [--repo-root <path>]
       [--engine codex|claude] [--credential api_key|subscription|gateway]
       [--codex-profile <dir>] [--lock-wait <seconds>] [--model <id>]
       [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]

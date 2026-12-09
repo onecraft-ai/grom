@@ -23,7 +23,10 @@ test("grom --help prints the stable CLI header", () => {
   assert.match(result.stdout, /^GROM\n\nUsage:\n {2}grom \[options\]/);
   assert.match(result.stdout, /grom serve/);
   assert.match(result.stdout, /grom init --directory/);
-  assert.match(result.stdout, /grom review-local <base> \[<head>\] \[--head <rev> \| --staged\]/);
+  assert.match(
+    result.stdout,
+    /grom review-local <base> \[<head>\] \[--head <rev> \| --staged \| --working-tree \[--include-untracked\]\]/,
+  );
   assert.match(result.stdout, /^ {2}grom init --directory <path> --github-app /mu);
   assert.match(result.stdout, /^ {2}grom discover-repos /mu);
   assert.match(result.stdout, /--webhook-url <https-url>/u);
@@ -364,7 +367,7 @@ test("grom review-local --help prints its usage without touching Git, Docker, or
       assert.equal(result.status, 0, `${argv.join(" ")}: ${result.stderr}`);
       assert.match(
         result.stdout,
-        /^Usage: grom review-local <base> \(<head> \| --head <rev> \| --staged\)/u,
+        /^Usage: grom review-local <base> \(<head> \| --head <rev> \| --staged \| --working-tree \[--include-untracked\]\)/u,
       );
       assert.equal(result.stderr, "");
       assert.deepEqual(readdirSync(directory), []);
