@@ -432,6 +432,9 @@ function readPriorReview(path: string, repository: string, baseSha: string) {
         ...localFindingIdentity,
         finding: { category, location, body },
       });
+    if (findings.has(id)) {
+      throw new ReviewLocalFailure("--prior-review contains duplicate finding fingerprints");
+    }
     findings.set(id, { fingerprint: id, title, category, location, claim: body });
   }
   for (const finding of envelope.carriedPriorFindings ?? []) {
