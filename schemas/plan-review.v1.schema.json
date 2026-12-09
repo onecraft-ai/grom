@@ -14,15 +14,7 @@
     "repositoryEvidence": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "kind",
-        "path",
-        "evidence_id",
-        "content_digest",
-        "start_line",
-        "end_line",
-        "quote"
-      ],
+      "required": ["kind", "path", "start_line", "end_line", "quote"],
       "properties": {
         "kind": {
           "const": "repository"
@@ -50,6 +42,13 @@
         "quote": {
           "type": "string",
           "minLength": 1
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "unverified_reason": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -61,7 +60,22 @@
         "kind": {
           "enum": ["plan", "task"]
         },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
         "quote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "unverified_reason": {
           "type": "string",
           "minLength": 1
         }
@@ -174,6 +188,9 @@
           "additionalProperties": false,
           "required": ["verified_claims", "unverified_claims"],
           "properties": {
+            "complete": {
+              "type": "boolean"
+            },
             "verified_claims": {
               "type": "array",
               "items": {
@@ -227,6 +244,18 @@
             "duration_ms": {
               "type": "integer",
               "minimum": 0
+            },
+            "engine": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "effort": {
+              "type": "string",
+              "minLength": 1
             }
           }
         }

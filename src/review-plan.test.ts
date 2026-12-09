@@ -9,15 +9,16 @@ import type { AgenticTurnDriver } from "./engines/agentic-review-runner.js";
 import { ClaudeSubscriptionEngine } from "./engines/claude-subscription-engine.js";
 import type { CodexDynamicToolTrace } from "./engines/codex-app-server-client.js";
 import { CodexAgenticReviewRunner } from "./engines/codex-agentic-review.js";
-import {
-  codexPlanReviewOutputSchema,
-  CodexSubscriptionEngine,
-} from "./engines/codex-subscription-engine.js";
+import { CodexSubscriptionEngine } from "./engines/codex-subscription-engine.js";
 import { digestJson, type JsonValue } from "./engines/contract.js";
 import { FixtureReviewEngine } from "./engines/fixture-engine.js";
 import { planReviewTurnOutputSchema } from "./engines/review-schemas.js";
 import { resolveDefaultBase, type ReviewLocalDependencies } from "./local-review-helpers.js";
-import { isPlanReviewReport, renderPlanReview } from "./review-plan-output.js";
+import {
+  isPlanReviewReport,
+  renderPlanReview,
+  validatePlanReviewResult,
+} from "./review-plan-output.js";
 import { parseReviewPlanArguments, runReviewPlan } from "./review-plan.js";
 
 const cliPath = fileURLToPath(new URL("./cli.js", import.meta.url));
@@ -115,7 +116,7 @@ test("review-plan supports all documented flags and rejects ambiguous or invalid
       "task.md",
       "--engine",
       "codex",
-      "--credential=subscription",
+      "--credential=gateway",
       "--codex-profile",
       "profile",
       "--lock-wait=3",
@@ -135,7 +136,7 @@ test("review-plan supports all documented flags and rejects ambiguous or invalid
       repo: "repo",
       base: "main",
       engine: "codex",
-      credential: "subscription",
+      credential: "gateway",
       codexProfile: "profile",
       lockWaitSeconds: 3,
       model: "test-model",
@@ -157,7 +158,7 @@ test("review-plan supports all documented flags and rejects ambiguous or invalid
     ["--engine=fixture"],
     ["--language=de"],
     ["--effort=max"],
-    ["--credential=gateway"],
+    ["--credential=invalid_mode"],
     ["--json=true"],
     ["--json", "--json"],
     ["--cpus=0"],
@@ -310,14 +311,15 @@ type EvidenceMode =
   | "uncertain"
   | "valid"
   | "wrong_range"
-  | "fabricated_symbol"
   | "fabricated_path"
-  | "wrong_digest"
-  | "wrong_read"
   | "uncited_policy"
-  | "incomplete"
+  | "revise_with_unverified"
+  | "approve_with_unverified"
+  | "approve_with_finding"
   | "past_eof"
-  | "approve_with_open_questions";
+  | "approve_with_open_questions"
+  | "adjacent_reads"
+  | "operator_out_of_bounds";
 
 function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
   return async (input) => {
@@ -331,19 +333,17 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
       cacheSemantics: provider,
       runTurn: async (turn) => {
         assert.match(turn.baseInstructions, /untrusted operator_input/u);
-        assert.deepEqual(
-          turn.outputSchema,
-          provider === "codex" ? codexPlanReviewOutputSchema : planReviewTurnOutputSchema,
-        );
+        assert.deepEqual(turn.outputSchema, planReviewTurnOutputSchema);
         assert.deepEqual(
           turn.tools.map(({ name }) => name),
-          ["repo_read", "repo_search"],
+          ["repo_tree", "repo_read", "repo_search"],
         );
         assert.equal(turn.disableHostedWeb, true);
         assert.equal(turn.canCompleteReview(), true);
         assert.ok(turn.budgets.deadlineAtMs - Date.now() <= 30_000);
         assert.match(turn.prompt, /Keep the dispatcher synchronous/u);
-        assert.match(turn.prompt, /Preserve the current dispatch behavior/u);
+        assert.match(turn.prompt, /1:Preserve the current dispatch behavior/u);
+        assert.match(turn.prompt, /1:# Dispatcher\\n2:Extend the dispatch function/u);
         assert.doesNotMatch(
           turn.prompt,
           /pullRequestNumber|issueNumber|mergeBaseSha|reviewArtifacts/u,
@@ -368,6 +368,9 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
         assert.equal((await call("repo_diff", { path: "src/dispatch.ts" })).success, false);
         assert.equal((await call("repo_read", { path: "src/untracked.ts" })).success, false);
         assert.equal((await call("repo_read", { path: "../plan.md" })).success, false);
+        const tree = await call("repo_tree", { maxDepth: 3 });
+        assert.equal(tree.success, true);
+        assert.match(tree.content, /src\/dispatch\.ts/u);
         const search = await call("repo_search", { query: "dispatch = " });
         assert.match(search.content, /'base'/u);
         assert.doesNotMatch(search.content, /'head'|'dirty'/u);
@@ -379,24 +382,34 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
         );
         assert.equal(read.success, true);
         assert.match(read.content, /'base'/u);
-        const observed = JSON.parse(read.content) as {
-          evidence_id: string;
-          content_digest: string;
-        };
-        const searched = JSON.parse(search.content) as {
-          evidence_id: string;
-          content_digest: string;
-        };
+        if (mode === "adjacent_reads") {
+          const read2 = await call("repo_read", {
+            path: "src/dispatch.ts",
+            startLine: 2,
+            endLine: 2,
+          });
+          assert.equal(read2.success, true);
+        }
         const citation = {
-          kind: "repository",
+          kind: "repository" as const,
           path: mode === "fabricated_path" ? "src/missing.ts" : "src/dispatch.ts",
-          evidence_id: mode === "wrong_read" ? searched.evidence_id : observed.evidence_id,
-          content_digest: mode === "wrong_read" ? searched.content_digest : observed.content_digest,
-          ...(mode === "wrong_digest" ? { content_digest: `sha256:${"0".repeat(64)}` } : {}),
           start_line: 1,
-          end_line: mode === "wrong_range" ? 2 : mode === "past_eof" ? 999_999 : 1,
-          quote: mode === "fabricated_symbol" ? "imaginary()" : "dispatch = () => 'base'",
+          end_line:
+            mode === "wrong_range" || mode === "adjacent_reads"
+              ? 2
+              : mode === "past_eof"
+                ? 999_999
+                : 1,
         };
+        const operatorCitation =
+          mode === "operator_out_of_bounds"
+            ? { kind: "plan" as const, start_line: 99, end_line: 100 }
+            : { kind: "plan" as const, start_line: 2, end_line: 2 };
+        const isApproveLike =
+          mode === "approve" ||
+          mode === "approve_with_open_questions" ||
+          mode === "approve_with_unverified" ||
+          mode === "approve_with_finding";
         return {
           toolTrace,
           usage: {
@@ -406,40 +419,36 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
             outputTokens: 8,
           },
           rawOutput: {
-            verdict:
-              mode === "approve" || mode === "approve_with_open_questions"
-                ? "approve"
-                : mode === "uncertain"
-                  ? "insufficient_evidence"
-                  : "revise",
+            verdict: isApproveLike
+              ? "approve"
+              : mode === "uncertain"
+                ? "insufficient_evidence"
+                : "revise",
             findings:
-              mode === "approve" || mode === "approve_with_open_questions" || mode === "uncertain"
+              mode === "approve" ||
+              mode === "approve_with_open_questions" ||
+              mode === "approve_with_unverified" ||
+              mode === "uncertain"
                 ? []
                 : [
                     {
                       severity: "medium",
                       category: mode === "uncited_policy" ? "policy" : "testing",
                       target_section_or_path: "# Dispatcher",
-                      evidence: [
-                        citation,
-                        { kind: "plan", quote: "Extend the dispatch function." },
-                      ],
+                      evidence: [citation, operatorCitation],
                       recommendation: "Add a compatibility test for the existing return value.",
                     },
                   ],
             missing_prerequisites:
-              mode === "approve" || mode === "approve_with_open_questions"
-                ? []
-                : ["A compatibility test case"],
+              isApproveLike || mode === "uncertain" ? [] : ["A compatibility test case"],
             open_questions: mode === "approve" ? [] : ["Is the new input optional?"],
             scope_assessment: "The dispatcher is the relevant boundary.",
-            coverage: {
-              verified_claims: [
-                { claim: "The dispatcher returns the current literal.", evidence: [citation] },
-              ],
-              unverified_claims:
-                mode === "incomplete" || mode === "uncertain" ? ["The migration ordering"] : [],
-            },
+            unverified_claims:
+              mode === "revise_with_unverified" ||
+              mode === "uncertain" ||
+              mode === "approve_with_unverified"
+                ? ["The migration ordering"]
+                : [],
           },
         };
       },
@@ -455,7 +464,7 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
               model,
               effort,
               forbiddenCredentialValues: [],
-              outputSchema: codexPlanReviewOutputSchema,
+              outputSchema: planReviewTurnOutputSchema,
               turnDriver,
             }),
           });
@@ -482,8 +491,17 @@ test("both providers use one typed plan contract and read the unchanged exact ba
   assert.equal(report.status, "success");
   assert.equal(report.verdict, "revise");
   assert.equal(report.base_sha, setup.base);
-  assert.equal(report.usage.tool_calls, 6);
-  assert.equal(report.coverage.verified_claims[0]?.evidence[0]?.quote, "dispatch = () => 'base'");
+  assert.equal(report.usage.tool_calls, 7);
+  const firstEvidence = report.findings[0]?.evidence[0];
+  assert.equal(firstEvidence?.kind, "repository");
+  assert.equal(firstEvidence.quote, "export const dispatch = () => 'base';");
+  assert.equal(firstEvidence.verified, true);
+  assert.match(String(firstEvidence.content_digest), /^sha256:[a-f0-9]{64}$/u);
+  assert.equal(report.findings[0]?.evidence[1]?.quote, "Extend the dispatch function.");
+  assert.equal(report.coverage.complete, true);
+  assert.equal(report.diagnostics.engine, "codex");
+  assert.equal(report.diagnostics.model, "fixture-model");
+  assert.equal(report.diagnostics.effort, "low");
   const claude = await run(setup, providerFactory(), ...reviewFlags, "--engine=claude");
   assert.equal(claude.code, 0, claude.stdout);
   for (const value of [
@@ -493,7 +511,6 @@ test("both providers use one typed plan contract and read the unchanged exact ba
     "Findings",
     "Missing prerequisites",
     "Open questions",
-    "Verified claims",
     "src/dispatch.ts:1",
     "compatibility test",
     "Weighted tokens",
@@ -501,18 +518,14 @@ test("both providers use one typed plan contract and read the unchanged exact ba
     assert.ok(claude.stdout.includes(value), value);
 });
 
-test("invalid citations and falsely complete verdicts fail closed", async (t) => {
+test("unverified citations degrade per item without discarding the review and block approve", async (t) => {
   const setup = checkout(t);
   for (const mode of [
     "wrong_range",
-    "fabricated_symbol",
     "fabricated_path",
-    "wrong_digest",
-    "wrong_read",
     "uncited_policy",
-    "incomplete",
     "past_eof",
-    "approve_with_open_questions",
+    "operator_out_of_bounds",
   ] as const) {
     const result = await run(
       setup,
@@ -521,24 +534,93 @@ test("invalid citations and falsely complete verdicts fail closed", async (t) =>
       "--json",
       "--engine=codex",
     );
-    assert.equal(result.code, 1, result.stdout);
-    const report: unknown = JSON.parse(result.stdout);
+    assert.equal(result.code, 0, `${mode}: ${result.stdout}`);
+    const report = JSON.parse(result.stdout) as {
+      status: string;
+      verdict: string;
+      coverage: { complete?: boolean };
+      findings: { evidence: { verified?: boolean; unverified_reason?: string }[] }[];
+    };
     assert.ok(isPlanReviewReport(report));
-    assert.equal(report.status, "failure");
-    assert.equal(report.diagnostics.code, "invalid_output", `${mode}: ${result.stdout}`);
-    const expected =
-      mode === "uncited_policy"
-        ? /authoritative instruction/u
-        : mode === "incomplete" || mode === "approve_with_open_questions"
-          ? /verdict disagrees/u
-          : mode === "fabricated_symbol"
-            ? /quote is absent/u
-            : mode === "past_eof"
-              ? /exceeds exact-base file bounds/u
-              : /not bound to a successful exact-base read/u;
-    assert.match(report.diagnostics.message, expected);
-    assert.doesNotMatch(result.stdout, /imaginary\(\)|src\/missing.ts/u);
+    assert.equal(report.status, "success");
+    assert.equal(report.verdict, "revise");
+    assert.equal(report.coverage.complete, false);
+    const hasUnverified = report.findings[0]?.evidence.some((item) => item.verified === false);
+    if (mode !== "uncited_policy") {
+      assert.equal(hasUnverified, true, mode);
+    }
   }
+  const adjacent = await run(
+    setup,
+    providerFactory("adjacent_reads"),
+    ...reviewFlags,
+    "--json",
+    "--engine=codex",
+  );
+  assert.equal(adjacent.code, 0, adjacent.stdout);
+  const adjacentReport = JSON.parse(adjacent.stdout) as {
+    findings: { evidence: { verified?: boolean; quote: string }[] }[];
+  };
+  assert.equal(adjacentReport.findings[0]?.evidence[0]?.verified, true);
+  assert.equal(
+    adjacentReport.findings[0]?.evidence[0]?.quote,
+    "export const dispatch = () => 'base';\nexport const other = 1;",
+  );
+});
+
+test("verdict guardrails allow revise with unverified_claims while blocking false approve", async (t) => {
+  const setup = checkout(t);
+  const reviseWithGap = await run(
+    setup,
+    providerFactory("revise_with_unverified"),
+    ...reviewFlags,
+    "--json",
+    "--engine=codex",
+  );
+  assert.equal(reviseWithGap.code, 0, reviseWithGap.stdout);
+  const reviseReport = JSON.parse(reviseWithGap.stdout) as {
+    verdict: string;
+    coverage: { complete?: boolean; unverified_claims: string[] };
+  };
+  assert.equal(reviseReport.verdict, "revise");
+  assert.equal(reviseReport.coverage.complete, false);
+  assert.deepEqual(reviseReport.coverage.unverified_claims, ["The migration ordering"]);
+
+  const approveWithGap = await run(
+    setup,
+    providerFactory("approve_with_unverified"),
+    ...reviewFlags,
+    "--json",
+    "--engine=codex",
+  );
+  assert.equal(approveWithGap.code, 0, approveWithGap.stdout);
+  assert.equal(
+    (JSON.parse(approveWithGap.stdout) as { verdict: string }).verdict,
+    "insufficient_evidence",
+  );
+
+  const approveWithFinding = await run(
+    setup,
+    providerFactory("approve_with_finding"),
+    ...reviewFlags,
+    "--json",
+    "--engine=codex",
+  );
+  assert.equal(approveWithFinding.code, 0, approveWithFinding.stdout);
+  assert.equal((JSON.parse(approveWithFinding.stdout) as { verdict: string }).verdict, "revise");
+
+  const approveWithOpenQuestions = await run(
+    setup,
+    providerFactory("approve_with_open_questions"),
+    ...reviewFlags,
+    "--json",
+    "--engine=codex",
+  );
+  assert.equal(approveWithOpenQuestions.code, 0, approveWithOpenQuestions.stdout);
+  assert.equal(
+    (JSON.parse(approveWithOpenQuestions.stdout) as { verdict: string }).verdict,
+    "approve",
+  );
 });
 
 test("known credentials in operator input are rejected before the adapter starts", async (t) => {
@@ -631,4 +713,272 @@ test("parseReviewPlanArguments parses --image, --compute-image, and --pull", () 
   assert.equal(parsed.image, "provider:v1");
   assert.equal(parsed.computeImage, "compute:v1");
   assert.equal(parsed.pull, true);
+});
+
+test("repo_read 1000-line cap prevents citing unobserved line 1001", async (t) => {
+  const setup = checkout(t);
+  const longLines = Array.from(
+    { length: 1005 },
+    (_, i) => `export const line${String(i + 1)} = ${String(i + 1)};`,
+  ).join("\n");
+  writeFileSync(join(setup.repo, "src", "long.ts"), `${longLines}\n`);
+  setup.git("add", "src/long.ts");
+  setup.git("commit", "-m", "Add long file");
+  const head = setup.git("rev-parse", "HEAD");
+  const factory: AdapterFactory = async (input) => {
+    const adapter = new CodexSubscriptionEngine({
+      image,
+      model: input.model,
+      effort: input.effort,
+      forbiddenCredentialValues: [],
+      agenticReviewRunner: new CodexAgenticReviewRunner({
+        providerImage: image,
+        model: input.model,
+        effort: input.effort,
+        forbiddenCredentialValues: [],
+        outputSchema: planReviewTurnOutputSchema,
+        turnDriver: {
+          cacheSemantics: "codex",
+          runTurn: async (turn) => {
+            await turn.executeTool({
+              callId: "1",
+              tool: "repo_read",
+              arguments: { path: "src/long.ts", startLine: 1 },
+            });
+            return {
+              toolTrace: [],
+              usage: {
+                inputTokens: 10,
+                cachedInputTokens: 0,
+                cacheWriteInputTokens: 0,
+                outputTokens: 5,
+              },
+              rawOutput: {
+                verdict: "approve",
+                findings: [
+                  {
+                    severity: "info",
+                    category: "correctness",
+                    target_section_or_path: "src/long.ts",
+                    evidence: [
+                      { kind: "repository", path: "src/long.ts", start_line: 1001, end_line: 1001 },
+                    ],
+                    recommendation: "Note line 1001.",
+                  },
+                ],
+                missing_prerequisites: [],
+                open_questions: [],
+                scope_assessment: "Checked long file.",
+                unverified_claims: [],
+              },
+            };
+          },
+        },
+      }),
+    });
+    return { adapter, cleanup: () => {}, toolCallCounts: () => ({}) };
+  };
+  const result = await run(
+    setup,
+    factory,
+    ...reviewFlags,
+    `--base=${head}`,
+    "--json",
+    "--engine=codex",
+  );
+  assert.equal(result.code, 0, result.stdout);
+  const report = JSON.parse(result.stdout) as {
+    verdict: string;
+    coverage: { complete?: boolean };
+    findings: { evidence: { verified?: boolean; unverified_reason?: string }[] }[];
+  };
+  assert.equal(report.findings[0]?.evidence[0]?.verified, false);
+  assert.equal(report.findings[0]?.evidence[0]?.unverified_reason, "range_not_observed");
+  assert.equal(report.coverage.complete, false);
+  assert.equal(report.verdict, "insufficient_evidence");
+});
+
+test("structural_conflicts in instructionManifest forces insufficient_evidence even on revise", async () => {
+  const report = await validatePlanReviewResult({
+    request: {
+      protocolVersion: "engine-adapter.v1",
+      workflow: "plan_review",
+      outputContractVersion: "plan-review.v1",
+      outputSchemaId: "urn:grom:schema:plan-review:v1",
+      invocationId: "inv-1",
+      runId: "run-1",
+      attemptId: "att-1",
+      attemptNumber: 1,
+      idempotencyKey: "key-1",
+      baseSha: "a".repeat(40),
+      policyHash: `sha256:${"b".repeat(64)}`,
+      configurationHash: `sha256:${"c".repeat(64)}`,
+      outputLanguage: "en",
+      contextManifestDigest: `sha256:${"d".repeat(64)}`,
+      contextManifest: {},
+      prompt: { content: "{}", digest: `sha256:${"e".repeat(64)}` },
+      snapshot: { kind: "read_only_checkout", path: "/tmp/repo" },
+      requestedEngine: {
+        adapterId: "codex-subscription",
+        model: "gpt-6.2-sol",
+        credentialMode: "chatgpt_subscription",
+      },
+      budgets: {
+        deadlineAtMs: Date.now() + 60_000,
+        maxOutputBytes: 1024,
+        maxWeightedTokens: 1000,
+        maxCostMicrounits: 0,
+      },
+    },
+    result: {
+      protocolVersion: "engine-adapter.v1",
+      workflow: "plan_review",
+      outputContractVersion: "plan-review.v1",
+      outputSchemaId: "urn:grom:schema:plan-review:v1",
+      engine: {
+        adapterId: "codex-subscription",
+        adapterVersion: "1",
+        model: "gpt-6.2-sol",
+        credentialMode: "chatgpt_subscription",
+        quotaVisibility: "readable",
+      },
+      usage: { weightedTokens: 10, toolCalls: 0, costMicrounits: 0 },
+      responseDigest: `sha256:${"f".repeat(64)}`,
+      deliveredRanges: [],
+      rawOutput: {
+        verdict: "revise",
+        findings: [],
+        missing_prerequisites: ["Fix conflict"],
+        open_questions: [],
+        scope_assessment: "Conflict detected.",
+        unverified_claims: [],
+      },
+    },
+    snapshot: { tree: [], read: async () => ({ content: "" }) } as never,
+    instructionManifest: {
+      entries: [],
+      omissions: [],
+      structural_conflicts: [{ path: "AGENTS.md", reason: "conflicting_rule" }] as never,
+    } as never,
+    plan: "Plan line 1",
+    task: undefined,
+    knownSecrets: [],
+    durationMs: 12,
+    engine: "codex",
+    model: "gpt-6.2-sol",
+    effort: "low",
+  });
+  assert.equal(report.verdict, "insufficient_evidence");
+  assert.equal(report.coverage.complete, false);
+});
+
+test("zero-observation approve and unconfirmed-only revise downgrade to insufficient_evidence", async () => {
+  const baseInput = {
+    request: {
+      protocolVersion: "engine-adapter.v1" as const,
+      workflow: "plan_review" as const,
+      outputContractVersion: "plan-review.v1" as const,
+      outputSchemaId: "urn:grom:schema:plan-review:v1" as const,
+      invocationId: "inv-2",
+      runId: "run-2",
+      attemptId: "att-2",
+      attemptNumber: 1,
+      idempotencyKey: "key-2",
+      baseSha: "a".repeat(40),
+      policyHash: `sha256:${"b".repeat(64)}`,
+      configurationHash: `sha256:${"c".repeat(64)}`,
+      outputLanguage: "en" as const,
+      contextManifestDigest: `sha256:${"d".repeat(64)}`,
+      contextManifest: {},
+      prompt: { content: "{}", digest: `sha256:${"e".repeat(64)}` },
+      snapshot: { kind: "read_only_checkout" as const, path: "/tmp/repo" },
+      requestedEngine: {
+        adapterId: "codex-subscription",
+        model: "gpt-6.2-sol",
+        credentialMode: "chatgpt_subscription",
+      },
+      budgets: {
+        deadlineAtMs: Date.now() + 60_000,
+        maxOutputBytes: 1024,
+        maxWeightedTokens: 1000,
+        maxCostMicrounits: 0,
+      },
+    },
+    snapshot: {
+      tree: [{ path: "src/app.ts", type: "blob" }],
+      read: async () => ({ content: "" }),
+    } as never,
+    instructionManifest: { entries: [], omissions: [], structural_conflicts: [] } as never,
+    plan: "Plan line 1",
+    task: undefined,
+    knownSecrets: [],
+    durationMs: 12,
+  };
+  const zeroObsApprove = await validatePlanReviewResult({
+    ...baseInput,
+    result: {
+      protocolVersion: "engine-adapter.v1",
+      workflow: "plan_review",
+      outputContractVersion: "plan-review.v1",
+      outputSchemaId: "urn:grom:schema:plan-review:v1",
+      engine: {
+        adapterId: "codex-subscription",
+        adapterVersion: "1",
+        model: "gpt-6.2-sol",
+        credentialMode: "chatgpt_subscription",
+        quotaVisibility: "readable",
+      },
+      usage: { weightedTokens: 10, toolCalls: 0, costMicrounits: 0 },
+      responseDigest: `sha256:${"f".repeat(64)}`,
+      deliveredRanges: [],
+      rawOutput: {
+        verdict: "approve",
+        findings: [],
+        missing_prerequisites: [],
+        open_questions: [],
+        scope_assessment: "Looks fine.",
+        unverified_claims: [],
+      },
+    },
+  });
+  assert.equal(zeroObsApprove.verdict, "insufficient_evidence");
+  assert.equal(zeroObsApprove.coverage.complete, false);
+
+  const unconfirmedRevise = await validatePlanReviewResult({
+    ...baseInput,
+    result: {
+      protocolVersion: "engine-adapter.v1",
+      workflow: "plan_review",
+      outputContractVersion: "plan-review.v1",
+      outputSchemaId: "urn:grom:schema:plan-review:v1",
+      engine: {
+        adapterId: "codex-subscription",
+        adapterVersion: "1",
+        model: "gpt-6.2-sol",
+        credentialMode: "chatgpt_subscription",
+        quotaVisibility: "readable",
+      },
+      usage: { weightedTokens: 10, toolCalls: 0, costMicrounits: 0 },
+      responseDigest: `sha256:${"f".repeat(64)}`,
+      deliveredRanges: [],
+      rawOutput: {
+        verdict: "revise",
+        findings: [
+          {
+            severity: "high",
+            category: "correctness",
+            target_section_or_path: "src/missing.ts",
+            evidence: [{ kind: "repository", path: "src/missing.ts", start_line: 1, end_line: 1 }],
+            recommendation: "Fix it.",
+          },
+        ],
+        missing_prerequisites: [],
+        open_questions: [],
+        scope_assessment: "Unverified finding only.",
+        unverified_claims: [],
+      },
+    },
+  });
+  assert.equal(unconfirmedRevise.verdict, "insufficient_evidence");
+  assert.equal(unconfirmedRevise.findings[0]?.evidence[0]?.verified, false);
 });

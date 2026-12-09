@@ -294,7 +294,7 @@ test("repo_diff pages a large hunk with a byte cursor", async () => {
 test("review exposes one shell tool and no CI-owned test runner", () => {
   assert.deepEqual(
     repositoryDynamicTools.map(({ name }) => name),
-    ["repo_changes", "repo_read", "repo_search", "repo_diff", "repo_shell"],
+    ["repo_tree", "repo_changes", "repo_read", "repo_search", "repo_diff", "repo_shell"],
   );
 });
 
@@ -687,4 +687,75 @@ test("artifact_view returns only an attached image by ID with metadata and obser
   });
   const fresh = new RepositoryToolBroker({ ...options, operatorArtifacts: [artifact] });
   assert.deepEqual((await fresh.execute(call)).image, artifact.image);
+});
+
+test("repo_tree lists repository paths safely and deliveredRanges records exact read and search lines", async () => {
+  const repository = fixture();
+  try {
+    mkdirSync(join(repository.path, ".git"));
+    writeFileSync(join(repository.path, ".git", "HEAD"), "ref: refs/heads/main\n");
+    symlinkSync("/etc/passwd", join(repository.path, "src", "escape.txt"));
+    const b = broker(repository.path);
+    const treeResult = await b.execute({
+      callId: "tree-1",
+      tool: "repo_tree",
+      arguments: { path: "src", maxDepth: 2 },
+    });
+    assert.equal(treeResult.success, true);
+    const treePayload = JSON.parse(treeResult.content) as {
+      content: string;
+      next_cursor: number | null;
+    };
+    assert.equal(treePayload.next_cursor, null);
+    assert.match(treePayload.content, /src\/consumer\.ts/u);
+    assert.match(treePayload.content, /src\/producer\.ts/u);
+    assert.doesNotMatch(treePayload.content, /\.git|escape\.txt/u);
+
+    const readResult = await b.execute({
+      callId: "read-2",
+      tool: "repo_read",
+      arguments: { path: "src/consumer.ts", startLine: 1, endLine: 2 },
+    });
+    assert.equal(readResult.success, true);
+    const searchResult = await b.execute({
+      callId: "search-2",
+      tool: "repo_search",
+      arguments: { query: 'value = "new"' },
+    });
+    assert.equal(searchResult.success, true);
+
+    const ranges = b.deliveredRanges();
+    assert.equal(ranges.length, 2);
+    assert.equal(ranges[0]?.path, "src/consumer.ts");
+    assert.equal(ranges[0]?.startLine, 1);
+    assert.equal(ranges[0]?.endLine, 2);
+    assert.equal(ranges[0]?.evidenceId, "tool:read-2");
+    assert.equal(ranges[1]?.path, "src/producer.ts");
+    assert.equal(ranges[1]?.startLine, 1);
+    assert.equal(ranges[1]?.endLine, 1);
+    assert.equal(ranges[1]?.evidenceId, "tool:search-2");
+
+    writeFileSync(
+      join(repository.path, "src", "pem.txt"),
+      [
+        "line 1",
+        `-----BEGIN ${"PRIVATE KEY"}-----`,
+        "secret-body-line-3",
+        `-----END ${"PRIVATE KEY"}-----`,
+        "line 5 after pem",
+      ].join("\n"),
+    );
+    await b.execute({
+      callId: "read-pem",
+      tool: "repo_read",
+      arguments: { path: "src/pem.txt", startLine: 1, endLine: 5 },
+    });
+    const pemRange = b.deliveredRanges().find((item) => item.path === "src/pem.txt");
+    assert.ok(pemRange !== undefined);
+    assert.equal(pemRange.lines.length, 5);
+    assert.equal(pemRange.lines[1], "[REDACTED PEM]");
+    assert.equal(pemRange.lines[4], "line 5 after pem");
+  } finally {
+    repository.cleanup();
+  }
 });

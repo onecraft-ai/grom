@@ -344,7 +344,14 @@ test("Codex exposes the same repository tools to all agentic workflows", async (
     } as unknown as EngineRequest;
     await runner.run(request, JSON.stringify({ workflow }), new AbortController().signal);
   }
-  const expected = ["repo_changes", "repo_read", "repo_search", "repo_diff", "repo_shell"];
+  const expected = [
+    "repo_tree",
+    "repo_changes",
+    "repo_read",
+    "repo_search",
+    "repo_diff",
+    "repo_shell",
+  ];
   assert.deepEqual(seen.get("pull_request_review"), [
     ...expected,
     "submit_finding",

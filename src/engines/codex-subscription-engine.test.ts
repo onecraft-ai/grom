@@ -9,7 +9,6 @@ import {
   codexAgenticReviewOutputSchema,
   codexIssueAnalysisOutputSchema,
   codexIssueSpecificationOutputSchema,
-  codexPlanReviewOutputSchema,
   promptFor,
 } from "./codex-subscription-engine.js";
 import {
@@ -80,12 +79,11 @@ test("Codex review schema stays inside the OpenAI Structured Outputs subset", ()
 });
 
 test("Codex plan-review schema stays inside the OpenAI Structured Outputs subset", () => {
-  assertOpenAiStrictObjectSchema(codexPlanReviewOutputSchema);
-  assert.equal(JSON.stringify(codexPlanReviewOutputSchema).includes('"oneOf"'), false);
-  assert.doesNotMatch(JSON.stringify(codexPlanReviewOutputSchema), /\(\?[=!<]/u);
+  assertOpenAiStrictObjectSchema(planReviewTurnOutputSchema);
+  assert.equal(JSON.stringify(planReviewTurnOutputSchema).includes('"oneOf"'), false);
+  assert.doesNotMatch(JSON.stringify(planReviewTurnOutputSchema), /\(\?[=!<]/u);
 
   const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
-  const providerValidate = ajv.compile(codexPlanReviewOutputSchema as AnySchemaObject);
   const canonicalValidate = ajv.compile(planReviewTurnOutputSchema as AnySchemaObject);
   const validTurn = {
     verdict: "revise",
@@ -98,15 +96,13 @@ test("Codex plan-review schema stays inside the OpenAI Structured Outputs subset
           {
             kind: "repository",
             path: "src/example.ts",
-            evidence_id: "ev-1",
-            content_digest: `sha256:${"a".repeat(64)}`,
             start_line: 1,
             end_line: 2,
-            quote: "export const x = 1;",
           },
           {
             kind: "plan",
-            quote: "Edit src/example.ts",
+            start_line: 1,
+            end_line: 1,
           },
         ],
         recommendation: "Fix the reference.",
@@ -115,17 +111,12 @@ test("Codex plan-review schema stays inside the OpenAI Structured Outputs subset
     missing_prerequisites: [],
     open_questions: [],
     scope_assessment: "Bounded to src/example.ts.",
-    coverage: {
-      verified_claims: [],
-      unverified_claims: [],
-    },
+    unverified_claims: [],
   };
-  assert.equal(providerValidate(validTurn), true);
   assert.equal(canonicalValidate(validTurn), true);
 
   const invalidTurn = structuredClone(validTurn);
   (invalidTurn.findings[0]?.evidence[0] as Record<string, unknown>).kind = "invalid";
-  assert.equal(providerValidate(invalidTurn), false);
   assert.equal(canonicalValidate(invalidTurn), false);
 });
 
@@ -1013,7 +1004,7 @@ test("Codex plan_review passes the normalized OpenAI strict output schema", asyn
     missing_prerequisites: [],
     open_questions: [],
     scope_assessment: "Aligned with base.",
-    coverage: { verified_claims: [], unverified_claims: [] },
+    unverified_claims: [],
   };
   const baseRequest = request(nowMs);
   const promptContent = JSON.stringify({ plan: "Update src/example.ts" });
@@ -1058,6 +1049,7 @@ test("Codex plan_review passes the normalized OpenAI strict output schema", asyn
         return {
           rawOutput: planOutput,
           observations: [],
+          deliveredRanges: [],
           toolTrace: [],
           toolTraceDigest: digestJson([]),
           toolCalls: 0,
@@ -1080,7 +1072,7 @@ test("Codex plan_review passes the normalized OpenAI strict output schema", asyn
     () => nowMs,
   );
   assert.equal(result.workflow, "plan_review");
-  assert.deepEqual(outputSchema, codexPlanReviewOutputSchema);
+  assert.deepEqual(outputSchema, planReviewTurnOutputSchema);
 });
 
 test("extractPriorFindingFingerprints collects unique sha256 fingerprints and rejects malformed entries all-or-nothing", () => {

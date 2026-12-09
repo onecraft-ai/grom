@@ -358,6 +358,15 @@ export function engineProvider(adapterId: string): "codex" | "claude" {
   return adapterId.startsWith("claude") ? "claude" : "codex";
 }
 
+export interface DeliveredRepositoryRange {
+  readonly path: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly evidenceId: string;
+  readonly contentDigest: string;
+  readonly lines: readonly string[];
+}
+
 export interface EngineAdapterResult {
   readonly protocolVersion: typeof engineAdapterProtocolVersion;
   readonly workflow: EngineWorkflow;
@@ -379,6 +388,7 @@ export interface EngineAdapterResult {
   readonly responseDigest: string;
   readonly rawOutput: unknown;
   readonly evidenceObservations?: readonly TrustedEvidenceObservation[];
+  readonly deliveredRanges?: readonly DeliveredRepositoryRange[];
   readonly toolTrace?: readonly JsonValue[];
   readonly toolTraceDigest?: string;
   readonly analysisCondition?: "complete" | "budget_exhausted";
@@ -406,6 +416,7 @@ export interface LocalReviewArtifact {
 // The single runtime registry of tool event names: writers and the storage boundary check against it,
 // while SQLite stores only structural constraints on the name.
 export const AGENTIC_TOOL_REGISTRY = [
+  "repo_tree",
   "repo_changes",
   "repo_read",
   "repo_search",
@@ -1017,6 +1028,7 @@ export function assertEngineAdapterResult(
       "responseDigest",
       "rawOutput",
       ...(result.evidenceObservations === undefined ? [] : ["evidenceObservations"]),
+      ...(result.deliveredRanges === undefined ? [] : ["deliveredRanges"]),
       ...(result.toolTrace === undefined ? [] : ["toolTrace"]),
       ...(result.toolTraceDigest === undefined ? [] : ["toolTraceDigest"]),
       ...(result.analysisCondition === undefined ? [] : ["analysisCondition"]),

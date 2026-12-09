@@ -242,9 +242,6 @@ export const codexIssueAnalysisOutputSchema = codexIssueAnalysisSchema();
 export const codexIssueSpecificationOutputSchema = withoutUnsupportedUniqueItems(
   canonicalIssueSpecificationOutputSchema,
 );
-export const codexPlanReviewOutputSchema = withCodexReviewUnionKeyword(
-  withoutUnsupportedRegexLookaround(withoutUnsupportedUniqueItems(planReviewTurnOutputSchema)),
-);
 
 // The provider cache works on a shared prefix, so content stable across runs goes first, and the
 // run identity, context manifest, and diff go last. Keys missing from the list are kept and moved
@@ -630,7 +627,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
             : request.workflow === "issue_triage"
               ? codexIssueAnalysisOutputSchema
               : request.workflow === "plan_review"
-                ? codexPlanReviewOutputSchema
+                ? planReviewTurnOutputSchema
                 : codexIssueSpecificationOutputSchema,
       });
     } catch (error) {
@@ -687,6 +684,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
       responseDigest: digestJson(rawOutput),
       rawOutput,
       evidenceObservations: result.observations,
+      ...(result.deliveredRanges === undefined ? {} : { deliveredRanges: result.deliveredRanges }),
       toolTrace: result.toolTrace,
       toolTraceDigest: result.toolTraceDigest,
       analysisCondition: budgetExhausted ? "budget_exhausted" : "complete",

@@ -87,10 +87,7 @@ export class FixtureReviewEngine implements EngineAdapter {
           missing_prerequisites: [],
           open_questions: [],
           scope_assessment: "The deterministic fixture did not inspect the repository.",
-          coverage: {
-            verified_claims: [],
-            unverified_claims: ["The plan has not been verified against the base."],
-          },
+          unverified_claims: ["The plan has not been verified against the base."],
         },
         [],
       );

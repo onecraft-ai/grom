@@ -62,9 +62,10 @@ grom review-plan --plan-file <path> [--repo <path>] [--base <ref>] [options]
 Evaluates a proposed implementation plan before code is written:
 
 - Resolves `--base <ref>` (defaulting to locally stored `origin/HEAD`, `main`, `master`, or `HEAD`), materializes a read-only exact-base snapshot, and loads exact-base `.grom/grom.yaml` and instruction files (`AGENTS.md`, `CLAUDE.md`, `.grom/sources.md`).
-- Exposes only `repo_read` and `repo_search` at the base revision with **hosted web disabled** (`disableHostedWeb: true`), keeping assessments strictly bound to exact-base repository evidence and operator inputs.
-- Binds every repository citation to a successful `repo_read` (`evidence_id`, `path`, `content_digest`, line bounds within the exact-base file, and verbatim quote).
-- Rejects `approve` whenever non-`info` findings, `missing_prerequisites`, or unresolved `open_questions` exist; requires `insufficient_evidence` when material claims or applicable policies are unverified.
+- Exposes `repo_tree`, `repo_read`, and `repo_search` at the base revision with **hosted web disabled** (`disableHostedWeb: true`), keeping assessments strictly bound to exact-base repository evidence and operator inputs.
+- Accepts simple line-coordinate citations (`path`, `start_line`, `end_line` for repository files; `start_line`, `end_line` for line-numbered `plan`/`task` inputs) from the model, resolves them against delivered tool observations to attach verbatim quotes, `evidence_id`, and `content_digest` deterministically, and marks unresolved citations `verified: false` per item instead of discarding the run.
+- Trusts the model's `revise` judgment when confirmed findings or `missing_prerequisites` are present even alongside non-empty `unverified_claims` or `instructionManifest.omissions`, while forcing `insufficient_evidence` on authoritative `structural_conflicts` and blocking `approve` whenever any coverage gap or unverified citation exists.
+- Supports `--credential api_key|subscription|gateway` (inheriting non-subscription credentials from `--config` when `--engine` is specified).
 - Strips ASCII/C1 terminal control sequences when rendering Markdown; supports `--json` conforming to [`schemas/plan-review.v1.schema.json`](../schemas/plan-review.v1.schema.json).
 
 ---

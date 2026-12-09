@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import Ajv2020Module from "ajv/dist/2020.js";
 import {
+  type DeliveredRepositoryRange,
   type EngineAdapterResult,
+  type EngineEffort,
   EngineExecutionError,
-  type JsonValue,
   planReviewContractVersion,
   type PlanReviewEngineRequest,
 } from "./engines/contract.js";
@@ -12,19 +13,63 @@ import type { InstructionManifest, InstructionSnapshot } from "./instruction-man
 import { visibleText } from "./repository-tool-broker.js";
 import { secretFreeReviewOutput } from "./review-validation.js";
 
+interface ModelRepositoryCitation {
+  readonly kind: "repository";
+  readonly path: string;
+  readonly start_line: number;
+  readonly end_line: number;
+}
+
+interface ModelOperatorCitation {
+  readonly kind: "plan" | "task";
+  readonly start_line: number;
+  readonly end_line: number;
+}
+
+type ModelPlanCitation = ModelRepositoryCitation | ModelOperatorCitation;
+
+interface PlanReviewTurnOutput {
+  readonly verdict: "approve" | "revise" | "insufficient_evidence";
+  readonly findings: readonly {
+    readonly severity: "info" | "low" | "medium" | "high" | "critical";
+    readonly category: string;
+    readonly target_section_or_path: string;
+    readonly evidence: readonly ModelPlanCitation[];
+    readonly recommendation: string;
+  }[];
+  readonly missing_prerequisites: readonly string[];
+  readonly open_questions: readonly string[];
+  readonly scope_assessment: string;
+  readonly unverified_claims: readonly string[];
+}
+
 interface RepositoryCitation {
   readonly kind: "repository";
   readonly path: string;
-  readonly evidence_id: string;
-  readonly content_digest: string;
+  readonly evidence_id?: string;
+  readonly content_digest?: string;
   readonly start_line: number;
   readonly end_line: number;
   readonly quote: string;
+  readonly verified?: boolean;
+  readonly unverified_reason?: string;
 }
 
-type PlanCitation = RepositoryCitation | { readonly kind: "plan" | "task"; readonly quote: string };
+interface OperatorCitation {
+  readonly kind: "plan" | "task";
+  readonly start_line?: number;
+  readonly end_line?: number;
+  readonly quote: string;
+  readonly verified?: boolean;
+  readonly unverified_reason?: string;
+}
 
-interface PlanReviewAssessment {
+type PlanCitation = RepositoryCitation | OperatorCitation;
+
+interface PlanReviewSuccess {
+  readonly schema_version: typeof planReviewContractVersion;
+  readonly status: "success";
+  readonly base_sha: string;
   readonly verdict: "approve" | "revise" | "insufficient_evidence";
   readonly findings: readonly {
     readonly severity: "info" | "low" | "medium" | "high" | "critical";
@@ -37,20 +82,20 @@ interface PlanReviewAssessment {
   readonly open_questions: readonly string[];
   readonly scope_assessment: string;
   readonly coverage: {
+    readonly complete?: boolean;
     readonly verified_claims: readonly {
       readonly claim: string;
       readonly evidence: readonly RepositoryCitation[];
     }[];
     readonly unverified_claims: readonly string[];
   };
-}
-
-interface PlanReviewSuccess extends PlanReviewAssessment {
-  readonly schema_version: typeof planReviewContractVersion;
-  readonly status: "success";
-  readonly base_sha: string;
   readonly usage: { readonly weighted_tokens: number; readonly tool_calls: number };
-  readonly diagnostics: { readonly duration_ms: number };
+  readonly diagnostics: {
+    readonly duration_ms: number;
+    readonly engine?: string;
+    readonly model?: string;
+    readonly effort?: EngineEffort;
+  };
 }
 
 export interface PlanReviewFailure {
@@ -70,16 +115,150 @@ const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
 export const isPlanReviewReport = ajv.compile<PlanReviewReport>(
   canonicalPlanReviewSchema as object,
 );
-const isAssessment = ajv.compile<PlanReviewAssessment>(planReviewTurnOutputSchema as object);
+const isAssessment = ajv.compile<PlanReviewTurnOutput>(planReviewTurnOutputSchema as object);
 
 function invalid(reason: string): never {
   throw new EngineExecutionError(`plan review validation failed: ${reason}`, "invalid_output");
 }
 
-function record(value: JsonValue | undefined): Readonly<Record<string, JsonValue>> | undefined {
-  return value !== undefined && value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Readonly<Record<string, JsonValue>>)
-    : undefined;
+function indexDeliveredLines(
+  deliveredRanges: readonly DeliveredRepositoryRange[],
+): ReadonlyMap<
+  string,
+  ReadonlyMap<
+    number,
+    { readonly text: string; readonly evidenceId: string; readonly contentDigest: string }
+  >
+> {
+  const byPath = new Map<
+    string,
+    Map<
+      number,
+      { readonly text: string; readonly evidenceId: string; readonly contentDigest: string }
+    >
+  >();
+  for (const range of deliveredRanges) {
+    let lineMap = byPath.get(range.path);
+    if (lineMap === undefined) {
+      lineMap = new Map();
+      byPath.set(range.path, lineMap);
+    }
+    for (let offset = 0; offset < range.lines.length; offset += 1) {
+      const lineNo = range.startLine + offset;
+      if (lineNo > range.endLine) break;
+      if (!lineMap.has(lineNo)) {
+        lineMap.set(lineNo, {
+          text: range.lines[offset] ?? "",
+          evidenceId: range.evidenceId,
+          contentDigest: range.contentDigest,
+        });
+      }
+    }
+  }
+  return byPath;
+}
+
+function resolveRepositoryCitation(
+  citation: ModelRepositoryCitation,
+  deliveredByPath: ReadonlyMap<
+    string,
+    ReadonlyMap<
+      number,
+      { readonly text: string; readonly evidenceId: string; readonly contentDigest: string }
+    >
+  >,
+): RepositoryCitation {
+  if (citation.start_line < 1 || citation.end_line < citation.start_line) {
+    return {
+      kind: "repository",
+      path: citation.path,
+      start_line: citation.start_line,
+      end_line: citation.end_line,
+      quote: "(unverified citation)",
+      verified: false,
+      unverified_reason: "invalid_range",
+    };
+  }
+  const lineMap = deliveredByPath.get(citation.path);
+  if (lineMap === undefined) {
+    return {
+      kind: "repository",
+      path: citation.path,
+      start_line: citation.start_line,
+      end_line: citation.end_line,
+      quote: "(unverified citation)",
+      verified: false,
+      unverified_reason: "path_not_read",
+    };
+  }
+  const lines: string[] = [];
+  let firstMeta: { readonly evidenceId: string; readonly contentDigest: string } | undefined;
+  for (let lineNo = citation.start_line; lineNo <= citation.end_line; lineNo += 1) {
+    const entry = lineMap.get(lineNo);
+    if (entry === undefined) {
+      return {
+        kind: "repository",
+        path: citation.path,
+        start_line: citation.start_line,
+        end_line: citation.end_line,
+        quote: "(unverified citation)",
+        verified: false,
+        unverified_reason: "range_not_observed",
+      };
+    }
+    if (firstMeta === undefined) {
+      firstMeta = { evidenceId: entry.evidenceId, contentDigest: entry.contentDigest };
+    }
+    lines.push(entry.text);
+  }
+  const extracted = lines.join("\n");
+  return {
+    kind: "repository",
+    path: citation.path,
+    ...(firstMeta === undefined
+      ? {}
+      : { evidence_id: firstMeta.evidenceId, content_digest: firstMeta.contentDigest }),
+    start_line: citation.start_line,
+    end_line: citation.end_line,
+    quote: extracted.length > 0 ? extracted : "(blank line)",
+    verified: true,
+  };
+}
+
+function resolveOperatorCitation(
+  citation: ModelOperatorCitation,
+  planLines: readonly string[],
+  taskLines: readonly string[] | undefined,
+  knownSecrets: readonly string[],
+): OperatorCitation {
+  const lines = citation.kind === "plan" ? planLines : taskLines;
+  if (
+    lines === undefined ||
+    citation.start_line < 1 ||
+    citation.end_line < citation.start_line ||
+    citation.end_line > lines.length
+  ) {
+    return {
+      kind: citation.kind,
+      start_line: citation.start_line,
+      end_line: citation.end_line,
+      quote: "(unverified citation)",
+      verified: false,
+      unverified_reason:
+        lines === undefined ? "operator_input_missing" : "operator_range_out_of_bounds",
+    };
+  }
+  const extracted = visibleText(
+    lines.slice(citation.start_line - 1, citation.end_line).join("\n"),
+    knownSecrets,
+  );
+  return {
+    kind: citation.kind,
+    start_line: citation.start_line,
+    end_line: citation.end_line,
+    quote: extracted.length > 0 ? extracted : "(blank line)",
+    verified: true,
+  };
 }
 
 export async function validatePlanReviewResult(input: {
@@ -87,144 +266,117 @@ export async function validatePlanReviewResult(input: {
   readonly result: EngineAdapterResult;
   readonly snapshot: InstructionSnapshot;
   readonly instructionManifest: InstructionManifest;
+  readonly sourceOmissions?: readonly { readonly path: string; readonly reason: string }[];
   readonly plan: string;
   readonly task: string | undefined;
   readonly knownSecrets: readonly string[];
   readonly durationMs: number;
+  readonly engine?: string;
+  readonly model?: string;
+  readonly effort?: EngineEffort;
 }): Promise<PlanReviewSuccess> {
   const { request, result, snapshot, instructionManifest, plan, task } = input;
   const output = result.rawOutput;
   if (!isAssessment(output)) invalid("typed assessment does not match the schema");
-  if (!secretFreeReviewOutput(output, input.knownSecrets))
+  if (!secretFreeReviewOutput(output, input.knownSecrets)) {
     invalid("assessment contains a known credential value");
+  }
 
-  const observations = new Map(
-    (result.evidenceObservations ?? []).map((item) => [item.evidenceId, item]),
+  const deliveredByPath = indexDeliveredLines(result.deliveredRanges ?? []);
+  const planLines = plan.split("\n");
+  const taskLines = task === undefined ? undefined : task.split("\n");
+  const policyDigests = new Map<string, string>(
+    instructionManifest.entries.map(({ path, content_digest }) => [path, content_digest]),
   );
-  const reads = new Map<
-    string,
-    { readonly path: string; readonly startLine: number; readonly endLine: number }
-  >();
-  for (const value of result.toolTrace ?? []) {
-    const trace = record(value);
-    const id = record(trace?.observation)?.evidenceId;
-    const args = record(trace?.arguments);
-    if (
-      trace?.tool !== "repo_read" ||
-      trace.success !== true ||
-      typeof id !== "string" ||
-      typeof args?.path !== "string"
-    ) {
-      continue;
-    }
-    const startLine =
-      typeof args.startLine === "number" && Number.isSafeInteger(args.startLine)
-        ? args.startLine
-        : 1;
-    const endLine =
-      typeof args.endLine === "number" && Number.isSafeInteger(args.endLine)
-        ? args.endLine
-        : Number.MAX_SAFE_INTEGER;
-    reads.set(id, { path: args.path, startLine, endLine });
-  }
-  const files = new Map<string, { readonly lines: readonly string[]; readonly digest: string }>();
-  async function verify(citation: PlanCitation): Promise<void> {
-    if (citation.quote.trim() === "") invalid("empty evidence quote");
-    if (citation.kind !== "repository") {
-      if (!(citation.kind === "plan" ? plan : task)?.includes(citation.quote)) {
-        invalid("operator input quote was not supplied");
-      }
-      return;
-    }
-    const observation = observations.get(citation.evidence_id);
-    const readRange = reads.get(citation.evidence_id);
-    if (
-      observation?.runId !== request.runId ||
-      observation.headSha !== request.baseSha ||
-      observation.provenanceClass !== "repository_observation" ||
-      observation.support !== "supports" ||
-      observation.source !== citation.path ||
-      observation.contentDigest !== citation.content_digest ||
-      readRange === undefined ||
-      readRange.path !== citation.path ||
-      citation.start_line < readRange.startLine ||
-      citation.end_line > readRange.endLine ||
-      citation.start_line > citation.end_line
-    )
-      invalid("repository citation is not bound to a successful exact-base read");
-    let file = files.get(citation.path);
-    if (file === undefined) {
-      const { content } = await snapshot.read(citation.path);
-      file = {
-        lines: content.split("\n"),
-        digest: `sha256:${createHash("sha256").update(content).digest("hex")}`,
-      };
-      files.set(citation.path, file);
-    }
-    if (citation.start_line < 1 || citation.end_line > file.lines.length) {
-      invalid("repository citation exceeds exact-base file bounds");
-    }
-    if (
-      file.digest !== citation.content_digest ||
-      !visibleText(
-        file.lines
-          .slice(citation.start_line - 1, citation.end_line)
-          .map((line, index) => `${String(citation.start_line + index)}:${line}`)
-          .join("\n"),
-        input.knownSecrets,
-      )
-        .replace(/^[0-9]+:/gmu, "")
-        .includes(citation.quote)
-    )
-      invalid("repository quote is absent from the observed lines");
-  }
-
-  for (const { evidence } of output.coverage.verified_claims) {
-    for (const citation of evidence) await verify(citation);
-  }
-  const policyPaths = new Set(instructionManifest.entries.map(({ path }) => path));
   if (snapshot.tree.some(({ path, type }) => path === ".grom/grom.yaml" && type === "blob")) {
-    policyPaths.add(".grom/grom.yaml");
-  }
-  for (const finding of output.findings) {
-    for (const citation of finding.evidence) await verify(citation);
-    const citedPaths = finding.evidence.flatMap((citation) =>
-      citation.kind === "repository" ? [citation.path] : [],
+    const configBlob = await snapshot.read(".grom/grom.yaml");
+    policyDigests.set(
+      ".grom/grom.yaml",
+      `sha256:${createHash("sha256").update(configBlob.content).digest("hex")}`,
     );
-    const target = finding.target_section_or_path;
-    if (
-      target.trim() === "" ||
-      !(citedPaths.includes(target) || plan.includes(target) || task?.includes(target))
-    ) {
-      invalid("finding target is absent from its repository citations and operator input");
-    }
-    if (finding.category === "policy" && !citedPaths.some((path) => policyPaths.has(path))) {
-      invalid("policy finding lacks an authoritative instruction citation");
-    }
   }
 
-  const materialGap =
-    output.coverage.unverified_claims.length > 0 ||
+  let hasUnverifiedCitation = false;
+  let hasConfirmedRevisionNeed = output.missing_prerequisites.length > 0;
+  const resolvedFindings = output.findings.map((finding) => {
+    const resolvedEvidence: PlanCitation[] = finding.evidence.map((citation) =>
+      citation.kind === "repository"
+        ? resolveRepositoryCitation(citation, deliveredByPath)
+        : resolveOperatorCitation(citation, planLines, taskLines, input.knownSecrets),
+    );
+    const verifiedPolicyCitation = resolvedEvidence.some(
+      (citation) =>
+        citation.kind === "repository" &&
+        citation.verified === true &&
+        citation.content_digest !== undefined &&
+        policyDigests.get(citation.path) === citation.content_digest,
+    );
+    const findingHasUnverified =
+      resolvedEvidence.some((citation) => citation.verified !== true) ||
+      (finding.category === "policy" && !verifiedPolicyCitation);
+    if (findingHasUnverified) hasUnverifiedCitation = true;
+    const confirmed =
+      !findingHasUnverified &&
+      (finding.category === "policy"
+        ? verifiedPolicyCitation
+        : resolvedEvidence.some((citation) => citation.verified === true));
+    if (confirmed && finding.severity !== "info") {
+      hasConfirmedRevisionNeed = true;
+    }
+    return {
+      ...finding,
+      evidence: resolvedEvidence,
+    };
+  });
+
+  const hasStructuralConflict = instructionManifest.structural_conflicts.length > 0;
+  const hasCoverageGap =
+    hasStructuralConflict ||
+    output.unverified_claims.length > 0 ||
     instructionManifest.omissions.length > 0 ||
-    instructionManifest.structural_conflicts.length > 0;
-  const needsRevision =
-    output.findings.some(({ severity }) => severity !== "info") ||
-    output.missing_prerequisites.length > 0 ||
-    output.open_questions.length > 0;
-  if (
-    (output.verdict !== "insufficient_evidence" && materialGap) ||
-    (output.verdict === "approve" && needsRevision) ||
-    (output.verdict === "revise" && !needsRevision)
-  )
-    invalid("verdict disagrees with findings, prerequisites, or evidence coverage");
+    (input.sourceOmissions?.length ?? 0) > 0 ||
+    result.analysisCondition === "budget_exhausted" ||
+    hasUnverifiedCitation ||
+    (snapshot.tree.length > 0 && deliveredByPath.size === 0);
+
+  let verdict: PlanReviewSuccess["verdict"] = output.verdict;
+  if (hasStructuralConflict) {
+    verdict = "insufficient_evidence";
+  } else if (verdict === "approve") {
+    if (hasConfirmedRevisionNeed) {
+      verdict = "revise";
+    } else if (hasCoverageGap) {
+      verdict = "insufficient_evidence";
+    }
+  } else if (verdict === "revise" && !hasConfirmedRevisionNeed) {
+    verdict = "insufficient_evidence";
+  }
+
   const report: PlanReviewSuccess = {
-    ...output,
     schema_version: planReviewContractVersion,
     status: "success",
     base_sha: request.baseSha,
+    verdict,
+    findings: resolvedFindings,
+    missing_prerequisites: output.missing_prerequisites,
+    open_questions: output.open_questions,
+    scope_assessment: output.scope_assessment,
+    coverage: {
+      complete: !hasCoverageGap,
+      verified_claims: [],
+      unverified_claims: output.unverified_claims,
+    },
     usage: { weighted_tokens: result.usage.weightedTokens, tool_calls: result.usage.toolCalls },
-    diagnostics: { duration_ms: input.durationMs },
+    diagnostics: {
+      duration_ms: input.durationMs,
+      ...(input.engine === undefined ? {} : { engine: input.engine }),
+      ...(input.model === undefined ? {} : { model: input.model }),
+      ...(input.effort === undefined ? {} : { effort: input.effort }),
+    },
   };
+  if (!secretFreeReviewOutput(report, input.knownSecrets)) {
+    invalid("assessment contains a known credential value");
+  }
   if (!isPlanReviewReport(report)) invalid("invalid report envelope");
   return report;
 }
@@ -282,17 +434,19 @@ export function renderPlanReview(report: PlanReviewReport, language: "en" | "ru"
     if (items.length > 0) lines.push(`## ${title}`, "", ...items.map((item) => `- ${item}`), "");
   };
   const cite = (citation: PlanCitation) => {
+    const rangeSuffix =
+      citation.start_line !== undefined && citation.end_line !== undefined
+        ? `:${String(citation.start_line)}–${String(citation.end_line)}`
+        : "";
     const label =
       citation.kind === "repository"
         ? `${citation.path}:${String(citation.start_line)}–${String(citation.end_line)}`
-        : citation.kind === "plan"
-          ? ru
-            ? "План"
-            : "Plan"
-          : ru
-            ? "Задача"
-            : "Task";
-    return `\n  - ${escaped(label)}\n\n${escaped(citation.quote)
+        : `${citation.kind === "plan" ? (ru ? "План" : "Plan") : ru ? "Задача" : "Task"}${rangeSuffix}`;
+    const statusNote =
+      citation.verified === false
+        ? ` [unverified${citation.unverified_reason ? `: ${citation.unverified_reason}` : ""}]`
+        : "";
+    return `\n  - ${escaped(label)}${escaped(statusNote)}\n\n${escaped(citation.quote)
       .split("\n")
       .map((line) => `    > ${line}`)
       .join("\n")}`;
@@ -319,8 +473,15 @@ export function renderPlanReview(report: PlanReviewReport, language: "en" | "ru"
     ru ? "Непроверенные утверждения" : "Unverified claims",
     report.coverage.unverified_claims.map(escaped),
   );
+  const engineMeta = [
+    report.diagnostics.engine,
+    report.diagnostics.model,
+    report.diagnostics.effort,
+  ]
+    .filter((value): value is string => value !== undefined)
+    .join(" / ");
   lines.push(
-    `${ru ? "Вызовы инструментов" : "Tool calls"} ${String(report.usage.tool_calls)} · ${ru ? "Взвешенные токены" : "Weighted tokens"} ${String(report.usage.weighted_tokens)} · ${String(report.diagnostics.duration_ms)} ms`,
+    `${engineMeta ? `${escaped(engineMeta)} · ` : ""}${ru ? "Вызовы инструментов" : "Tool calls"} ${String(report.usage.tool_calls)} · ${ru ? "Взвешенные токены" : "Weighted tokens"} ${String(report.usage.weighted_tokens)} · ${String(report.diagnostics.duration_ms)} ms`,
     "",
   );
   return lines.join("\n");
