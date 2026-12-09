@@ -6,7 +6,7 @@
 
 The differences that matter:
 
-- **Pull request context.** The stand injects recorded or placeholder pull request context. `review-local` supplies none: it declares intent as missing and records a non-material `github_pull_request_context` omission, so a conclusion that needs the intent becomes `INSUFFICIENT_EVIDENCE`.
+- **Pull request context.** The stand injects recorded or placeholder pull request context. `review-local` fabricates none and always records a non-material `github_pull_request_context` omission. The operator may pass `--task-file` (the stated intent, `operator_task`) and `--author-notes-file` (author claims to verify); both are untrusted `operator_input` sources kept apart from the empty pull request body. Without `--task-file` it declares intent as missing, so a conclusion that needs the intent becomes `INSUFFICIENT_EVIDENCE`.
 - **Images.** The stand requires digest-pinned `GROM_STAND_*_IMAGE` variables. `review-local` accepts a tag, `<repo>@sha256:<digest>`, or an image ID and resolves it to the local image ID, pulling only with `--pull`.
 - **Output.** The stand prints stage JSON (`source`, `context`, `review`, `eval`, and others). `review-local` prints the rendered Review with a local run footer, or one JSON document with `--format json` (see [`review-local` JSON output](#review-local-json-output)).
 
@@ -24,7 +24,7 @@ With `--format json`, `grom review-local` writes a single JSON object to stdout 
 8. `toolCalls`: `{ total, byTool }` counted by the controller across every agentic tool call the run observed (repository, hosted web, and finding/completion protocol tools; distinct from engine-reported `usage.toolCalls`). Zero counts are dropped, and `byTool` entries are sorted by count descending, then by name.
 9. `durationMs`: elapsed run duration in milliseconds.
 10. `passes`: `{ configured, executed }`.
-11. `context`: `{ intent, omissions }`, where `intent` has `{ status: "missing", reason }` when no local brief is supplied, and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
+11. `context`: `{ intent, omissions }`, where `intent` is `{ status: "operator_task", source_id }` when `--task-file` is supplied and `{ status: "missing", reason }` otherwise, and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
 12. `findings`: non-rejected findings from `evaluated.decision.findings` that entered the verdict, with `confidence` removed (`withoutConfidence`). See [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for the finding object shape.
 13. `suppressedFindings`: quarantined `{ reason, finding }` entries (also without `confidence`): first policy-citation rejections (`policy_citation_missing`, `policy_citation_digest_unknown`, `policy_citation_path_mismatch`, `policy_citation_not_verbatim`, `policy_citation_too_short`), then validation rejections with `reason: "rejected_candidate"`. `findings` and `suppressedFindings` never overlap.
 14. `carriedPriorFindings`, `delta`: prior findings carried forward and delta summary (`[]` and `null` in round 1).

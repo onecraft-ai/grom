@@ -6,6 +6,8 @@ import Ajv2020Module, {
   type ValidateFunction,
 } from "ajv/dist/2020.js";
 import {
+  type EngineEffort,
+  isEngineEffort,
   digestJson,
   type EngineAdapterResult,
   type ReviewEngineRequest,
@@ -95,7 +97,7 @@ interface ReviewBase {
     readonly adapter_version: string;
     readonly model: string;
     readonly credential_mode: string;
-    readonly effort?: string;
+    readonly effort?: EngineEffort;
     readonly provider?: string;
   };
   readonly conclusion: ReviewConclusion;
@@ -201,6 +203,7 @@ type ReviewContextManifestBase = Omit<
   readonly intent:
     | { readonly status: "linked_issues"; readonly source_ids: readonly string[] }
     | { readonly status: "pull_request_body"; readonly source_id: string }
+    | { readonly status: "operator_task"; readonly source_id: string }
     | { readonly status: "missing"; readonly reason: string };
   readonly selection: Omit<ContextManifestV1["selection"], "linked_issue_source_id"> & {
     readonly linked_issue_source_ids: readonly string[];
@@ -885,7 +888,7 @@ function isEngineSnapshot(value: unknown): value is EngineAdapterResult["engine"
       (item) => typeof item === "string" && item.length > 0,
     ) &&
     ["readable", "unreadable", "not_applicable"].includes(String(value.quotaVisibility)) &&
-    (value.effort === undefined || ["medium", "high", "xhigh"].includes(String(value.effort)))
+    (value.effort === undefined || isEngineEffort(value.effort))
   );
 }
 
@@ -942,6 +945,11 @@ function refsHaveKind(
     return source?.kind === kind && (!authoritative || source.trust === "authoritative");
   });
 }
+
+const operatorSourceKinds: ReadonlySet<string> = new Set([
+  "operator_task",
+  "operator_author_notes",
+]);
 
 function validateContextManifestSnapshot(
   input: ContextInput,
@@ -1132,13 +1140,39 @@ function validateContextManifestSnapshot(
       "/selection/pull_request_body_source_id",
     );
   }
+  // Operator-supplied local input stays untrusted, carries no GitHub identity, and never sits
+  // beside GitHub-provided sources: it is local input, not pull request context.
+  const allSources = [...sources.values()];
+  const operatorSources = allSources.filter(({ kind }) => operatorSourceKinds.has(kind));
+  const operatorTasks = operatorSources.filter(({ kind }) => kind === "operator_task");
+  if (
+    operatorSources.some(
+      (source) =>
+        source.trust !== "untrusted" ||
+        source.provenance?.provider !== "operator_input" ||
+        source.actor_id !== undefined ||
+        source.actor_login !== undefined,
+    ) ||
+    allSources.some(
+      ({ kind, provenance }) =>
+        provenance?.provider === "operator_input" && !operatorSourceKinds.has(kind),
+    ) ||
+    operatorTasks.length > 1 ||
+    operatorSources.length - operatorTasks.length > 1 ||
+    (operatorSources.length > 0 &&
+      allSources.some(({ provenance }) => provenance?.provider === "github"))
+  ) {
+    return fail("structural", "manifest_operator_input_invalid", "/sources");
+  }
+  const operatorTask = operatorTasks[0]?.id ?? null;
   if (
     (manifest.intent.status === "linked_issues" &&
       (manifest.intent.source_ids.length !== linkedIssues.length ||
         manifest.intent.source_ids.some((id, index) => id !== linkedIssues[index]))) ||
     (manifest.intent.status === "pull_request_body" &&
       (manifest.intent.source_id !== pullRequestBody ||
-        sources.get(manifest.intent.source_id)?.kind !== "pull_request_body"))
+        sources.get(manifest.intent.source_id)?.kind !== "pull_request_body")) ||
+    (manifest.intent.status === "operator_task" && manifest.intent.source_id !== operatorTask)
   ) {
     return fail(
       "structural",
@@ -1153,7 +1187,9 @@ function validateContextManifestSnapshot(
       ? "linked_issues"
       : pullRequestBody !== null
         ? "pull_request_body"
-        : "missing";
+        : operatorTask !== null
+          ? "operator_task"
+          : "missing";
   if (manifest.intent.status !== expectedIntentStatus) {
     return fail("structural", "manifest_intent_status_invalid", "/intent/status");
   }

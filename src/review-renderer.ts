@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { digestJson, engineProvider } from "./engines/contract.js";
+import { type EngineEffort, digestJson, engineProvider } from "./engines/contract.js";
 import type { PolicyCitationRejection } from "./policy-citation.js";
 
 // The adapter class name is historical: credential_mode names the credential channel, and the
@@ -140,7 +140,7 @@ interface PublicationInput {
   readonly suppressedFindings?: readonly ReviewSuppressedFinding[];
   readonly suppressionSource?: StructurallyValidatedReview;
   readonly toolTrace?: readonly import("./engines/contract.js").JsonValue[];
-  readonly engineEffort?: "medium" | "high" | "xhigh";
+  readonly engineEffort?: EngineEffort;
   readonly publicationMode?: ReviewPublicationMode;
   readonly presentation: {
     readonly reconsideration?: {

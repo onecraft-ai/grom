@@ -71,7 +71,7 @@
             "provider": { "enum": ["codex", "claude"] },
             "adapterId": { "type": "string", "minLength": 1 },
             "model": { "type": "string", "minLength": 1 },
-            "effort": { "enum": ["medium", "high", "xhigh"] },
+            "effort": { "enum": ["low", "medium", "high", "xhigh"] },
             "credentialMode": { "type": "string", "minLength": 1 },
             "providerImage": { "type": "string", "minLength": 1 },
             "computeImage": { "type": "string", "minLength": 1 }

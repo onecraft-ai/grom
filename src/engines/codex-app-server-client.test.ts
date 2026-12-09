@@ -52,11 +52,21 @@ class FakeTransport implements CodexAppServerTransport {
   readonly messages = this.queue;
   readonly sent: JsonValue[] = [];
   stopped = false;
+  models: unknown[] = [
+    {
+      model: "gpt-5.6-sol",
+      supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }, { reasoningEffort: "low" }],
+    },
+  ];
   onSend: (message: Record<string, unknown>) => void = () => undefined;
 
   send(message: JsonValue): void {
     this.sent.push(message);
-    this.onSend(message as Record<string, unknown>);
+    const request = message as Record<string, unknown>;
+    if (request.method === "model/list") {
+      this.queue.push({ id: request.id, result: { data: this.models, nextCursor: null } });
+    }
+    this.onSend(request);
   }
 
   stop(): void {
@@ -166,6 +176,7 @@ function run(
     },
   }),
   onToolResult?: Parameters<typeof runCodexAppServerTurn>[0]["onToolResult"],
+  effort: Parameters<typeof runCodexAppServerTurn>[0]["effort"] = "xhigh",
 ) {
   return runCodexAppServerTurn({
     transport,
@@ -181,7 +192,7 @@ function run(
         inputSchema: { type: "object" },
       },
     ],
-    effort: "xhigh",
+    effort,
     signal: new AbortController().signal,
     executeTool,
     observeHostedWeb: async () => ({ content: "hosted web metadata", success: true }),
@@ -189,18 +200,23 @@ function run(
   });
 }
 
-test("app-server client completes one dynamic tool turn and retains its trace", async () => {
+test("app-server client sends low effort and retains the dynamic tool trace", async () => {
   const transport = configuredTransport();
   let journaled = false;
-  const result = await run(transport, undefined, async (event) => {
-    assert.equal(
-      transport.sent.some((message) => (message as Record<string, unknown>).id === "server-1"),
-      false,
-    );
-    assert.equal(event.ordinal, 0);
-    assert.equal(event.result.success, true);
-    journaled = true;
-  });
+  const result = await run(
+    transport,
+    undefined,
+    async (event) => {
+      assert.equal(
+        transport.sent.some((message) => (message as Record<string, unknown>).id === "server-1"),
+        false,
+      );
+      assert.equal(event.ordinal, 0);
+      assert.equal(event.result.success, true);
+      journaled = true;
+    },
+    "low",
+  );
   assert.equal(journaled, true);
   assert.deepEqual(result.rawOutput, { broken: true, path: "src/consumer.ts:17" });
   assert.equal(result.toolTrace.length, 1);
@@ -230,9 +246,32 @@ test("app-server client completes one dynamic tool turn and retains its trace", 
   const turnStart = transport.sent.find(
     (message) => (message as Record<string, unknown>).id === 3,
   ) as Record<string, unknown>;
+  assert.equal((turnStart.params as Record<string, unknown>).effort, "low");
   assert.deepEqual((turnStart.params as Record<string, unknown>).outputSchema, {
     type: "object",
   });
+});
+
+test("app-server rejects unadvertised effort before creating a thread or turn", async () => {
+  const transport = configuredTransport();
+  transport.models = [
+    {
+      model: "gpt-5.6-sol",
+      supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+    },
+  ];
+  await assert.rejects(run(transport, undefined, undefined, "low"), (error: unknown) => {
+    assert.ok(error instanceof CodexAppServerProtocolError);
+    assert.equal(error.failureCode, "unsupported_contract");
+    assert.match(error.message, /effort=low/u);
+    assert.equal(error.usage?.inputTokens, 0);
+    return true;
+  });
+  assert.deepEqual(
+    transport.sent.map((message) => (message as Record<string, unknown>).method),
+    ["initialize", "initialized", "model/list"],
+  );
+  assert.equal(transport.stopped, true);
 });
 
 test("invalid final JSON remains a typed invalid_output with measured usage", async () => {

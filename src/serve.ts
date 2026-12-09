@@ -12,7 +12,7 @@ import {
 } from "./engines/claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "./engines/codex-subscription-engine.js";
 import { QueueDiagnosisEngine } from "./engines/queue-diagnosis-engine.js";
-import { cacheHitRatio, EngineExecutionError } from "./engines/contract.js";
+import { type EngineEffort, cacheHitRatio, EngineExecutionError } from "./engines/contract.js";
 import { anthropicGatewayHeaderSecrets } from "./engines/local-review-engine.js";
 import { ProviderRoutingEngine } from "./engines/provider-routing-engine.js";
 import {
@@ -709,7 +709,7 @@ export async function startGromServe(
     readonly workflow: "pull_request_review" | "issue_triage" | "issue_specification";
     readonly provider: "codex" | "claude";
     readonly model: string;
-    readonly effort: "medium" | "high" | "xhigh";
+    readonly effort: EngineEffort;
     readonly fallback: boolean;
     readonly usage: import("./engines/contract.js").EngineUsage;
   }) => {
@@ -766,7 +766,7 @@ export async function startGromServe(
       (codexCredential === "subscription" && configuration.codexHomePath === undefined)
         ? {}
         : {
-            codex: (model: string, effort: "medium" | "high" | "xhigh") =>
+            codex: (model: string, effort: EngineEffort) =>
               new QuotaAwareEngine({
                 repository,
                 delegate: new CodexSubscriptionEngine({
@@ -791,7 +791,7 @@ export async function startGromServe(
       ...(!claudeRoutable || configuration.claudeImage === undefined
         ? {}
         : {
-            claude: (model: string, effort: "medium" | "high" | "xhigh") =>
+            claude: (model: string, effort: EngineEffort) =>
               new QuotaAwareEngine({
                 repository,
                 delegate: new ClaudeSubscriptionEngine({

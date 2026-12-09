@@ -414,11 +414,13 @@ export function priorStatusRefusal(
     : undefined;
 }
 
-// The model sees the PR title, body, and linked or mentioned issues only in the run context: no
-// tool returns them as an observation, so a finding about them could otherwise never be closed.
+// The model sees the PR title, body, linked or mentioned issues, and an operator-supplied local
+// task only in the run context: no tool returns them as an observation, so a finding about them
+// could otherwise never be closed.
 const subjectSourceKinds: ReadonlySet<string> = new Set([
   "pull_request_metadata",
   "pull_request_body",
+  "operator_task",
   "linked_issue",
   "mentioned_issue",
 ]);
