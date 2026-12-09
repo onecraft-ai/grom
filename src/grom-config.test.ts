@@ -135,6 +135,27 @@ engine:
   );
 });
 
+test("low effort resolves for either provider while remaining instance-owned", () => {
+  const config = (effort: string) =>
+    parseGromConfig(`version: 1
+engine:
+  providers:
+    codex:
+      effort: { triage: ${effort}, specification: ${effort}, review: ${effort} }
+    claude:
+      effort: { triage: ${effort}, specification: ${effort}, review: ${effort} }
+`);
+  const instance = config("low");
+  const { providers } = resolveGromConfig(instance, undefined).config.engine;
+  for (const provider of [providers.codex, providers.claude]) {
+    assert.deepEqual(provider.effort, { triage: "low", specification: "low", review: "low" });
+  }
+  assert.throws(
+    () => resolveGromConfig(config("high"), instance),
+    /effort cannot override instance/u,
+  );
+});
+
 test("repository cannot change provider models or enable an invalid fallback", () => {
   const instance = parseGromConfig(`version: 1
 engine:

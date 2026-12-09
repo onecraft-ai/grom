@@ -14,6 +14,7 @@ import {
   parseAnthropicCustomHeaders,
 } from "./claude-auth-status.js";
 import {
+  claudeManualThinkingBudget,
   type ClaudeReviewRequest,
   type ClaudeReviewTerminal,
   type ClaudeTurnUsage,
@@ -198,8 +199,6 @@ const structuredOutputTool = "StructuredOutput";
 const ephemeral = Object.freeze({ type: "ephemeral" as const });
 
 const limitedEffort46Model = /^claude-(?:(?:opus|sonnet)-4-6|mythos-preview)(?:$|[-@])/u;
-const largeOutputModel =
-  /^claude-(?:opus-4-[678]|sonnet-4-6|mythos-preview|(?:opus|sonnet|haiku|fable|mythos)-5)/u;
 
 export function modelRequestConfig(
   model: string,
@@ -210,27 +209,21 @@ export function modelRequestConfig(
   readonly outputConfig?: Anthropic.OutputConfig;
 } {
   const normalized = model.trim().toLowerCase();
-  if (normalized.includes("-4-5")) {
+  const budgetTokens = claudeManualThinkingBudget(model, effort);
+  if (budgetTokens !== undefined) {
     return {
       maxTokens: 64_000,
       thinking: {
         type: "enabled",
-        budget_tokens: effort === "xhigh" ? 32_000 : effort === "high" ? 16_000 : 8_000,
+        budget_tokens: budgetTokens,
       },
     };
   }
   if (limitedEffort46Model.test(normalized) && effort === "xhigh") {
     throw new Error(`Claude model ${model} does not support effort=${effort}`);
   }
-  if (largeOutputModel.test(normalized)) {
-    return {
-      maxTokens: 128_000,
-      thinking: { type: "adaptive" },
-      outputConfig: { effort },
-    };
-  }
   return {
-    maxTokens: 64_000,
+    maxTokens: 128_000,
     thinking: { type: "adaptive" },
     outputConfig: { effort },
   };

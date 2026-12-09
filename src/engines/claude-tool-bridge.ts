@@ -1,4 +1,4 @@
-import type { JsonValue } from "./contract.js";
+import type { EngineEffort, JsonValue } from "./contract.js";
 
 export interface ToolBridgeResult {
   readonly content: string;
@@ -127,7 +127,7 @@ export interface ClaudeReviewRequest {
   readonly prompt: string;
   readonly baseInstructions: string;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly outputSchema: JsonValue;
   readonly tools: readonly ClaudeReviewToolSpec[];
   readonly disableHostedWeb?: boolean;
@@ -136,6 +136,21 @@ export interface ClaudeReviewRequest {
   readonly requestTimeoutMs?: number;
   // Host epoch millisecond deadline (computed against container start) for runner timeout flush.
   readonly requestDeadlineAtMs?: number;
+}
+
+const manualThinkingModel = /^claude-(?:opus|sonnet|haiku)-4-5(?:$|@|-[0-9]{8}$)/u;
+const thinkingBudget: Record<EngineEffort, number> = {
+  low: 4_000,
+  medium: 8_000,
+  high: 16_000,
+  xhigh: 32_000,
+};
+
+export function claudeManualThinkingBudget(
+  model: string,
+  effort: EngineEffort,
+): number | undefined {
+  return manualThinkingModel.test(model.trim().toLowerCase()) ? thinkingBudget[effort] : undefined;
 }
 
 export interface ClaudeTurnUsage {

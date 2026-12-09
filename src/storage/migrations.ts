@@ -44,7 +44,10 @@ export function loadMigrationStream(directory: URL = defaultMigrationDirectory):
     .sort((left, right) => left.version - right.version);
 }
 
-export const initialMigrations: readonly Migration[] = [loadMigration(1, "initial")];
+export const initialMigrations: readonly Migration[] = [
+  loadMigration(1, "initial"),
+  loadMigration(2, "effort_low"),
+];
 
 interface AppliedMigration {
   readonly version: number;
@@ -124,9 +127,18 @@ function applyMigration(
   migration: Migration,
   appliedAtMs: number,
 ): void {
-  database.exec("BEGIN EXCLUSIVE");
+  // SQLite requires foreign keys to be off before rebuilding a referenced table.
+  const rebuildsReferencedTable = migration.version === 2 && migration.name === "effort_low";
+  if (rebuildsReferencedTable) database.pragma("foreign_keys = OFF");
   try {
+    database.exec("BEGIN EXCLUSIVE");
     database.exec(migration.sql);
+    if (
+      rebuildsReferencedTable &&
+      database.prepare("PRAGMA foreign_key_check").get() !== undefined
+    ) {
+      throw new Error(`migration ${migration.version} violated foreign keys`);
+    }
     database
       .prepare(
         "INSERT INTO schema_migrations (version, name, checksum, applied_at_ms) VALUES (?, ?, ?, ?)",
@@ -139,6 +151,8 @@ function applyMigration(
       database.exec("ROLLBACK");
     }
     throw error;
+  } finally {
+    if (rebuildsReferencedTable) database.pragma("foreign_keys = ON");
   }
 }
 

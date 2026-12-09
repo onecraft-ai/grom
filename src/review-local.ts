@@ -11,6 +11,8 @@ import {
   sweepAbandonedLocalContainers,
 } from "./analysis-container.js";
 import {
+  type EngineEffort,
+  engineEfforts,
   digestJson,
   EngineExecutionError,
   type EngineAdapterResult,
@@ -60,7 +62,7 @@ import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./
 
 export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
-    [--model <id>] [--effort medium|high|xhigh] [--language en|ru] [--config <path>]
+    [--model <id>] [--effort low|medium|high|xhigh] [--language en|ru] [--config <path>]
     [--task-file <path>] [--author-notes-file <path>]
     [--format markdown|json] [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
@@ -89,7 +91,7 @@ Options:
                              subscription (overrides GROM_LOCAL_CODEX_PROFILE; locked exclusively)
   --lock-wait <seconds>      Seconds to wait if the Codex profile is locked (default: 0, fail fast)
   --model <id>               Model (default: engine.providers.<provider>.models.review)
-  --effort <level>           medium, high, or xhigh (default: .effort.review)
+  --effort <level>           low, medium, high, or xhigh (default: .effort.review)
   --language <lang>          en or ru (overrides output.language in config; with
                              output.language: auto and no --language, the language follows the
                              supplied task and author notes, defaulting to en)
@@ -118,7 +120,6 @@ Options:
 Exit codes: 0 a review was produced (any verdict), 1 technical failure, 2 usage error.
 `;
 
-type Effort = "medium" | "high" | "xhigh";
 type OutputLanguage = "en" | "ru";
 
 export interface ReviewLocalOptions {
@@ -130,7 +131,7 @@ export interface ReviewLocalOptions {
   readonly codexProfile?: string;
   readonly lockWaitSeconds?: number;
   readonly model?: string;
-  readonly effort?: Effort;
+  readonly effort?: EngineEffort;
   readonly language?: OutputLanguage;
   readonly config?: string;
   readonly taskFile?: string;
@@ -169,7 +170,7 @@ const valueFlags: ReadonlySet<string> = new Set([
 const enumFlags: Readonly<Record<string, readonly string[]>> = {
   "--engine": ["codex", "claude"],
   "--credential": ["api_key", "subscription", "gateway"],
-  "--effort": ["medium", "high", "xhigh"],
+  "--effort": engineEfforts,
   "--language": ["en", "ru"],
   "--format": ["markdown", "json"],
 };
@@ -253,7 +254,7 @@ export function parseReviewLocalArguments(
     ...optional("codexProfile", "--codex-profile"),
     ...(lockWaitSeconds === undefined ? {} : { lockWaitSeconds }),
     ...optional("model", "--model"),
-    ...(optional("effort", "--effort") as { effort?: Effort }),
+    ...(optional("effort", "--effort") as { effort?: EngineEffort }),
     ...(optional("language", "--language") as { language?: OutputLanguage }),
     ...optional("config", "--config"),
     ...optional("taskFile", "--task-file"),

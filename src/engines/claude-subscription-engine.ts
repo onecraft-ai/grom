@@ -19,6 +19,7 @@ import {
 } from "./claude-agent-turn.js";
 import { type AnalysisContainerRunner, promptFor } from "./codex-subscription-engine.js";
 import {
+  type EngineEffort,
   billedInputTokens,
   digestJson,
   type EngineAdapter,
@@ -48,7 +49,7 @@ interface ClaudeSubscriptionEngineOptions {
   readonly runtime?: ClaudeRuntimeMode;
   readonly gatewayCaPath?: string;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly forbiddenCredentialValues: readonly string[];
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
@@ -124,7 +125,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
     signal: AbortSignal,
   ) => Promise<Awaited<ReturnType<typeof runAgenticReview>>>;
   readonly #now: () => number;
-  readonly #effort: "medium" | "high" | "xhigh";
+  readonly #effort: EngineEffort;
 
   constructor(options: ClaudeSubscriptionEngineOptions) {
     const credential = options.credential ?? "api_key";
