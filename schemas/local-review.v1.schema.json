@@ -36,6 +36,16 @@
         "schemaVersion": { "const": "local-review.v1" },
         "round": { "type": "integer", "minimum": 1 },
         "headKind": { "enum": ["commit", "staged", "working_tree"] },
+        "syntheticSnapshot": {
+          "description": "Git index snapshot metadata. The associated headSha is synthetic and outside repository history.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["parentSha", "treeSha"],
+          "properties": {
+            "parentSha": { "$ref": "#/$defs/gitObjectId" },
+            "treeSha": { "$ref": "#/$defs/gitObjectId" }
+          }
+        },
         "verdict": {
           "enum": [
             "CLEAN",
@@ -303,6 +313,19 @@
             },
             "phaseTimingsMs": { "$ref": "#/$defs/phaseTimingsMs" }
           }
+        }
+      },
+      "if": {
+        "properties": { "headKind": { "const": "staged" } }
+      },
+      "then": {
+        "properties": { "syntheticSnapshot": {} },
+        "required": ["syntheticSnapshot"]
+      },
+      "else": {
+        "not": {
+          "properties": { "syntheticSnapshot": {} },
+          "required": ["syntheticSnapshot"]
         }
       }
     },

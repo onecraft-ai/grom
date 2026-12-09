@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  copyFileSync,
   createReadStream,
   createWriteStream,
   lstatSync,
@@ -14,6 +15,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -804,7 +806,11 @@ async function materializeSource(input: {
     writeLocalOwnerMarker(root, input.localOwnerPid);
   }
   try {
-    const repositoryPath = await initializeBareRepository(root, input.signal);
+    const repositoryPath = await initializeBareRepository(
+      root,
+      input.signal,
+      input.headSha.length === 64 ? "sha256" : undefined,
+    );
     const ephemeralSecrets: string[] = [];
     await input.acquire(repositoryPath, root, ephemeralSecrets);
     const [resolvedBase, resolvedHead] = await Promise.all([
@@ -991,6 +997,120 @@ async function materializeSnapshot(input: {
   }
 }
 
+export async function createLocalStagedSnapshot(input: {
+  readonly repositoryPath: string;
+  readonly parentSha: string;
+  readonly signal: AbortSignal;
+}): Promise<{
+  readonly repositoryPath: string;
+  readonly headSha: string;
+  readonly treeSha: string;
+  dispose(): void;
+} | null> {
+  const { parentSha, signal } = input;
+  assertObjectId(parentSha, "staged parent SHA");
+  const root = createAnalysisSnapshotDirectory("grom-git-review-");
+  const dispose = () => rmSync(root, { recursive: true, force: true });
+  try {
+    chmodSync(root, 0o700);
+    writeLocalOwnerMarker(root);
+    const repositoryPath = await initializeBareRepository(
+      root,
+      signal,
+      parentSha.length === 64 ? "sha256" : undefined,
+    );
+    const paths = await execFileAsync(
+      "git",
+      [
+        "rev-parse",
+        "--path-format=absolute",
+        "--absolute-git-dir",
+        "--git-path",
+        "index",
+        "--git-path",
+        "objects",
+        "--git-path",
+        "shallow",
+      ],
+      { cwd: input.repositoryPath, env: localGitEnvironment(process.env), signal },
+    ).catch((error: unknown) => {
+      throw gitFailure(["rev-parse"], error);
+    });
+    const [gitDir, indexPath, objectsPath, shallowPath] = paths.stdout.trimEnd().split("\n");
+    if (!gitDir || !indexPath || !objectsPath || !shallowPath) {
+      throw new Error("could not locate the staged Git index and objects");
+    }
+
+    // write-tree can update the index cache. Copy the index (including split-index backing
+    // files) and make the checkout's existing objects readable through an alternate.
+    for (const [source, destination] of [
+      [indexPath, "index"],
+      [shallowPath, "shallow"],
+    ] as const) {
+      try {
+        copyFileSync(source, join(repositoryPath, destination));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    for (const name of readdirSync(gitDir)) {
+      if (/^sharedindex\.[0-9a-f]+$/u.test(name)) {
+        copyFileSync(join(gitDir, name), join(repositoryPath, name));
+      }
+    }
+    writeFileSync(join(repositoryPath, "objects", "info", "alternates"), `${objectsPath}\n`);
+
+    const env = localGitEnvironment(gitEnvironment(root));
+    const treeSha = await git(repositoryPath, ["write-tree"], { env, signal }).then(
+      (output) => output.trim(),
+      async (error: unknown) => {
+        const unmerged = await git(repositoryPath, ["ls-files", "--unmerged"], {
+          env,
+          signal,
+        }).catch(() => "");
+        if (unmerged.trim().length > 0) {
+          throw new Error(
+            "staged index has unmerged paths; resolve conflicts before reviewing --staged",
+          );
+        }
+        throw error;
+      },
+    );
+    const parentTree = (
+      await git(repositoryPath, ["rev-parse", `${parentSha}^{tree}`], {
+        env,
+        signal,
+      })
+    ).trim();
+    if (treeSha === parentTree) {
+      dispose();
+      return null;
+    }
+    const headSha = (
+      await git(
+        repositoryPath,
+        ["commit-tree", treeSha, "-p", parentSha, "-m", "GROM staged index snapshot"],
+        {
+          signal,
+          env: {
+            ...env,
+            GIT_AUTHOR_NAME: "GROM",
+            GIT_AUTHOR_EMAIL: "grom@localhost",
+            GIT_AUTHOR_DATE: "@0 +0000",
+            GIT_COMMITTER_NAME: "GROM",
+            GIT_COMMITTER_EMAIL: "grom@localhost",
+            GIT_COMMITTER_DATE: "@0 +0000",
+          },
+        },
+      )
+    ).trim();
+    return { repositoryPath, headSha, treeSha, dispose };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
 export async function createLocalGitSnapshot(input: {
   readonly repositoryPath: string;
   readonly sha: string;
@@ -1044,6 +1164,7 @@ export async function createLocalGitReviewSource(input: {
           "fetch",
           "--no-tags",
           "--force",
+          "--update-shallow",
           "--no-recurse-submodules",
           sourcePath,
           `+${input.baseSha}:refs/grom/base`,

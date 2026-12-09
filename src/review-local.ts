@@ -28,7 +28,7 @@ import {
   reducedFindingLocation,
   reducedFindingPointKey,
 } from "./finding-fingerprint.js";
-import { createLocalGitReviewSource } from "./git-review-source.js";
+import { createLocalGitReviewSource, createLocalStagedSnapshot } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
 import { buildLocalReviewContext, type LocalReviewBrief } from "./github-review-context.js";
 import {
@@ -73,7 +73,8 @@ import {
 export type { ReviewLocalDependencies, ReviewLocalIo } from "./local-review-helpers.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
-export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
+export const reviewLocalUsage = `Usage: grom review-local <base> (<head> | --head <rev> | --staged)
+    [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
     [--model <id>] [--effort low|medium|high|xhigh] [--language en|ru] [--config <path>]
     [--task-file <path>] [--author-notes-file <path>] [--prior-review <path>]
@@ -83,10 +84,12 @@ export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-
 
 Runs one exact-head agentic review of merge-base(<base>, <head>)..<head> in a local Git
 checkout and prints it to stdout. GROM makes no GitHub API request and passes no GitHub
-credential, keeps no database, and reviews committed revisions only. Progress and diagnostics
+credential and keeps no database. Progress and diagnostics
 go to stderr. Without --task-file the review declares the change intent as missing.
 
 Options:
+  --head <rev>               Committed head (alternative to positional <head>)
+  --staged                   Review a synthetic snapshot of the staged Git index
   --repo-root <path>         Local Git checkout (default: the current directory)
   --engine codex|claude      Provider; with the default api_key credential it may be inferred
                              when exactly one of OPENAI_API_KEY / ANTHROPIC_API_KEY is set
@@ -139,7 +142,8 @@ type OutputLanguage = "en" | "ru";
 
 export interface ReviewLocalOptions {
   readonly base: string;
-  readonly head: string;
+  readonly head?: string;
+  readonly staged?: boolean;
   readonly repoRoot?: string;
   readonly engine?: LocalReviewProvider;
   readonly credential?: LocalReviewCredential;
@@ -163,6 +167,7 @@ export interface ReviewLocalOptions {
 }
 
 const valueFlags: ReadonlySet<string> = new Set([
+  "--head",
   "--repo-root",
   "--engine",
   "--credential",
@@ -197,11 +202,20 @@ export function parseReviewLocalArguments(
   values: readonly string[],
 ): ReviewLocalOptions | "help" | null {
   if (values.some((value) => value === "--help" || value === "-h")) return "help";
-  const parsed = parseLocalReviewFlags(values, valueFlags, enumFlags, ["--pull"]);
+  const parsed = parseLocalReviewFlags(values, valueFlags, enumFlags, ["--pull", "--staged"]);
   if (parsed === null) return null;
   const { flags, positionals, switches } = parsed;
-  const [base, head] = positionals;
-  if (positionals.length !== 2 || base === undefined || head === undefined) return null;
+  const staged = switches.has("--staged");
+  const [base, positionalHead] = positionals;
+  const explicitHead = flags.get("--head");
+  const head = explicitHead ?? positionalHead;
+  if (positionals.length > 2 || base === undefined) return null;
+  if (
+    !staged &&
+    (head === undefined || (positionalHead !== undefined && explicitHead !== undefined))
+  ) {
+    return null;
+  }
   const repository = parseRepositoryLabel(flags.get("--repository") ?? "local/repository");
   if (repository === null) return null;
   const resources = parseLocalReviewLimits(flags);
@@ -212,7 +226,8 @@ export function parseReviewLocalArguments(
   };
   return {
     base,
-    head,
+    ...(head === undefined ? {} : { head }),
+    ...(staged ? { staged } : {}),
     ...optional("repoRoot", "--repo-root"),
     ...(optional("engine", "--engine") as { engine?: LocalReviewProvider }),
     ...(optional("credential", "--credential") as { credential?: LocalReviewCredential }),
@@ -415,6 +430,15 @@ export async function runReviewLocal(
     totalMs: Math.max(0, now() - startedAtMs),
   });
   try {
+    const { head, staged } = options;
+    if (staged && head !== undefined) {
+      throw new ReviewLocalFailure(
+        "--staged is mutually exclusive with --head and positional <head>",
+      );
+    }
+    if (!staged && head === undefined) {
+      throw new ReviewLocalFailure("specify a head revision or --staged");
+    }
     const resolveStartedMs = now();
     let provider!: LocalReviewProvider;
     let credential!: LocalReviewCredential;
@@ -425,6 +449,8 @@ export async function runReviewLocal(
     let repositoryPath!: string;
     let baseSha!: string;
     let headSha!: string;
+    let stagedSourcePath: string | undefined;
+    let syntheticSnapshot: { readonly parentSha: string; readonly treeSha: string } | undefined;
     let providerImage!: string;
     let computeImage!: string;
     let brief: LocalReviewBrief = {};
@@ -439,9 +465,32 @@ export async function runReviewLocal(
       repositoryPath = repositoryTopLevel(
         resolve(dependencies.cwd ?? process.cwd(), options.repoRoot ?? "."),
       );
-      progress(`resolving ${options.base} and ${options.head} in ${repositoryPath}`);
+      progress(`resolving ${options.base} and ${head ?? "the staged index"} in ${repositoryPath}`);
       baseSha = resolveCommit(repositoryPath, options.base);
-      headSha = resolveCommit(repositoryPath, options.head);
+      if (head !== undefined) {
+        headSha = resolveCommit(repositoryPath, head);
+      } else {
+        let parentSha: string;
+        try {
+          parentSha = resolveCommit(repositoryPath, "HEAD");
+        } catch {
+          throw new ReviewLocalFailure(
+            `--staged requires an existing HEAD commit in ${repositoryPath}`,
+          );
+        }
+        const snapshot = await createLocalStagedSnapshot({
+          repositoryPath,
+          parentSha,
+          signal: controller.signal,
+        });
+        if (snapshot === null) {
+          throw new ReviewLocalFailure("--staged found no staged changes relative to HEAD");
+        }
+        cleanups.push(snapshot.dispose);
+        stagedSourcePath = snapshot.repositoryPath;
+        syntheticSnapshot = { parentSha, treeSha: snapshot.treeSha };
+        headSha = snapshot.headSha;
+      }
       const briefPath = (path: string): string => resolve(dependencies.cwd ?? process.cwd(), path);
       if (options.priorReview !== undefined) {
         priorReview = readPriorReview(briefPath(options.priorReview), repositoryLabel, baseSha);
@@ -502,7 +551,7 @@ export async function runReviewLocal(
     let repositoryEnvironment!: Awaited<ReturnType<typeof resolveRepositoryEnvironment>>;
     try {
       source = await createLocalGitReviewSource({
-        repositoryPath,
+        repositoryPath: stagedSourcePath ?? repositoryPath,
         baseSha,
         headSha,
         ...(priorReview === undefined ? {} : { priorHeadSha: priorReview.headSha }),
@@ -541,9 +590,11 @@ export async function runReviewLocal(
       repository,
       installationId: "1",
       pullRequestNumber: 1,
-      title: `Local review of ${headSha}`,
+      title: staged
+        ? `Local review of staged index snapshot ${headSha}`
+        : `Local review of ${headSha}`,
       baseRef: options.base,
-      headRef: options.head,
+      headRef: head ?? "staged index snapshot",
       baseSha,
       headSha,
       runId,
@@ -878,6 +929,11 @@ export async function runReviewLocal(
       `- Verdict: ${plan.value.verdict}`,
       `- Reasons: ${plan.value.reasonCodes.length === 0 ? "none" : plan.value.reasonCodes.join(", ")}`,
       `- Revision: ${baseSha}..${headSha} (merge base ${source.mergeBaseSha})`,
+      ...(syntheticSnapshot === undefined
+        ? []
+        : [
+            `- Reviewed head: synthetic snapshot of the staged Git index (parent ${syntheticSnapshot.parentSha}). This snapshot is outside repository history.`,
+          ]),
       `- Engine: ${provider}, ${engine.model}, ${engine.effort}, ${engine.credentialMode}`,
       `- Images: provider ${providerImage}, compute ${computeImage}`,
       `- Tool calls: ${String(tools.total)}${tools.text.length === 0 ? "" : ` (${tools.text})`}`,
@@ -949,7 +1005,8 @@ export async function runReviewLocal(
             {
               schemaVersion: "local-review.v1",
               round,
-              headKind: "commit",
+              headKind: staged ? "staged" : "commit",
+              ...(syntheticSnapshot === undefined ? {} : { syntheticSnapshot }),
               verdict: plan.value.verdict,
               reasonCodes: plan.value.reasonCodes,
               repository: repositoryLabel,
