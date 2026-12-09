@@ -97,11 +97,13 @@ export function reducedFindingPointKey(
   return digestJson({ category, location });
 }
 
-export function normalizedFindingFingerprint(input: {
+export function normalizedFindingFingerprint<
+  T extends Pick<ReviewFindingV5, "category" | "location" | "body">,
+>(input: {
   readonly installationId: string;
   readonly repositoryId: string;
   readonly subjectNumber: number;
-  readonly finding: ReviewFindingV5;
+  readonly finding: T;
 }): string {
   return digestJson({
     installationId: input.installationId,

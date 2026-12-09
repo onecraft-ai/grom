@@ -278,11 +278,12 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | `--codex-profile <dir>` | `GROM_LOCAL_CODEX_PROFILE` | Dedicated auth-only Codex profile directory for `--credential subscription` (locked exclusively until container shutdown) |
 | `--lock-wait <seconds>` | `0` (fail fast) | Seconds to wait when the Codex subscription profile is locked by another run |
 | `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
-| `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
+| `--effort low\|medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
 | `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH`; also the source of the Claude `runtime` |
 | `--language en\|ru` | `output.language` | Output language. With `output.language: auto` and no flag, the language follows the supplied task and author notes, and is `en` without them |
 | `--task-file <path>` | none (intent `missing`) | UTF-8 file with the task brief: what the change must achieve, scope boundaries, and pointers to specifications in the repository. It becomes the stated intent (`operator_task`) as untrusted operator input and never overrides exact-base instructions |
 | `--author-notes-file <path>` | none | UTF-8 file with the author's notes and claims (what was done or tested). They are untrusted claims to verify: never the intent, never evidence, never an override of exact-base policy |
+| `--prior-review <path>` | Round 1 | Pass a previous successful `--format json` result for the same repository label and base commit. The next round still inspects the full merge-base diff and reports the fate of prior findings. Save that round's JSON to continue the sequence. |
 | `--format markdown\|json` | `markdown` | Output format on stdout |
 | `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` (Claude `agent_sdk`) / `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (Claude `messages_api`) | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>`. A Claude image must fit the configured runtime by its `org.onecraft-ai.grom.claude-runtime` label |
 | `--compute-image <ref>` | the provider image | Offline image for repository tools |
@@ -302,6 +303,16 @@ Exit codes: `0` a review was produced, whatever its verdict; `1` technical failu
 - The review consumes real provider usage on your key or subscription.
 - The verdict and findings are model output validated by the coordinator, not a CI gate.
 
+## Review an implementation plan locally
+
+```sh
+grom review-plan --repo . --base main --plan-file plan.md --task-file task.md --engine codex
+```
+
+The command reviews the plan before implementation. It reads a single committed base and verifies the plan's repository claims against that revision. With no `--base`, it checks the locally stored `origin/HEAD`, `main`, and `master` before falling back to `HEAD`. It uses the same local provider images and API-key or subscription credentials as `review-local`.
+
+The default Markdown report includes findings, prerequisites, open questions, and coverage with repository citations. Use `--json` for the `plan-review.v1` success or technical failure envelope. Exit code 0 means an assessment was produced with verdict `approve`, `revise`, or `insufficient_evidence`. Technical failures exit 1 and usage errors exit 2. Run `grom review-plan --help` for all options.
+
 ## Reproducible Local Benchmarks (`grom review-local`)
 
 These are eight sequential single-pass `grom review-local` runs over historical commit ranges of this repository, with every measured result listed, including the run that missed a real bug and the two that produced no review. Each run used the Codex provider with a ChatGPT subscription (`chatgpt_subscription`), model `gpt-6-sol`, `high` effort, GROM runner commit `5490559` (first row) or `0a2af8c` (rows 2–8), and local `grom-codex:dev` image `sha256:ec0247378417aabfd9684349ebde66835161f805cb04c6546ff4376f88f17c55`. A local run has no pull request description, so each review declared intent as missing.
@@ -309,7 +320,7 @@ These are eight sequential single-pass `grom review-local` runs over historical 
 From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t grom-codex:dev -f docker/codex.Dockerfile .`):
 
 ```bash
-node dist/cli.js review-local <base> <head> --engine codex --credential subscription --model gpt-6-sol --image grom-codex:dev --format json
+node dist/cli.js review-local <base> <head> --engine codex --credential subscription --codex-profile <auth-only-dir> --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
 Once `0.25.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.25.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.25.0`.

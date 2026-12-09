@@ -282,7 +282,7 @@ function insertOutbox(
     );
 }
 
-test("initial migration creates the complete strict durability schema", () => {
+test("migrations create the complete strict durability schema", () => {
   withDatabase((database) => {
     assert.deepEqual(
       applyMigrations(database),
@@ -303,11 +303,65 @@ test("initial migration creates the complete strict durability schema", () => {
     );
 
     const applied = database
-      .prepare("SELECT version, name, checksum FROM schema_migrations")
+      .prepare("SELECT version, name, checksum FROM schema_migrations WHERE version = 1")
       .get() as { version: number; name: string; checksum: string };
     assert.equal(applied.version, 1);
     assert.equal(applied.name, "initial");
     assert.match(applied.checksum, /^sha256:[0-9a-f]{64}$/);
+  });
+});
+
+test("effort migration preserves existing invocations, their referenced events and indexes", () => {
+  withDatabase((database) => {
+    applyMigrations(database, [loadMigration(1, "initial")]);
+    const insertInvocation = (id: string, effort: string | null) =>
+      database
+        .prepare(`INSERT INTO model_invocations (
+        id, run_id, installation_id, repository_id, workflow, state, quota_visibility,
+        usage_status, reserved_at_ms, provider, effort
+      ) VALUES (?, 'run-1', ?, ?, 'pull_request_review', 'reserved', 'readable',
+        'pending', 1, 'codex', ?)`)
+        .run(id, installationId, repositoryId, effort);
+    insertInvocation("legacy", "high");
+    insertInvocation("unknown-effort", null);
+    assertSqliteConstraint(() => insertInvocation("new", "low"), "SQLITE_CONSTRAINT_CHECK");
+    database
+      .prepare(`INSERT INTO model_invocation_tool_events (
+      invocation_id, ordinal, run_id, head_sha, call_id, tool, arguments_digest,
+      response_digest, success, started_at_ms, finished_at_ms
+    ) VALUES ('legacy', 0, 'run-1', ?, 'call-1', 'repo_read', ?, ?, 1, 1, 2)`)
+      .run(headSha, digest("a"), digest("b"));
+
+    const invocations = database.prepare("SELECT * FROM model_invocations ORDER BY id");
+    const events = database.prepare("SELECT * FROM model_invocation_tool_events");
+    const indexDefinitions = () =>
+      (
+        database
+          .prepare(`SELECT sql FROM sqlite_schema
+      WHERE type = 'index' AND tbl_name = 'model_invocations' AND sql IS NOT NULL ORDER BY name`)
+          .pluck()
+          .all() as string[]
+      ).map((definition) => definition.replace(/\s+/gu, " "));
+    const before = {
+      invocations: invocations.all(),
+      events: events.all(),
+      indexes: indexDefinitions(),
+    };
+    assert.deepEqual(applyMigrations(database), [2]);
+    assert.deepEqual(invocations.all(), before.invocations);
+    assert.deepEqual(events.all(), before.events);
+    assert.deepEqual(indexDefinitions(), before.indexes);
+    assert.deepEqual(database.pragma("foreign_key_check"), []);
+    assertSqliteConstraint(
+      () => database.prepare("DELETE FROM model_invocations WHERE id = 'legacy'").run(),
+      ["SQLITE_CONSTRAINT_TRIGGER", "SQLITE_CONSTRAINT_FOREIGNKEY"],
+    );
+    insertInvocation("new", "low");
+    assert.equal(
+      database.prepare("SELECT effort FROM model_invocations WHERE id = 'new'").pluck().get(),
+      "low",
+    );
+    assertSqliteConstraint(() => insertInvocation("empty", ""), "SQLITE_CONSTRAINT_CHECK");
   });
 });
 

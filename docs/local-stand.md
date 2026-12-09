@@ -27,12 +27,14 @@ With `--format json`, `grom review-local` writes a single JSON object to stdout 
 9. `durationMs`: elapsed run duration in milliseconds.
 10. `passes`: `{ configured, executed }`.
 11. `context`: `{ intent, omissions }`, where `intent` is `{ status: "operator_task", source_id }` when `--task-file` is supplied and `{ status: "missing", reason }` otherwise, and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
-12. `findings`: non-rejected findings from `evaluated.decision.findings` that entered the verdict, with `confidence` removed (`withoutConfidence`). See [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for the finding object shape.
+12. `findings`: non-rejected findings that entered the verdict, with a coordinator-issued `fingerprint` and with `confidence` removed. See [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for the finding object shape.
 13. `suppressedFindings`: quarantined `{ reason, finding }` entries (also without `confidence`): first policy-citation rejections (`policy_citation_missing`, `policy_citation_digest_unknown`, `policy_citation_path_mismatch`, `policy_citation_not_verbatim`, `policy_citation_too_short`), then validation rejections with `reason: "rejected_candidate"`. `findings` and `suppressedFindings` never overlap.
-14. `carriedPriorFindings`, `delta`: prior findings carried forward and delta summary (`[]` and `null` in round 1).
+14. `carriedPriorFindings`, `delta`: unresolved prior findings without a current replacement and the delta summary (`[]` and `null` in round 1). The delta includes the previous head, the Closed / Open / Previously missed counts, effective `priorFindingStatuses`, and earlier `seenPoints` used for attribution in later rounds. `degradedReason: "prior_head_unreachable"` means no prior-head comparison was available.
 15. `inlineComments`: array of `{ path, line, side, body }`.
 16. `markdown`: the full rendered review text (including `## Inline findings` when `inlineComments` is non-empty and the `## Local run` footer), identical to `--format markdown`.
 17. `diagnostics`: `{ analysisCondition, materialCoverage, toolTrace, phaseTimingsMs }` (redacted tool trace, 4-part coverage breakdown, and per-phase timings).
+
+Save the previous round's JSON from stdout and pass it to the next invocation as `--prior-review <path>`. Use the same repository label and base commit each time. The schema's `priorReviewInput` definition also accepts a compact input with `schemaVersion`, `repository`, `baseSha`, `headSha`, `round`, and fingerprinted `findings`. Keep the full output to carry unresolved findings and earlier seen points across rounds. The previous head provides a file-change comparison for the delta. Every round examines the full diff from the current merge base.
 
 On exit code `1`, `review-local` writes nothing to stdout and prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value), followed by `review-local failure-json: {...}` when `--format json` was requested.
 

@@ -6,6 +6,7 @@ import type {
 import {
   issueAnalysisInstructions,
   issueSpecificationInstructions,
+  planReviewInstructions,
   leadReviewInstructions,
 } from "./agentic-review-runner.js";
 import {
@@ -15,6 +16,7 @@ import {
 } from "./codex-agentic-review.js";
 import { CodexQuotaObserver } from "./codex-quota-observer.js";
 import {
+  type EngineEffort,
   type AgenticToolEventV1,
   digestJson,
   type EngineAdapter,
@@ -24,12 +26,10 @@ import {
   type EngineQuotaObservation,
   type EngineRequest,
   engineAdapterProtocolVersion,
-  issueSpecificationContractVersion,
   issueSpecificationSchemaId,
+  planReviewSchemaId,
   type JsonValue,
-  reviewContractVersion,
   reviewSchemaId,
-  triageContractVersion,
   triageSchemaId,
 } from "./contract.js";
 import {
@@ -37,6 +37,7 @@ import {
   canonicalFindingLocationSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
+  planReviewTurnOutputSchema,
   canonicalIssueSpecificationSchema,
   canonicalTriageSchema,
   modelReviewSchema,
@@ -51,7 +52,7 @@ interface CodexSubscriptionEngineOptions {
   readonly codexHomePath?: string;
   readonly credential?: CodexCredentialMode;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly forbiddenCredentialValues: readonly string[];
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly runner?: AnalysisContainerRunner;
@@ -360,7 +361,7 @@ function modelOwnedWritingInstruction(workflow: EngineRequest["workflow"]): stri
 export function promptFor(
   request: EngineRequest,
   engine: Pick<EngineDescriptor, "adapterId" | "adapterVersion" | "model" | "credentialMode">,
-  effort?: "medium" | "high" | "xhigh",
+  effort?: EngineEffort,
 ): string {
   const modelRequest = structuredClone(request) as unknown as Record<string, unknown>;
   delete modelRequest.snapshot;
@@ -475,7 +476,9 @@ export function promptFor(
           }
         : request.workflow === "issue_specification"
           ? { issueSpecification: canonicalIssueSpecificationSchema }
-          : { triage: canonicalTriageSchema },
+          : request.workflow === "plan_review"
+            ? { planReview: planReviewTurnOutputSchema }
+            : { triage: canonicalTriageSchema },
     requiredOutputLanguage: request.outputLanguage ?? null,
     request: ordered(modelRequest, stableRequestKeys, volatileRequestKeys),
   });
@@ -502,7 +505,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
 
   readonly #diagnosticSecrets: readonly string[];
   readonly #now: () => number;
-  readonly #effort: "medium" | "high" | "xhigh";
+  readonly #effort: EngineEffort;
   readonly #inputCharacterLimit: number | "unlimited";
   readonly #agenticReview: Pick<CodexAgenticReviewRunner, "run">;
 
@@ -525,11 +528,13 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
         "pull_request_review",
         "issue_triage",
         "issue_specification",
+        "plan_review",
       ] as const),
       outputSchemaIds: Object.freeze([
         reviewSchemaId,
         triageSchemaId,
         issueSpecificationSchemaId,
+        planReviewSchemaId,
       ] as const),
       requiredEnvironmentNames: Object.freeze([
         credential === "api_key" ? "OPENAI_API_KEY" : "CODEX_HOME",
@@ -603,13 +608,17 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
             ? leadReviewInstructions
             : request.workflow === "issue_triage"
               ? issueAnalysisInstructions
-              : issueSpecificationInstructions,
+              : request.workflow === "plan_review"
+                ? planReviewInstructions
+                : issueSpecificationInstructions,
         outputSchema:
           request.workflow === "pull_request_review"
             ? codexAgenticReviewOutputSchema
             : request.workflow === "issue_triage"
               ? codexIssueAnalysisOutputSchema
-              : codexIssueSpecificationOutputSchema,
+              : request.workflow === "plan_review"
+                ? planReviewTurnOutputSchema
+                : codexIssueSpecificationOutputSchema,
       });
     } catch (error) {
       if (error instanceof EngineExecutionError) throw error;
@@ -635,18 +644,8 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
     return {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: request.workflow,
-      outputContractVersion:
-        request.workflow === "pull_request_review"
-          ? reviewContractVersion
-          : request.workflow === "issue_triage"
-            ? triageContractVersion
-            : issueSpecificationContractVersion,
-      outputSchemaId:
-        request.workflow === "pull_request_review"
-          ? reviewSchemaId
-          : request.workflow === "issue_triage"
-            ? triageSchemaId
-            : issueSpecificationSchemaId,
+      outputContractVersion: request.outputContractVersion,
+      outputSchemaId: request.outputSchemaId,
       engine: {
         adapterId: this.descriptor.adapterId,
         adapterVersion: this.descriptor.adapterVersion,

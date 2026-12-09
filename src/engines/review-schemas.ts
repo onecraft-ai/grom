@@ -98,3 +98,22 @@ export const canonicalIssueSpecificationOutputSchema = dereferenceOutputSchema(
   canonicalIssueSpecificationSchema as JsonValue,
   canonicalIssueSpecificationSchema as JsonValue,
 );
+
+const planReviewSchema = JSON.parse(
+  readFileSync(new URL("../../schemas/plan-review.v1.schema.json", import.meta.url), "utf8"),
+) as { readonly $defs: { readonly success: { readonly properties: Record<string, JsonValue> } } };
+
+export const canonicalPlanReviewSchema: JsonValue = planReviewSchema;
+export const planReviewTurnOutputSchema: JsonValue = (() => {
+  const { schema_version, status, base_sha, usage, diagnostics, ...properties } =
+    planReviewSchema.$defs.success.properties;
+  return dereferenceOutputSchema(
+    {
+      type: "object",
+      additionalProperties: false,
+      required: Object.keys(properties),
+      properties,
+    },
+    canonicalPlanReviewSchema,
+  );
+})();
