@@ -163,18 +163,43 @@ async function acquireCodexProfileLock(input: {
       !isProcessAlive(holderPid) &&
       holderOwner !== null;
     if (staleLocal) {
-      // Confirm no Docker container from that owner is still running before reclaiming.
-      input.onStaleOwner(holderOwner as string);
-      // Only remove if the lockfile still carries the exact same stale owner.
+      const reclaimLockPath = `${lockPath}.reclaim`;
+      if (tryPublishLockFile(reclaimLockPath, payload)) {
+        try {
+          // Confirm no Docker container from that owner is still running before reclaiming.
+          input.onStaleOwner(holderOwner as string);
+          try {
+            const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+            if (current.owner === holderOwner) {
+              rmSync(lockPath, { force: true });
+            }
+          } catch {
+            // Another process already removed or replaced it.
+          }
+        } finally {
+          rmSync(reclaimLockPath, { force: true });
+        }
+        continue;
+      }
+      // If `.reclaim` is held by a dead local process, remove it; otherwise fall through to wait/fail-fast.
       try {
-        const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
-        if (current.owner === holderOwner) {
-          rmSync(lockPath, { force: true });
+        const reclaimParsed = JSON.parse(readFileSync(reclaimLockPath, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        if (
+          reclaimParsed.hostId === hostId &&
+          typeof reclaimParsed.pid === "number" &&
+          Number.isSafeInteger(reclaimParsed.pid) &&
+          reclaimParsed.pid > 0 &&
+          !isProcessAlive(reclaimParsed.pid)
+        ) {
+          rmSync(reclaimLockPath, { force: true });
+          continue;
         }
       } catch {
-        // Another process already removed or replaced it.
+        // Unreadable/missing `.reclaim` falls through to the bounded wait/fail-fast path.
       }
-      continue;
     }
     const remaining = deadline - Date.now();
     if (remaining > 0) {
@@ -195,9 +220,13 @@ async function acquireCodexProfileLock(input: {
         : holderHostId !== null && holderHostId !== hostId
           ? `PID ${String(holderPid)} on host ${holderHostId}`
           : `PID ${String(holderPid)}`;
+    const crossHostHint =
+      holderHostId !== null && holderHostId !== hostId
+        ? ` If that containerized run already exited, remove ${lockPath} manually after confirming its container stopped.`
+        : "";
     throw new LocalReviewSetupError(
       `Codex subscription profile ${input.profileDir} is currently locked by ${holderDetail}; ` +
-        "wait for it to finish, pass --lock-wait <seconds>, use a separate --codex-profile, or use --credential api_key.",
+        `wait for it to finish, pass --lock-wait <seconds>, use a separate --codex-profile, or use --credential api_key.${crossHostHint}`,
     );
   }
 }

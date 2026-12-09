@@ -997,6 +997,7 @@ test("output language is resolved only from input-side context", () => {
   assert.deepEqual(consumers, [
     "src/live-issue-triage-processor.ts",
     "src/live-review-processor.ts",
+    "src/review-local.ts",
   ]);
 
   const issue = readFileSync("src/live-issue-triage-processor.ts", "utf8");
