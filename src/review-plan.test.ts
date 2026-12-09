@@ -9,7 +9,10 @@ import type { AgenticTurnDriver } from "./engines/agentic-review-runner.js";
 import { ClaudeSubscriptionEngine } from "./engines/claude-subscription-engine.js";
 import type { CodexDynamicToolTrace } from "./engines/codex-app-server-client.js";
 import { CodexAgenticReviewRunner } from "./engines/codex-agentic-review.js";
-import { CodexSubscriptionEngine } from "./engines/codex-subscription-engine.js";
+import {
+  codexPlanReviewOutputSchema,
+  CodexSubscriptionEngine,
+} from "./engines/codex-subscription-engine.js";
 import { digestJson, type JsonValue } from "./engines/contract.js";
 import { FixtureReviewEngine } from "./engines/fixture-engine.js";
 import { planReviewTurnOutputSchema } from "./engines/review-schemas.js";
@@ -328,7 +331,10 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
       cacheSemantics: provider,
       runTurn: async (turn) => {
         assert.match(turn.baseInstructions, /untrusted operator_input/u);
-        assert.deepEqual(turn.outputSchema, planReviewTurnOutputSchema);
+        assert.deepEqual(
+          turn.outputSchema,
+          provider === "codex" ? codexPlanReviewOutputSchema : planReviewTurnOutputSchema,
+        );
         assert.deepEqual(
           turn.tools.map(({ name }) => name),
           ["repo_read", "repo_search"],
@@ -449,7 +455,7 @@ function providerFactory(mode: EvidenceMode = "valid"): AdapterFactory {
               model,
               effort,
               forbiddenCredentialValues: [],
-              outputSchema: planReviewTurnOutputSchema,
+              outputSchema: codexPlanReviewOutputSchema,
               turnDriver,
             }),
           });
