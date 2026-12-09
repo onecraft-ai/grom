@@ -1261,17 +1261,24 @@ export async function runReviewLocal(
     io.stdout(output);
     return 0;
   } catch (error) {
-    const redactedMessage = redactSecrets(failureReason(error), knownSecrets);
+    const rawMessage = redactSecrets(failureReason(error), knownSecrets).trim();
+    const redactedMessage = rawMessage.length > 0 ? rawMessage : "unknown error";
+    const rawCode = failureCode(error).trim();
+    const code = rawCode.length > 0 ? rawCode : "local_review_failed";
     io.stderr(`review-local failed: ${redactedMessage}\n`);
     if (options.format === "json") {
-      io.stderr(
-        `review-local failure-json: ${JSON.stringify({
-          schemaVersion: "local-review.v1",
-          status: "failed",
-          code: failureCode(error),
-          message: redactedMessage,
-          phaseTimingsMs: phaseTimings(),
-        })}\n`,
+      io.stdout(
+        `${JSON.stringify(
+          {
+            schemaVersion: "local-review.v1",
+            status: "failed",
+            code,
+            message: redactedMessage,
+            phaseTimingsMs: phaseTimings(),
+          },
+          null,
+          2,
+        )}\n`,
       );
     }
     return 1;

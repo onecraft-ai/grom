@@ -64,6 +64,24 @@ const validateLocalReview = new Ajv2020Module.default({ allErrors: true, strict:
     readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
   ),
 );
+
+function assertFailedJsonOutput(
+  stdout: string,
+  stderr: string,
+  expectedCode: string,
+  expectedMessage: RegExp,
+): Record<string, unknown> {
+  assert.doesNotMatch(stderr, /review-local failure-json:/u);
+  assert.match(stderr, /review-local failed:/u);
+  const parsed = JSON.parse(stdout) as Record<string, unknown>;
+  assert.equal(validateLocalReview(parsed), true, JSON.stringify(validateLocalReview.errors));
+  assert.equal(parsed.schemaVersion, "local-review.v1");
+  assert.equal(parsed.status, "failed");
+  assert.equal(parsed.code, expectedCode);
+  assert.match(String(parsed.message), expectedMessage);
+  assert.equal(stdout.includes(credentialValue), false);
+  return parsed;
+}
 const imageId = `sha256:${"a".repeat(64)}`;
 const credentialValue = "sk-review-local-test-credential-0123456789";
 const intentReason = "Local CLI review has no GitHub pull request body or linked issue context.";
@@ -524,9 +542,13 @@ test("--staged rejects both the explicit and positional head before setup", asyn
     assert.ok(options && options !== "help");
     const result = await runWithOptions(h, options);
     assert.equal(result.code, 1);
-    assert.equal(result.stdout, "");
+    assertFailedJsonOutput(
+      result.stdout,
+      result.stderr,
+      "local_review_failed",
+      /--staged is mutually exclusive with --head/u,
+    );
     assert.match(result.stderr, /review-local failed: --staged is mutually exclusive with --head/u);
-    assert.match(result.stderr, /"code":"local_review_failed"/u);
     assert.equal(h.imageRequests.length, 0);
     assertStateRemoved(h);
   }
@@ -538,12 +560,16 @@ test("--staged rejects an empty index diff even when the base differs from HEAD"
   assert.ok(options && options !== "help");
   const result = await runWithOptions(h, options);
   assert.equal(result.code, 1);
-  assert.equal(result.stdout, "");
+  assertFailedJsonOutput(
+    result.stdout,
+    result.stderr,
+    "local_review_failed",
+    /--staged found no staged changes relative to HEAD/u,
+  );
   assert.match(
     result.stderr,
     /review-local failed: --staged found no staged changes relative to HEAD/u,
   );
-  assert.match(result.stderr, /"code":"local_review_failed"/u);
   assert.equal(h.imageRequests.length, 0);
   assertStateRemoved(h);
 });
@@ -788,9 +814,8 @@ test("working-tree flag conflicts fail before setup", async () => {
     const h = harness(new InProcessReviewAdapter(cleanOutput));
     const result = await runWithOptions(h, options);
     assert.equal(result.code, 1);
-    assert.equal(result.stdout, "");
+    assertFailedJsonOutput(result.stdout, result.stderr, "local_review_failed", message);
     assert.match(result.stderr, message);
-    assert.match(result.stderr, /"code":"local_review_failed"/u);
     assert.equal(h.imageRequests.length, 0);
     assertStateRemoved(h);
   }
@@ -821,9 +846,13 @@ test("working-tree mode compares against HEAD even with a different review base 
     assert.ok(options && options !== "help");
     const result = await runWithOptions(h, options);
     assert.equal(result.code, 1);
-    assert.equal(result.stdout, "");
+    assertFailedJsonOutput(
+      result.stdout,
+      result.stderr,
+      "local_review_failed",
+      /--working-tree found no working-tree changes relative to HEAD/u,
+    );
     assert.match(result.stderr, /--working-tree found no working-tree changes relative to HEAD/u);
-    assert.match(result.stderr, /"code":"local_review_failed"/u);
     assert.equal(h.imageRequests.length, 0);
     assertStateRemoved(h);
   }
@@ -901,9 +930,8 @@ test("working-tree snapshots reject unsafe entries, known credentials and oversi
       assert.ok(options && options !== "help");
       const result = await runWithOptions(h, options);
       assert.equal(result.code, 1);
-      assert.equal(result.stdout, "");
+      assertFailedJsonOutput(result.stdout, result.stderr, "workspace_content_rejected", message);
       assert.match(result.stderr, message);
-      assert.match(result.stderr, /"code":"workspace_content_rejected"/u);
       assert.equal(result.stderr.includes(credentialValue), false);
       assert.equal(h.adapter.requests.length, 0);
       assertStateRemoved(h);
@@ -1134,7 +1162,12 @@ test("invalid model output is a technical failure without a fallback", async () 
   const h = harness(new InProcessReviewAdapter(() => ({ schema_version: "review.v5" })));
   const result = await run(h, { format: "json" });
   assert.equal(result.code, 1);
-  assert.equal(result.stdout, "");
+  assertFailedJsonOutput(
+    result.stdout,
+    result.stderr,
+    "invalid_model_output",
+    /invalid_model_output: review validation failed/u,
+  );
   assert.match(
     result.stderr,
     /review-local failed: invalid_model_output: review validation failed/u,
@@ -1704,9 +1737,13 @@ test("symlinked .grom/grom.yaml on base and absolute symlinks in workspace are r
       h1.dependencies,
     );
     assert.equal(res1, 1);
-    assert.equal(h1.stdout.join(""), "");
+    assertFailedJsonOutput(
+      h1.stdout.join(""),
+      h1.stderr.join(""),
+      "local_review_failed",
+      /\.grom\/grom\.yaml must be a regular exact-base file/u,
+    );
     assert.match(h1.stderr.join(""), /\.grom\/grom\.yaml must be a regular exact-base file/u);
-    assert.match(h1.stderr.join(""), /review-local failure-json:/u);
 
     // Test absolute symlink in head on a separate commit from a clean base.
     const absRepo = mkdtempSync(join(tmpdir(), "grom-review-local-abs-"));
@@ -1884,7 +1921,7 @@ test("--artifact rejects invalid paths, PNGs, limits and byte-visible credential
     const h = harness(new InProcessReviewAdapter(cleanOutput));
     const result = await run(h, { artifactPaths: paths, format: "json" });
     assert.equal(result.code, 1);
-    assert.equal(result.stdout, "");
+    assertFailedJsonOutput(result.stdout, result.stderr, "local_review_failed", diagnostic);
     assert.match(result.stderr, diagnostic);
     assert.ok(!result.stderr.includes(credentialValue));
     assert.deepEqual(h.imageRequests, []);
@@ -2080,7 +2117,12 @@ test("local rounds replay typed findings from JSON while inspecting the full mer
       );
       const rejected = await run(bad, { ...options, priorReview: r1Path });
       assert.equal(rejected.code, 1, rejected.stderr);
-      assert.equal(rejected.stdout, "");
+      assertFailedJsonOutput(
+        rejected.stdout,
+        rejected.stderr,
+        "invalid_model_output",
+        new RegExp(reason, "u"),
+      );
       assert.ok(rejected.stderr.includes(reason), rejected.stderr);
       assertStateRemoved(bad);
     }
@@ -2267,12 +2309,68 @@ test("invalid prior reviews fail cleanly before images or inference", {
         format: "json",
       });
       assert.equal(result.code, 1, result.stderr);
-      assert.equal(result.stdout, "");
+      assertFailedJsonOutput(result.stdout, result.stderr, "local_review_failed", reason);
       assert.match(result.stderr, reason);
-      assert.match(result.stderr, /"code":"local_review_failed"/u);
       assert.equal(h.imageRequests.length, 0);
       assert.equal(h.adapter.requests.length, 0);
     }
+
+    // Round-trip safety: a failed --format json stdout envelope cannot seed --prior-review.
+    const failedRun = await run(
+      harness(new InProcessReviewAdapter(() => ({ schema_version: "review.v5" }))),
+      {
+        format: "json",
+      },
+    );
+    assert.equal(failedRun.code, 1);
+    assertFailedJsonOutput(
+      failedRun.stdout,
+      failedRun.stderr,
+      "invalid_model_output",
+      /review validation failed/u,
+    );
+    const failedFile = join(inputs, "failed-round.json");
+    writeFileSync(failedFile, failedRun.stdout);
+    const followUp = await run(harness(new InProcessReviewAdapter(cleanOutput)), {
+      priorReview: failedFile,
+      format: "json",
+    });
+    assert.equal(followUp.code, 1);
+    assertFailedJsonOutput(
+      followUp.stdout,
+      followUp.stderr,
+      "local_review_failed",
+      /must be a successful review/u,
+    );
+    // Empty error message/code still satisfy local-review.v1 minLength constraints.
+    const emptyErrorHarness = harness(new InProcessReviewAdapter(cleanOutput));
+    const emptyErrorCode = await runReviewLocal(
+      {
+        base: "HEAD~1",
+        head: "HEAD",
+        repoRoot: repositoryRoot,
+        format: "json",
+        pull: false,
+        repository: { owner: "acme", name: "service" },
+      },
+      {
+        stdout: (text) => emptyErrorHarness.stdout.push(text),
+        stderr: (text) => emptyErrorHarness.stderr.push(text),
+      },
+      {
+        ...emptyErrorHarness.dependencies,
+        sweepLocalContainers: () => {
+          throw Object.assign(new Error(), { code: "" });
+        },
+      },
+    );
+    assert.equal(emptyErrorCode, 1);
+    assertFailedJsonOutput(
+      emptyErrorHarness.stdout.join(""),
+      emptyErrorHarness.stderr.join(""),
+      "local_review_failed",
+      /unknown error/u,
+    );
   } finally {
     rmSync(inputs, { recursive: true, force: true });
   }

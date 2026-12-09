@@ -49,7 +49,7 @@ When running `grom:0.26.2` via `docker run`, mount any host files passed to `--t
 
 ### Output Schema
 
-With `--format json`, stdout emits a single JSON document validated against [`schemas/local-review.v1.schema.json`](../schemas/local-review.v1.schema.json). Exit codes: `0` review produced, `1` technical failure (`review-local failed: <reason>` on stderr, plus `review-local failure-json: {...}` when `--format json` is set), `2` usage error.
+With `--format json`, stdout emits a single JSON document validated against [`schemas/local-review.v1.schema.json`](../schemas/local-review.v1.schema.json). Exit codes: `0` review produced, `1` technical failure (`review-local failed: <reason>` on stderr, plus the `local-review.v1` `status: "failed"` JSON object on stdout when `--format json` is set), `2` usage error.
 
 ---
 
