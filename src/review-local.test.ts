@@ -1842,7 +1842,7 @@ test("--artifact rejects invalid paths, PNGs, limits and byte-visible credential
   const cases: { paths: string[]; diagnostic: RegExp }[] = [
     { paths: [dir], diagnostic: /not a regular file/u },
     { paths: [join(dir, "absent")], diagnostic: /cannot be read/u },
-    { paths: Array.from({ length: 9 }, () => "unused.png"), diagnostic: /at most 8/u },
+    { paths: Array.from({ length: 21 }, () => "unused.png"), diagnostic: /at most 20/u },
   ];
   for (const [name, bytes, diagnostic] of [
     ["fake.png", Buffer.from("not an image"), /not a PNG/u],

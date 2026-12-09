@@ -264,7 +264,7 @@ npm ci && npm run build
 node dist/cli.js review-local <base> <head> --repo-root <path> --image grom-codex:dev
 ```
 
-GROM invokes only a trusted Docker CLI at `/usr/local/bin/docker`: on Linux it must be a root-owned, non-writable regular file, and on macOS only the signed OrbStack entry is accepted. With any other setup (for example Docker Desktop on macOS), use the container run above.
+GROM invokes only a trusted Docker CLI: `/usr/local/bin/docker` on macOS (signed OrbStack entry only), and `/usr/local/bin/docker` or `/usr/bin/docker` on Linux (root-owned, non-writable regular file). With any other setup (for example Docker Desktop on macOS), use the container run above.
 
 ### Options, Exit Codes, and Output
 
@@ -287,7 +287,7 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | `--language en\|ru` | `output.language` | Output language. With `output.language: auto` and no flag, the language follows the supplied task and author notes, and is `en` without them |
 | `--task-file <path>` | none (intent `missing`) | UTF-8 file with the task brief: what the change must achieve, scope boundaries, and pointers to specifications in the repository. It becomes the stated intent (`operator_task`) as untrusted operator input and never overrides exact-base instructions |
 | `--author-notes-file <path>` | none | UTF-8 file with the author's notes and claims (what was done or tested). They are untrusted claims to verify: never the intent, never evidence, never an override of exact-base policy |
-| `--artifact <path>` | none | Repeatable PNG screenshot (up to 8 files, 3.75 MB/file, 16 MiB total, 8,000 px/side) for `artifact_view` (`operator_artifact` provenance; subject to Invariant 7) |
+| `--artifact <path>` | none | Repeatable PNG screenshot (up to 20 files, 3.75 MB/file, 16 MiB total, 8,000 px/side) for `artifact_view` (`operator_artifact` provenance; subject to Invariant 7) |
 | `--prior-review <path>` | Round 1 | Previous successful `--format json` result for the same repository label and base commit. The next round still inspects the full merge-base diff and reports the fate of prior findings. Save that round's JSON to continue the sequence. |
 | `--format markdown\|json` | `markdown` | Output format on stdout |
 | `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` (Claude `agent_sdk`) / `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (Claude `messages_api`) | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>`. A Claude image must fit the configured runtime by its `org.onecraft-ai.grom.claude-runtime` label |

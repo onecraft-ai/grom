@@ -6,11 +6,13 @@ import {
   chownSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -31,10 +33,20 @@ const canonicalImage =
   "node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389";
 const analysisContainerModule = fileURLToPath(new URL("./analysis-container.js", import.meta.url));
 
-test("analysis container trusts only the supported Docker executable chain", {
-  skip: !existsSync("/usr/local/bin/docker"),
-}, () => {
-  assert.equal(trustedDockerExecutable(), "/usr/local/bin/docker");
+test("analysis container trusts only the supported Docker executable chain", (t) => {
+  const candidates =
+    process.platform === "darwin"
+      ? ["/usr/local/bin/docker"]
+      : ["/usr/local/bin/docker", "/usr/bin/docker"];
+  const candidate = candidates.find((path) => lstatSync(path, { throwIfNoEntry: false }));
+  if (candidate === undefined) {
+    t.skip("No Docker executable at the supported paths");
+    return;
+  }
+  assert.equal(
+    trustedDockerExecutable(),
+    process.platform === "darwin" ? candidate : realpathSync(candidate),
+  );
 });
 
 function sha256(path: string): string {

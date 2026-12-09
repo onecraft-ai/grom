@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, type Stats, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -24,7 +24,8 @@ export class AnalysisContainerNotStartedError extends Error {
 
 const digestPinnedImage = /^(?:[a-z0-9][a-z0-9./:_-]*@)?sha256:[a-f0-9]{64}$/;
 const containerId = /^[a-f0-9]{64}$/;
-const dockerExecutablePath = "/usr/local/bin/docker";
+const macOsDockerExecutablePath = "/usr/local/bin/docker";
+const linuxDockerExecutablePaths = ["/usr/local/bin/docker", "/usr/bin/docker"] as const;
 const macOsOrbStackPrefix = "/Applications/OrbStack.app/Contents/MacOS/xbin/";
 const orbStackTeamRequirement =
   '=anchor apple generic and certificate leaf[subject.OU] = "HUAQ24HBR6"';
@@ -286,15 +287,50 @@ function assertRequest(request: AnalysisContainerRequest): {
 }
 
 export function trustedDockerExecutable(): string {
-  const entry = lstatSync(dockerExecutablePath);
-  const executable = realpathSync(dockerExecutablePath);
-  const stat = statSync(executable);
+  return resolveTrustedDockerExecutable(process.platform, { lstatSync, realpathSync, statSync });
+}
+
+type DockerExecutableFilesystem = {
+  lstatSync(path: string): Pick<Stats, "isSymbolicLink" | "mode" | "uid">;
+  realpathSync(path: string): string;
+  statSync(path: string): Pick<Stats, "isFile" | "mode" | "uid">;
+};
+
+export function resolveTrustedDockerExecutable(
+  platform: NodeJS.Platform,
+  fs: DockerExecutableFilesystem,
+): string {
+  const candidates =
+    platform === "darwin" ? [macOsDockerExecutablePath] : linuxDockerExecutablePaths;
+  for (const candidate of candidates) {
+    let entry: ReturnType<DockerExecutableFilesystem["lstatSync"]>;
+    try {
+      entry = fs.lstatSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+
+    // A dangling symlink still occupies the candidate path.
+    return validateDockerExecutable(candidate, entry, platform, fs);
+  }
+  throw new AnalysisContainerNotStartedError("Docker CLI is missing from the trusted paths");
+}
+
+function validateDockerExecutable(
+  candidate: string,
+  entry: ReturnType<DockerExecutableFilesystem["lstatSync"]>,
+  platform: NodeJS.Platform,
+  fs: DockerExecutableFilesystem,
+): string {
+  const executable = fs.realpathSync(candidate);
+  const stat = fs.statSync(executable);
   if (!stat.isFile() || (stat.mode & 0o022) !== 0) {
     throw new AnalysisContainerNotStartedError(
       "Docker CLI must be a trusted non-writable regular file",
     );
   }
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     if (
       !entry.isSymbolicLink() ||
       entry.uid !== 0 ||
@@ -320,7 +356,7 @@ export function trustedDockerExecutable(): string {
       "Docker CLI must be a root-owned canonical Linux binary",
     );
   }
-  return process.platform === "darwin" ? dockerExecutablePath : executable;
+  return platform === "darwin" ? candidate : executable;
 }
 
 function runtimeEnvironment(request: AnalysisContainerRequest): Readonly<Record<string, string>> {
