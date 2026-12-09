@@ -955,7 +955,10 @@ test("Claude and Codex share review authority and one direct typed Review schema
   assert.doesNotMatch(presentation, /modelConfidence|model_confidence/u);
   // Calibration guarantees are enforced by the coordinator, not merely stated in prompt prose.
   assert.match(presentation, /humanReviewNeeds/u);
-  assert.match(readFileSync("src/review-validation.ts", "utf8"), /function withoutBlockingPolicy/u);
+  assert.match(
+    readFileSync("src/review-validation.ts", "utf8"),
+    /function withoutUnsupportedBlockers/u,
+  );
   assert.match(claudeRunner, /Stop:[\s\S]*reviewCompletionAuthorized/u);
   assert.doesNotMatch(claudeRunner, /findings\.length|coverage\.status|toolTrace\.length/u);
   assert.match(repositoryBroker, /completionEvidenceIdentity/u);

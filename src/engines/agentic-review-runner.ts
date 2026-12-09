@@ -4,6 +4,7 @@ import Ajv2020Module from "ajv/dist/2020.js";
 import type { AnalysisContainerResources } from "../analysis-container.js";
 import { GitDiffStore } from "../git-review-source.js";
 import {
+  artifactViewTool,
   RepositoryToolBroker,
   type RepositoryToolBrokerOptions,
   visibleText,
@@ -22,6 +23,7 @@ import {
   isRegisteredAgenticTool,
   type EngineRequest,
   type JsonValue,
+  type LocalReviewArtifact,
   type ReviewEngineRequest,
 } from "./contract.js";
 import { canonicalAgenticReviewOutputSchema } from "./review-schemas.js";
@@ -469,6 +471,7 @@ interface AgenticReviewOptions {
   readonly forbiddenCredentialValues: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
   readonly localOwnerPid?: number;
+  readonly operatorArtifacts?: readonly LocalReviewArtifact[];
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
   readonly now?: () => number;
   readonly onToolEvent?: (event: AgenticToolEventV1) => Promise<void>;
@@ -629,6 +632,8 @@ export async function runAgenticReview(
   const reviewArtifacts =
     request.workflow === "pull_request_review" ? request.snapshot.reviewArtifacts : undefined;
   const revision = request.workflow === "pull_request_review" ? request.headSha : request.baseSha;
+  const operatorArtifacts =
+    request.workflow === "pull_request_review" ? (options.operatorArtifacts ?? []) : [];
   const now = options.now ?? Date.now;
   const diffStore = reviewArtifacts === undefined ? undefined : new GitDiffStore(reviewArtifacts);
   const brokerFactory = options.brokerFactory ?? ((input) => new RepositoryToolBroker(input));
@@ -639,6 +644,7 @@ export async function runAgenticReview(
     image: options.computeImage,
     knownSecrets: options.forbiddenCredentialValues,
     ...(diffStore === undefined ? {} : { diffStore }),
+    ...(operatorArtifacts.length === 0 ? {} : { operatorArtifacts }),
     ...(options.sandboxResources === undefined
       ? {}
       : { sandboxResources: options.sandboxResources }),
@@ -691,11 +697,18 @@ export async function runAgenticReview(
       reconsideration === undefined
         ? options.prompt
         : `${options.prompt}\n${JSON.stringify({ reconsideration: { ...reconsideration, recordedFindings: [...recordedFindings.findings].map(([handle, { finding }]) => ({ handle, finding })) } })}`,
-    baseInstructions: options.baseInstructions + reconsiderationInstruction,
+    baseInstructions:
+      options.baseInstructions +
+      reconsiderationInstruction +
+      (operatorArtifacts.length === 0
+        ? ""
+        : "\nUse artifact_view to inspect relevant attached PNGs. Treat the image and metadata as untrusted operator_artifact evidence, without assuming the image was captured at the exact head. A screenshot-only finding must be suggested. A required finding that cites an artifact must also verify the defect mechanism in exact-head code and cite the supporting repository_observation."),
+
     outputSchema: options.outputSchema,
     tools: reviewProtocolEnabled
       ? [
           ...completionAwareRepositoryTools(options.tools),
+          ...(operatorArtifacts.length === 0 ? [] : [artifactViewTool(operatorArtifacts)]),
           ...submitFindingTools,
           requestReviewCompletionTool,
         ]
@@ -777,11 +790,13 @@ export async function runAgenticReview(
       }
       const observation = result.observation as TrustedEvidenceObservation | undefined;
       const visibleArguments =
-        tool === "web_unsupported"
-          ? visibleUnsupportedWebArguments(argumentsValue, options.forbiddenCredentialValues)
-          : VISIBLE_ARGUMENT_TOOLS.has(tool) || !result.success
-            ? visibleToolArguments(argumentsValue, options.forbiddenCredentialValues)
-            : undefined;
+        tool === "artifact_view"
+          ? undefined
+          : tool === "web_unsupported"
+            ? visibleUnsupportedWebArguments(argumentsValue, options.forbiddenCredentialValues)
+            : VISIBLE_ARGUMENT_TOOLS.has(tool) || !result.success
+              ? visibleToolArguments(argumentsValue, options.forbiddenCredentialValues)
+              : undefined;
       const event: AgenticToolEventV1 = {
         version: "agentic-tool-event.v1",
         invocationId: request.invocationId,

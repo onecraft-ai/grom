@@ -10,6 +10,7 @@ import {
   type EngineAdapterResult,
   type ReviewEngineRequest,
 } from "./engines/contract.js";
+import type { TrustedEvidenceObservation } from "./review-policy.js";
 
 type FindingLocationV1 =
   | {
@@ -57,6 +58,7 @@ export interface ReviewFindingV5 {
 export interface ReviewEvidenceV5 {
   readonly provenance_class:
     | "repository_observation"
+    | "operator_artifact"
     | "reproduced_test"
     | "ci_result"
     | "official_documentation"
@@ -721,6 +723,7 @@ interface ReviewInput extends ContextInput {
   readonly rawOutput: unknown;
   readonly engine: EngineAdapterResult["engine"];
   readonly knownSecrets: readonly string[];
+  readonly evidenceObservations?: readonly TrustedEvidenceObservation[];
 }
 
 const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
@@ -911,7 +914,9 @@ function snapshotReviewInput(input: unknown): ValidationOutcome<ReviewInput> {
       !isDiffSnapshot(value.diff) ||
       !isEngineSnapshot(value.engine) ||
       !Array.isArray(value.knownSecrets) ||
-      !value.knownSecrets.every((secret) => typeof secret === "string")
+      !value.knownSecrets.every((secret) => typeof secret === "string") ||
+      (value.evidenceObservations !== undefined &&
+        (!Array.isArray(value.evidenceObservations) || !value.evidenceObservations.every(isRecord)))
     ) {
       return fail("structural", "trusted_context_invalid");
     }
@@ -1383,15 +1388,49 @@ export function expectedReviewConclusion(
   return "NO_BLOCKERS";
 }
 
-// A repository rule violation without a behavioral defect blocks merge only if the rule owner
-// decides so: the policy category has 36% precision versus 89% for the rest.
-function withoutBlockingPolicy(review: ReviewV5): ReviewV5 {
-  const blocking = ({ category, actionability }: ReviewFindingV5) =>
-    category === "policy" && actionability === "required";
-  if (!review.findings.some(blocking)) return review;
+function withoutUnsupportedBlockers(review: ReviewV5, input: ReviewInput): ReviewV5 {
+  const observed = new Map<string, TrustedEvidenceObservation[]>();
+  for (const observation of input.evidenceObservations ?? []) {
+    if (observation.runId !== review.run_id || observation.headSha !== review.head_sha) continue;
+    const matches = observed.get(observation.contentDigest) ?? [];
+    matches.push(observation);
+    observed.set(observation.contentDigest, matches);
+  }
+  const blocking = (candidate: ReviewFindingV5): boolean => {
+    if (candidate.actionability !== "required") return false;
+    // The exact-base rule owner decides whether a policy-only violation blocks.
+    if (candidate.category === "policy") return true;
+    const citations = (candidate.evidence ?? []).map((entry) => ({
+      entry,
+      matches: observed.get(entry.content_digest) ?? [],
+    }));
+    const citesArtifact = citations.some(
+      ({ entry, matches }) =>
+        entry.provenance_class === "operator_artifact" ||
+        matches.some(({ provenanceClass }) => provenanceClass === "operator_artifact"),
+    );
+    return (
+      citesArtifact &&
+      !citations.some(({ entry, matches }) => {
+        const supportingMatches = matches.filter(
+          ({ exitStatus }) => exitStatus === entry.exit_status,
+        );
+        return (
+          supportingMatches.some(
+            ({ provenanceClass, support, source }) =>
+              provenanceClass === "repository_observation" &&
+              support === "supports" &&
+              typeof source === "string" &&
+              !source.startsWith("repo_changes:"),
+          ) && !supportingMatches.some(({ support }) => support === "contradicts")
+        );
+      })
+    );
+  };
   const findings = review.findings.map((candidate) =>
     blocking(candidate) ? { ...candidate, actionability: "suggested" as const } : candidate,
   );
+  if (findings.every((candidate, index) => candidate === review.findings[index])) return review;
   return { ...review, findings, conclusion: expectedReviewConclusion({ ...review, findings }) };
 }
 
@@ -1421,9 +1460,8 @@ function validateReviewOutputSnapshot(
     input.request,
   );
   if (!validateReviewSchema(normalized)) return schemaFailure(validateReviewSchema.errors);
-  const review = withoutBlockingPolicy(normalized);
-  // The "policy does not block" rule is published, so a compliant model may already compute the
-  // result from the downgraded set: either form counts as self-consistent.
+  const review = withoutUnsupportedBlockers(normalized, input);
+  // The model may already have applied the published actionability caps to its conclusion.
   const expectedConclusions = [
     ...new Set([expectedReviewConclusion(normalized), expectedReviewConclusion(review)]),
   ];

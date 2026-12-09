@@ -306,6 +306,9 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
       timeoutMs,
       maxOutputBytes: Math.max(4 * 1024 * 1024, input.budgets.maxOutputBytes * 4),
       maxInputBytes: 16 * 1024 * 1024,
+      ...(input.tools.some(({ name }) => name === "artifact_view")
+        ? { disableContainerLogging: true }
+        : {}),
       ...(this.#options.sandboxResources === undefined
         ? {}
         : { resources: this.#options.sandboxResources }),
@@ -518,6 +521,7 @@ export class ClaudeTurnDriver implements AgenticTurnDriver {
             type: "tool_result",
             id: callId,
             content: result.content,
+            ...(result.image === undefined ? {} : { image: result.image }),
             success: result.success,
             review_completion_authorized: input.canCompleteReview(),
           }),

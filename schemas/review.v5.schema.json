@@ -302,6 +302,7 @@
         "provenance_class": {
           "enum": [
             "repository_observation",
+            "operator_artifact",
             "reproduced_test",
             "ci_result",
             "official_documentation",

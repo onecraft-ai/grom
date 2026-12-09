@@ -6,7 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 import type { AnalysisContainerRequest, AnalysisContainerResult } from "./analysis-container.js";
 import { GitDiffStore } from "./git-review-source.js";
-import { RepositoryToolBroker, repositoryDynamicTools } from "./repository-tool-broker.js";
+import {
+  artifactViewTool,
+  RepositoryToolBroker,
+  repositoryDynamicTools,
+} from "./repository-tool-broker.js";
 
 const image = `sha256:${"a".repeat(64)}`;
 const headSha = "b".repeat(40);
@@ -606,4 +610,81 @@ test("repo_read and repo_search handle >1 MiB files and >1M lines when configure
   } finally {
     repository.cleanup();
   }
+});
+
+test("artifact_view returns only an attached image by ID with metadata and observation", async (t) => {
+  const { path, cleanup } = fixture();
+  t.after(cleanup);
+  const artifact = {
+    id: "artifact-1",
+    name: "screenshot.png",
+    width: 32,
+    height: 24,
+    byteLength: 42,
+    contentDigest: digest("artifact fixture"),
+    image: { mimeType: "image/png" as const, data: "png-fixture-payload" },
+  };
+  const options = {
+    runId: "run-1",
+    headSha,
+    sourcePath: path,
+    image,
+    knownSecrets: [],
+    commandTimeoutMs: 1000,
+    maxCommandOutputBytes: 8192,
+    now: () => 42,
+  };
+  const call = { callId: "view-1", tool: "artifact_view", arguments: { id: artifact.id } };
+  assert.ok(!repositoryDynamicTools.some(({ name }) => name === "artifact_view"));
+  assert.match(artifactViewTool([artifact]).description, /artifact-1/u);
+  await assert.rejects(new RepositoryToolBroker(options).execute(call), /attached artifact id/u);
+  const attached = new RepositoryToolBroker({ ...options, operatorArtifacts: [artifact] });
+  await assert.rejects(
+    attached.execute({ ...call, arguments: { id: "src/consumer.ts" } }),
+    /attached artifact id/u,
+  );
+  await assert.rejects(
+    attached.execute({ ...call, arguments: { id: artifact.id, path: "/etc/passwd" } }),
+    /unsupported fields/u,
+  );
+  const result = await attached.execute(call);
+  assert.equal(result.success, true);
+  assert.deepEqual(result.image, artifact.image);
+  assert.equal(result.completionEvidenceIdentity, undefined);
+  assert.deepEqual(JSON.parse(result.content), {
+    evidence_id: "tool:view-1",
+    provenance_class: "operator_artifact",
+    source: "operator_artifact:artifact-1",
+    content_digest: artifact.contentDigest,
+    support: "supports",
+    id: artifact.id,
+    name: artifact.name,
+    width: 32,
+    height: 24,
+    byte_length: 42,
+    mime_type: "image/png",
+    content: "Untrusted operator-supplied PNG.",
+  });
+  assert.deepEqual(result.observation, {
+    runId: "run-1",
+    headSha,
+    evidenceId: "tool:view-1",
+    provenanceClass: "operator_artifact",
+    source: "operator_artifact:artifact-1",
+    contentDigest: artifact.contentDigest,
+    support: "supports",
+    retrievedAtMs: 42,
+    verifierId: "grom-repository-tool-broker",
+    verifierVersion: "1",
+  });
+  const repeated = await attached.execute({ ...call, callId: "view-2" });
+  assert.equal(repeated.success, true);
+  assert.equal(repeated.image, undefined);
+  assert.deepEqual(JSON.parse(repeated.content), {
+    ...JSON.parse(result.content),
+    evidence_id: "tool:view-2",
+    content: "Untrusted operator-supplied PNG. This image was already attached in this session.",
+  });
+  const fresh = new RepositoryToolBroker({ ...options, operatorArtifacts: [artifact] });
+  assert.deepEqual((await fresh.execute(call)).image, artifact.image);
 });

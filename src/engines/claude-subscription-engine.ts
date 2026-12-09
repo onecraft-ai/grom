@@ -19,6 +19,7 @@ import {
 } from "./claude-agent-turn.js";
 import { type AnalysisContainerRunner, promptFor } from "./codex-subscription-engine.js";
 import {
+  type LocalReviewArtifact,
   billedInputTokens,
   digestJson,
   type EngineAdapter,
@@ -53,6 +54,7 @@ interface ClaudeSubscriptionEngineOptions {
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly sandboxResources?: AnalysisContainerResources;
   readonly localOwnerPid?: number;
+  readonly operatorArtifacts?: readonly LocalReviewArtifact[];
   readonly runner?: AnalysisContainerRunner;
   readonly turnDriver?: AgenticTurnDriver;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
@@ -188,6 +190,9 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
             ...(options.now === undefined ? {} : { now: options.now }),
           }),
         tools: repositoryDynamicTools,
+        ...(options.operatorArtifacts === undefined
+          ? {}
+          : { operatorArtifacts: options.operatorArtifacts }),
         baseInstructions:
           request.workflow === "pull_request_review"
             ? leadReviewInstructions

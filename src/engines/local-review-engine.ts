@@ -17,7 +17,7 @@ import type { ClaudeRuntimeMode } from "./claude-agent-turn.js";
 import { claudeMessagesGatewayReady, parseAnthropicCustomHeaders } from "./claude-auth-status.js";
 import { ClaudeSubscriptionEngine } from "./claude-subscription-engine.js";
 import { CodexSubscriptionEngine } from "./codex-subscription-engine.js";
-import type { AgenticToolEventV1, EngineAdapter } from "./contract.js";
+import type { AgenticToolEventV1, EngineAdapter, LocalReviewArtifact } from "./contract.js";
 
 export type LocalReviewProvider = "codex" | "claude";
 export type LocalReviewCredential = "api_key" | "subscription" | "gateway";
@@ -607,6 +607,7 @@ export async function createLocalReviewAdapter(input: {
   readonly codexProfile?: string;
   readonly lockWaitSeconds?: number;
   readonly localOwnerPid?: number;
+  readonly operatorArtifacts?: readonly LocalReviewArtifact[];
   readonly signal?: AbortSignal;
   readonly ensureContainersStopped?: (owner: string) => void;
   readonly environment?: NodeJS.ProcessEnv;
@@ -685,6 +686,9 @@ export async function createLocalReviewAdapter(input: {
     effort: input.effort,
     forbiddenCredentialValues: secrets.controlPlaneForbiddenCredentials,
     computeForbiddenCredentialValues: secrets.computeForbiddenCredentials,
+    ...(input.operatorArtifacts === undefined
+      ? {}
+      : { operatorArtifacts: input.operatorArtifacts }),
     ...(input.sandboxResources === undefined ? {} : { sandboxResources: input.sandboxResources }),
     ...(input.localOwnerPid === undefined ? {} : { localOwnerPid: input.localOwnerPid }),
     onToolEvent,
