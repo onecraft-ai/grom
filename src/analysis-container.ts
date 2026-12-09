@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { assertNoGitHubCredentialMaterial, createAnalysisEnvironment } from "./analysis-process.js";
@@ -31,6 +32,7 @@ const ownerLabel = "dev.grom.analysis.owner";
 const profileOwnerLabel = "dev.grom.analysis.profile_owner";
 const kindLabel = "dev.grom.analysis.kind";
 const pidLabel = "dev.grom.analysis.pid";
+const hostLabel = "dev.grom.analysis.host";
 
 // Pages of both tmpfs mounts are charged to the same cgroup as the process, so the workspace only
 // gets the remainder: otherwise the container is OOM-killed before tmpfs reports ENOSPC.
@@ -456,8 +458,8 @@ function inspectContainerOomKilled(
     return inspected.stdout.trim() === "true";
   }
   // With `--rm`, the daemon may remove the container before `close` runs; query Docker's event
-  // stream for an explicit `oom` event on this container ID.
-  const untilSec = Math.ceil(Date.now() / 1000) + 1;
+  // stream up to the current second (never a future timestamp, which would block `docker events`).
+  const untilSec = Math.max(startedAtSec, Math.floor(Date.now() / 1000));
   const events = spawnSync(
     dockerExecutable,
     [
@@ -557,6 +559,8 @@ export function sweepAbandonedLocalContainers(
       "--no-trunc",
       "--filter",
       `label=${kindLabel}=local`,
+      "--filter",
+      `label=${hostLabel}=${hostname()}`,
       "--format",
       `{{.ID}}\t{{.Label "${pidLabel}"}}`,
     ],
@@ -670,6 +674,8 @@ export function analysisContainerCreateArguments(
           `${kindLabel}=local`,
           "--label",
           `${pidLabel}=${String(request.localOwnerPid)}`,
+          "--label",
+          `${hostLabel}=${hostname()}`,
         ]),
     "--pull",
     "never",
@@ -908,7 +914,7 @@ export async function runAnalysisContainer(
         return;
       }
       const oomKilled =
-        forcedOutcome === undefined && exitCode !== null && exitCode !== 0
+        forcedOutcome === undefined && exitCode === 137
           ? inspectContainerOomKilled(dockerExecutable, environment, id, startedAtSec)
           : false;
       try {
@@ -1154,7 +1160,7 @@ export function openAnalysisContainerSession(
       return;
     }
     const oomKilled =
-      forcedOutcome === undefined && exitCode !== null && exitCode !== 0
+      forcedOutcome === undefined && exitCode === 137
         ? inspectContainerOomKilled(dockerExecutable, environment, id, startedAtSec)
         : false;
     try {
