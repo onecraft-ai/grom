@@ -316,7 +316,7 @@
         }
       },
       "if": {
-        "properties": { "headKind": { "const": "staged" } }
+        "properties": { "headKind": { "enum": ["staged", "working_tree"] } }
       },
       "then": {
         "properties": { "syntheticSnapshot": {} },
