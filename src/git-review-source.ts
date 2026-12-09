@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { StringDecoder } from "node:string_decoder";
 import {
   execFileAsync,
   git,
@@ -486,7 +487,8 @@ async function analyzeDiffFile(
   const result: GitDiffAnchorRange[] = [];
   let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   let consumed = 0;
-  let lineBuffer = "";
+  const decoder = new StringDecoder("utf8");
+  let lineChunks: string[] = [];
   let fileIndex = -1;
   const processLine = (rawLine: string): void => {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
@@ -546,15 +548,28 @@ async function analyzeDiffFile(
     consumed += chunk.length;
     carry = combined.subarray(Math.max(0, combined.length - marker.length + 1));
 
-    lineBuffer += chunk.toString("utf8");
-    let nl = lineBuffer.indexOf("\n");
+    const decoded = decoder.write(chunk);
+    let lineStart = 0;
+    let nl = decoded.indexOf("\n");
     while (nl >= 0) {
-      processLine(lineBuffer.slice(0, nl));
-      lineBuffer = lineBuffer.slice(nl + 1);
-      nl = lineBuffer.indexOf("\n");
+      const piece = decoded.slice(lineStart, nl);
+      if (lineChunks.length > 0) {
+        lineChunks.push(piece);
+        processLine(lineChunks.join(""));
+        lineChunks = [];
+      } else {
+        processLine(piece);
+      }
+      lineStart = nl + 1;
+      nl = decoded.indexOf("\n", lineStart);
+    }
+    if (lineStart < decoded.length) {
+      lineChunks.push(decoded.slice(lineStart));
     }
   }
-  if (lineBuffer.length > 0) processLine(lineBuffer);
+  const trailing = decoder.end();
+  if (trailing.length > 0) lineChunks.push(trailing);
+  if (lineChunks.length > 0) processLine(lineChunks.join(""));
   return {
     offsets,
     anchorRanges: result,
