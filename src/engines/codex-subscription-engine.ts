@@ -15,6 +15,7 @@ import {
 } from "./codex-agentic-review.js";
 import { CodexQuotaObserver } from "./codex-quota-observer.js";
 import {
+  type EngineEffort,
   type AgenticToolEventV1,
   digestJson,
   type EngineAdapter,
@@ -51,7 +52,7 @@ interface CodexSubscriptionEngineOptions {
   readonly codexHomePath?: string;
   readonly credential?: CodexCredentialMode;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly forbiddenCredentialValues: readonly string[];
   readonly computeForbiddenCredentialValues?: readonly string[];
   readonly runner?: AnalysisContainerRunner;
@@ -360,7 +361,7 @@ function modelOwnedWritingInstruction(workflow: EngineRequest["workflow"]): stri
 export function promptFor(
   request: EngineRequest,
   engine: Pick<EngineDescriptor, "adapterId" | "adapterVersion" | "model" | "credentialMode">,
-  effort?: "medium" | "high" | "xhigh",
+  effort?: EngineEffort,
 ): string {
   const modelRequest = structuredClone(request) as unknown as Record<string, unknown>;
   delete modelRequest.snapshot;
@@ -502,7 +503,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
 
   readonly #diagnosticSecrets: readonly string[];
   readonly #now: () => number;
-  readonly #effort: "medium" | "high" | "xhigh";
+  readonly #effort: EngineEffort;
   readonly #inputCharacterLimit: number | "unlimited";
   readonly #agenticReview: Pick<CodexAgenticReviewRunner, "run">;
 

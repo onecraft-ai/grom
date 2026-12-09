@@ -106,7 +106,7 @@ class InProcessReviewAdapter implements EngineAdapter {
         adapterVersion: descriptor.adapterVersion,
         model: descriptor.model,
         credentialMode: descriptor.credentialMode,
-        effort: "high",
+        effort: "low",
         quotaVisibility: descriptor.quotaVisibility,
       },
       usage: {
@@ -298,7 +298,7 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
     engine: "claude",
     credential: "gateway",
     model: "model-x",
-    effort: "xhigh",
+    effort: "low",
     config: "/srv/grom/config/grom.yaml",
     priorReview: "/tmp/previous.json",
     format: "json",
@@ -312,7 +312,7 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
     ["--engine", "claude"],
     ["--credential", "gateway"],
     ["--model", "model-x"],
-    ["--effort", "xhigh"],
+    ["--effort", "low"],
     ["--config", "/srv/grom/config/grom.yaml"],
     ["--prior-review", "/tmp/previous.json"],
     ["--format", "json"],
@@ -354,7 +354,7 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--pull=yes"],
     ["main", "feature", "--engine", "gemini"],
     ["main", "feature", "--credential=token"],
-    ["main", "feature", "--effort", "low"],
+    ["main", "feature", "--effort", "minimal"],
     ["main", "feature", "--format", "yaml"],
     ["main", "feature", "--repository", "acme"],
     ["main", "feature", "--repository", "acme/service/extra"],
@@ -377,7 +377,7 @@ test("a local review prints Markdown with the plan body and the local run footer
   const h = harness(
     new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
   );
-  const result = await run(h);
+  const result = await run(h, { effort: "low" });
   assert.equal(result.code, 0, result.stderr);
   assert.equal(h.adapter.requests.length, 1);
   assert.match(result.stdout, /\n## Inline findings\n\n### `src\/publisher\.ts:12` \(RIGHT\)\n/u);
@@ -387,7 +387,8 @@ test("a local review prints Markdown with the plan body and the local run footer
     result.stdout,
     /\n- Revision: [0-9a-f]{40}\.\.[0-9a-f]{40} \(merge base [0-9a-f]{40}\)\n/u,
   );
-  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, high, none\n/u);
+  assert.equal(h.adapterInputs[0]?.effort, "low");
+  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, low, none\n/u);
   assert.match(
     result.stdout,
     new RegExp(`\\n- Images: provider ${imageId}, compute ${imageId}\\n`, "u"),
@@ -463,7 +464,7 @@ test("JSON output is one document with every frozen key and no published confide
     provider: "codex",
     adapterId: "fixture",
     model: "deterministic-fixture",
-    effort: "high",
+    effort: "low",
     credentialMode: "none",
     providerImage: imageId,
     computeImage: imageId,

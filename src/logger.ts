@@ -1,3 +1,4 @@
+import type { EngineEffort } from "./engines/contract.js";
 import { terminalReasons } from "./state-machines.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -82,7 +83,7 @@ interface LogFields {
   readonly cacheRatio?: number;
   readonly provider?: "codex" | "claude";
   readonly model?: string;
-  readonly effort?: "medium" | "high" | "xhigh";
+  readonly effort?: EngineEffort;
   readonly fallback?: boolean;
   readonly timeoutMs?: number;
   readonly maxWeightedTokens?: number | "unlimited";

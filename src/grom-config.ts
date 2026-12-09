@@ -6,7 +6,7 @@ import {
   analysisContainerProcessFloorBytes,
   defaultAnalysisContainerResources,
 } from "./analysis-container.js";
-import { digestJson } from "./engines/contract.js";
+import { type EngineEffort, digestJson } from "./engines/contract.js";
 import { parseConfiguredActor } from "./github-command-routing.js";
 
 const schemaV1 = JSON.parse(
@@ -39,18 +39,14 @@ export interface GromConfig {
         readonly enabled: boolean;
         readonly credential: "subscription" | "api_key";
         readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
-        readonly effort: Readonly<
-          Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
-        >;
+        readonly effort: Readonly<Record<"triage" | "specification" | "review", EngineEffort>>;
       };
       readonly claude: {
         readonly enabled: boolean;
         readonly credential: "subscription" | "gateway" | "api_key";
         readonly runtime: ClaudeRuntimeMode;
         readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
-        readonly effort: Readonly<
-          Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
-        >;
+        readonly effort: Readonly<Record<"triage" | "specification" | "review", EngineEffort>>;
       };
     };
   };
