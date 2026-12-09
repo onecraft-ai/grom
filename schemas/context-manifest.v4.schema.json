@@ -77,6 +77,15 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["status", "source_id"],
+          "properties": {
+            "status": { "const": "operator_task" },
+            "source_id": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["status", "reason"],
           "properties": {
             "status": { "const": "missing" },
@@ -281,7 +290,9 @@
             "review_feedback",
             "dependency_version",
             "related_code",
-            "related_documentation"
+            "related_documentation",
+            "operator_task",
+            "operator_author_notes"
           ]
         },
         "trust": { "enum": ["authoritative", "untrusted"] },
@@ -297,7 +308,14 @@
           "required": ["provider", "locator", "retrieved_at"],
           "properties": {
             "provider": {
-              "enum": ["github", "repository_snapshot", "grom_state", "package_manager", "tool"]
+              "enum": [
+                "github",
+                "repository_snapshot",
+                "grom_state",
+                "package_manager",
+                "tool",
+                "operator_input"
+              ]
             },
             "locator": { "type": "string", "minLength": 1, "maxLength": 4096 },
             "retrieved_at": { "type": "string", "minLength": 1, "maxLength": 100 }

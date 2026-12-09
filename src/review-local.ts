@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   type AnalysisContainerResources,
@@ -34,8 +34,13 @@ import {
 } from "./engines/local-review-engine.js";
 import { createLocalGitReviewSource, localGitEnvironment } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
-import { buildLocalReviewContext } from "./github-review-context.js";
-import { type GromConfig, parseGromConfig, resolveGromConfig } from "./grom-config.js";
+import { buildLocalReviewContext, type LocalReviewBrief } from "./github-review-context.js";
+import {
+  type GromConfig,
+  parseGromConfig,
+  resolveGromConfig,
+  resolveOutputLanguage,
+} from "./grom-config.js";
 import {
   evaluateValidatedReview,
   priorStatusRefusal,
@@ -56,6 +61,7 @@ import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./
 export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
     [--model <id>] [--effort medium|high|xhigh] [--language en|ru] [--config <path>]
+    [--task-file <path>] [--author-notes-file <path>]
     [--format markdown|json] [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
   grom review-local --help
@@ -63,7 +69,7 @@ export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-
 Runs one exact-head agentic review of merge-base(<base>, <head>)..<head> in a local Git
 checkout and prints it to stdout. GROM makes no GitHub API request and passes no GitHub
 credential, keeps no database, and reviews committed revisions only. Progress and diagnostics
-go to stderr.
+go to stderr. Without --task-file the review declares the change intent as missing.
 
 Options:
   --repo-root <path>         Local Git checkout (default: the current directory)
@@ -84,7 +90,16 @@ Options:
   --lock-wait <seconds>      Seconds to wait if the Codex profile is locked (default: 0, fail fast)
   --model <id>               Model (default: engine.providers.<provider>.models.review)
   --effort <level>           medium, high, or xhigh (default: .effort.review)
-  --language <lang>          en or ru (overrides output.language in config)
+  --language <lang>          en or ru (overrides output.language in config; with
+                             output.language: auto and no --language, the language follows the
+                             supplied task and author notes, defaulting to en)
+  --task-file <path>         UTF-8 file with the task brief: what the change must achieve, its
+                             scope boundaries, and pointers to specifications in the repository.
+                             It becomes the stated intent as untrusted operator input and never
+                             overrides exact-base instructions
+  --author-notes-file <path> UTF-8 file with the author's notes and claims (what was done or
+                             tested). They are untrusted claims to verify, never the intent and
+                             never an override of exact-base policy
   --config <path>            Instance configuration YAML (default: built-in defaults); the
                              repository's exact-base .grom/grom.yaml always applies, and
                              engine.providers.claude.runtime selects agent_sdk (default) or
@@ -118,6 +133,8 @@ export interface ReviewLocalOptions {
   readonly effort?: Effort;
   readonly language?: OutputLanguage;
   readonly config?: string;
+  readonly taskFile?: string;
+  readonly authorNotesFile?: string;
   readonly format: "markdown" | "json";
   readonly memoryMb?: number;
   readonly cpus?: number;
@@ -138,6 +155,8 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--effort",
   "--language",
   "--config",
+  "--task-file",
+  "--author-notes-file",
   "--format",
   "--memory-mb",
   "--cpus",
@@ -237,6 +256,8 @@ export function parseReviewLocalArguments(
     ...(optional("effort", "--effort") as { effort?: Effort }),
     ...(optional("language", "--language") as { language?: OutputLanguage }),
     ...optional("config", "--config"),
+    ...optional("taskFile", "--task-file"),
+    ...optional("authorNotesFile", "--author-notes-file"),
     format: flags.get("--format") === "json" ? "json" : "markdown",
     ...(memoryMb === undefined ? {} : { memoryMb }),
     ...(cpus === undefined ? {} : { cpus }),
@@ -293,6 +314,40 @@ function resolveCommit(repositoryPath: string, revision: string): string {
     );
   }
   return sha;
+}
+
+// An operator brief is passed to the model verbatim, so it must be real text: a missing file, a
+// directory, bytes that are not UTF-8, or a blank file is the operator's mistake to fix rather
+// than something to review against.
+function readBriefFile(flag: string, path: string): string {
+  let bytes: Buffer;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is not a regular file`);
+    }
+    bytes = readFileSync(fd);
+  } catch (error) {
+    if (error instanceof ReviewLocalFailure) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new ReviewLocalFailure(
+      `${flag} ${JSON.stringify(path)} cannot be read${code === undefined ? "" : ` (${code})`}`,
+    );
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is not valid UTF-8 text`);
+  }
+  if (text.trim().length === 0) {
+    throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is empty`);
+  }
+  return text;
 }
 
 function repositoryTopLevel(path: string): string {
@@ -468,6 +523,7 @@ export async function runReviewLocal(
     let headSha!: string;
     let providerImage!: string;
     let computeImage!: string;
+    let brief: LocalReviewBrief = {};
     try {
       sweepAbandonedLocalDirectories(environment);
       (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
@@ -479,6 +535,17 @@ export async function runReviewLocal(
       progress(`resolving ${options.base} and ${options.head} in ${repositoryPath}`);
       baseSha = resolveCommit(repositoryPath, options.base);
       headSha = resolveCommit(repositoryPath, options.head);
+      const briefPath = (path: string): string => resolve(dependencies.cwd ?? process.cwd(), path);
+      brief = {
+        ...(options.taskFile === undefined
+          ? {}
+          : { task: readBriefFile("--task-file", briefPath(options.taskFile)) }),
+        ...(options.authorNotesFile === undefined
+          ? {}
+          : {
+              authorNotes: readBriefFile("--author-notes-file", briefPath(options.authorNotesFile)),
+            }),
+      };
       instanceConfig =
         options.config === undefined
           ? { version: 1 }
@@ -581,10 +648,12 @@ export async function runReviewLocal(
         anchorRanges: source.diff.anchorRanges,
         snapshotFiles: source.snapshotFiles,
       },
+      brief,
     });
     // Exact-base instructions and deleted diff lines never pass the exact-head workspace scan, so a
     // credential removed in head (or held only by base) would otherwise reach the provider via the
-    // prepared input or repo_diff content_base64. Check all three before creating any state/adapter.
+    // prepared input or repo_diff content_base64. The operator brief travels inside the prompt, so
+    // the same check covers it. Check all three before creating any state/adapter.
     const diffText = readFileSync(source.diff.descriptor().path, "utf8");
     if (
       !secretFreeReviewOutput(context.promptContent, knownSecrets) ||
@@ -634,9 +703,14 @@ export async function runReviewLocal(
     const adapter = local.adapter;
 
     const budgets = config.review.budgets;
-    // `auto` follows the language of pull request text; a local run has none unless `--language` is set.
+    // `auto` follows the language of the subject text. A local run has no pull request text, so
+    // the operator's own brief decides; without one, or on a tie, the result is English.
     const language =
-      options.language ?? (config.output.language === "auto" ? "en" : config.output.language);
+      options.language ??
+      resolveOutputLanguage(
+        config.output.language,
+        [brief.task, brief.authorNotes].filter((text) => text !== undefined).join("\n"),
+      );
     const request: ReviewEngineRequest = {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: "pull_request_review",
@@ -835,6 +909,7 @@ export async function runReviewLocal(
       manifest.intent.status === "missing"
         ? `intent missing (${manifest.intent.reason})`
         : `intent ${manifest.intent.status}`;
+    const authorNotesText = brief.authorNotes === undefined ? [] : ["author notes supplied"];
     const omissionText = manifest.omissions.map(
       ({ subject: omitted, reason, material }) =>
         `omission ${omitted}${material ? " (material)" : ""} (${reason})`,
@@ -855,7 +930,7 @@ export async function runReviewLocal(
       `- Duration: ${durationText(durationMs)}`,
       `- Tokens: ${tokenSummary(result.usage)}`,
       "- Cost: unmeasured (per-token provider billing)",
-      `- Context: ${[intentText, ...omissionText].join("; ")}`,
+      `- Context: ${[intentText, ...authorNotesText, ...omissionText].join("; ")}`,
       ...(configuredPasses > 1
         ? [`- Passes: configured ${String(configuredPasses)}, executed 1`]
         : []),
