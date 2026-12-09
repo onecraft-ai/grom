@@ -292,7 +292,8 @@
             "related_code",
             "related_documentation",
             "operator_task",
-            "operator_author_notes"
+            "operator_author_notes",
+            "operator_prior_review"
           ]
         },
         "trust": { "enum": ["authoritative", "untrusted"] },

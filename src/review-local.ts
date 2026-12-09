@@ -32,6 +32,12 @@ import {
   resolveDigestPinnedImage,
   resolveLocalReviewProvider,
 } from "./engines/local-review-engine.js";
+import {
+  findingScopeKey,
+  normalizedFindingFingerprint,
+  reducedFindingLocation,
+  reducedFindingPointKey,
+} from "./finding-fingerprint.js";
 import { createLocalGitReviewSource, localGitEnvironment } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
 import { buildLocalReviewContext, type LocalReviewBrief } from "./github-review-context.js";
@@ -51,6 +57,8 @@ import { createReviewPolicy, type ReviewDecisionReason } from "./review-policy.j
 import { createReviewPublicationPlan } from "./review-renderer.js";
 import {
   hasMaterialContextGap,
+  matchesFindingLocation,
+  matchesLocalPriorReviewInput,
   type ReviewFindingV5,
   secretFreeReviewOutput,
   validateContextManifest,
@@ -61,7 +69,7 @@ import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./
 export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
     [--model <id>] [--effort medium|high|xhigh] [--language en|ru] [--config <path>]
-    [--task-file <path>] [--author-notes-file <path>]
+    [--task-file <path>] [--author-notes-file <path>] [--prior-review <path>]
     [--format markdown|json] [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
   grom review-local --help
@@ -100,6 +108,8 @@ Options:
   --author-notes-file <path> UTF-8 file with the author's notes and claims (what was done or
                              tested). They are untrusted claims to verify, never the intent and
                              never an override of exact-base policy
+  --prior-review <path>      Previous successful --format json output for the same repository
+                             and base revision. Starts the next round over the full merge-base diff
   --config <path>            Instance configuration YAML (default: built-in defaults); the
                              repository's exact-base .grom/grom.yaml always applies, and
                              engine.providers.claude.runtime selects agent_sdk (default) or
@@ -135,6 +145,7 @@ export interface ReviewLocalOptions {
   readonly config?: string;
   readonly taskFile?: string;
   readonly authorNotesFile?: string;
+  readonly priorReview?: string;
   readonly format: "markdown" | "json";
   readonly memoryMb?: number;
   readonly cpus?: number;
@@ -157,6 +168,7 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--config",
   "--task-file",
   "--author-notes-file",
+  "--prior-review",
   "--format",
   "--memory-mb",
   "--cpus",
@@ -258,6 +270,7 @@ export function parseReviewLocalArguments(
     ...optional("config", "--config"),
     ...optional("taskFile", "--task-file"),
     ...optional("authorNotesFile", "--author-notes-file"),
+    ...optional("priorReview", "--prior-review"),
     format: flags.get("--format") === "json" ? "json" : "markdown",
     ...(memoryMb === undefined ? {} : { memoryMb }),
     ...(cpus === undefined ? {} : { cpus }),
@@ -316,10 +329,8 @@ function resolveCommit(repositoryPath: string, revision: string): string {
   return sha;
 }
 
-// An operator brief is passed to the model verbatim, so it must be real text: a missing file, a
-// directory, bytes that are not UTF-8, or a blank file is the operator's mistake to fix rather
-// than something to review against.
-function readBriefFile(flag: string, path: string): string {
+// Check the opened descriptor so a FIFO cannot block the CLI and a path swap cannot bypass the check.
+function readRegularTextFile(flag: string, path: string): string {
   let bytes: Buffer;
   let fd: number | undefined;
   try {
@@ -348,6 +359,91 @@ function readBriefFile(flag: string, path: string): string {
     throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is empty`);
   }
   return text;
+}
+
+const localFindingIdentity = { installationId: "1", repositoryId: "1", subjectNumber: 1 };
+
+type LocalFindingPoint = {
+  readonly category: ReviewFindingV5["category"];
+  readonly location: unknown;
+};
+
+type LocalPublishedFinding = LocalFindingPoint & {
+  readonly fingerprint?: string;
+  readonly title: string;
+} & ({ readonly body: string } | { readonly claim: string });
+
+type LocalCarriedFinding = Omit<LocalFindingPoint, "location"> & {
+  readonly fingerprint: string;
+  readonly title: string;
+  readonly claim: string;
+  readonly location: ReviewFindingV5["location"];
+};
+
+interface PriorLocalReviewEnvelope {
+  readonly repository: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly round: number;
+  readonly findings: readonly LocalPublishedFinding[];
+  readonly suppressedFindings?: readonly { readonly finding: LocalFindingPoint }[];
+  readonly carriedPriorFindings?: readonly (Omit<LocalCarriedFinding, "location"> &
+    Pick<LocalFindingPoint, "location">)[];
+  readonly delta?: { readonly seenPoints?: readonly LocalFindingPoint[] } | null;
+}
+
+function readPriorReview(path: string, repository: string, baseSha: string) {
+  const raw = readRegularTextFile("--prior-review", path);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ReviewLocalFailure("--prior-review is not valid JSON");
+  }
+  if (!matchesLocalPriorReviewInput(parsed)) {
+    throw new ReviewLocalFailure("--prior-review does not match local-review.v1");
+  }
+  const envelope = parsed as PriorLocalReviewEnvelope | { readonly status: "failed" };
+  if ("status" in envelope) {
+    throw new ReviewLocalFailure("--prior-review must be a successful review");
+  }
+  if (envelope.repository !== repository || envelope.baseSha !== baseSha) {
+    throw new ReviewLocalFailure("--prior-review must match the repository label and base commit");
+  }
+  const round = envelope.round + 1;
+  if (!Number.isSafeInteger(round)) {
+    throw new ReviewLocalFailure("--prior-review round cannot be incremented safely");
+  }
+  const locationOf = (location: unknown): ReviewFindingV5["location"] => {
+    if (!matchesFindingLocation(location)) {
+      throw new ReviewLocalFailure("--prior-review contains an invalid finding location");
+    }
+    return location;
+  };
+  const findings = new Map<string, LocalCarriedFinding>();
+  for (const finding of envelope.findings) {
+    const { category, title, fingerprint } = finding;
+    const location = locationOf(finding.location);
+    const body = "body" in finding ? finding.body : finding.claim;
+    const id =
+      fingerprint ??
+      normalizedFindingFingerprint({
+        ...localFindingIdentity,
+        finding: { category, location, body },
+      });
+    findings.set(id, { fingerprint: id, title, category, location, claim: body });
+  }
+  for (const finding of envelope.carriedPriorFindings ?? []) {
+    const location = locationOf(finding.location);
+    if (!findings.has(finding.fingerprint)) {
+      findings.set(finding.fingerprint, { ...finding, location });
+    }
+  }
+  const seenPoints = [
+    ...(envelope.delta?.seenPoints ?? []),
+    ...(envelope.suppressedFindings ?? []).map(({ finding }) => finding),
+  ].map(({ category, location }) => ({ category, location: locationOf(location) }));
+  return { headSha: envelope.headSha, round, findings: [...findings.values()], seenPoints };
 }
 
 function repositoryTopLevel(path: string): string {
@@ -524,6 +620,9 @@ export async function runReviewLocal(
     let providerImage!: string;
     let computeImage!: string;
     let brief: LocalReviewBrief = {};
+    let priorReview: ReturnType<typeof readPriorReview> | undefined;
+    const repository = { id: localFindingIdentity.repositoryId, ...options.repository };
+    const repositoryLabel = `${repository.owner}/${repository.name}`;
     try {
       sweepAbandonedLocalDirectories(environment);
       (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
@@ -536,14 +635,20 @@ export async function runReviewLocal(
       baseSha = resolveCommit(repositoryPath, options.base);
       headSha = resolveCommit(repositoryPath, options.head);
       const briefPath = (path: string): string => resolve(dependencies.cwd ?? process.cwd(), path);
+      if (options.priorReview !== undefined) {
+        priorReview = readPriorReview(briefPath(options.priorReview), repositoryLabel, baseSha);
+      }
       brief = {
         ...(options.taskFile === undefined
           ? {}
-          : { task: readBriefFile("--task-file", briefPath(options.taskFile)) }),
+          : { task: readRegularTextFile("--task-file", briefPath(options.taskFile)) }),
         ...(options.authorNotesFile === undefined
           ? {}
           : {
-              authorNotes: readBriefFile("--author-notes-file", briefPath(options.authorNotesFile)),
+              authorNotes: readRegularTextFile(
+                "--author-notes-file",
+                briefPath(options.authorNotesFile),
+              ),
             }),
       };
       instanceConfig =
@@ -603,6 +708,7 @@ export async function runReviewLocal(
         repositoryPath,
         baseSha,
         headSha,
+        ...(priorReview === undefined ? {} : { priorHeadSha: priorReview.headSha }),
         knownSecrets,
         signal: controller.signal,
       });
@@ -625,7 +731,15 @@ export async function runReviewLocal(
 
     const contextStartedMs = now();
     const runId = `review-local-${now().toString(36)}-${randomBytes(4).toString("hex")}`;
-    const repository = { id: "1", ...options.repository };
+    const changedPathsSincePriorHead =
+      source.changedPathsSincePriorHead === null
+        ? null
+        : new Set(source.changedPathsSincePriorHead);
+    if (priorReview !== undefined && changedPathsSincePriorHead === null) {
+      progress("delta.degraded (prior_head_unreachable): prior-head comparison unavailable");
+    }
+    const round = priorReview?.round ?? 1;
+    const priorFindings = priorReview?.findings ?? [];
     const context = buildLocalReviewContext({
       repository,
       installationId: "1",
@@ -649,6 +763,25 @@ export async function runReviewLocal(
         snapshotFiles: source.snapshotFiles,
       },
       brief,
+      ...(priorReview === undefined
+        ? {}
+        : {
+            priorReview: {
+              round,
+              findings: priorFindings.map((finding) => {
+                const { location } = finding;
+                return {
+                  ...finding,
+                  comment_url: null,
+                  point_unchanged_since_prior_head:
+                    changedPathsSincePriorHead !== null &&
+                    (location.type === "diff" || location.type === "file")
+                      ? !changedPathsSincePriorHead.has(location.path)
+                      : null,
+                };
+              }),
+            },
+          }),
     });
     // Exact-base instructions and deleted diff lines never pass the exact-head workspace scan, so a
     // credential removed in head (or held only by base) would otherwise reach the provider via the
@@ -845,14 +978,26 @@ export async function runReviewLocal(
         ...(context.obligationIds.length === 0 ? {} : { obligationIds: context.obligationIds }),
         knownSecrets,
       });
-      // A local run has no prior findings, so any prior status claim is refused exactly as in
-      // production rather than silently dropped.
       const observed = new Set(
-        (result.evidenceObservations ?? []).map(({ contentDigest }) => contentDigest),
+        (result.evidenceObservations ?? [])
+          .filter(
+            ({ runId: observedRun, headSha: observedHead, provenanceClass, support }) =>
+              observedRun === runId &&
+              observedHead === headSha &&
+              support !== "unavailable" &&
+              (provenanceClass === "repository_observation" ||
+                provenanceClass === "local_experiment"),
+          )
+          .map(({ contentDigest }) => contentDigest),
       );
-      const subject = subjectEvidence([], manifest.sources);
+      const subject = subjectEvidence(priorFindings, manifest.sources);
+      const knownFingerprints = new Set(priorFindings.map(({ fingerprint }) => fingerprint));
+      const declaredFingerprints = new Set<string>();
       for (const entry of evaluated.citedReview.review.prior_finding_statuses ?? []) {
-        const code = priorStatusRefusal(entry, new Set(), observed, subject);
+        const code = declaredFingerprints.has(entry.fingerprint)
+          ? "duplicate_fingerprint"
+          : priorStatusRefusal(entry, knownFingerprints, observed, subject);
+        declaredFingerprints.add(entry.fingerprint);
         if (code !== undefined) {
           throw new ReviewWorkflowError(
             "invalid_model_output",
@@ -871,6 +1016,18 @@ export async function runReviewLocal(
         publicationMode: config.review.publicationMode,
         presentation: {
           language,
+          local: true,
+          iteration: round,
+          ...(priorReview === undefined
+            ? {}
+            : {
+                priorSubject: {
+                  ...localFindingIdentity,
+                  findings: priorFindings.map((finding) => ({ ...finding, remoteCommentId: null })),
+                  seenPoints: priorReview.seenPoints,
+                  changedPathsSincePriorHead,
+                },
+              }),
           visualStyle: config.output.visualStyle,
           openedDocuments: context.openedDocuments,
           linkedIssue: null,
@@ -954,17 +1111,51 @@ export async function runReviewLocal(
       "---",
       `## Local run\n\n${footer.join("\n")}`,
     ].join("\n\n");
+    const findings = evaluated.decision.findings.flatMap(({ candidate, status }) =>
+      status === "rejected"
+        ? []
+        : [
+            {
+              candidate,
+              fingerprint: normalizedFindingFingerprint({
+                ...localFindingIdentity,
+                finding: candidate,
+              }),
+            },
+          ],
+    );
+    const currentScopes = new Set(
+      findings.map(({ candidate }) => findingScopeKey(candidate.category, candidate.location)),
+    );
+    const effectiveStatuses = new Map(
+      plan.priorFindingStatuses?.map(({ fingerprint, status }) => [fingerprint, status]),
+    );
+    const carriedPriorFindings = priorFindings.filter(({ category, location, fingerprint }) => {
+      const status = effectiveStatuses.get(fingerprint);
+      return (
+        (status === "still_open" || status === "not_examined") &&
+        !currentScopes.has(findingScopeKey(category, location))
+      );
+    });
+    // Retain earlier visible points when the next invocation only has this round's envelope.
+    const seenPoints = new Map(
+      [...(priorReview?.seenPoints ?? []), ...priorFindings].map(({ category, location }) => {
+        const point = reducedFindingLocation(location);
+        return [reducedFindingPointKey(category, point), { category, location: point }] as const;
+      }),
+    );
+    const delta = plan.delta;
     const output =
       options.format === "markdown"
         ? `${markdown}\n`
         : `${JSON.stringify(
             {
               schemaVersion: "local-review.v1",
-              round: 1,
+              round,
               headKind: "commit",
               verdict: plan.value.verdict,
               reasonCodes: plan.value.reasonCodes,
-              repository: `${repository.owner}/${repository.name}`,
+              repository: repositoryLabel,
               baseSha,
               headSha,
               mergeBaseSha: source.mergeBaseSha,
@@ -976,9 +1167,10 @@ export async function runReviewLocal(
               durationMs,
               passes: { configured: configuredPasses, executed: 1 },
               context: contextSummary,
-              findings: evaluated.decision.findings.flatMap(({ candidate, status }) =>
-                status === "rejected" ? [] : [withoutConfidence(candidate)],
-              ),
+              findings: findings.map(({ candidate, fingerprint }) => ({
+                ...withoutConfidence(candidate),
+                fingerprint,
+              })),
               suppressedFindings: [
                 ...evaluated.suppressedForPublication.map(({ reason, candidate }) => ({
                   reason,
@@ -990,8 +1182,28 @@ export async function runReviewLocal(
                     : [],
                 ),
               ],
-              carriedPriorFindings: [],
-              delta: null,
+              carriedPriorFindings,
+              delta:
+                delta === undefined || priorReview === undefined
+                  ? null
+                  : {
+                      priorHeadSha: priorReview.headSha,
+                      closed:
+                        delta.fixed.length + delta.withdrawn.length + delta.notExamined.length,
+                      open: delta.open.length + delta.openNew.length,
+                      previouslyMissed: delta.previouslyMissed.length,
+                      ...(changedPathsSincePriorHead === null
+                        ? { degradedReason: "prior_head_unreachable" }
+                        : {}),
+                      priorFindingStatuses: plan.priorFindingStatuses?.map(
+                        ({ fingerprint, status, reason }) => ({
+                          fingerprint,
+                          status,
+                          ...(reason === undefined ? {} : { reason }),
+                        }),
+                      ),
+                      seenPoints: [...seenPoints.values()],
+                    },
               inlineComments,
               markdown,
               diagnostics: {
