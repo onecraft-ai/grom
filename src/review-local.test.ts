@@ -6,12 +6,15 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import Ajv2020Module from "ajv/dist/2020.js";
 import {
   digestJson,
   type EngineAdapter,
@@ -350,6 +353,13 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--repository", "/service"],
     ["main", "feature", "--lock-wait", "-1"],
     ["main", "feature", "--lock-wait", "abc"],
+    ["main", "feature", "--memory-mb", "128"],
+    ["main", "feature", "--memory-mb", "999999999"],
+    ["main", "feature", "--cpus", "0"],
+    ["main", "feature", "--cpus", "0x2"],
+    ["main", "feature", "--cpus", "1e-2"],
+    ["main", "feature", "--pids-limit", "0"],
+    ["main", "feature", "--language", "fr"],
   ]) {
     assert.equal(parseReviewLocalArguments(argv), null, JSON.stringify(argv));
   }
@@ -394,13 +404,25 @@ test("JSON output is one document with every frozen key and no published confide
   const result = await run(h, { format: "json" });
   assert.equal(result.code, 0, result.stderr);
   const document = JSON.parse(result.stdout) as Record<string, unknown>;
+  const localReviewSchema = JSON.parse(
+    readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
+  );
+  const validateLocalReview = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(
+    localReviewSchema,
+  );
+  assert.equal(validateLocalReview(document), true, JSON.stringify(validateLocalReview.errors));
   assert.deepEqual(Object.keys(document), [
+    "schemaVersion",
+    "round",
+    "headKind",
     "verdict",
     "reasonCodes",
     "repository",
     "baseSha",
     "headSha",
     "mergeBaseSha",
+    "policyHash",
+    "configurationHash",
     "engine",
     "usage",
     "toolCalls",
@@ -409,9 +431,26 @@ test("JSON output is one document with every frozen key and no published confide
     "context",
     "findings",
     "suppressedFindings",
+    "carriedPriorFindings",
+    "delta",
     "inlineComments",
     "markdown",
+    "diagnostics",
   ]);
+  assert.equal(document.schemaVersion, "local-review.v1");
+  assert.equal(document.round, 1);
+  assert.equal(document.headKind, "commit");
+  const validFixture = JSON.parse(
+    readFileSync(new URL("../fixtures/local-review/valid/minimal.json", import.meta.url), "utf8"),
+  );
+  const invalidFixture = JSON.parse(
+    readFileSync(
+      new URL("../fixtures/local-review/invalid/bad-schema.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.equal(validateLocalReview(validFixture), true, JSON.stringify(validateLocalReview.errors));
+  assert.equal(validateLocalReview(invalidFixture), false);
   const request = h.adapter.requests[0];
   assert.ok(request !== undefined);
   assert.equal(document.verdict, "CHANGES_REQUIRED");
@@ -957,10 +996,193 @@ test("review-local ignores subscription credential from --config unless --creden
     credential: "subscription",
     config: codexSubConfig,
   });
-  assert.equal(explicitResult.code, 0, explicitResult.stderr);
+  assert.deepEqual(explicitResult.code, 0, explicitResult.stderr);
   assert.deepEqual(
     hExplicit.adapterInputs.map(({ provider, credential }) => ({ provider, credential })),
     [{ provider: "codex", credential: "subscription" }],
   );
   assertStateRemoved(hExplicit);
+});
+
+test("detached git worktree runs cleanly without exposing .git or common object store", async () => {
+  const worktreePath = join(tmpdir(), `grom-detached-wt-${Date.now().toString(36)}`);
+  execFileSync("git", ["worktree", "add", "--detach", worktreePath, "HEAD"], {
+    cwd: repositoryRoot,
+    stdio: "ignore",
+  });
+  try {
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const observedFiles: string[] = [];
+    const originalExecute = h.adapter.execute.bind(h.adapter);
+    const wrappedAdapter: EngineAdapter = {
+      descriptor: h.adapter.descriptor,
+      execute: async (request) => {
+        observedFiles.push(...readdirSync(request.snapshot.path));
+        return await originalExecute(request);
+      },
+    };
+    const result = await runReviewLocal(
+      {
+        base: "HEAD~1",
+        head: "HEAD",
+        repoRoot: worktreePath,
+        format: "json",
+        pull: false,
+        repository: { owner: "acme", name: "service" },
+      },
+      {
+        stdout: (text) => h.stdout.push(text),
+        stderr: (text) => h.stderr.push(text),
+      },
+      h.dependencies.createAdapter === undefined
+        ? h.dependencies
+        : {
+            ...h.dependencies,
+            createAdapter: async (input) => {
+              const created = await h.dependencies.createAdapter?.(input);
+              if (created === undefined) throw new Error("expected createAdapter");
+              return { ...created, adapter: wrappedAdapter };
+            },
+          },
+    );
+    assert.equal(result, 0, h.stderr.join(""));
+    assert.equal(observedFiles.includes(".git"), false);
+    const doc = JSON.parse(h.stdout.join("")) as { schemaVersion: string; headKind: string };
+    assert.equal(doc.schemaVersion, "local-review.v1");
+    assert.equal(doc.headKind, "commit");
+    assertStateRemoved(h);
+  } finally {
+    execFileSync("git", ["worktree", "remove", "--force", worktreePath], {
+      cwd: repositoryRoot,
+      stdio: "ignore",
+    });
+  }
+});
+
+test("review.enabled: false in .grom/grom.yaml does not block review-local, and sandbox/language flags flow through", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "grom-review-local-cfg-"));
+  try {
+    const git = (args: readonly string[]) =>
+      execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git(["init", "-b", "main"]);
+    git(["config", "user.name", "Tester"]);
+    git(["config", "user.email", "tester@example.com"]);
+    mkdirSync(join(repo, ".grom"));
+    mkdirSync(join(repo, "src"));
+    writeFileSync(join(repo, ".grom/grom.yaml"), "version: 1\nreview:\n  enabled: false\n");
+    writeFileSync(join(repo, "src/publisher.ts"), "export const x = 1;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "base"]);
+    writeFileSync(join(repo, "src/publisher.ts"), "export const x = 2;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "head"]);
+
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const result = await runReviewLocal(
+      {
+        base: "HEAD~1",
+        head: "HEAD",
+        repoRoot: repo,
+        format: "json",
+        language: "ru",
+        memoryMb: 768,
+        cpus: 2,
+        pidsLimit: 256,
+        pull: false,
+        repository: { owner: "acme", name: "service" },
+      },
+      {
+        stdout: (text) => h.stdout.push(text),
+        stderr: (text) => h.stderr.push(text),
+      },
+      h.dependencies,
+    );
+    assert.equal(result, 0, h.stderr.join(""));
+    assert.equal(h.adapter.requests[0]?.outputLanguage, "ru");
+    assert.equal(h.adapterInputs[0]?.sandboxResources?.memoryBytes, 768 * 1024 * 1024);
+    assert.equal(h.adapterInputs[0]?.sandboxResources?.cpus, 2);
+    assert.equal(h.adapterInputs[0]?.sandboxResources?.pidsLimit, 256);
+    assertStateRemoved(h);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("symlinked .grom/grom.yaml on base and absolute symlinks in workspace are rejected", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "grom-review-local-symlink-"));
+  try {
+    const git = (args: readonly string[]) =>
+      execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git(["init", "-b", "main"]);
+    git(["config", "user.name", "Tester"]);
+    git(["config", "user.email", "tester@example.com"]);
+    mkdirSync(join(repo, ".grom"));
+    writeFileSync(join(repo, "real.yaml"), "version: 1\n");
+    symlinkSync("../real.yaml", join(repo, ".grom/grom.yaml"));
+    git(["add", "."]);
+    git(["commit", "-m", "base"]);
+    writeFileSync(join(repo, "app.ts"), "export const x = 1;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "head"]);
+
+    const h1 = harness(new InProcessReviewAdapter(cleanOutput));
+    const res1 = await runReviewLocal(
+      {
+        base: "HEAD~1",
+        head: "HEAD",
+        repoRoot: repo,
+        format: "json",
+        pull: false,
+        repository: { owner: "acme", name: "service" },
+      },
+      {
+        stdout: (text) => h1.stdout.push(text),
+        stderr: (text) => h1.stderr.push(text),
+      },
+      h1.dependencies,
+    );
+    assert.equal(res1, 1);
+    assert.equal(h1.stdout.join(""), "");
+    assert.match(h1.stderr.join(""), /\.grom\/grom\.yaml must be a regular exact-base file/u);
+    assert.match(h1.stderr.join(""), /review-local failure-json:/u);
+
+    // Test absolute symlink in head on a separate commit from a clean base.
+    const absRepo = mkdtempSync(join(tmpdir(), "grom-review-local-abs-"));
+    try {
+      const gitAbs = (args: readonly string[]) =>
+        execFileSync("git", args, { cwd: absRepo, encoding: "utf8" }).trim();
+      gitAbs(["init", "-b", "main"]);
+      gitAbs(["config", "user.name", "Tester"]);
+      gitAbs(["config", "user.email", "tester@example.com"]);
+      writeFileSync(join(absRepo, "app.ts"), "export const x = 1;\n");
+      gitAbs(["add", "."]);
+      gitAbs(["commit", "-m", "base"]);
+      symlinkSync("/etc/hosts", join(absRepo, "abs-link"));
+      gitAbs(["add", "."]);
+      gitAbs(["commit", "-m", "head-abs"]);
+
+      const h2 = harness(new InProcessReviewAdapter(cleanOutput));
+      const res2 = await runReviewLocal(
+        {
+          base: "HEAD~1",
+          head: "HEAD",
+          repoRoot: absRepo,
+          format: "markdown",
+          pull: false,
+          repository: { owner: "acme", name: "service" },
+        },
+        {
+          stdout: (text) => h2.stdout.push(text),
+          stderr: (text) => h2.stderr.push(text),
+        },
+        h2.dependencies,
+      );
+      assert.equal(res2, 1);
+      assert.match(h2.stderr.join(""), /unsafe symlink: abs-link/u);
+    } finally {
+      rmSync(absRepo, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });

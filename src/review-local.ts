@@ -2,7 +2,14 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { sweepAbandonedLocalContainers } from "./analysis-container.js";
+import {
+  type AnalysisContainerResources,
+  AnalysisContainerNotStartedError,
+  analysisContainerProcessFloorBytes,
+  analysisContainerTmpBytes,
+  resolveAnalysisContainerResources,
+  sweepAbandonedLocalContainers,
+} from "./analysis-container.js";
 import {
   digestJson,
   EngineExecutionError,
@@ -20,6 +27,7 @@ import {
   defaultLocalReviewImage,
   type LocalReviewCredential,
   type LocalReviewProvider,
+  LocalReviewSetupError,
   localReviewSecrets,
   resolveDigestPinnedImage,
   resolveLocalReviewProvider,
@@ -47,7 +55,8 @@ import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./
 
 export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
-    [--model <id>] [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]
+    [--model <id>] [--effort medium|high|xhigh] [--language en|ru] [--config <path>]
+    [--format markdown|json] [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
   grom review-local --help
 
@@ -75,11 +84,15 @@ Options:
   --lock-wait <seconds>      Seconds to wait if the Codex profile is locked (default: 0, fail fast)
   --model <id>               Model (default: engine.providers.<provider>.models.review)
   --effort <level>           medium, high, or xhigh (default: .effort.review)
+  --language <lang>          en or ru (overrides output.language in config)
   --config <path>            Instance configuration YAML (default: built-in defaults); the
                              repository's exact-base .grom/grom.yaml always applies, and
                              engine.providers.claude.runtime selects agent_sdk (default) or
                              messages_api
   --format markdown|json     Output format (default: markdown)
+  --memory-mb <int>          Container memory limit in MiB (overrides sandbox.memoryBytes)
+  --cpus <num>               Container CPU limit (overrides sandbox.cpus)
+  --pids-limit <int>         Container PID limit (overrides sandbox.pidsLimit)
   --image <ref>              Provider image (default: the release image of this version; for
                              the Claude agent_sdk runtime the locally built grom-claude tag)
   --compute-image <ref>      Offline repository-tool image (default: the provider image)
@@ -91,6 +104,7 @@ Exit codes: 0 a review was produced (any verdict), 1 technical failure, 2 usage 
 `;
 
 type Effort = "medium" | "high" | "xhigh";
+type OutputLanguage = "en" | "ru";
 
 export interface ReviewLocalOptions {
   readonly base: string;
@@ -102,8 +116,12 @@ export interface ReviewLocalOptions {
   readonly lockWaitSeconds?: number;
   readonly model?: string;
   readonly effort?: Effort;
+  readonly language?: OutputLanguage;
   readonly config?: string;
   readonly format: "markdown" | "json";
+  readonly memoryMb?: number;
+  readonly cpus?: number;
+  readonly pidsLimit?: number;
   readonly image?: string;
   readonly computeImage?: string;
   readonly pull: boolean;
@@ -118,8 +136,12 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--lock-wait",
   "--model",
   "--effort",
+  "--language",
   "--config",
   "--format",
+  "--memory-mb",
+  "--cpus",
+  "--pids-limit",
   "--image",
   "--compute-image",
   "--repository",
@@ -129,6 +151,7 @@ const enumFlags: Readonly<Record<string, readonly string[]>> = {
   "--engine": ["codex", "claude"],
   "--credential": ["api_key", "subscription", "gateway"],
   "--effort": ["medium", "high", "xhigh"],
+  "--language": ["en", "ru"],
   "--format": ["markdown", "json"],
 };
 
@@ -172,13 +195,31 @@ export function parseReviewLocalArguments(
   if (positionals.length !== 2 || base === undefined || head === undefined) return null;
   const repository = parseRepositoryLabel(flags.get("--repository") ?? "local/repository");
   if (repository === null) return null;
-  const rawLockWait = flags.get("--lock-wait");
-  let lockWaitSeconds: number | undefined;
-  if (rawLockWait !== undefined) {
-    if (!/^(?:0|[1-9][0-9]*)$/u.test(rawLockWait)) return null;
-    const parsed = Number(rawLockWait);
-    if (!Number.isSafeInteger(parsed)) return null;
-    lockWaitSeconds = parsed;
+  const parseIntInRange = (flag: string, min: number, max: number): number | undefined | null => {
+    const raw = flags.get(flag);
+    if (raw === undefined) return undefined;
+    if (!/^(?:0|[1-9][0-9]*)$/u.test(raw)) return null;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
+  };
+  const minMemoryMb = Math.ceil(
+    (analysisContainerTmpBytes + analysisContainerProcessFloorBytes + 1024 * 1024) / (1024 * 1024),
+  );
+  const lockWaitSeconds = parseIntInRange("--lock-wait", 0, 86_400);
+  if (lockWaitSeconds === null) return null;
+  const memoryMb = parseIntInRange("--memory-mb", minMemoryMb, 1_048_576);
+  if (memoryMb === null) return null;
+  const pidsLimit = parseIntInRange("--pids-limit", 1, 1_048_576);
+  if (pidsLimit === null) return null;
+  const rawCpus = flags.get("--cpus");
+  let cpus: number | undefined;
+  if (rawCpus !== undefined) {
+    if (!/^(?:[1-9][0-9]*|0?\.[0-9]*[1-9][0-9]*|[1-9][0-9]*\.[0-9]+)$/u.test(rawCpus)) {
+      return null;
+    }
+    const parsed = Number(rawCpus);
+    if (!Number.isFinite(parsed) || parsed <= 0) return null;
+    cpus = parsed;
   }
   const optional = <K extends string>(key: K, flag: string) => {
     const value = flags.get(flag);
@@ -194,8 +235,12 @@ export function parseReviewLocalArguments(
     ...(lockWaitSeconds === undefined ? {} : { lockWaitSeconds }),
     ...optional("model", "--model"),
     ...(optional("effort", "--effort") as { effort?: Effort }),
+    ...(optional("language", "--language") as { language?: OutputLanguage }),
     ...optional("config", "--config"),
     format: flags.get("--format") === "json" ? "json" : "markdown",
+    ...(memoryMb === undefined ? {} : { memoryMb }),
+    ...(cpus === undefined ? {} : { cpus }),
+    ...(pidsLimit === undefined ? {} : { pidsLimit }),
     ...optional("image", "--image"),
     ...optional("computeImage", "--compute-image"),
     pull,
@@ -289,6 +334,56 @@ function redactSecrets(text: string, secrets: readonly string[]): string {
   return secrets.reduce((current, secret) => current.split(secret).join("[redacted]"), text);
 }
 
+function redactTraceValue(value: JsonValue, secrets: readonly string[]): JsonValue {
+  if (typeof value === "string") return redactSecrets(value, secrets);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => redactTraceValue(item, secrets));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, redactTraceValue(item, secrets)]),
+  );
+}
+
+function failureCode(error: unknown): string {
+  if (error instanceof EngineExecutionError) return error.code;
+  if (error instanceof ReviewWorkflowError) return error.code;
+  if (error instanceof AnalysisContainerNotStartedError) return "container_not_started";
+  if (error instanceof LocalReviewSetupError) return "setup_error";
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    typeof (error as { readonly code?: unknown }).code === "string"
+  ) {
+    return (error as { readonly code: string }).code;
+  }
+  return "local_review_failed";
+}
+
+function resolveEffectiveSandbox(
+  base: AnalysisContainerResources,
+  options: ReviewLocalOptions,
+): AnalysisContainerResources {
+  if (
+    options.memoryMb === undefined &&
+    options.cpus === undefined &&
+    options.pidsLimit === undefined
+  ) {
+    return base;
+  }
+  const memoryBytes =
+    options.memoryMb === undefined ? base.memoryBytes : options.memoryMb * 1024 * 1024;
+  const maxWorkspace = Math.max(
+    1024 * 1024,
+    memoryBytes - base.tmpBytes - analysisContainerProcessFloorBytes,
+  );
+  return resolveAnalysisContainerResources({
+    ...base,
+    memoryBytes,
+    workspaceBytes: Math.min(base.workspaceBytes, maxWorkspace),
+    ...(options.cpus === undefined ? {} : { cpus: options.cpus }),
+    ...(options.pidsLimit === undefined ? {} : { pidsLimit: options.pidsLimit }),
+  });
+}
+
 function toolBreakdown(counts: Readonly<Record<string, number>>): {
   readonly total: number;
   readonly byTool: Readonly<Record<string, number>>;
@@ -347,75 +442,113 @@ export async function runReviewLocal(
   process.once("SIGTERM", interrupt);
   let knownSecrets: readonly string[] = [];
   const cleanups: (() => void)[] = [];
+  let resolveMs = 0;
+  let fetchAndSnapshotMs = 0;
+  let contextMs = 0;
+  let inferenceMs = 0;
+  let validationMs = 0;
+  const phaseTimings = () => ({
+    resolveMs,
+    fetchAndSnapshotMs,
+    contextMs,
+    inferenceMs,
+    validationMs,
+    totalMs: Math.max(0, now() - startedAtMs),
+  });
   try {
-    sweepAbandonedLocalDirectories(environment);
-    (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
-    const secrets = localReviewSecrets(environment);
-    knownSecrets = secrets.computeForbiddenCredentials;
-    const repositoryPath = repositoryTopLevel(
-      resolve(dependencies.cwd ?? process.cwd(), options.repoRoot ?? "."),
-    );
-    progress(`resolving ${options.base} and ${options.head} in ${repositoryPath}`);
-    const baseSha = resolveCommit(repositoryPath, options.base);
-    const headSha = resolveCommit(repositoryPath, options.head);
-    const instanceConfig: Partial<GromConfig> =
-      options.config === undefined
-        ? { version: 1 }
-        : parseGromConfig(
-            readFileSync(resolve(dependencies.cwd ?? process.cwd(), options.config), "utf8"),
-          );
-    // Runtime and credential are instance-only settings, so the instance alone decides them.
-    const instanceProviders = resolveGromConfig(instanceConfig, undefined).config.engine.providers;
-    const runtime = instanceProviders.claude.runtime;
-    // An inferred provider keeps the API-key default, and subscription always requires an
-    // explicit --credential subscription flag so server configs cannot accidentally consume
-    // a personal subscription home.
-    const configuredCredential =
-      options.engine === undefined ? undefined : instanceProviders[options.engine].credential;
-    const credentialOption =
-      options.credential ??
-      (configuredCredential === "subscription" ? undefined : configuredCredential);
-    const { provider, credential } = resolveLocalReviewProvider({
-      ...(options.engine === undefined ? {} : { engine: options.engine }),
-      ...(credentialOption === undefined ? {} : { credential: credentialOption }),
-      ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
-      runtime,
-      environment,
-    });
-    const imageRuntime = provider === "claude" ? { runtime } : {};
-    progress("resolving images");
-    const providerImage = resolveImage({
-      ...(options.image === undefined ? {} : { image: options.image }),
-      defaultTag: defaultLocalReviewImage(provider, runtime),
-      pull: options.pull,
-      ...imageRuntime,
-    });
-    if (provider === "claude") assertImageRuntime({ image: providerImage, runtime });
-    const computeImage =
-      options.computeImage === undefined
-        ? providerImage
-        : resolveImage({
-            image: options.computeImage,
-            defaultTag: defaultLocalReviewImage(provider, runtime),
-            pull: options.pull,
-            ...imageRuntime,
-          });
+    const resolveStartedMs = now();
+    let provider!: LocalReviewProvider;
+    let credential!: LocalReviewCredential;
+    let runtime!: ReturnType<
+      typeof resolveGromConfig
+    >["config"]["engine"]["providers"]["claude"]["runtime"];
+    let instanceConfig!: Partial<GromConfig>;
+    let repositoryPath!: string;
+    let baseSha!: string;
+    let headSha!: string;
+    let providerImage!: string;
+    let computeImage!: string;
+    try {
+      sweepAbandonedLocalDirectories(environment);
+      (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
+      const secrets = localReviewSecrets(environment);
+      knownSecrets = secrets.computeForbiddenCredentials;
+      repositoryPath = repositoryTopLevel(
+        resolve(dependencies.cwd ?? process.cwd(), options.repoRoot ?? "."),
+      );
+      progress(`resolving ${options.base} and ${options.head} in ${repositoryPath}`);
+      baseSha = resolveCommit(repositoryPath, options.base);
+      headSha = resolveCommit(repositoryPath, options.head);
+      instanceConfig =
+        options.config === undefined
+          ? { version: 1 }
+          : parseGromConfig(
+              readFileSync(resolve(dependencies.cwd ?? process.cwd(), options.config), "utf8"),
+            );
+      // Runtime and credential are instance-only settings, so the instance alone decides them.
+      const instanceProviders = resolveGromConfig(instanceConfig, undefined).config.engine
+        .providers;
+      runtime = instanceProviders.claude.runtime;
+      // An inferred provider keeps the API-key default, and subscription always requires an
+      // explicit --credential subscription flag so server configs cannot accidentally consume
+      // a personal subscription home.
+      const configuredCredential =
+        options.engine === undefined ? undefined : instanceProviders[options.engine].credential;
+      const credentialOption =
+        options.credential ??
+        (configuredCredential === "subscription" ? undefined : configuredCredential);
+      ({ provider, credential } = resolveLocalReviewProvider({
+        ...(options.engine === undefined ? {} : { engine: options.engine }),
+        ...(credentialOption === undefined ? {} : { credential: credentialOption }),
+        ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
+        runtime,
+        environment,
+      }));
+      const imageRuntime = provider === "claude" ? { runtime } : {};
+      progress("resolving images");
+      providerImage = resolveImage({
+        ...(options.image === undefined ? {} : { image: options.image }),
+        defaultTag: defaultLocalReviewImage(provider, runtime),
+        pull: options.pull,
+        ...imageRuntime,
+      });
+      if (provider === "claude") assertImageRuntime({ image: providerImage, runtime });
+      computeImage =
+        options.computeImage === undefined
+          ? providerImage
+          : resolveImage({
+              image: options.computeImage,
+              defaultTag: defaultLocalReviewImage(provider, runtime),
+              pull: options.pull,
+              ...imageRuntime,
+            });
+    } finally {
+      resolveMs = Math.max(0, now() - resolveStartedMs);
+    }
 
     progress("materializing the exact-head snapshot");
-    const source = await createLocalGitReviewSource({
-      repositoryPath,
-      baseSha,
-      headSha,
-      knownSecrets,
-      signal: controller.signal,
-    });
-    cleanups.push(() => source.dispose());
-    const changedPaths = source.diff.inventory.map(({ path }) => path);
-    const repositoryEnvironment = await resolveRepositoryEnvironment({
-      snapshot: source.baseSnapshot,
-      changedPaths,
-      instanceConfig,
-    });
+    const snapshotStartedMs = now();
+    let source!: Awaited<ReturnType<typeof createLocalGitReviewSource>>;
+    let changedPaths!: readonly string[];
+    let repositoryEnvironment!: Awaited<ReturnType<typeof resolveRepositoryEnvironment>>;
+    try {
+      source = await createLocalGitReviewSource({
+        repositoryPath,
+        baseSha,
+        headSha,
+        knownSecrets,
+        signal: controller.signal,
+      });
+      cleanups.push(() => source.dispose());
+      changedPaths = source.diff.inventory.map(({ path }) => path);
+      repositoryEnvironment = await resolveRepositoryEnvironment({
+        snapshot: source.baseSnapshot,
+        changedPaths,
+        instanceConfig,
+      });
+    } finally {
+      fetchAndSnapshotMs = Math.max(0, now() - snapshotStartedMs);
+    }
     const config = repositoryEnvironment.config;
     const policy = createReviewPolicy(repositoryEnvironment.configurationDigest);
     progress(
@@ -423,6 +556,7 @@ export async function runReviewLocal(
         `${String(source.diff.byteLength)} diff bytes`,
     );
 
+    const contextStartedMs = now();
     const runId = `review-local-${now().toString(36)}-${randomBytes(4).toString("hex")}`;
     const repository = { id: "1", ...options.repository };
     const context = buildLocalReviewContext({
@@ -470,6 +604,7 @@ export async function runReviewLocal(
     cleanups.push(() => rmSync(stateRoot, { recursive: true, force: true }));
     const model = options.model ?? config.engine.providers[provider].models.review;
     const effort = options.effort ?? config.engine.providers[provider].effort.review;
+    const sandboxResources = resolveEffectiveSandbox(config.sandbox, options);
     const local = await createAdapter({
       provider,
       credential,
@@ -478,6 +613,7 @@ export async function runReviewLocal(
       computeImage,
       model,
       effort,
+      sandboxResources,
       ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
       ...(options.lockWaitSeconds === undefined
         ? {}
@@ -498,8 +634,9 @@ export async function runReviewLocal(
     const adapter = local.adapter;
 
     const budgets = config.review.budgets;
-    // `auto` follows the language of pull request text; a local run has none to detect from.
-    const language = config.output.language === "auto" ? "en" : config.output.language;
+    // `auto` follows the language of pull request text; a local run has none unless `--language` is set.
+    const language =
+      options.language ?? (config.output.language === "auto" ? "en" : config.output.language);
     const request: ReviewEngineRequest = {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: "pull_request_review",
@@ -549,6 +686,7 @@ export async function runReviewLocal(
       );
     }
     const manifest = contextValidation.value.value;
+    contextMs = Math.max(0, now() - contextStartedMs);
 
     const configuredPasses = config.review.passes;
     if (configuredPasses > 1) {
@@ -557,106 +695,129 @@ export async function runReviewLocal(
       );
     }
     progress(`running ${provider} ${model} (${effort}, ${credential})`);
-    const result = await executeEngine(
-      adapter,
-      request,
-      AbortSignal.any([controller.signal, AbortSignal.timeout(budgets.timeoutMs)]),
-    );
+    const inferenceStartedMs = now();
+    let result!: EngineAdapterResult;
+    try {
+      result = await executeEngine(
+        adapter,
+        request,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(budgets.timeoutMs)]),
+      );
+    } finally {
+      inferenceMs = Math.max(0, now() - inferenceStartedMs);
+    }
     cleanupAdapter();
 
     progress("validating the review");
-    const validation = validateReviewOutput({
-      rawOutput: result.rawOutput,
-      request,
-      engine: result.engine,
-      diff: context.diff,
-      knownSecrets,
-    });
-    if (!validation.ok) {
-      throw new ReviewWorkflowError(
-        "invalid_model_output",
-        `review validation failed at stage ${validation.stage}: ${validation.issues
-          .map(({ code, path }) => `${code} ${path}`)
-          .join("; ")}`,
-      );
-    }
-    const structuralConflict =
-      repositoryEnvironment.instructionManifest.structural_conflicts.length > 0;
-    const materialCoverageComplete =
-      !structuralConflict &&
-      repositoryEnvironment.instructionManifest.omissions.length === 0 &&
-      !source.omissions.some(
-        ({ path }) =>
-          context.diff.materialFiles.includes(path) || context.diff.changedFiles.includes(path),
-      ) &&
-      !hasMaterialContextGap(manifest.omissions, context.diff.changedFiles);
-    const evaluated = evaluateValidatedReview({
-      validatedReview: validation.value,
-      instructions: repositoryEnvironment.instructionManifest.entries.map((entry) => ({
-        path: entry.path,
-        contentDigest: entry.content_digest,
-        content: entry.content,
-      })),
-      policy,
-      installationId: "1",
-      repositoryId: repository.id,
-      pullRequestNumber: 1,
-      runId,
-      headSha,
-      ...(result.analysisCondition === undefined
-        ? {}
-        : { analysisCondition: result.analysisCondition }),
-      runCondition: structuralConflict ? "degraded" : "complete",
-      materialCoverageComplete,
-      ...(result.evidenceObservations === undefined
-        ? {}
-        : { evidenceObservations: result.evidenceObservations }),
-      ...(context.obligationIds.length === 0 ? {} : { obligationIds: context.obligationIds }),
-      knownSecrets,
-    });
-    // A local run has no prior findings, so any prior status claim is refused exactly as in
-    // production rather than silently dropped.
-    const observed = new Set(
-      (result.evidenceObservations ?? []).map(({ contentDigest }) => contentDigest),
-    );
-    const subject = subjectEvidence([], manifest.sources);
-    for (const entry of evaluated.citedReview.review.prior_finding_statuses ?? []) {
-      const code = priorStatusRefusal(entry, new Set(), observed, subject);
-      if (code !== undefined) {
+    const validationStartedMs = now();
+    let validation!: ReturnType<typeof validateReviewOutput>;
+    let structuralConflict = false;
+    let instructionOmissionsCount = 0;
+    let sourceOmissionsCount = 0;
+    let materialContextGap = false;
+    let materialCoverageComplete = false;
+    let evaluated!: ReturnType<typeof evaluateValidatedReview>;
+    let plan!: ReturnType<typeof createReviewPublicationPlan>;
+    try {
+      validation = validateReviewOutput({
+        rawOutput: result.rawOutput,
+        request,
+        engine: result.engine,
+        diff: context.diff,
+        knownSecrets,
+      });
+      if (!validation.ok) {
         throw new ReviewWorkflowError(
           "invalid_model_output",
-          `prior finding status ${entry.status} for ${entry.fingerprint} is not supported: ${code}`,
+          `review validation failed at stage ${validation.stage}: ${validation.issues
+            .map(({ code, path }) => `${code} ${path}`)
+            .join("; ")}`,
         );
       }
-    }
-    const plan = createReviewPublicationPlan({
-      validatedReview: evaluated.citedReview,
-      decision: evaluated.decision,
-      policy,
-      suppressedFindings: evaluated.suppressedForPublication,
-      suppressionSource: validation.value,
-      ...(result.toolTrace === undefined ? {} : { toolTrace: result.toolTrace }),
-      ...(result.engine.effort === undefined ? {} : { engineEffort: result.engine.effort }),
-      publicationMode: config.review.publicationMode,
-      presentation: {
-        language,
-        visualStyle: config.output.visualStyle,
-        openedDocuments: context.openedDocuments,
-        linkedIssue: null,
-        sections: config.review.sections,
-        ...(repositoryEnvironment.templateOverrides.review === undefined
+      structuralConflict =
+        repositoryEnvironment.instructionManifest.structural_conflicts.length > 0;
+      instructionOmissionsCount = repositoryEnvironment.instructionManifest.omissions.length;
+      sourceOmissionsCount = source.omissions.filter(
+        ({ path }) =>
+          context.diff.materialFiles.includes(path) || context.diff.changedFiles.includes(path),
+      ).length;
+      materialContextGap = hasMaterialContextGap(manifest.omissions, context.diff.changedFiles);
+      materialCoverageComplete =
+        !structuralConflict &&
+        instructionOmissionsCount === 0 &&
+        sourceOmissionsCount === 0 &&
+        !materialContextGap;
+      evaluated = evaluateValidatedReview({
+        validatedReview: validation.value,
+        instructions: repositoryEnvironment.instructionManifest.entries.map((entry) => ({
+          path: entry.path,
+          contentDigest: entry.content_digest,
+          content: entry.content,
+        })),
+        policy,
+        installationId: "1",
+        repositoryId: repository.id,
+        pullRequestNumber: 1,
+        runId,
+        headSha,
+        ...(result.analysisCondition === undefined
           ? {}
-          : { template: repositoryEnvironment.templateOverrides.review }),
-      },
-    });
-    if (!plan.ok) {
-      throw new ReviewLocalFailure(
-        `review rendering failed: ${plan.issues.map(({ code }) => code).join(", ")}`,
+          : { analysisCondition: result.analysisCondition }),
+        runCondition: structuralConflict ? "degraded" : "complete",
+        materialCoverageComplete,
+        ...(result.evidenceObservations === undefined
+          ? {}
+          : { evidenceObservations: result.evidenceObservations }),
+        ...(context.obligationIds.length === 0 ? {} : { obligationIds: context.obligationIds }),
+        knownSecrets,
+      });
+      // A local run has no prior findings, so any prior status claim is refused exactly as in
+      // production rather than silently dropped.
+      const observed = new Set(
+        (result.evidenceObservations ?? []).map(({ contentDigest }) => contentDigest),
       );
+      const subject = subjectEvidence([], manifest.sources);
+      for (const entry of evaluated.citedReview.review.prior_finding_statuses ?? []) {
+        const code = priorStatusRefusal(entry, new Set(), observed, subject);
+        if (code !== undefined) {
+          throw new ReviewWorkflowError(
+            "invalid_model_output",
+            `prior finding status ${entry.status} for ${entry.fingerprint} is not supported: ${code}`,
+          );
+        }
+      }
+      plan = createReviewPublicationPlan({
+        validatedReview: evaluated.citedReview,
+        decision: evaluated.decision,
+        policy,
+        suppressedFindings: evaluated.suppressedForPublication,
+        suppressionSource: validation.value,
+        ...(result.toolTrace === undefined ? {} : { toolTrace: result.toolTrace }),
+        ...(result.engine.effort === undefined ? {} : { engineEffort: result.engine.effort }),
+        publicationMode: config.review.publicationMode,
+        presentation: {
+          language,
+          visualStyle: config.output.visualStyle,
+          openedDocuments: context.openedDocuments,
+          linkedIssue: null,
+          sections: config.review.sections,
+          ...(repositoryEnvironment.templateOverrides.review === undefined
+            ? {}
+            : { template: repositoryEnvironment.templateOverrides.review }),
+        },
+      });
+      if (!plan.ok) {
+        throw new ReviewLocalFailure(
+          `review rendering failed: ${plan.issues.map(({ code }) => code).join(", ")}`,
+        );
+      }
+    } finally {
+      validationMs = Math.max(0, now() - validationStartedMs);
     }
 
     const tools = toolBreakdown(local.toolCallCounts());
-    const durationMs = Math.max(0, now() - startedAtMs);
+    const timings = phaseTimings();
+    const durationMs = timings.totalMs;
     const engine = {
       provider,
       adapterId: result.engine.adapterId,
@@ -723,12 +884,17 @@ export async function runReviewLocal(
         ? `${markdown}\n`
         : `${JSON.stringify(
             {
+              schemaVersion: "local-review.v1",
+              round: 1,
+              headKind: "commit",
               verdict: plan.value.verdict,
               reasonCodes: plan.value.reasonCodes,
               repository: `${repository.owner}/${repository.name}`,
               baseSha,
               headSha,
               mergeBaseSha: source.mergeBaseSha,
+              policyHash: policy.policyHash,
+              configurationHash: policy.configurationHash,
               engine,
               usage: { ...tokenUsage, costMicrounits: null, costMeasured: false },
               toolCalls: { total: tools.total, byTool: tools.byTool },
@@ -749,8 +915,24 @@ export async function runReviewLocal(
                     : [],
                 ),
               ],
+              carriedPriorFindings: [],
+              delta: null,
               inlineComments,
               markdown,
+              diagnostics: {
+                analysisCondition: result.analysisCondition ?? null,
+                materialCoverage: {
+                  complete: materialCoverageComplete,
+                  structuralConflict,
+                  instructionOmissions: instructionOmissionsCount,
+                  sourceOmissions: sourceOmissionsCount,
+                  materialContextGap,
+                },
+                toolTrace: (result.toolTrace ?? []).map((entry) =>
+                  redactTraceValue(entry, knownSecrets),
+                ),
+                phaseTimingsMs: timings,
+              },
             },
             null,
             2,
@@ -761,7 +943,19 @@ export async function runReviewLocal(
     io.stdout(output);
     return 0;
   } catch (error) {
-    io.stderr(`review-local failed: ${redactSecrets(failureReason(error), knownSecrets)}\n`);
+    const redactedMessage = redactSecrets(failureReason(error), knownSecrets);
+    io.stderr(`review-local failed: ${redactedMessage}\n`);
+    if (options.format === "json") {
+      io.stderr(
+        `review-local failure-json: ${JSON.stringify({
+          schemaVersion: "local-review.v1",
+          status: "failed",
+          code: failureCode(error),
+          message: redactedMessage,
+          phaseTimingsMs: phaseTimings(),
+        })}\n`,
+      );
+    }
     return 1;
   } finally {
     process.off("SIGINT", interrupt);

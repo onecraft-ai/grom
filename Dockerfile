@@ -62,6 +62,7 @@ COPY schemas/grom-config.v1.schema.json ./schemas/grom-config.v1.schema.json
 COPY schemas/grom-report.v1.schema.json ./schemas/grom-report.v1.schema.json
 COPY schemas/issue-analysis.v1.schema.json ./schemas/issue-analysis.v1.schema.json
 COPY schemas/issue-specification.v2.schema.json ./schemas/issue-specification.v2.schema.json
+COPY schemas/local-review.v1.schema.json ./schemas/local-review.v1.schema.json
 COPY schemas/queue-diagnosis.v1.schema.json ./schemas/queue-diagnosis.v1.schema.json
 COPY schemas/review.v5.schema.json ./schemas/review.v5.schema.json
 # Last, so a version bump does not invalidate the apt and dependency layers above.

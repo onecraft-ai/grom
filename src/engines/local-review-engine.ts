@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  type AnalysisContainerResources,
   AnalysisContainerNotStartedError,
   ensureOwnerContainersStopped,
   trustedDockerExecutable,
@@ -602,6 +603,7 @@ export async function createLocalReviewAdapter(input: {
   readonly computeImage: string;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
+  readonly sandboxResources?: AnalysisContainerResources;
   readonly codexProfile?: string;
   readonly lockWaitSeconds?: number;
   readonly localOwnerPid?: number;
@@ -683,6 +685,7 @@ export async function createLocalReviewAdapter(input: {
     effort: input.effort,
     forbiddenCredentialValues: secrets.controlPlaneForbiddenCredentials,
     computeForbiddenCredentialValues: secrets.computeForbiddenCredentials,
+    ...(input.sandboxResources === undefined ? {} : { sandboxResources: input.sandboxResources }),
     ...(input.localOwnerPid === undefined ? {} : { localOwnerPid: input.localOwnerPid }),
     onToolEvent,
   };

@@ -250,6 +250,10 @@ export async function resolveRepositoryEnvironment(input: {
   const paths = new Set(
     snapshot.tree.filter(({ type }) => type === "blob").map(({ path }) => path),
   );
+  const gromConfigEntry = snapshot.tree.find(({ path }) => path === ".grom/grom.yaml");
+  if (gromConfigEntry !== undefined && gromConfigEntry.mode === "120000") {
+    throw new Error(".grom/grom.yaml must be a regular exact-base file");
+  }
   const repositoryConfig = paths.has(".grom/grom.yaml")
     ? parseGromConfig((await snapshot.read(".grom/grom.yaml")).content)
     : { version: 1 as const };
