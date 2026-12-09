@@ -36,7 +36,7 @@ With `--format json`, `grom review-local` writes a single JSON object to stdout 
 
 Save the previous round's JSON from stdout and pass it to the next invocation as `--prior-review <path>`. Use the same repository label and base commit each time. The schema's `priorReviewInput` definition also accepts a compact input with `schemaVersion`, `repository`, `baseSha`, `headSha`, `round`, and fingerprinted `findings`. Keep the full output to carry unresolved findings and earlier seen points across rounds. The previous head provides a file-change comparison for the delta. Every round examines the full diff from the current merge base.
 
-On exit code `1`, `review-local` writes nothing to stdout and prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value), followed by `review-local failure-json: {...}` when `--format json` was requested.
+On exit code `1`, `review-local` prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value). With `--format json`, stdout emits the `local-review.v1` `status: "failed"` JSON object; with `--format markdown`, stdout remains empty.
 
 **Illustrative example** (placeholder SHAs, image IDs, and counts; `findings[]` element abbreviated — see [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for all finding fields):
 
