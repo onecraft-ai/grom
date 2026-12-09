@@ -162,16 +162,20 @@ async function acquireCodexProfileLock(input: {
       !isProcessAlive(holderPid) &&
       holderOwner !== null;
     if (staleLocal) {
-      // Confirm no Docker container from that owner is still running before reclaiming.
-      input.onStaleOwner(holderOwner as string);
-      // Only remove if the lockfile still carries the exact same stale owner.
-      try {
-        const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
-        if (current.owner === holderOwner) {
-          rmSync(lockPath, { force: true });
+      const reclaimLockPath = `${lockPath}.reclaim`;
+      if (tryPublishLockFile(reclaimLockPath, payload)) {
+        try {
+          // Confirm no Docker container from that owner is still running before reclaiming.
+          input.onStaleOwner(holderOwner as string);
+          const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+          if (current.owner === holderOwner) {
+            rmSync(lockPath, { force: true });
+          }
+        } catch {
+          // Another process already removed or replaced it.
+        } finally {
+          rmSync(reclaimLockPath, { force: true });
         }
-      } catch {
-        // Another process already removed or replaced it.
       }
       continue;
     }
@@ -194,9 +198,13 @@ async function acquireCodexProfileLock(input: {
         : holderHostId !== null && holderHostId !== hostId
           ? `PID ${String(holderPid)} on host ${holderHostId}`
           : `PID ${String(holderPid)}`;
+    const crossHostHint =
+      holderHostId !== null && holderHostId !== hostId
+        ? ` If that containerized run already exited, remove ${lockPath} manually after confirming its container stopped.`
+        : "";
     throw new LocalReviewSetupError(
       `Codex subscription profile ${input.profileDir} is currently locked by ${holderDetail}; ` +
-        "wait for it to finish, pass --lock-wait <seconds>, use a separate --codex-profile, or use --credential api_key.",
+        `wait for it to finish, pass --lock-wait <seconds>, use a separate --codex-profile, or use --credential api_key.${crossHostHint}`,
     );
   }
 }
