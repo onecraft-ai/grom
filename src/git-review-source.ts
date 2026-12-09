@@ -16,8 +16,8 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { createInterface } from "node:readline";
 import { pipeline } from "node:stream/promises";
+import { StringDecoder } from "node:string_decoder";
 import {
   execFileAsync,
   git,
@@ -472,54 +472,31 @@ export function localGitEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
   };
 }
 
-async function fileDigest(path: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
-  return `sha256:${hash.digest("hex")}`;
-}
-
-async function diffOffsets(path: string): Promise<readonly number[]> {
-  const marker = Buffer.from("\ndiff --git ");
-  const offsets: number[] = [];
-  let carry = Buffer.alloc(0);
-  let consumed = 0;
-  for await (const value of createReadStream(path)) {
-    const chunk = value as Buffer;
-    const combined = Buffer.concat([carry, chunk]);
-    const absoluteStart = consumed - carry.length;
-    if (consumed === 0 && combined.subarray(0, marker.length - 1).equals(marker.subarray(1))) {
-      offsets.push(0);
-    }
-    let searchAt = 0;
-    while (true) {
-      const found = combined.indexOf(marker, searchAt);
-      if (found < 0) break;
-      const absolute = absoluteStart + found + 1;
-      if (offsets.at(-1) !== absolute) offsets.push(absolute);
-      searchAt = found + marker.length;
-    }
-    consumed += chunk.length;
-    carry = combined.subarray(Math.max(0, combined.length - marker.length + 1));
-  }
-  return offsets;
-}
-
-async function anchorRanges(
+async function analyzeDiffFile(
   path: string,
   inventoryValue: readonly GitChangedFile[],
-): Promise<readonly GitDiffAnchorRange[]> {
+  signal?: AbortSignal,
+): Promise<{
+  readonly offsets: readonly number[];
+  readonly anchorRanges: readonly GitDiffAnchorRange[];
+  readonly digest: string;
+}> {
+  const hash = createHash("sha256");
+  const marker = Buffer.from("\ndiff --git ");
+  const offsets: number[] = [];
   const result: GitDiffAnchorRange[] = [];
+  let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  let consumed = 0;
+  const decoder = new StringDecoder("utf8");
+  let lineChunks: string[] = [];
   let fileIndex = -1;
-  const lines = createInterface({
-    input: createReadStream(path),
-    crlfDelay: Number.POSITIVE_INFINITY,
-  });
-  for await (const line of lines) {
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith("diff --git ")) {
       fileIndex += 1;
-      continue;
+      return;
     }
-    if (!line.startsWith("@@ ")) continue;
+    if (!line.startsWith("@@ ")) return;
     const match = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/u.exec(line);
     const file = inventoryValue[fileIndex];
     if (match === null || file === undefined) throw new Error("git patch hunk is invalid");
@@ -550,20 +527,59 @@ async function anchorRanges(
         endLine: rightStart + rightCount - 1,
       });
     }
+  };
+  for await (const value of createReadStream(path)) {
+    if (signal?.aborted) throw new Error("git diff analysis was cancelled");
+    const chunk = value as Buffer;
+    hash.update(chunk);
+    const combined = Buffer.concat([carry, chunk]);
+    const absoluteStart = consumed - carry.length;
+    if (consumed === 0 && combined.subarray(0, marker.length - 1).equals(marker.subarray(1))) {
+      offsets.push(0);
+    }
+    let searchAt = 0;
+    while (true) {
+      const found = combined.indexOf(marker, searchAt);
+      if (found < 0) break;
+      const absolute = absoluteStart + found + 1;
+      if (offsets.at(-1) !== absolute) offsets.push(absolute);
+      searchAt = found + marker.length;
+    }
+    consumed += chunk.length;
+    carry = combined.subarray(Math.max(0, combined.length - marker.length + 1));
+
+    const decoded = decoder.write(chunk);
+    let lineStart = 0;
+    let nl = decoded.indexOf("\n");
+    while (nl >= 0) {
+      const piece = decoded.slice(lineStart, nl);
+      if (lineChunks.length > 0) {
+        lineChunks.push(piece);
+        processLine(lineChunks.join(""));
+        lineChunks = [];
+      } else {
+        processLine(piece);
+      }
+      lineStart = nl + 1;
+      nl = decoded.indexOf("\n", lineStart);
+    }
+    if (lineStart < decoded.length) {
+      lineChunks.push(decoded.slice(lineStart));
+    }
   }
-  return result;
+  const trailing = decoder.end();
+  if (trailing.length > 0) lineChunks.push(trailing);
+  if (lineChunks.length > 0) processLine(lineChunks.join(""));
+  return {
+    offsets,
+    anchorRanges: result,
+    digest: `sha256:${hash.digest("hex")}`,
+  };
 }
 
 function inside(root: string, candidate: string): boolean {
   const value = relative(root, candidate);
   return value !== ".." && !value.startsWith("../") && !isAbsolute(value);
-}
-
-function lineCount(content: Buffer): number {
-  if (content.length === 0) return 0;
-  let count = 0;
-  for (const byte of content) if (byte === 10) count += 1;
-  return content.at(-1) === 10 ? count : count + 1;
 }
 
 function workspaceRejection(
@@ -579,21 +595,80 @@ function workspaceRejection(
   });
 }
 
-function scanWorkspace(
+async function scanWorkspaceFile(
+  absolute: string,
+  path: string,
+  secretBuffers: readonly Buffer[],
+  maxSecretBytes: number,
+  signal?: AbortSignal,
+): Promise<{ readonly isLfs: boolean; readonly isBinary: boolean; readonly lines: number }> {
+  let firstChunk = true;
+  let isLfs = false;
+  let isBinary = false;
+  let newlines = 0;
+  let lastByte = -1;
+  let totalBytes = 0;
+  let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  for await (const value of createReadStream(absolute, { highWaterMark: 64 * 1024 })) {
+    if (signal?.aborted) throw new Error("workspace scan was cancelled");
+    const chunk = value as Buffer;
+    totalBytes += chunk.length;
+    if (firstChunk) {
+      firstChunk = false;
+      if (
+        chunk
+          .subarray(0, 256)
+          .toString("utf8")
+          .startsWith("version https://git-lfs.github.com/spec/v1\n")
+      ) {
+        isLfs = true;
+      }
+      if (chunk.subarray(0, 8_192).includes(0)) {
+        isBinary = true;
+      }
+    }
+    if (secretBuffers.length > 0) {
+      const combined = carry.length === 0 ? chunk : Buffer.concat([carry, chunk]);
+      if (secretBuffers.some((secret) => combined.includes(secret))) {
+        throw workspaceRejection(
+          `exact-head workspace contains controller credential material: ${path}`,
+        );
+      }
+      if (maxSecretBytes > 1) {
+        carry = combined.subarray(Math.max(0, combined.length - (maxSecretBytes - 1)));
+      }
+    }
+    if (!isLfs && !isBinary) {
+      for (const byte of chunk) if (byte === 10) newlines += 1;
+      if (chunk.length > 0) lastByte = chunk.at(-1) ?? -1;
+    }
+  }
+  const lines = totalBytes === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
+  return { isLfs, isBinary, lines };
+}
+
+async function scanWorkspace(
   workspacePath: string,
   knownSecrets: readonly string[],
-): {
+  signal?: AbortSignal,
+): Promise<{
   readonly files: readonly { readonly path: string; readonly lineCount: number }[];
   readonly omissions: readonly {
     readonly path: string;
     readonly reason: "lfs_object_unavailable";
   }[];
-} {
+}> {
   const root = realpathSync(workspacePath);
   const files: { path: string; lineCount: number }[] = [];
   const omissions: Array<{ path: string; reason: "lfs_object_unavailable" }> = [];
-  const visit = (current: string): void => {
+  const secretBuffers = knownSecrets
+    .filter((secret) => secret.length >= 8)
+    .map((secret) => Buffer.from(secret, "utf8"));
+  const maxSecretBytes = secretBuffers.reduce((max, buf) => Math.max(max, buf.length), 0);
+  const visit = async (current: string): Promise<void> => {
+    if (signal?.aborted) throw new Error("workspace scan was cancelled");
     for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (signal?.aborted) throw new Error("workspace scan was cancelled");
       const absolute = join(current, entry.name);
       const path = relative(root, absolute);
       if (entry.isSymbolicLink()) {
@@ -615,7 +690,7 @@ function scanWorkspace(
         continue;
       }
       if (entry.isDirectory()) {
-        visit(absolute);
+        await visit(absolute);
         continue;
       }
       if (!entry.isFile())
@@ -623,31 +698,21 @@ function scanWorkspace(
           kind: "unsupported_entry",
           path,
         });
-      const content = readFileSync(absolute);
-      if (
-        knownSecrets.some(
-          (secret) => secret.length >= 8 && content.includes(Buffer.from(secret, "utf8")),
-        )
-      ) {
-        // The credential path never goes into the status: it stays only in the durable journal.
-        throw workspaceRejection(
-          `exact-head workspace contains controller credential material: ${path}`,
-        );
-      }
-      if (
-        content
-          .subarray(0, 256)
-          .toString("utf8")
-          .startsWith("version https://git-lfs.github.com/spec/v1\n")
-      ) {
+      const scanned = await scanWorkspaceFile(
+        absolute,
+        path,
+        secretBuffers,
+        maxSecretBytes,
+        signal,
+      );
+      if (scanned.isLfs) {
         omissions.push({ path, reason: "lfs_object_unavailable" });
         continue;
       }
-      if (!content.subarray(0, 8_192).includes(0))
-        files.push({ path, lineCount: lineCount(content) });
+      if (!scanned.isBinary) files.push({ path, lineCount: scanned.lines });
     }
   };
-  visit(root);
+  await visit(root);
   files.sort((left, right) => left.path.localeCompare(right.path));
   omissions.sort((left, right) => left.path.localeCompare(right.path));
   return { files, omissions };
@@ -763,7 +828,11 @@ async function materializeSource(input: {
     const diffPath = join(root, "review.diff");
     await writeDiff(repositoryPath, mergeBaseSha, input.headSha, diffPath, input.signal);
     const byteLength = statSync(diffPath).size;
-    const offsets = await diffOffsets(diffPath);
+    const {
+      offsets,
+      anchorRanges: ranges,
+      digest: diffDigest,
+    } = await analyzeDiffFile(diffPath, inventoryValue, input.signal);
     if (offsets.length !== inventoryValue.length) {
       throw new Error("git inventory and patch sections disagree");
     }
@@ -772,7 +841,6 @@ async function materializeSource(input: {
       start,
       end: offsets[index + 1] ?? byteLength,
     }));
-    const ranges = await anchorRanges(diffPath, inventoryValue);
     const workspacePath = join(root, "workspace");
     await git(
       repositoryPath,
@@ -783,7 +851,11 @@ async function materializeSource(input: {
     if (!lstatSync(gitPointer).isFile()) throw new Error("exact-head worktree identity is invalid");
     rmSync(gitPointer, { force: true });
     chmodSync(workspacePath, 0o755);
-    const snapshot = scanWorkspace(workspacePath, [...input.knownSecrets, ...ephemeralSecrets]);
+    const snapshot = await scanWorkspace(
+      workspacePath,
+      [...input.knownSecrets, ...ephemeralSecrets],
+      input.signal,
+    );
     const submodules = await gitlinkPaths(repositoryPath, input.headSha, input.signal);
     const changedPathsSincePriorHead = await pathsChangedSincePriorHead({
       repositoryPath,
@@ -793,7 +865,7 @@ async function materializeSource(input: {
     });
     const store = new GitDiffStore({
       path: diffPath,
-      digest: await fileDigest(diffPath),
+      digest: diffDigest,
       byteLength,
       inventory: inventoryValue,
       inventoryDigest,
@@ -860,7 +932,7 @@ async function materializeSnapshot(input: {
     if (!lstatSync(gitPointer).isFile()) throw new Error("exact-SHA worktree identity is invalid");
     rmSync(gitPointer, { force: true });
     chmodSync(workspacePath, 0o755);
-    scanWorkspace(workspacePath, [...input.knownSecrets, ...ephemeralSecrets]);
+    await scanWorkspace(workspacePath, [...input.knownSecrets, ...ephemeralSecrets], input.signal);
     const sourcesAdvisory = readLocalSourcesAdvisory(workspacePath);
     let disposed = false;
     return {
