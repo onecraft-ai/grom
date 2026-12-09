@@ -1,3 +1,4 @@
+import type { EngineEffort, EngineRequest } from "./contract.js";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { linkSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -573,7 +574,7 @@ export async function createLocalReviewAdapter(input: {
   readonly providerImage: string;
   readonly computeImage: string;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly sandboxResources?: AnalysisContainerResources;
   readonly codexProfile?: string;
   readonly lockWaitSeconds?: number;
@@ -583,7 +584,7 @@ export async function createLocalReviewAdapter(input: {
   readonly environment?: NodeJS.ProcessEnv;
   readonly stateRoot: string;
 }): Promise<{
-  readonly adapter: EngineAdapter;
+  readonly adapter: EngineAdapter<EngineRequest>;
   readonly toolCallCounts: () => Readonly<Record<string, number>>;
   readonly cleanup: () => void;
 }> {
@@ -661,7 +662,7 @@ export async function createLocalReviewAdapter(input: {
     onToolEvent,
   };
   try {
-    let adapter: EngineAdapter;
+    let adapter: EngineAdapter<EngineRequest>;
     if (input.provider === "codex") {
       if (input.credential === "subscription") {
         // Mount the dedicated auth-only profile directory directly so rotated refresh tokens

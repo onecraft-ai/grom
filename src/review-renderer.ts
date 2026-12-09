@@ -1,3 +1,4 @@
+import type { EngineEffort } from "./engines/contract.js";
 import { isDeepStrictEqual } from "node:util";
 import { digestJson, engineProvider } from "./engines/contract.js";
 import type { PolicyCitationRejection } from "./policy-citation.js";
@@ -140,7 +141,7 @@ interface PublicationInput {
   readonly suppressedFindings?: readonly ReviewSuppressedFinding[];
   readonly suppressionSource?: StructurallyValidatedReview;
   readonly toolTrace?: readonly import("./engines/contract.js").JsonValue[];
-  readonly engineEffort?: "medium" | "high" | "xhigh";
+  readonly engineEffort?: EngineEffort;
   readonly publicationMode?: ReviewPublicationMode;
   readonly presentation: {
     readonly reconsideration?: {

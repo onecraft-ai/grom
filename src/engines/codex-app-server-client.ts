@@ -1,5 +1,10 @@
 import { GROM_VERSION } from "../version.js";
-import { digestJson, type EngineFailureCode, type JsonValue } from "./contract.js";
+import {
+  type EngineEffort,
+  digestJson,
+  type EngineFailureCode,
+  type JsonValue,
+} from "./contract.js";
 
 export interface CodexAppServerTransport {
   readonly messages: AsyncIterable<unknown>;
@@ -163,7 +168,8 @@ export async function runCodexAppServerTurn(input: {
   readonly prompt: string;
   readonly outputSchema: JsonValue;
   readonly tools: readonly CodexDynamicToolSpec[];
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly disableHostedWeb?: boolean;
+  readonly effort: EngineEffort;
   readonly signal: AbortSignal;
   readonly executeTool: (input: {
     readonly callId: string;
@@ -225,7 +231,7 @@ export async function runCodexAppServerTurn(input: {
           params: {
             model: input.model,
             cwd: input.cwd,
-            config: { web_search: "live" },
+            config: { web_search: input.disableHostedWeb === true ? "disabled" : "live" },
             approvalPolicy: "never",
             permissions: "grom-provider-control-plane",
             ephemeral: true,

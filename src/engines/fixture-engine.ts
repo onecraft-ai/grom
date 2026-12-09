@@ -4,9 +4,10 @@ import {
   type EngineAdapterResult,
   type EngineDescriptor,
   EngineExecutionError,
+  type EngineRequest,
+  planReviewSchemaId,
   engineAdapterProtocolVersion,
   type JsonValue,
-  type ReviewEngineRequest,
   reviewContractVersion,
   reviewSchemaId,
 } from "./contract.js";
@@ -62,8 +63,8 @@ export class FixtureReviewEngine implements EngineAdapter {
     model: "deterministic-fixture",
     credentialMode: "none",
     quotaVisibility: "not_applicable",
-    workflows: Object.freeze(["pull_request_review"] as const),
-    outputSchemaIds: Object.freeze([reviewSchemaId] as const),
+    workflows: Object.freeze(["pull_request_review", "plan_review"] as const),
+    outputSchemaIds: Object.freeze([reviewSchemaId, planReviewSchemaId] as const),
     requiredEnvironmentNames: Object.freeze([]),
     reviewProtocol: "repo_tools_v1",
   });
@@ -74,9 +75,28 @@ export class FixtureReviewEngine implements EngineAdapter {
     this.#scenario = structuredClone(scenario);
   }
 
-  async execute(request: ReviewEngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
+  async execute(request: EngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
     if (signal.aborted)
       throw new EngineExecutionError("fixture execution was cancelled", "cancelled");
+    if (request.workflow === "plan_review") {
+      return this.#result(
+        request,
+        {
+          verdict: "insufficient_evidence",
+          findings: [],
+          missing_prerequisites: [],
+          open_questions: [],
+          scope_assessment: "The deterministic fixture did not inspect the repository.",
+          coverage: {
+            verified_claims: [],
+            unverified_claims: ["The plan has not been verified against the base."],
+          },
+        },
+        [],
+      );
+    }
+    if (request.workflow !== "pull_request_review")
+      throw new EngineExecutionError("fixture workflow is unsupported", "unsupported_contract");
     const output = {
       schema_version: reviewContractVersion,
       installation_id: request.installationId,
@@ -137,11 +157,19 @@ export class FixtureReviewEngine implements EngineAdapter {
         success: true,
       })),
     ];
+    return this.#result(request, output, toolTrace);
+  }
+
+  #result(
+    request: EngineRequest,
+    output: JsonValue,
+    toolTrace: readonly JsonValue[],
+  ): EngineAdapterResult {
     return {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: request.workflow,
-      outputContractVersion: reviewContractVersion,
-      outputSchemaId: reviewSchemaId,
+      outputContractVersion: request.outputContractVersion,
+      outputSchemaId: request.outputSchemaId,
       engine: {
         adapterId: this.descriptor.adapterId,
         adapterVersion: this.descriptor.adapterVersion,

@@ -127,7 +127,7 @@ export interface ClaudeReviewRequest {
   readonly prompt: string;
   readonly baseInstructions: string;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: "low" | "medium" | "high" | "xhigh";
   readonly outputSchema: JsonValue;
   readonly tools: readonly ClaudeReviewToolSpec[];
   readonly disableHostedWeb?: boolean;

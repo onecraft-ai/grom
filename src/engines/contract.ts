@@ -13,11 +13,19 @@ export const triageContractVersion = "issue-analysis.v1" as const;
 export const triageSchemaId = "urn:grom:schema:issue-analysis:v1" as const;
 export const issueSpecificationContractVersion = "issue-specification.v2" as const;
 export const issueSpecificationSchemaId = "urn:grom:schema:issue-specification:v2" as const;
-export type EngineWorkflow = "pull_request_review" | "issue_triage" | "issue_specification";
+export const planReviewContractVersion = "plan-review.v1" as const;
+export const planReviewSchemaId = "urn:grom:schema:plan-review:v1" as const;
+export type EngineWorkflow =
+  | "pull_request_review"
+  | "issue_triage"
+  | "issue_specification"
+  | "plan_review";
+export type EngineEffort = "low" | "medium" | "high" | "xhigh";
 type EngineOutputSchemaId =
   | typeof reviewSchemaId
   | typeof triageSchemaId
-  | typeof issueSpecificationSchemaId;
+  | typeof issueSpecificationSchemaId
+  | typeof planReviewSchemaId;
 
 export type JsonValue =
   | null
@@ -276,10 +284,28 @@ export interface IssueSpecificationEngineRequest {
   readonly budgets: ReviewEngineRequest["budgets"];
 }
 
-export type EngineRequest =
+export interface PlanReviewEngineRequest
+  extends Omit<
+    TriageEngineRequest,
+    | "workflow"
+    | "outputContractVersion"
+    | "outputSchemaId"
+    | "installationId"
+    | "repository"
+    | "issueNumber"
+    | "routingAssignment"
+  > {
+  readonly workflow: "plan_review";
+  readonly outputContractVersion: typeof planReviewContractVersion;
+  readonly outputSchemaId: typeof planReviewSchemaId;
+}
+
+export type HostedEngineRequest =
   | ReviewEngineRequest
   | TriageEngineRequest
   | IssueSpecificationEngineRequest;
+
+export type EngineRequest = HostedEngineRequest | PlanReviewEngineRequest;
 
 export interface EngineUsage {
   readonly weightedTokens: number;
@@ -331,7 +357,8 @@ export interface EngineAdapterResult {
   readonly outputContractVersion:
     | typeof reviewContractVersion
     | typeof triageContractVersion
-    | typeof issueSpecificationContractVersion;
+    | typeof issueSpecificationContractVersion
+    | typeof planReviewContractVersion;
   readonly outputSchemaId: EngineOutputSchemaId;
   readonly engine: {
     readonly adapterId: string;
@@ -339,7 +366,7 @@ export interface EngineAdapterResult {
     readonly model: string;
     readonly credentialMode: string;
     readonly quotaVisibility: EngineDescriptor["quotaVisibility"];
-    readonly effort?: "medium" | "high" | "xhigh";
+    readonly effort?: EngineEffort;
   };
   readonly usage: EngineUsage;
   readonly responseDigest: string;
@@ -604,7 +631,8 @@ function assertDescriptorShape(value: unknown): asserts value is EngineDescripto
       (workflow) =>
         workflow === "pull_request_review" ||
         workflow === "issue_triage" ||
-        workflow === "issue_specification",
+        workflow === "issue_specification" ||
+        workflow === "plan_review",
     ) ||
     !Array.isArray(value.outputSchemaIds) ||
     value.outputSchemaIds.length === 0 ||
@@ -612,7 +640,8 @@ function assertDescriptorShape(value: unknown): asserts value is EngineDescripto
       (schema) =>
         schema === reviewSchemaId ||
         schema === triageSchemaId ||
-        schema === issueSpecificationSchemaId,
+        schema === issueSpecificationSchemaId ||
+        schema === planReviewSchemaId,
     ) ||
     !Array.isArray(value.requiredEnvironmentNames) ||
     !value.requiredEnvironmentNames.every((name) => typeof name === "string") ||
@@ -636,7 +665,7 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       ? ["pullRequestNumber", "baseSha", "headSha", "mergeBaseSha"]
       : value.workflow === "issue_triage" || value.workflow === "issue_specification"
         ? ["issueNumber", "baseSha"]
-        : [];
+        : ["baseSha"];
   assertExactKeys(
     value,
     [
@@ -649,8 +678,7 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       "attemptId",
       "attemptNumber",
       "idempotencyKey",
-      "installationId",
-      "repository",
+      ...(value.workflow === "plan_review" ? [] : ["installationId", "repository"]),
       ...workflowKeys,
       "policyHash",
       "configurationHash",
@@ -669,7 +697,7 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
     "unsupported_contract",
   );
   if (
-    !isRecord(value.repository) ||
+    (value.workflow !== "plan_review" && !isRecord(value.repository)) ||
     !isRecord(value.prompt) ||
     !isRecord(value.snapshot) ||
     !isRecord(value.requestedEngine) ||
@@ -680,12 +708,14 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       "unsupported_contract",
     );
   }
-  assertExactKeys(
-    value.repository,
-    ["id", "owner", "name"],
-    "request repository",
-    "unsupported_contract",
-  );
+  if (isRecord(value.repository)) {
+    assertExactKeys(
+      value.repository,
+      ["id", "owner", "name"],
+      "request repository",
+      "unsupported_contract",
+    );
+  }
   assertExactKeys(value.prompt, ["content", "digest"], "request prompt", "unsupported_contract");
   assertExactKeys(
     value.snapshot,
@@ -776,19 +806,20 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       throw new EngineExecutionError("review pass has invalid numbering", "unsupported_contract");
     }
   }
+  const subjectNumber =
+    value.workflow === "pull_request_review" ? value.pullRequestNumber : value.issueNumber;
   const strings = [
     value.invocationId,
     value.runId,
     value.attemptId,
     value.idempotencyKey,
-    value.installationId,
+    ...(isRecord(value.repository)
+      ? [value.installationId, value.repository.id, value.repository.owner, value.repository.name]
+      : []),
     value.baseSha,
     value.policyHash,
     value.configurationHash,
     value.contextManifestDigest,
-    value.repository.id,
-    value.repository.owner,
-    value.repository.name,
     value.prompt.content,
     value.prompt.digest,
     value.snapshot.path,
@@ -805,11 +836,11 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
     value.snapshot.kind !== "read_only_checkout" ||
     !Number.isSafeInteger(value.attemptNumber) ||
     Number(value.attemptNumber) < 1 ||
-    !("pullRequestNumber" in value || "issueNumber" in value) ||
-    !Number.isSafeInteger(
-      "pullRequestNumber" in value ? value.pullRequestNumber : value.issueNumber,
-    ) ||
-    Number("pullRequestNumber" in value ? value.pullRequestNumber : value.issueNumber) < 1 ||
+    (value.workflow !== "plan_review" &&
+      (!Number.isSafeInteger(subjectNumber) || Number(subjectNumber) < 1)) ||
+    (value.workflow === "plan_review" &&
+      (value.routingAssignment !== undefined ||
+        !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(String(value.baseSha)))) ||
     (value.workflow === "pull_request_review" &&
       (typeof value.headSha !== "string" ||
         value.headSha.length === 0 ||
@@ -912,6 +943,9 @@ function assertDescriptorMatchesRequest(
     (request.workflow === "issue_specification" &&
       (request.outputContractVersion !== issueSpecificationContractVersion ||
         request.outputSchemaId !== issueSpecificationSchemaId)) ||
+    (request.workflow === "plan_review" &&
+      (request.outputContractVersion !== planReviewContractVersion ||
+        request.outputSchemaId !== planReviewSchemaId)) ||
     !descriptor.workflows.includes(request.workflow) ||
     !descriptor.outputSchemaIds.includes(request.outputSchemaId) ||
     descriptor.adapterId !== request.requestedEngine.adapterId ||
@@ -1000,7 +1034,7 @@ export function assertEngineAdapterResult(
     result.outputContractVersion !== request.outputContractVersion ||
     result.outputSchemaId !== request.outputSchemaId ||
     (result.engine.effort !== undefined &&
-      !["medium", "high", "xhigh"].includes(String(result.engine.effort))) ||
+      !["low", "medium", "high", "xhigh"].includes(String(result.engine.effort))) ||
     (!descriptor.delegatedResultIdentity &&
       (result.engine.adapterId !== descriptor.adapterId ||
         result.engine.adapterVersion !== descriptor.adapterVersion ||

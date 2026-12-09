@@ -300,6 +300,16 @@ Exit codes: `0` a review was produced, whatever its verdict; `1` technical failu
 - The review consumes real provider usage on your key or subscription.
 - The verdict and findings are model output validated by the coordinator, not a CI gate.
 
+## Review an implementation plan locally
+
+```sh
+grom review-plan --repo . --base main --plan-file plan.md --task-file task.md --engine codex
+```
+
+The command reviews the plan before implementation. It reads a single committed base and verifies the plan's repository claims against that revision. With no `--base`, it checks the locally stored `origin/HEAD`, `main`, and `master` before falling back to `HEAD`. It uses the same local provider images and API-key or subscription credentials as `review-local`.
+
+The default Markdown report includes findings, prerequisites, open questions, and coverage with repository citations. Use `--json` for the `plan-review.v1` success or technical failure envelope. Exit code 0 means an assessment was produced with verdict `approve`, `revise`, or `insufficient_evidence`. Technical failures exit 1 and usage errors exit 2. Run `grom review-plan --help` for all options.
+
 ## Reproducible Local Benchmarks (`grom review-local`)
 
 These are eight sequential single-pass `grom review-local` runs over historical commit ranges of this repository, with every measured result listed, including the run that missed a real bug and the two that produced no review. Each run used the Codex provider with a ChatGPT subscription (`chatgpt_subscription`), model `gpt-6-sol`, `high` effort, GROM runner commit `5490559` (first row) or `0a2af8c` (rows 2–8), and local `grom-codex:dev` image `sha256:ec0247378417aabfd9684349ebde66835161f805cb04c6546ff4376f88f17c55`. A local run has no pull request description, so each review declared intent as missing.
