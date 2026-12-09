@@ -733,14 +733,27 @@ async function gitlinkPaths(
   });
 }
 
-async function initializeBareRepository(root: string, signal: AbortSignal): Promise<string> {
+async function initializeBareRepository(
+  root: string,
+  signal: AbortSignal,
+  objectFormat?: "sha256",
+): Promise<string> {
   const repositoryPath = join(root, "objects.git");
   try {
-    await execFileAsync("git", ["init", "--bare", repositoryPath], {
-      encoding: "utf8",
-      env: gitEnvironment(root),
-      signal,
-    });
+    await execFileAsync(
+      "git",
+      [
+        "init",
+        "--bare",
+        ...(objectFormat === undefined ? [] : [`--object-format=${objectFormat}`]),
+        repositoryPath,
+      ],
+      {
+        encoding: "utf8",
+        env: gitEnvironment(root),
+        signal,
+      },
+    );
   } catch (error) {
     throw gitFailure(["init"], error);
   }
@@ -902,25 +915,36 @@ async function materializeSource(input: {
 async function materializeSnapshot(input: {
   readonly sha: string;
   readonly knownSecrets: readonly string[];
+  readonly localOwnerPid?: number;
   readonly signal: AbortSignal;
   readonly acquire: (
     repositoryPath: string,
     root: string,
     ephemeralSecrets: string[],
   ) => Promise<void>;
-}): Promise<GitSnapshotSource> {
+}): Promise<
+  GitSnapshotSource & {
+    instructionSnapshot(): Promise<InstructionSnapshot>;
+    readonly omissions: readonly { readonly path: string; readonly reason: string }[];
+  }
+> {
   assertObjectId(input.sha, "snapshot SHA");
   const root = createAnalysisSnapshotDirectory("grom-git-snapshot-");
   chmodSync(root, 0o700);
+  if (input.localOwnerPid !== undefined) writeLocalOwnerMarker(root, input.localOwnerPid);
   try {
-    const repositoryPath = await initializeBareRepository(root, input.signal);
+    const repositoryPath = await initializeBareRepository(
+      root,
+      input.signal,
+      input.sha.length === 64 ? "sha256" : undefined,
+    );
     const ephemeralSecrets: string[] = [];
     await input.acquire(repositoryPath, root, ephemeralSecrets);
     const resolved = await git(repositoryPath, ["rev-parse", "refs/grom/head^{commit}"], {
       signal: input.signal,
     });
     if (resolved.trim() !== input.sha) {
-      throw new Error("fetched Git snapshot does not match GitHub authority");
+      throw new Error("fetched Git snapshot does not match the requested SHA");
     }
     const workspacePath = join(root, "workspace");
     await git(
@@ -932,11 +956,27 @@ async function materializeSnapshot(input: {
     if (!lstatSync(gitPointer).isFile()) throw new Error("exact-SHA worktree identity is invalid");
     rmSync(gitPointer, { force: true });
     chmodSync(workspacePath, 0o755);
-    await scanWorkspace(workspacePath, [...input.knownSecrets, ...ephemeralSecrets], input.signal);
+    const { omissions } = await scanWorkspace(
+      workspacePath,
+      [...input.knownSecrets, ...ephemeralSecrets],
+      input.signal,
+    );
     const sourcesAdvisory = readLocalSourcesAdvisory(workspacePath);
     let disposed = false;
     return {
       sha: input.sha,
+      instructionSnapshot: () =>
+        LocalGitInstructionSnapshot.create(repositoryPath, input.sha, input.signal),
+      omissions:
+        input.localOwnerPid === undefined
+          ? omissions
+          : [
+              ...omissions,
+              ...(await gitlinkPaths(repositoryPath, input.sha, input.signal)).map((path) => ({
+                path,
+                reason: "submodule_unavailable",
+              })),
+            ],
       workspacePath,
       ...(sourcesAdvisory === undefined ? {} : { sourcesAdvisory }),
       dispose: () => {
@@ -949,6 +989,34 @@ async function materializeSnapshot(input: {
     rmSync(root, { recursive: true, force: true });
     throw error;
   }
+}
+
+export async function createLocalGitSnapshot(input: {
+  readonly repositoryPath: string;
+  readonly sha: string;
+  readonly knownSecrets: readonly string[];
+  readonly signal: AbortSignal;
+}) {
+  const sourcePath = realpathSync(input.repositoryPath);
+  return await materializeSnapshot({
+    sha: input.sha,
+    knownSecrets: input.knownSecrets,
+    signal: input.signal,
+    localOwnerPid: process.pid,
+    acquire: async (repositoryPath, root) => {
+      await git(
+        repositoryPath,
+        [
+          "fetch",
+          "--no-tags",
+          "--no-recurse-submodules",
+          sourcePath,
+          `+${input.sha}:refs/grom/head`,
+        ],
+        { env: localGitEnvironment(gitEnvironment(root)), signal: input.signal },
+      );
+    },
+  });
 }
 
 export async function createLocalGitReviewSource(input: {

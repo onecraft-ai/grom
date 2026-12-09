@@ -53,6 +53,7 @@
     "schemas/issue-analysis.v1.schema.json",
     "schemas/issue-specification.v2.schema.json",
     "schemas/local-review.v1.schema.json",
+    "schemas/plan-review.v1.schema.json",
     "schemas/queue-diagnosis.v1.schema.json",
     "schemas/review.v5.schema.json"
   ],

@@ -1,15 +1,7 @@
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
-import {
-  type AnalysisContainerResources,
-  AnalysisContainerNotStartedError,
-  analysisContainerProcessFloorBytes,
-  analysisContainerTmpBytes,
-  resolveAnalysisContainerResources,
-  sweepAbandonedLocalContainers,
-} from "./analysis-container.js";
+import { sweepAbandonedLocalContainers } from "./analysis-container.js";
 import {
   type EngineEffort,
   engineEfforts,
@@ -24,14 +16,10 @@ import {
   reviewSchemaId,
 } from "./engines/contract.js";
 import {
-  assertClaudeImageRuntime,
   createLocalReviewAdapter,
-  defaultLocalReviewImage,
   type LocalReviewCredential,
   type LocalReviewProvider,
-  LocalReviewSetupError,
   localReviewSecrets,
-  resolveDigestPinnedImage,
   resolveLocalReviewProvider,
 } from "./engines/local-review-engine.js";
 import {
@@ -40,7 +28,7 @@ import {
   reducedFindingLocation,
   reducedFindingPointKey,
 } from "./finding-fingerprint.js";
-import { createLocalGitReviewSource, localGitEnvironment } from "./git-review-source.js";
+import { createLocalGitReviewSource } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
 import { buildLocalReviewContext, type LocalReviewBrief } from "./github-review-context.js";
 import {
@@ -66,6 +54,23 @@ import {
   validateContextManifest,
   validateReviewOutput,
 } from "./review-validation.js";
+import {
+  defaultLocalReviewIo,
+  failureCode,
+  failureReason,
+  parseLocalReviewFlags,
+  parseLocalReviewLimits,
+  readRegularTextFile,
+  redactSecrets,
+  repositoryTopLevel,
+  resolveCommit,
+  resolveEffectiveSandbox,
+  resolveLocalReviewImages,
+  type ReviewLocalDependencies,
+  ReviewLocalFailure,
+  type ReviewLocalIo,
+} from "./local-review-helpers.js";
+export type { ReviewLocalDependencies, ReviewLocalIo } from "./local-review-helpers.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
 export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
@@ -192,67 +197,15 @@ export function parseReviewLocalArguments(
   values: readonly string[],
 ): ReviewLocalOptions | "help" | null {
   if (values.some((value) => value === "--help" || value === "-h")) return "help";
-  const flags = new Map<string, string>();
-  const positionals: string[] = [];
-  let pull = false;
-  for (let index = 0; index < values.length; index += 1) {
-    const token = values[index] ?? "";
-    if (!token.startsWith("-")) {
-      if (token.length === 0) return null;
-      positionals.push(token);
-      continue;
-    }
-    if (token === "--pull") {
-      if (pull) return null;
-      pull = true;
-      continue;
-    }
-    const separator = token.indexOf("=");
-    const name = separator === -1 ? token : token.slice(0, separator);
-    if (!valueFlags.has(name) || flags.has(name)) return null;
-    let value: string | undefined;
-    if (separator === -1) {
-      index += 1;
-      value = values[index];
-      if (value?.startsWith("--")) return null;
-    } else {
-      value = token.slice(separator + 1);
-    }
-    if (!value) return null;
-    const allowed = enumFlags[name];
-    if (allowed !== undefined && !allowed.includes(value)) return null;
-    flags.set(name, value);
-  }
+  const parsed = parseLocalReviewFlags(values, valueFlags, enumFlags, ["--pull"]);
+  if (parsed === null) return null;
+  const { flags, positionals, switches } = parsed;
   const [base, head] = positionals;
   if (positionals.length !== 2 || base === undefined || head === undefined) return null;
   const repository = parseRepositoryLabel(flags.get("--repository") ?? "local/repository");
   if (repository === null) return null;
-  const parseIntInRange = (flag: string, min: number, max: number): number | undefined | null => {
-    const raw = flags.get(flag);
-    if (raw === undefined) return undefined;
-    if (!/^(?:0|[1-9][0-9]*)$/u.test(raw)) return null;
-    const parsed = Number(raw);
-    return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
-  };
-  const minMemoryMb = Math.ceil(
-    (analysisContainerTmpBytes + analysisContainerProcessFloorBytes + 1024 * 1024) / (1024 * 1024),
-  );
-  const lockWaitSeconds = parseIntInRange("--lock-wait", 0, 86_400);
-  if (lockWaitSeconds === null) return null;
-  const memoryMb = parseIntInRange("--memory-mb", minMemoryMb, 1_048_576);
-  if (memoryMb === null) return null;
-  const pidsLimit = parseIntInRange("--pids-limit", 1, 1_048_576);
-  if (pidsLimit === null) return null;
-  const rawCpus = flags.get("--cpus");
-  let cpus: number | undefined;
-  if (rawCpus !== undefined) {
-    if (!/^(?:[1-9][0-9]*|0?\.[0-9]*[1-9][0-9]*|[1-9][0-9]*\.[0-9]+)$/u.test(rawCpus)) {
-      return null;
-    }
-    const parsed = Number(rawCpus);
-    if (!Number.isFinite(parsed) || parsed <= 0) return null;
-    cpus = parsed;
-  }
+  const resources = parseLocalReviewLimits(flags);
+  if (resources === null) return null;
   const optional = <K extends string>(key: K, flag: string) => {
     const value = flags.get(flag);
     return value === undefined ? {} : ({ [key]: value } as Record<K, string>);
@@ -264,7 +217,7 @@ export function parseReviewLocalArguments(
     ...(optional("engine", "--engine") as { engine?: LocalReviewProvider }),
     ...(optional("credential", "--credential") as { credential?: LocalReviewCredential }),
     ...optional("codexProfile", "--codex-profile"),
-    ...(lockWaitSeconds === undefined ? {} : { lockWaitSeconds }),
+    ...resources,
     ...optional("model", "--model"),
     ...(optional("effort", "--effort") as { effort?: EngineEffort }),
     ...(optional("language", "--language") as { language?: OutputLanguage }),
@@ -273,12 +226,9 @@ export function parseReviewLocalArguments(
     ...optional("authorNotesFile", "--author-notes-file"),
     ...optional("priorReview", "--prior-review"),
     format: flags.get("--format") === "json" ? "json" : "markdown",
-    ...(memoryMb === undefined ? {} : { memoryMb }),
-    ...(cpus === undefined ? {} : { cpus }),
-    ...(pidsLimit === undefined ? {} : { pidsLimit }),
     ...optional("image", "--image"),
     ...optional("computeImage", "--compute-image"),
-    pull,
+    pull: switches.has("--pull"),
     repository,
   };
 }
@@ -291,75 +241,6 @@ function parseRepositoryLabel(
   if (parts.length !== 2 || !owner || !name) return null;
   if (!/^[A-Za-z0-9._-]+$/u.test(owner) || !/^[A-Za-z0-9._-]+$/u.test(name)) return null;
   return { owner, name };
-}
-
-export interface ReviewLocalIo {
-  readonly stdout: (text: string) => void;
-  readonly stderr: (text: string) => void;
-}
-
-export interface ReviewLocalDependencies {
-  readonly environment?: NodeJS.ProcessEnv;
-  readonly cwd?: string;
-  readonly now?: () => number;
-  readonly resolveImage?: typeof resolveDigestPinnedImage;
-  readonly assertImageRuntime?: typeof assertClaudeImageRuntime;
-  readonly createAdapter?: typeof createLocalReviewAdapter;
-  readonly sweepLocalContainers?: typeof sweepAbandonedLocalContainers;
-}
-
-const defaultIo: ReviewLocalIo = {
-  stdout: (text) => process.stdout.write(text),
-  stderr: (text) => process.stderr.write(text),
-};
-
-class ReviewLocalFailure extends Error {}
-
-function resolveCommit(repositoryPath: string, revision: string): string {
-  const result = spawnSync(
-    "git",
-    ["rev-parse", "--verify", "--quiet", "--end-of-options", `${revision}^{commit}`],
-    { cwd: repositoryPath, encoding: "utf8", shell: false, env: localGitEnvironment(process.env) },
-  );
-  const sha = result.status === 0 ? result.stdout.trim() : "";
-  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(sha)) {
-    throw new ReviewLocalFailure(
-      `revision ${JSON.stringify(revision)} does not resolve to a commit in ${repositoryPath}`,
-    );
-  }
-  return sha;
-}
-
-// Check the opened descriptor so a FIFO cannot block the CLI and a path swap cannot bypass the check.
-function readRegularTextFile(flag: string, path: string): string {
-  let bytes: Buffer;
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) {
-      throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is not a regular file`);
-    }
-    bytes = readFileSync(fd);
-  } catch (error) {
-    if (error instanceof ReviewLocalFailure) throw error;
-    const code = (error as NodeJS.ErrnoException).code;
-    throw new ReviewLocalFailure(
-      `${flag} ${JSON.stringify(path)} cannot be read${code === undefined ? "" : ` (${code})`}`,
-    );
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is not valid UTF-8 text`);
-  }
-  if (text.trim().length === 0) {
-    throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is empty`);
-  }
-  return text;
 }
 
 const localFindingIdentity = { installationId: "1", repositoryId: "1", subjectNumber: 1 };
@@ -450,43 +331,9 @@ function readPriorReview(path: string, repository: string, baseSha: string) {
   return { headSha: envelope.headSha, round, findings: [...findings.values()], seenPoints };
 }
 
-function repositoryTopLevel(path: string): string {
-  const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-    cwd: path,
-    encoding: "utf8",
-    shell: false,
-    env: localGitEnvironment(process.env),
-  });
-  const topLevel = result.status === 0 ? result.stdout.trim() : "";
-  if (result.error !== undefined || topLevel.length === 0) {
-    // Git's own reason matters: "dubious ownership" needs a different fix than a wrong path.
-    const reason = (result.error?.message ?? result.stderr ?? "").trim();
-    throw new ReviewLocalFailure(
-      `${path} is not a usable Git checkout${reason.length === 0 ? "" : `: ${reason}`}`,
-    );
-  }
-  return topLevel;
-}
-
 function withoutConfidence(finding: ReviewFindingV5): Record<string, unknown> {
   const { confidence: _confidence, ...published } = finding;
   return published;
-}
-
-function failureReason(error: unknown): string {
-  if (error instanceof EngineExecutionError) {
-    return `engine failure ${error.code}: ${error.message}${
-      error.operatorDiagnostic === null ? "" : ` (${error.operatorDiagnostic})`
-    }`;
-  }
-  if (error instanceof ReviewWorkflowError) return `${error.code}: ${error.message}`;
-  // Operator-fixable setup problems (LocalReviewSetupError) carry the full actionable text.
-  if (error instanceof Error) return error.message;
-  return "unknown error";
-}
-
-function redactSecrets(text: string, secrets: readonly string[]): string {
-  return secrets.reduce((current, secret) => current.split(secret).join("[redacted]"), text);
 }
 
 function redactTraceValue(value: JsonValue, secrets: readonly string[]): JsonValue {
@@ -496,47 +343,6 @@ function redactTraceValue(value: JsonValue, secrets: readonly string[]): JsonVal
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => [key, redactTraceValue(item, secrets)]),
   );
-}
-
-function failureCode(error: unknown): string {
-  if (error instanceof EngineExecutionError) return error.code;
-  if (error instanceof ReviewWorkflowError) return error.code;
-  if (error instanceof AnalysisContainerNotStartedError) return "container_not_started";
-  if (error instanceof LocalReviewSetupError) return "setup_error";
-  if (
-    error instanceof Error &&
-    "code" in error &&
-    typeof (error as { readonly code?: unknown }).code === "string"
-  ) {
-    return (error as { readonly code: string }).code;
-  }
-  return "local_review_failed";
-}
-
-function resolveEffectiveSandbox(
-  base: AnalysisContainerResources,
-  options: ReviewLocalOptions,
-): AnalysisContainerResources {
-  if (
-    options.memoryMb === undefined &&
-    options.cpus === undefined &&
-    options.pidsLimit === undefined
-  ) {
-    return base;
-  }
-  const memoryBytes =
-    options.memoryMb === undefined ? base.memoryBytes : options.memoryMb * 1024 * 1024;
-  const maxWorkspace = Math.max(
-    1024 * 1024,
-    memoryBytes - base.tmpBytes - analysisContainerProcessFloorBytes,
-  );
-  return resolveAnalysisContainerResources({
-    ...base,
-    memoryBytes,
-    workspaceBytes: Math.min(base.workspaceBytes, maxWorkspace),
-    ...(options.cpus === undefined ? {} : { cpus: options.cpus }),
-    ...(options.pidsLimit === undefined ? {} : { pidsLimit: options.pidsLimit }),
-  });
 }
 
 function toolBreakdown(counts: Readonly<Record<string, number>>): {
@@ -580,13 +386,11 @@ function tokenSummary(usage: EngineAdapterResult["usage"]): string {
 
 export async function runReviewLocal(
   options: ReviewLocalOptions,
-  io: ReviewLocalIo = defaultIo,
+  io: ReviewLocalIo = defaultLocalReviewIo,
   dependencies: ReviewLocalDependencies = {},
 ): Promise<number> {
   const environment = dependencies.environment ?? process.env;
   const now = dependencies.now ?? Date.now;
-  const resolveImage = dependencies.resolveImage ?? resolveDigestPinnedImage;
-  const assertImageRuntime = dependencies.assertImageRuntime ?? assertClaudeImageRuntime;
   const createAdapter = dependencies.createAdapter ?? createLocalReviewAdapter;
   const startedAtMs = now();
   const progress = (line: string): void => io.stderr(`review-local: ${line}\n`);
@@ -680,24 +484,13 @@ export async function runReviewLocal(
         runtime,
         environment,
       }));
-      const imageRuntime = provider === "claude" ? { runtime } : {};
       progress("resolving images");
-      providerImage = resolveImage({
-        ...(options.image === undefined ? {} : { image: options.image }),
-        defaultTag: defaultLocalReviewImage(provider, runtime),
-        pull: options.pull,
-        ...imageRuntime,
-      });
-      if (provider === "claude") assertImageRuntime({ image: providerImage, runtime });
-      computeImage =
-        options.computeImage === undefined
-          ? providerImage
-          : resolveImage({
-              image: options.computeImage,
-              defaultTag: defaultLocalReviewImage(provider, runtime),
-              pull: options.pull,
-              ...imageRuntime,
-            });
+      ({ providerImage, computeImage } = resolveLocalReviewImages(
+        provider,
+        runtime,
+        options,
+        dependencies,
+      ));
     } finally {
       resolveMs = Math.max(0, now() - resolveStartedMs);
     }

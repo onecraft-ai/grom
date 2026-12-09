@@ -8,6 +8,7 @@ import {
   type AgenticTurnDriver,
   issueAnalysisInstructions,
   issueSpecificationInstructions,
+  planReviewInstructions,
   leadReviewInstructions,
   runAgenticReview,
 } from "./agentic-review-runner.js";
@@ -28,17 +29,16 @@ import {
   EngineExecutionError,
   type EngineRequest,
   engineAdapterProtocolVersion,
-  issueSpecificationContractVersion,
   issueSpecificationSchemaId,
-  reviewContractVersion,
+  planReviewSchemaId,
   reviewSchemaId,
-  triageContractVersion,
   triageSchemaId,
 } from "./contract.js";
 import {
   canonicalAgenticReviewTurnOutputSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
+  planReviewTurnOutputSchema,
 } from "./review-schemas.js";
 
 interface ClaudeSubscriptionEngineOptions {
@@ -151,11 +151,13 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
         "pull_request_review",
         "issue_triage",
         "issue_specification",
+        "plan_review",
       ] as const),
       outputSchemaIds: Object.freeze([
         reviewSchemaId,
         triageSchemaId,
         issueSpecificationSchemaId,
+        planReviewSchemaId,
       ] as const),
       requiredEnvironmentNames: Object.freeze(access.requiredEnvironmentNames),
       reviewProtocol: "repo_tools_v1",
@@ -194,13 +196,17 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
             ? leadReviewInstructions
             : request.workflow === "issue_triage"
               ? issueAnalysisInstructions
-              : issueSpecificationInstructions,
+              : request.workflow === "plan_review"
+                ? planReviewInstructions
+                : issueSpecificationInstructions,
         outputSchema:
           request.workflow === "pull_request_review"
             ? canonicalAgenticReviewTurnOutputSchema
             : request.workflow === "issue_triage"
               ? canonicalIssueAnalysisOutputSchema
-              : canonicalIssueSpecificationOutputSchema,
+              : request.workflow === "plan_review"
+                ? planReviewTurnOutputSchema
+                : canonicalIssueSpecificationOutputSchema,
         computeImage: options.computeImage ?? options.image,
         // The control plane receives provider credentials by design; repository compute and tool
         // arguments must reject them along with the controller secrets.
@@ -251,18 +257,8 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
     return {
       protocolVersion: engineAdapterProtocolVersion,
       workflow: request.workflow,
-      outputContractVersion:
-        request.workflow === "pull_request_review"
-          ? reviewContractVersion
-          : request.workflow === "issue_triage"
-            ? triageContractVersion
-            : issueSpecificationContractVersion,
-      outputSchemaId:
-        request.workflow === "pull_request_review"
-          ? reviewSchemaId
-          : request.workflow === "issue_triage"
-            ? triageSchemaId
-            : issueSpecificationSchemaId,
+      outputContractVersion: request.outputContractVersion,
+      outputSchemaId: request.outputSchemaId,
       engine: {
         adapterId: this.descriptor.adapterId,
         adapterVersion: this.descriptor.adapterVersion,

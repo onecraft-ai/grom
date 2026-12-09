@@ -9,6 +9,7 @@ import {
   type EngineAdapterResult,
   type EngineDescriptor,
   type EngineRequest,
+  type HostedEngineRequest,
   type EngineWorkflow,
   engineAdapterProtocolVersion,
   executeEngine,
@@ -55,7 +56,7 @@ interface ProviderAssignmentRequest {
 
 type ProviderFactory = (model: string, effort: EngineEffort) => EngineAdapter<EngineRequest>;
 
-function profileFor(workflow: EngineWorkflow): EngineProfile {
+function profileFor(workflow: HostedEngineRequest["workflow"]): EngineProfile {
   switch (workflow) {
     case "issue_triage":
       return "triage";
@@ -89,7 +90,7 @@ function fallbackProvider(policy: GromConfig["engine"], primary: EngineProvider)
   return policy.fallback.provider;
 }
 
-function subjectNumber(request: EngineRequest): number {
+function subjectNumber(request: HostedEngineRequest): number {
   return request.workflow === "pull_request_review"
     ? request.pullRequestNumber
     : request.issueNumber;
@@ -102,7 +103,10 @@ function eligibleProviders(policy: GromConfig["engine"]): readonly EngineProvide
   );
 }
 
-function weightedProvider(request: EngineRequest, policy: GromConfig["engine"]): EngineProvider {
+function weightedProvider(
+  request: HostedEngineRequest,
+  policy: GromConfig["engine"],
+): EngineProvider {
   if (policy.routing.mode === "fixed") return policy.routing.provider;
   const candidates = eligibleProviders(policy);
   const total = candidates.reduce((sum, provider) => sum + policy.routing.weights[provider], 0);
@@ -241,7 +245,7 @@ export class ProviderRoutingEngine implements EngineAdapter<EngineRequest> {
     }
   }
 
-  resolveProvider(request: EngineRequest): EngineProvider {
+  resolveProvider(request: HostedEngineRequest): EngineProvider {
     const policy = this.#policies.get(request.configurationHash) ?? this.#defaultPolicy;
     const proposedProvider = weightedProvider(request, policy);
     // Disabled stickiness means the subject is never pinned: each admitted run is chosen by the
@@ -264,6 +268,11 @@ export class ProviderRoutingEngine implements EngineAdapter<EngineRequest> {
   }
 
   async execute(request: EngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
+    if (request.workflow === "plan_review")
+      throw new EngineExecutionError(
+        "plan review requires a local adapter",
+        "unsupported_contract",
+      );
     const policy = this.#policies.get(request.configurationHash) ?? this.#defaultPolicy;
     const routingMode = policy.routing.mode;
     const routingWeights = policy.routing.weights;
@@ -402,7 +411,7 @@ export class ProviderRoutingEngine implements EngineAdapter<EngineRequest> {
   }
 
   #recordAssignment(
-    request: EngineRequest,
+    request: HostedEngineRequest,
     provider: EngineProvider,
     policy: GromConfig["engine"],
     fallback: boolean,

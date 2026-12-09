@@ -22,6 +22,7 @@ Usage:
   grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
   grom queue replay --verify [--repo <owner/name|id>]
   grom queue plan <mirror-path> <base-sha> <pr-number>=<head-sha>...
+  grom review-plan --plan-file <path> [--repo <path>] [--base <ref>]
   grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
       [--credential api_key|subscription|gateway] [--model <id>]
       [--effort low|medium|high|xhigh] [--config <path>] [--format markdown|json]
@@ -265,6 +266,17 @@ if (isHelp) {
 } else if (firstArg === "queue") {
   const { runQueueCommand } = await import("./queue-command.js");
   process.exitCode = await runQueueCommand(args.slice(1));
+} else if (firstArg === "review-plan") {
+  const reviewPlan = await import("./review-plan.js");
+  const parsed = reviewPlan.parseReviewPlanArguments(args.slice(1));
+  if (parsed === "help") {
+    process.stdout.write(reviewPlan.reviewPlanUsage);
+  } else if (parsed === null) {
+    process.stderr.write(reviewPlan.reviewPlanUsage);
+    process.exitCode = 2;
+  } else {
+    process.exitCode = await reviewPlan.runReviewPlan(parsed);
+  }
 } else if (firstArg === "review-local") {
   const reviewLocal = await import("./review-local.js");
   const parsed = reviewLocal.parseReviewLocalArguments(args.slice(1));

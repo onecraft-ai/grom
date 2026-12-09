@@ -4,7 +4,7 @@ import {
   type EngineAdapter,
   type EngineAdapterResult,
   engineProvider,
-  type EngineRequest,
+  type HostedEngineRequest,
 } from "./engines/contract.js";
 import type { CoordinatorRepository, JsonObject } from "./storage/repository.js";
 import { randomUUID } from "node:crypto";
@@ -33,7 +33,7 @@ interface QuotaObservationEvent {
   readonly runId: string;
   readonly invocationId: string;
   readonly repositoryId: string;
-  readonly workflow: EngineRequest["workflow"];
+  readonly workflow: HostedEngineRequest["workflow"];
   readonly visibility: "readable" | "unreadable" | "not_applicable";
   readonly usedPercent: number | null;
   readonly limitReached: boolean | null;
@@ -44,7 +44,7 @@ interface TerminalUsageEvent {
   readonly runId: string;
   readonly invocationId: string;
   readonly repositoryId: string;
-  readonly workflow: EngineRequest["workflow"];
+  readonly workflow: HostedEngineRequest["workflow"];
   readonly provider: "codex" | "claude";
   readonly model: string;
   readonly effort: EngineEffort;
@@ -58,9 +58,9 @@ export const defaultUnreadableQuotaPolicy: UnreadableQuotaPolicy = Object.freeze
   instanceLimit: 12,
 });
 
-export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
+export class QuotaAwareEngine implements EngineAdapter<HostedEngineRequest> {
   readonly descriptor;
-  readonly #delegate: EngineAdapter<EngineRequest>;
+  readonly #delegate: EngineAdapter<HostedEngineRequest>;
   readonly #repository: CoordinatorRepository;
   readonly #policy: UnreadableQuotaPolicy;
   readonly #now: () => number;
@@ -69,7 +69,7 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
   readonly #onTerminalUsage: (result: TerminalUsageEvent) => void;
 
   constructor(options: {
-    readonly delegate: EngineAdapter<EngineRequest>;
+    readonly delegate: EngineAdapter<HostedEngineRequest>;
     readonly repository: CoordinatorRepository;
     readonly policy?: UnreadableQuotaPolicy;
     readonly now?: () => number;
@@ -104,7 +104,7 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
     this.#configurationPolicies.set(configurationHash, Object.freeze({ ...policy }));
   }
 
-  async execute(request: EngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
+  async execute(request: HostedEngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
     const reservedAtMs = this.#now();
     const provider =
       request.routingAssignment?.provider ?? engineProvider(this.descriptor.adapterId);
@@ -119,7 +119,7 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
     let startupFailure: EngineExecutionError | null = null;
     if (this.#delegate.observeQuota !== undefined) {
       let observation:
-        | Awaited<ReturnType<NonNullable<EngineAdapter<EngineRequest>["observeQuota"]>>>
+        | Awaited<ReturnType<NonNullable<EngineAdapter<HostedEngineRequest>["observeQuota"]>>>
         | undefined;
       try {
         observation = await this.#delegate.observeQuota(request, signal);
@@ -368,11 +368,11 @@ export class QuotaAwareEngine implements EngineAdapter<EngineRequest> {
 }
 
 export function registerEngineQuotaPolicy(
-  engine: EngineAdapter<EngineRequest>,
+  engine: EngineAdapter<HostedEngineRequest>,
   configurationHash: string,
   policy: UnreadableQuotaPolicy,
 ): void {
-  const configurable = engine as EngineAdapter<EngineRequest> & {
+  const configurable = engine as EngineAdapter<HostedEngineRequest> & {
     registerConfigurationPolicy?: (
       configurationHash: string,
       policy: UnreadableQuotaPolicy,

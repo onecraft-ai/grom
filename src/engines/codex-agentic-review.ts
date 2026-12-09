@@ -240,6 +240,7 @@ export class CodexTurnDriver implements AgenticTurnDriver {
           prompt: input.prompt,
           outputSchema: input.outputSchema,
           tools: input.tools,
+          ...(input.disableHostedWeb === true ? { disableHostedWeb: true } : {}),
           effort: this.#options.effort,
           signal: input.signal,
           executeTool: input.executeTool,
