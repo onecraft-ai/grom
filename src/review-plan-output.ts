@@ -225,8 +225,21 @@ export async function validatePlanReviewResult(input: {
   return report;
 }
 
+function stripTerminalControlChars(text: string): string {
+  let result = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    const isControl =
+      (code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
+    if (!isControl) {
+      result += text[index];
+    }
+  }
+  return result;
+}
+
 function escaped(text: string): string {
-  return text
+  return stripTerminalControlChars(text)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")

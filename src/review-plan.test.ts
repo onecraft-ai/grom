@@ -14,7 +14,7 @@ import { digestJson, type JsonValue } from "./engines/contract.js";
 import { FixtureReviewEngine } from "./engines/fixture-engine.js";
 import { planReviewTurnOutputSchema } from "./engines/review-schemas.js";
 import { resolveDefaultBase, type ReviewLocalDependencies } from "./local-review-helpers.js";
-import { isPlanReviewReport } from "./review-plan-output.js";
+import { isPlanReviewReport, renderPlanReview } from "./review-plan-output.js";
 import { parseReviewPlanArguments, runReviewPlan } from "./review-plan.js";
 
 const cliPath = fileURLToPath(new URL("./cli.js", import.meta.url));
@@ -561,4 +561,46 @@ test("approval needs cited coverage, and a material gap remains visible in Markd
   assert.equal(uncertain.code, 0, uncertain.stdout);
   assert.match(uncertain.stdout, /insufficient_evidence/u);
   assert.match(uncertain.stdout, /Unverified claims\n\n- The migration ordering/u);
+});
+
+test("renderPlanReview strips terminal control characters while preserving tabs and newlines", () => {
+  const rendered = renderPlanReview(
+    {
+      schema_version: "plan-review.v1",
+      status: "success",
+      base_sha: "a".repeat(40),
+      verdict: "approve",
+      findings: [],
+      missing_prerequisites: [],
+      open_questions: [],
+      scope_assessment: "Line 1\n\tIndented\u001b[31mRed\u0007\u009bReset\r",
+      coverage: {
+        verified_claims: [
+          {
+            claim: "Claim\u001b]0;title\u0007",
+            evidence: [
+              {
+                kind: "repository",
+                path: "src/app.ts",
+                evidence_id: "ev-1",
+                content_digest: "b".repeat(64),
+                start_line: 1,
+                end_line: 2,
+                quote: "ok",
+              },
+            ],
+          },
+        ],
+        unverified_claims: [],
+      },
+      usage: { weighted_tokens: 100, tool_calls: 1 },
+      diagnostics: { duration_ms: 10 },
+    },
+    "en",
+  );
+  assert.match(rendered, /Line 1\n\tIndented\[31mRedReset/u);
+  assert.equal(rendered.includes("\u001b"), false);
+  assert.equal(rendered.includes("\u0007"), false);
+  assert.equal(rendered.includes("\u009b"), false);
+  assert.equal(rendered.includes("\r"), false);
 });
