@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-09
+
+### Fixed
+- **Legacy pre-0.16 database compatibility for migration `0002_effort_low.sql`:** Normalized `model_invocations` inside the migration 2 transaction before executing the immutable `migrations/0002_effort_low.sql` script—dropping the retired `correction_pass` column, verifying exact positional column alignment against `0001_initial.sql` (failing closed otherwise), and removing unreferenced retired `workflow = 'issue_implementation'` rows (rolling back via `PRAGMA foreign_key_check` if referenced). Added a legacy schema fixture (`fixtures/migrations/legacy-pre-0.16/schema.sql`) and an architecture gate banning `SELECT *` in migrations except the pinned `0002_effort_low.sql`.
+
+### Changed
+- **Linux `/usr/bin/docker` support:** On Linux, `trustedDockerExecutable()` now probes `["/usr/local/bin/docker", "/usr/bin/docker"]` in fixed order (never `PATH`), falling back only on `ENOENT` and failing closed immediately on any untrusted existing candidate; macOS continues to require the signed OrbStack entry at `/usr/local/bin/docker`.
+- **Higher PNG attachment count limit:** Raised `grom review-local --artifact` from 8 to 20 PNGs per run while preserving the 3,750,000 bytes/file, 16 MiB total raw bytes, and 8,000 × 8,000 px per-side limits.
+
 ## [0.26.0] - 2026-12-09
 
 ### Added
