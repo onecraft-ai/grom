@@ -11,7 +11,7 @@ import {
   runClaudeReviewTurn,
   serveClaudeReviewSession,
 } from "./claude-review-runner.js";
-import { ToolBridge, zeroTurnUsage } from "./claude-tool-bridge.js";
+import { redact, ToolBridge, zeroTurnUsage } from "./claude-tool-bridge.js";
 
 function shapeOf(name: string) {
   const spec = repositoryDynamicTools.find((tool) => tool.name === name);
@@ -370,6 +370,62 @@ test("the Stop hook keeps the same Claude session running until the coordinator 
   });
   await pending;
   assert.deepEqual(await stop(), {});
+});
+
+test("Claude MCP surfaces artifact metadata and an image in a single tool result", async (t) => {
+  const image = { mimeType: "image/png", data: "iVBORw0KGgo+/fixture" } as const;
+  const spec = {
+    name: "artifact_view",
+    description: "View PNG",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  } as const;
+  let bridge: ToolBridge;
+  bridge = new ToolBridge((line) => {
+    const call = JSON.parse(line) as Record<string, unknown>;
+    assert.equal(call.tool, spec.name);
+    assert.deepEqual(call.arguments, { id: "artifact-1" });
+    bridge.settle({
+      type: "tool_result",
+      id: String(call.id),
+      content: "PNG metadata",
+      image,
+      success: true,
+      review_completion_authorized: false,
+    });
+  });
+  let server: McpSdkServerConfigWithInstance | undefined;
+  await runClaudeReviewTurn({
+    request: { ...reviewRequest, tools: [spec] },
+    bridge,
+    executable: "/opt/grom/claude",
+    query: ((parameters: {
+      options: { mcpServers: Record<string, McpSdkServerConfigWithInstance> };
+    }) => {
+      server = parameters.options.mcpServers.grom;
+      return messages({
+        init: { tools: ["WebSearch", "WebFetch", "StructuredOutput", "mcp__grom__artifact_view"] },
+      });
+    }) as never,
+  });
+  assert.ok(server);
+  const instance = server.instance;
+  const client = new Client({ name: "test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([instance.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {
+    await client.close();
+    await instance.close();
+  });
+  const result = await client.callTool({ name: spec.name, arguments: { id: "artifact-1" } });
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.content, [
+    { type: "text", text: "PNG metadata" },
+    { type: "image", ...image },
+  ]);
+  assert.equal(
+    redact(`bad PNG data:image/png;base64,${image.data}`),
+    "bad PNG data:image/png;base64,[image redacted]",
+  );
 });
 
 test("Claude MCP forwards an invalid completion call to the shared state machine without repairing it locally", async (t) => {

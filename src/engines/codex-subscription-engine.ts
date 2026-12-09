@@ -29,6 +29,7 @@ import {
   issueSpecificationSchemaId,
   planReviewSchemaId,
   type JsonValue,
+  type LocalReviewArtifact,
   reviewSchemaId,
   triageSchemaId,
 } from "./contract.js";
@@ -55,6 +56,7 @@ interface CodexSubscriptionEngineOptions {
   readonly effort: EngineEffort;
   readonly forbiddenCredentialValues: readonly string[];
   readonly computeForbiddenCredentialValues?: readonly string[];
+  readonly operatorArtifacts?: readonly LocalReviewArtifact[];
   readonly runner?: AnalysisContainerRunner;
   readonly now?: () => number;
   readonly computeImage?: string;
@@ -558,6 +560,9 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
         ...(options.computeForbiddenCredentialValues === undefined
           ? {}
           : { computeForbiddenCredentialValues: options.computeForbiddenCredentialValues }),
+        ...(options.operatorArtifacts === undefined
+          ? {}
+          : { operatorArtifacts: options.operatorArtifacts }),
         outputSchema: codexAgenticReviewOutputSchema,
         ...(options.sandboxResources === undefined
           ? {}

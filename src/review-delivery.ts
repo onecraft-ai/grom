@@ -763,6 +763,7 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
           engine: result.engine,
           diff,
           knownSecrets,
+          evidenceObservations: result.evidenceObservations ?? [],
         });
         validationDurationMs += now() - startedAtMs;
         return outcome;

@@ -140,6 +140,7 @@ export type AnalysisContainerRequest = {
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
   readonly allowExecutableTemp?: boolean;
+  readonly disableContainerLogging?: boolean;
   readonly writableWorkspace?: {
     readonly maxBytes: number;
   };
@@ -660,6 +661,7 @@ export function analysisContainerCreateArguments(
   const createArgs = [
     "create",
     "--rm",
+    ...(request.disableContainerLogging === true ? ["--log-driver", "none"] : []),
     "--name",
     name,
     "--label",

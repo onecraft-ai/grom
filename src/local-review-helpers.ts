@@ -26,10 +26,12 @@ export function parseLocalReviewFlags(
   valueFlags: ReadonlySet<string>,
   enumFlags: Readonly<Record<string, readonly string[]>>,
   booleanFlags: readonly string[],
+  repeatableFlags: readonly string[] = [],
 ) {
   const flags = new Map<string, string>();
   const positionals: string[] = [];
   const switches = new Set<string>();
+  const repeatable = new Map<string, string[]>();
   for (let index = 0; index < values.length; index += 1) {
     const token = values[index] ?? "";
     if (!token.startsWith("-")) {
@@ -44,7 +46,8 @@ export function parseLocalReviewFlags(
     }
     const separator = token.indexOf("=");
     const name = separator === -1 ? token : token.slice(0, separator);
-    if (!valueFlags.has(name) || flags.has(name)) return null;
+    const isRepeatable = repeatableFlags.includes(name);
+    if (!valueFlags.has(name) || (!isRepeatable && flags.has(name))) return null;
     let value: string | undefined;
     if (separator === -1) {
       index += 1;
@@ -56,9 +59,15 @@ export function parseLocalReviewFlags(
     if (!value) return null;
     const allowed = enumFlags[name];
     if (allowed !== undefined && !allowed.includes(value)) return null;
-    flags.set(name, value);
+    if (isRepeatable) {
+      const list = repeatable.get(name) ?? [];
+      list.push(value);
+      repeatable.set(name, list);
+    } else {
+      flags.set(name, value);
+    }
   }
-  return { flags, positionals, switches };
+  return { flags, positionals, switches, repeatable };
 }
 
 export interface LocalReviewLimits {

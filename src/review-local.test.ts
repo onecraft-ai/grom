@@ -3,6 +3,9 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  ftruncateSync,
+  openSync,
+  closeSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { crc32, deflateSync } from "node:zlib";
 import Ajv2020Module from "ajv/dist/2020.js";
 import { maxAnalysisWorkspaceBytes } from "./analysis-container.js";
 import {
@@ -1743,6 +1747,173 @@ test("symlinked .grom/grom.yaml on base and absolute symlinks in workspace are r
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+});
+
+function artifactPng(width = 1, height = 1, text?: string): Buffer {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const bytes = Buffer.alloc(12 + data.length);
+    bytes.writeUInt32BE(data.length);
+    bytes.write(type, 4);
+    data.copy(bytes, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", ihdr),
+    ...(text === undefined ? [] : [chunk("tEXt", Buffer.from(`Comment\0${text}`))]),
+    chunk("IDAT", deflateSync(Buffer.from([0, 0]))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("--artifact accepts repeated flags and snapshots only their PNGs outside the checkout", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "grom-artifact-"));
+  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  const png = artifactPng();
+  const named = `${credentialValue}.png`;
+  writeFileSync(join(cwd, "first.png"), png);
+  writeFileSync(join(cwd, named), png);
+  const parsed = parseReviewLocalArguments([
+    "HEAD~1",
+    "--artifact",
+    "first.png",
+    "HEAD",
+    `--artifact=${named}`,
+  ]);
+  assert.ok(parsed !== "help" && parsed !== null);
+  assert.deepEqual(parsed.artifactPaths, ["first.png", named]);
+  assert.equal(parseReviewLocalArguments(["HEAD~1", "HEAD", "--artifact"]), null);
+  const h = harness(new InProcessReviewAdapter(cleanOutput));
+  const result = await runReviewLocal(
+    { ...parsed, repoRoot: repositoryRoot, format: "json" },
+    { stdout: (line) => h.stdout.push(line), stderr: (line) => h.stderr.push(line) },
+    { ...h.dependencies, cwd },
+  );
+  assert.equal(result, 0, h.stderr.join(""));
+  const attachments = h.adapterInputs[0]?.operatorArtifacts;
+  assert.equal(attachments?.length, 2);
+  assert.deepEqual(
+    attachments?.map(({ id, name, width, height, image }) => ({
+      id,
+      name,
+      width,
+      height,
+      image,
+    })),
+    [
+      {
+        id: "artifact-1",
+        name: "first.png",
+        width: 1,
+        height: 1,
+        image: { mimeType: "image/png", data: png.toString("base64") },
+      },
+      {
+        id: "artifact-2",
+        name: "[REDACTED].png",
+        width: 1,
+        height: 1,
+        image: { mimeType: "image/png", data: png.toString("base64") },
+      },
+    ],
+  );
+  for (const output of [
+    JSON.stringify(h.adapter.requests[0]),
+    h.stdout.join(""),
+    h.stderr.join(""),
+  ]) {
+    assert.ok(!output.includes(png.toString("base64")));
+    assert.ok(!output.includes(credentialValue));
+  }
+  assertStateRemoved(h);
+});
+
+test("--artifact rejects invalid paths, PNGs, limits and byte-visible credentials before provider work", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "grom-artifact-invalid-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const valid = artifactPng();
+  const corrupt = Buffer.from(valid);
+  corrupt.writeUInt8(corrupt.readUInt8(corrupt.length - 1) ^ 1, corrupt.length - 1);
+  const cases: { paths: string[]; diagnostic: RegExp }[] = [
+    { paths: [dir], diagnostic: /not a regular file/u },
+    { paths: [join(dir, "absent")], diagnostic: /cannot be read/u },
+    { paths: Array.from({ length: 9 }, () => "unused.png"), diagnostic: /at most 8/u },
+  ];
+  for (const [name, bytes, diagnostic] of [
+    ["fake.png", Buffer.from("not an image"), /not a PNG/u],
+    ["short.png", valid.subarray(0, 24), /complete IHDR/u],
+    [
+      "no-image.png",
+      Buffer.concat([valid.subarray(0, 33), valid.subarray(-12)]),
+      /invalid PNG chunks/u,
+    ],
+    ["corrupt.png", corrupt, /invalid PNG chunks/u],
+    ["zero.png", artifactPng(0), /dimensions outside/u],
+    ["wide.png", artifactPng(8001), /dimensions outside/u],
+    ["tall.png", artifactPng(1, 8001), /dimensions outside/u],
+    ["credential.png", artifactPng(1, 1, credentialValue), /contains a credential value/u],
+    [`${credentialValue}-invalid.png`, Buffer.alloc(0), /not a PNG/u],
+  ] as const) {
+    const path = join(dir, name);
+    writeFileSync(path, bytes);
+    cases.push({ paths: [path], diagnostic });
+  }
+  const large = join(dir, "large.png");
+  const fd = openSync(large, "w");
+  ftruncateSync(fd, 3_750_001);
+  closeSync(fd);
+  cases.push({ paths: [large], diagnostic: /size limit/u });
+  const padded = join(dir, "padded.png");
+  const paddingSize = 3_750_000 - artifactPng(1, 1, "").length;
+  writeFileSync(padded, artifactPng(1, 1, "x".repeat(paddingSize)));
+  cases.push({
+    paths: Array.from({ length: 5 }, () => padded),
+    diagnostic: /total PNG size limit of 16 MiB/u,
+  });
+  if (process.platform !== "win32") {
+    const fifo = join(dir, "fifo");
+    execFileSync("mkfifo", [fifo]);
+    cases.push({ paths: [fifo], diagnostic: /not a regular file/u });
+  }
+  for (const { paths, diagnostic } of cases) {
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const result = await run(h, { artifactPaths: paths, format: "json" });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, diagnostic);
+    assert.ok(!result.stderr.includes(credentialValue));
+    assert.deepEqual(h.imageRequests, []);
+    assert.deepEqual(h.adapter.requests, []);
+  }
+});
+
+test("a provider diagnostic echoing an attached PNG is redacted", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "grom-artifact-diagnostic-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const path = join(dir, "screen.png");
+  const png = artifactPng();
+  writeFileSync(path, png);
+  const data = png.toString("base64");
+  const h = harness(
+    new InProcessReviewAdapter(
+      cleanOutput,
+      new EngineExecutionError(
+        "provider failed",
+        "process_failed",
+        null,
+        `data:image/png;base64,${data}`,
+      ),
+    ),
+  );
+  const result = await run(h, { artifactPaths: [path] });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /data:image\/png;base64,\[redacted\]/u);
+  assert.ok(!result.stderr.includes(data));
 });
 
 test("local rounds replay typed findings from JSON while inspecting the full merge-base diff", async () => {

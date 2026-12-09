@@ -93,7 +93,10 @@ const usage = {
   },
 };
 
-function configuredTransport(): FakeTransport {
+function configuredTransport(
+  tool = "repo_read",
+  args: JsonValue = { path: "src/consumer.ts" },
+): FakeTransport {
   const transport = new FakeTransport();
   transport.onSend = (message) => {
     if (message.id === 1) transport.queue.push({ id: 1, result: { userAgent: "codex" } });
@@ -110,8 +113,8 @@ function configuredTransport(): FakeTransport {
           turnId: "turn-1",
           callId: "call-1",
           namespace: null,
-          tool: "repo_read",
-          arguments: { path: "src/consumer.ts" },
+          tool,
+          arguments: args,
         },
       });
     }
@@ -177,6 +180,7 @@ function run(
   }),
   onToolResult?: Parameters<typeof runCodexAppServerTurn>[0]["onToolResult"],
   effort: Parameters<typeof runCodexAppServerTurn>[0]["effort"] = "xhigh",
+  toolName = "repo_read",
 ) {
   return runCodexAppServerTurn({
     transport,
@@ -187,7 +191,7 @@ function run(
     outputSchema: { type: "object" },
     tools: [
       {
-        name: "repo_read",
+        name: toolName,
         description: "Read one exact-head repository file.",
         inputSchema: { type: "object" },
       },
@@ -199,6 +203,46 @@ function run(
     ...(onToolResult === undefined ? {} : { onToolResult }),
   });
 }
+
+test("app-server sends artifact metadata and inputImage without tracing the PNG", async () => {
+  const transport = configuredTransport("artifact_view", { id: "artifact-1" });
+  const data = "iVBORw0KGgo+/fixture";
+  const observation = {
+    provenanceClass: "operator_artifact",
+    source: "operator_artifact:artifact-1",
+  };
+  const turn = await run(
+    transport,
+    async ({ tool, arguments: args }) => {
+      assert.equal(tool, "artifact_view");
+      assert.deepEqual(args, { id: "artifact-1" });
+      return {
+        content: "PNG metadata",
+        image: { mimeType: "image/png", data },
+        observation,
+        success: true,
+      };
+    },
+    undefined,
+    undefined,
+    "artifact_view",
+  );
+  assert.deepEqual(
+    transport.sent.find((value) => (value as Record<string, unknown>).id === "server-1"),
+    {
+      id: "server-1",
+      result: {
+        contentItems: [
+          { type: "inputText", text: "PNG metadata" },
+          { type: "inputImage", imageUrl: `data:image/png;base64,${data}` },
+        ],
+        success: true,
+      },
+    },
+  );
+  assert.deepEqual(turn.toolTrace[0]?.observation, observation);
+  assert.ok(!JSON.stringify(turn.toolTrace).includes(data));
+});
 
 test("app-server client sends low effort and retains the dynamic tool trace", async () => {
   const transport = configuredTransport();

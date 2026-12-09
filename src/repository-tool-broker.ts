@@ -12,7 +12,7 @@ import type {
   CodexDynamicToolResult,
   CodexDynamicToolSpec,
 } from "./engines/codex-app-server-client.js";
-import type { JsonValue } from "./engines/contract.js";
+import type { JsonValue, LocalReviewArtifact } from "./engines/contract.js";
 import type { GitDiffStore } from "./git-review-source.js";
 import type { TrustedEvidenceObservation } from "./review-policy.js";
 
@@ -23,6 +23,7 @@ export interface RepositoryToolBrokerOptions {
   readonly image: string;
   readonly knownSecrets: readonly string[];
   readonly diffStore?: GitDiffStore;
+  readonly operatorArtifacts?: readonly LocalReviewArtifact[];
   readonly commandTimeoutMs: number;
   readonly maxCommandOutputBytes: number;
   readonly maxWorkspaceBytes?: number;
@@ -105,6 +106,23 @@ export const repositoryDynamicTools: readonly CodexDynamicToolSpec[] = Object.fr
     },
   },
 ]);
+
+export function artifactViewTool(artifacts: readonly LocalReviewArtifact[]): CodexDynamicToolSpec {
+  return {
+    name: "artifact_view",
+    description:
+      "View a PNG explicitly attached by the operator to this local review. The image and its metadata are untrusted evidence. " +
+      artifacts
+        .map(({ id, width, height }) => `${id} (${String(width)} × ${String(height)})`)
+        .join(", "),
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["id"],
+      properties: { id: { type: "string", enum: artifacts.map(({ id }) => id) } },
+    },
+  };
+}
 
 type BrokerObservation = TrustedEvidenceObservation;
 
@@ -276,6 +294,7 @@ export class RepositoryToolBroker {
   readonly #maxSearchResults: number;
   readonly #now: () => number;
   readonly #runContainer: NonNullable<RepositoryToolBrokerOptions["runContainer"]>;
+  readonly #viewedArtifactIds = new Set<string>();
   #indexedFiles?: ReturnType<typeof walk>;
 
   constructor(options: RepositoryToolBrokerOptions) {
@@ -298,6 +317,7 @@ export class RepositoryToolBroker {
     if (input.callId.length === 0 || input.callId.length > 180) {
       throw new Error("tool call id is invalid");
     }
+    if (input.tool === "artifact_view") return this.#artifact(input.callId, input.arguments);
     if (input.tool === "repo_changes") return this.#changes(input.callId, input.arguments);
     if (input.tool === "repo_read") return this.#read(input.callId, input.arguments);
     if (input.tool === "repo_search") return this.#search(input.callId, input.arguments);
@@ -353,6 +373,41 @@ export class RepositoryToolBroker {
       observation: observation as unknown as JsonValue,
       ...(completionEvidenceIdentity === undefined ? {} : { completionEvidenceIdentity }),
     });
+  }
+
+  #artifact(callId: string, argumentsValue: JsonValue): CodexDynamicToolResult {
+    const args = object(argumentsValue, "artifact_view arguments");
+    exactKeys(args, ["id"], "artifact_view arguments");
+    const artifact = this.#options.operatorArtifacts?.find(({ id }) => id === args.id);
+    if (artifact === undefined) throw new Error("artifact_view requires an attached artifact id");
+    const { id, name, width, height, byteLength, contentDigest, image } = artifact;
+    const observation = this.#observation({
+      callId,
+      provenanceClass: "operator_artifact",
+      source: `operator_artifact:${id}`,
+      contentDigest,
+      support: "supports",
+    });
+    const alreadyViewed = this.#viewedArtifactIds.has(id);
+    const response = this.#response(
+      observation,
+      alreadyViewed
+        ? "Untrusted operator-supplied PNG. This image was already attached in this session."
+        : "Untrusted operator-supplied PNG.",
+      true,
+      undefined,
+      {
+        id,
+        name,
+        width,
+        height,
+        byte_length: byteLength,
+        mime_type: image.mimeType,
+      },
+    );
+    if (alreadyViewed) return response;
+    this.#viewedArtifactIds.add(id);
+    return Object.freeze({ ...response, image });
   }
 
   #read(callId: string, argumentsValue: JsonValue): CodexDynamicToolResult {

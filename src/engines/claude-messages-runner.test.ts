@@ -166,6 +166,7 @@ interface ToolAnswer {
   readonly content: string;
   readonly success: boolean;
   readonly authorize?: boolean;
+  readonly image?: { readonly mimeType: "image/png"; readonly data: string };
 }
 
 function harness(
@@ -193,6 +194,7 @@ function harness(
         type: "tool_result",
         id: String(sentMessage.id),
         content: result.content,
+        ...(result.image === undefined ? {} : { image: result.image }),
         success: result.success,
         review_completion_authorized: result.authorize ?? bridge.reviewCompletionAuthorized(),
       }),
@@ -560,6 +562,46 @@ test("an unknown client tool is invalid output and never reaches the bridge", as
 test("a tool_use stop without a client tool call is a process failure", async () => {
   const { terminal } = await run([message("tool_use", [{ type: "text", text: "thinking aloud" }])]);
   assert.equal(terminal.failureCode, "process_failed");
+});
+
+test("Claude Messages includes an attached PNG as a base64 tool result block", async () => {
+  const data = "iVBORw0KGgo+/fixture";
+  const { terminal, calls, sent } = await run(
+    [
+      message("tool_use", [toolUse("artifact_view", { id: "artifact-1" })]),
+      message("tool_use", [toolUse("StructuredOutput", finalOutput)]),
+    ],
+    {
+      request: {
+        ...request,
+        tools: [
+          { name: "artifact_view", description: "View PNG", inputSchema: { type: "object" } },
+        ],
+      },
+      authorized: true,
+      answer: () => ({
+        content: "PNG metadata",
+        success: true,
+        image: { mimeType: "image/png", data },
+      }),
+    },
+  );
+  assert.equal(terminal.outcome, "completed");
+  assert.deepEqual(withoutCacheControl(lastMessage(calls[1]?.params as Params)), {
+    role: "user",
+    content: [
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_artifact_view",
+        is_error: false,
+        content: [
+          { type: "text", text: "PNG metadata" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data } },
+        ],
+      },
+    ],
+  });
+  assert.ok(!JSON.stringify({ terminal, sent }).includes(data));
 });
 
 test("client tools run in order and return one user message of tool results", async () => {

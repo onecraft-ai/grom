@@ -32,6 +32,8 @@ import {
   digestJson,
   EngineExecutionError,
   type JsonValue,
+  type LocalReviewArtifact,
+  localArtifactMaxBytes,
 } from "./contract.js";
 import type { EngineRequest } from "./contract.js";
 
@@ -54,6 +56,7 @@ interface CodexAgenticReviewOptions {
   readonly outputSchema: JsonValue;
   readonly sandboxResources?: AnalysisContainerResources;
   readonly localOwnerPid?: number;
+  readonly operatorArtifacts?: readonly LocalReviewArtifact[];
   readonly profileLockOwner?: string;
   readonly turnDriver?: AgenticTurnDriver;
   readonly openSession?: typeof openAnalysisContainerSession;
@@ -205,6 +208,7 @@ export class CodexTurnDriver implements AgenticTurnDriver {
   async runTurn(input: Parameters<AgenticTurnDriver["runTurn"]>[0]): Promise<AgenticTurnResult> {
     const providerSnapshot = createAnalysisSnapshotDirectory("grom-provider-control-");
     try {
+      const hasArtifacts = input.tools.some(({ name }) => name === "artifact_view");
       const sessionRequest: AnalysisContainerSessionRequest = {
         image: this.#options.providerImage,
         snapshotPath: providerSnapshot,
@@ -213,7 +217,12 @@ export class CodexTurnDriver implements AgenticTurnDriver {
         allowedEnvironmentNames: this.#session.allowedEnvironmentNames,
         forbiddenCredentialValues: this.#options.forbiddenCredentialValues,
         timeoutMs: input.budgets.deadlineAtMs - this.#now(),
-        maxOutputBytes: sessionOutputLimit(input.budgets.maxOutputBytes),
+        // item/completed can echo the image in one JSONL frame.
+        maxOutputBytes: Math.max(
+          sessionOutputLimit(input.budgets.maxOutputBytes),
+          hasArtifacts ? 4 * Math.ceil(localArtifactMaxBytes / 3) + 1024 * 1024 : 0,
+        ),
+        ...(hasArtifacts ? { disableContainerLogging: true } : {}),
         maxInputBytes: Math.max(16 * 1024 * 1024, Buffer.byteLength(input.prompt) + 1024 * 1024),
         ...(this.#options.sandboxResources === undefined
           ? {}
@@ -412,6 +421,9 @@ export class CodexAgenticReviewRunner {
       signal,
       driver: this.#options.turnDriver ?? new CodexTurnDriver(this.#options),
       tools: repositoryDynamicTools,
+      ...(this.#options.operatorArtifacts === undefined
+        ? {}
+        : { operatorArtifacts: this.#options.operatorArtifacts }),
       baseInstructions: turnOptions.baseInstructions ?? leadReviewInstructions,
       outputSchema: turnOptions.outputSchema ?? this.#options.outputSchema,
       computeImage: this.#options.computeImage ?? this.#options.providerImage,

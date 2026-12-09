@@ -1,7 +1,9 @@
-import type { EngineEffort, JsonValue } from "./contract.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { EngineEffort, JsonValue, PngToolImage } from "./contract.js";
 
 export interface ToolBridgeResult {
   readonly content: string;
+  readonly image?: PngToolImage;
   readonly success: boolean;
   readonly review_completion_authorized: boolean;
 }
@@ -9,6 +11,18 @@ export interface ToolBridgeResult {
 export interface ToolResultMessage extends ToolBridgeResult {
   readonly type: "tool_result";
   readonly id: string;
+}
+
+export function mcpToolResult(result: ToolBridgeResult): CallToolResult {
+  return {
+    content: [
+      { type: "text", text: result.content },
+      ...(result.image === undefined
+        ? []
+        : [{ type: "image" as const, data: result.image.data, mimeType: result.image.mimeType }]),
+    ],
+    isError: !result.success,
+  };
 }
 
 const defaultHostedWebChunkLimit = 512 * 1024;
@@ -110,6 +124,7 @@ export class ToolBridge {
     this.#reviewCompletionAuthorized = message.review_completion_authorized;
     resolve({
       content: message.content,
+      ...(message.image === undefined ? {} : { image: message.image }),
       success: message.success,
       review_completion_authorized: message.review_completion_authorized,
     });
@@ -184,7 +199,10 @@ export const completionRefusalMessage =
 
 // Diagnostics leave the container, so long opaque strings are stripped.
 export function redact(value: string): string {
-  const text = value.replace(/[A-Za-z0-9_=-]{40,}/gu, "[opaque]").slice(0, 512);
+  const text = value
+    .replace(/iVBORw0KGgo[A-Za-z0-9+/=]*/gu, "[image redacted]")
+    .replace(/[A-Za-z0-9_=-]{40,}/gu, "[opaque]")
+    .slice(0, 512);
   return text.length === 0 ? "no provider diagnostic" : text;
 }
 

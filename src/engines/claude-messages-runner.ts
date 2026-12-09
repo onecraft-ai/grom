@@ -1263,7 +1263,20 @@ export async function runClaudeMessagesTurn(input: {
         results.push({
           type: "tool_result",
           tool_use_id: use.id,
-          content: result.content,
+          content:
+            result.image === undefined
+              ? result.content
+              : [
+                  { type: "text", text: result.content },
+                  {
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: result.image.mimeType,
+                      data: result.image.data,
+                    },
+                  },
+                ],
           is_error: !result.success,
         });
       }

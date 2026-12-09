@@ -1,9 +1,10 @@
 import { GROM_VERSION } from "../version.js";
 import {
-  type EngineEffort,
   digestJson,
+  type EngineEffort,
   type EngineFailureCode,
   type JsonValue,
+  type PngToolImage,
 } from "./contract.js";
 
 export interface CodexAppServerTransport {
@@ -20,6 +21,7 @@ export interface CodexDynamicToolSpec {
 
 export interface CodexDynamicToolResult {
   readonly content: string;
+  readonly image?: PngToolImage;
   readonly success: boolean;
   readonly observation?: JsonValue;
   readonly completionEvidenceIdentity?: string;
@@ -375,7 +377,17 @@ export async function runCodexAppServerTurn(input: {
         input.transport.send({
           id: message.id as string | number,
           result: {
-            contentItems: [{ type: "inputText", text: result.content }],
+            contentItems: [
+              { type: "inputText", text: result.content },
+              ...(result.image === undefined
+                ? []
+                : [
+                    {
+                      type: "inputImage",
+                      imageUrl: `data:${result.image.mimeType};base64,${result.image.data}`,
+                    },
+                  ]),
+            ],
             success: result.success,
           },
         });

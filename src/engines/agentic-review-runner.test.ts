@@ -10,7 +10,7 @@ import {
   runAgenticReview,
 } from "./agentic-review-runner.js";
 import type { CodexDynamicToolTrace } from "./codex-app-server-client.js";
-import { repositoryDynamicTools } from "../repository-tool-broker.js";
+import { RepositoryToolBroker, repositoryDynamicTools } from "../repository-tool-broker.js";
 import type { ReviewV5 } from "../review-validation.js";
 import {
   type AgenticToolEventV1,
@@ -615,6 +615,87 @@ test("confirming a completion challenge requires a fresh successful observation"
   });
 
   assert.deepEqual(result.rawOutput, { schema_version: "review.v5", findings: [] });
+});
+
+test("attached PNGs are discoverable and their observations reach the trace without image data", async () => {
+  const snapshot = request().snapshot;
+  const artifact = {
+    id: "artifact-1",
+    name: "screen.png",
+    width: 1,
+    height: 1,
+    byteLength: 42,
+    contentDigest: digestJson("artifact"),
+    image: { mimeType: "image/png" as const, data: "iVBORw0KGgo+/fixture" },
+  };
+  const events: AgenticToolEventV1[] = [];
+  const result = await runAgenticReview({
+    request: { ...request(), snapshot: { ...snapshot, path: process.cwd() } },
+    prompt: "provider prompt",
+    signal: new AbortController().signal,
+    tools: repositoryDynamicTools,
+    baseInstructions: "controller owns policy",
+    outputSchema: { type: "object" },
+    computeImage: `sha256:${"6".repeat(64)}`,
+    forbiddenCredentialValues: [],
+    operatorArtifacts: [artifact],
+    onToolEvent: async (event) => {
+      events.push(event);
+    },
+    brokerFactory: (options) => new RepositoryToolBroker(options),
+    driver: {
+      cacheSemantics: "codex",
+      async runTurn(input) {
+        assert.match(input.baseInstructions, /screenshot-only finding must be suggested/u);
+        assert.equal(input.tools.filter(({ name }) => name === "artifact_view").length, 1);
+        assert.ok(!JSON.stringify(input.tools).includes(artifact.image.data));
+        const challenge = await input.executeTool({
+          callId: "challenge",
+          tool: "request_review_completion",
+          arguments: {},
+        });
+        const { challenge_nonce: nonce } = JSON.parse(challenge.content);
+        const call = { callId: "png", tool: "artifact_view", arguments: { id: artifact.id } };
+        const viewed = await input.executeTool(call);
+        assert.deepEqual(viewed.image, artifact.image);
+        assert.equal(input.canCompleteReview(), false);
+        assert.ok(
+          (
+            await input.executeTool({
+              callId: "code",
+              tool: "repo_read",
+              arguments: { path: "package.json", review_challenge_nonce: nonce },
+            })
+          ).success,
+        );
+        assert.equal(input.canCompleteReview(), true);
+        await input.onToolResult?.({
+          ordinal: 1,
+          ...call,
+          result: viewed,
+          startedAtMs: 42,
+          finishedAtMs: 43,
+        });
+        return {
+          rawOutput: { schema_version: "review.v5" },
+          usage: turnUsage,
+          toolTrace: [
+            {
+              ordinal: 1,
+              ...call,
+              responseDigest: digestJson(viewed.content),
+              success: viewed.success,
+              ...(viewed.observation === undefined ? {} : { observation: viewed.observation }),
+            },
+          ],
+        };
+      },
+    },
+  });
+  assert.equal(result.observations[0]?.provenanceClass, "operator_artifact");
+  assert.equal(result.observations[0]?.contentDigest, artifact.contentDigest);
+  assert.deepEqual(events[0]?.observation, result.observations[0]);
+  assert.ok(!JSON.stringify({ events, trace: result.toolTrace }).includes(artifact.image.data));
 });
 
 test("replaying previously delivered evidence does not unlock the completion challenge", async () => {

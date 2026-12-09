@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, rmSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { crc32 } from "node:zlib";
 import { sweepAbandonedLocalContainers } from "./analysis-container.js";
 import {
   type EngineEffort,
@@ -11,6 +12,8 @@ import {
   engineAdapterProtocolVersion,
   executeEngine,
   type JsonValue,
+  localArtifactMaxBytes,
+  type LocalReviewArtifact,
   type ReviewEngineRequest,
   reviewContractVersion,
   reviewSchemaId,
@@ -54,6 +57,7 @@ import {
   validateContextManifest,
   validateReviewOutput,
 } from "./review-validation.js";
+import { visibleText } from "./repository-tool-broker.js";
 import {
   defaultLocalReviewIo,
   failureCode,
@@ -73,11 +77,18 @@ import {
 export type { ReviewLocalDependencies, ReviewLocalIo } from "./local-review-helpers.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
+const maxArtifacts = 8;
+// Base64 expansion leaves room for other context in Bedrock's 25 MB request body.
+const maxTotalArtifactBytes = 16 * 1024 * 1024;
+const maxArtifactDimension = 8_000;
+const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
 export const reviewLocalUsage = `Usage: grom review-local <base> (<head> | --head <rev> | --staged | --working-tree [--include-untracked])
     [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
     [--model <id>] [--effort low|medium|high|xhigh] [--language en|ru] [--config <path>]
-    [--task-file <path>] [--author-notes-file <path>] [--prior-review <path>]
+    [--task-file <path>] [--author-notes-file <path>] [--artifact <path>]...
+    [--prior-review <path>]
     [--format markdown|json] [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
   grom review-local --help
@@ -120,6 +131,8 @@ Options:
   --author-notes-file <path> UTF-8 file with the author's notes and claims (what was done or
                              tested). They are untrusted claims to verify, never the intent and
                              never an override of exact-base policy
+  --artifact <path>          PNG screenshot for artifact_view. Repeat up to ${String(maxArtifacts)} times.
+                             Limits are ${String(localArtifactMaxBytes / 1_000_000)} MB per file, ${String(maxTotalArtifactBytes / (1024 * 1024))} MiB total, and ${String(maxArtifactDimension)} pixels per side
   --prior-review <path>      Previous successful --format json output for the same repository
                              and base revision. Starts the next round over the full merge-base diff
   --config <path>            Instance configuration YAML (default: built-in defaults); the
@@ -159,6 +172,7 @@ export interface ReviewLocalOptions {
   readonly config?: string;
   readonly taskFile?: string;
   readonly authorNotesFile?: string;
+  readonly artifactPaths?: readonly string[];
   readonly priorReview?: string;
   readonly format: "markdown" | "json";
   readonly memoryMb?: number;
@@ -183,6 +197,7 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--config",
   "--task-file",
   "--author-notes-file",
+  "--artifact",
   "--prior-review",
   "--format",
   "--memory-mb",
@@ -213,9 +228,16 @@ export function parseReviewLocalArguments(
   values: readonly string[],
 ): ReviewLocalOptions | "help" | null {
   if (values.some((value) => value === "--help" || value === "-h")) return "help";
-  const parsed = parseLocalReviewFlags(values, valueFlags, enumFlags, [...switchFlags]);
+  const parsed = parseLocalReviewFlags(
+    values,
+    valueFlags,
+    enumFlags,
+    [...switchFlags],
+    ["--artifact"],
+  );
   if (parsed === null) return null;
-  const { flags, positionals, switches } = parsed;
+  const { flags, positionals, switches, repeatable } = parsed;
+  const artifactPaths = repeatable.get("--artifact") ?? [];
   const [base, positionalHead] = positionals;
   const explicitHead = flags.get("--head");
   const head = explicitHead ?? positionalHead;
@@ -253,6 +275,7 @@ export function parseReviewLocalArguments(
     ...optional("config", "--config"),
     ...optional("taskFile", "--task-file"),
     ...optional("authorNotesFile", "--author-notes-file"),
+    ...(artifactPaths.length === 0 ? {} : { artifactPaths }),
     ...optional("priorReview", "--prior-review"),
     format: flags.get("--format") === "json" ? "json" : "markdown",
     ...optional("image", "--image"),
@@ -283,6 +306,111 @@ type LocalPublishedFinding = LocalFindingPoint & {
   readonly fingerprint?: string;
   readonly title: string;
 } & ({ readonly body: string } | { readonly claim: string });
+
+function readArtifact(
+  path: string,
+  index: number,
+  knownSecrets: readonly string[],
+  remainingBytes: number,
+): LocalReviewArtifact {
+  const fail = (reason: string): never => {
+    const safePath = redactSecrets(visibleText(path, knownSecrets), knownSecrets);
+    throw new ReviewLocalFailure(`--artifact ${JSON.stringify(safePath)} ${reason}`);
+  };
+  let fd: number | undefined;
+  let bytes: Buffer;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) fail("is not a regular file");
+    if (stat.size > localArtifactMaxBytes) fail("exceeds the PNG size limit");
+    if (stat.size > remainingBytes) {
+      fail(
+        `would exceed the total PNG size limit of ${String(maxTotalArtifactBytes / (1024 * 1024))} MiB`,
+      );
+    }
+    // Read one extra byte so a file that grows after fstat cannot bypass the limit.
+    const buffer = Buffer.allocUnsafe(stat.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (count === 0) break;
+      offset += count;
+    }
+    if (offset !== stat.size) fail("changed size while being read");
+    bytes = buffer.subarray(0, offset);
+  } catch (error) {
+    if (error instanceof ReviewLocalFailure) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    return fail(`cannot be read${code === undefined ? "" : ` (${code})`}`);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  if (
+    bytes.length < 33 ||
+    !bytes.subarray(0, 8).equals(pngSignature) ||
+    bytes.readUInt32BE(8) !== 13 ||
+    bytes.toString("latin1", 12, 16) !== "IHDR"
+  ) {
+    fail("is not a PNG with a complete IHDR");
+  }
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  if (width < 1 || height < 1 || width > maxArtifactDimension || height > maxArtifactDimension) {
+    fail("has PNG dimensions outside the allowed range");
+  }
+  const bitDepth = bytes.readUInt8(24);
+  const colorType = bytes.readUInt8(25);
+  const bitDepths: Readonly<Record<number, readonly number[]>> = {
+    0: [1, 2, 4, 8, 16],
+    2: [8, 16],
+    3: [1, 2, 4, 8],
+    4: [8, 16],
+    6: [8, 16],
+  };
+  if (
+    !bitDepths[colorType]?.includes(bitDepth) ||
+    bytes.readUInt8(26) !== 0 ||
+    bytes.readUInt8(27) !== 0 ||
+    bytes.readUInt8(28) > 1 ||
+    !hasPngChunks(bytes)
+  ) {
+    fail("has invalid PNG chunks");
+  }
+  if (!secretFreeReviewOutput(bytes.toString("utf8"), knownSecrets)) {
+    throw new ReviewLocalFailure(`--artifact #${String(index + 1)} contains a credential value`);
+  }
+  const data = bytes.toString("base64");
+  const id = `artifact-${String(index + 1)}`;
+  const name = redactSecrets(visibleText(basename(path), knownSecrets), knownSecrets);
+  return Object.freeze({
+    id,
+    name: secretFreeReviewOutput(name, []) ? name : "[redacted]",
+    width,
+    height,
+    byteLength: bytes.length,
+    // Keep this identity distinct from repository evidence even if it reads the same bytes.
+    contentDigest: digestJson({ provenance: "operator_artifact", id, data }),
+    image: Object.freeze({ mimeType: "image/png", data }),
+  });
+}
+
+// Validate the container without decompressing untrusted pixels or ancillary data.
+function hasPngChunks(bytes: Buffer): boolean {
+  let hasImageData = false;
+  for (let offset = 8; offset + 12 <= bytes.length; ) {
+    const length = bytes.readUInt32BE(offset);
+    const checksum = offset + 8 + length;
+    if (checksum + 4 > bytes.length) return false;
+    const type = bytes.toString("latin1", offset + 4, offset + 8);
+    if (crc32(bytes.subarray(offset + 4, checksum)) !== bytes.readUInt32BE(checksum)) return false;
+    if (type === "IHDR" && offset !== 8) return false;
+    if (type === "IDAT" && length > 0) hasImageData = true;
+    if (type === "IEND") return hasImageData && length === 0 && checksum + 4 === bytes.length;
+    offset = checksum + 4;
+  }
+  return false;
+}
 
 type LocalCarriedFinding = Omit<LocalFindingPoint, "location"> & {
   readonly fingerprint: string;
@@ -479,6 +607,7 @@ export async function runReviewLocal(
     let providerImage!: string;
     let computeImage!: string;
     let brief: LocalReviewBrief = {};
+    let operatorArtifacts: readonly LocalReviewArtifact[] = [];
     let priorReview: ReturnType<typeof readPriorReview> | undefined;
     const repository = { id: localFindingIdentity.repositoryId, ...options.repository };
     const repositoryLabel = `${repository.owner}/${repository.name}`;
@@ -487,6 +616,24 @@ export async function runReviewLocal(
       (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
       const secrets = localReviewSecrets(environment);
       knownSecrets = secrets.computeForbiddenCredentials;
+      const artifactPaths = options.artifactPaths ?? [];
+      if (artifactPaths.length > maxArtifacts) {
+        throw new ReviewLocalFailure(
+          `--artifact accepts at most ${String(maxArtifacts)} PNG files`,
+        );
+      }
+      let remainingArtifactBytes = maxTotalArtifactBytes;
+      operatorArtifacts = artifactPaths.map((path, index) => {
+        const artifact = readArtifact(
+          resolve(dependencies.cwd ?? process.cwd(), path),
+          index,
+          knownSecrets,
+          remainingArtifactBytes,
+        );
+        remainingArtifactBytes -= artifact.byteLength;
+        return artifact;
+      });
+      knownSecrets = [...knownSecrets, ...operatorArtifacts.map(({ image }) => image.data)];
       repositoryPath = repositoryTopLevel(
         resolve(dependencies.cwd ?? process.cwd(), options.repoRoot ?? "."),
       );
@@ -689,6 +836,7 @@ export async function runReviewLocal(
       runtime,
       providerImage,
       computeImage,
+      operatorArtifacts,
       model,
       effort,
       sandboxResources,
@@ -808,6 +956,7 @@ export async function runReviewLocal(
         engine: result.engine,
         diff: context.diff,
         knownSecrets,
+        evidenceObservations: result.evidenceObservations ?? [],
       });
       if (!validation.ok) {
         throw new ReviewWorkflowError(

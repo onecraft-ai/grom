@@ -28,7 +28,8 @@ Usage:
       [--codex-profile <dir>] [--lock-wait <seconds>] [--model <id>]
       [--effort low|medium|high|xhigh] [--config <path>] [--format markdown|json]
       [--language en|ru] [--task-file <path>] [--author-notes-file <path>]
-      [--prior-review <path>] [--memory-mb <n>] [--cpus <n>] [--pids-limit <n>]
+      [--artifact <path>]... [--prior-review <path>]
+      [--memory-mb <n>] [--cpus <n>] [--pids-limit <n>]
       [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
 
 Options:

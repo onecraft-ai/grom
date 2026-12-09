@@ -385,6 +385,24 @@ export interface EngineAdapterResult {
   readonly providerPromptDigest?: string;
 }
 
+// Bedrock's 5 MB base64 limit is satisfied even when MB is interpreted as decimal.
+export const localArtifactMaxBytes = 3_750_000;
+
+export interface PngToolImage {
+  readonly mimeType: "image/png";
+  readonly data: string;
+}
+
+export interface LocalReviewArtifact {
+  readonly id: string;
+  readonly name: string;
+  readonly width: number;
+  readonly height: number;
+  readonly byteLength: number;
+  readonly contentDigest: string;
+  readonly image: PngToolImage;
+}
+
 // The single runtime registry of tool event names: writers and the storage boundary check against it,
 // while SQLite stores only structural constraints on the name.
 export const AGENTIC_TOOL_REGISTRY = [
@@ -393,6 +411,7 @@ export const AGENTIC_TOOL_REGISTRY = [
   "repo_search",
   "repo_diff",
   "repo_shell",
+  "artifact_view",
   "web_search",
   "web_open",
   "web_unsupported",

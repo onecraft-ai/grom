@@ -288,6 +288,7 @@ interface DecisionInput {
 
 const evidenceClasses: readonly EvidenceProvenanceClass[] = [
   "repository_observation",
+  "operator_artifact",
   "reproduced_test",
   "ci_result",
   "official_documentation",
@@ -300,7 +301,10 @@ const evidenceClasses: readonly EvidenceProvenanceClass[] = [
 ];
 
 const factualEvidenceClasses = new Set<EvidenceProvenanceClass>(
-  evidenceClasses.filter((value) => value !== "inference" && value !== "independent_engine"),
+  evidenceClasses.filter(
+    (value) =>
+      value !== "inference" && value !== "independent_engine" && value !== "operator_artifact",
+  ),
 );
 
 const reasonOrder: readonly ReviewDecisionReason[] = [

@@ -326,6 +326,138 @@ test("a policy finding is downgraded and leaves merge unblocked", async () => {
   }
 });
 
+test("artifact evidence can block only with a cited exact-head code observation", async () => {
+  const { request, engine, review } = await validCase();
+  const artifact = {
+    runId: request.runId,
+    headSha: request.headSha,
+    evidenceId: "tool:artifact-1",
+    provenanceClass: "operator_artifact",
+    contentDigest: digestJson("artifact"),
+    source: "operator_artifact:artifact-1",
+    support: "supports",
+    retrievedAtMs: 42,
+    verifierId: "grom-repository-tool-broker",
+    verifierVersion: "1",
+  } as const;
+  const code = {
+    ...artifact,
+    evidenceId: "tool:code-1",
+    provenanceClass: "repository_observation",
+    contentDigest: digestJson("code"),
+    source: "src/publisher.ts",
+  } as const;
+  const screenshotCitation = {
+    // Relabeling the image as code cannot change its observed provenance.
+    provenance_class: "repository_observation",
+    content_digest: artifact.contentDigest,
+    source: artifact.source,
+    claim: "The screenshot shows two stacked notices.",
+  } as const;
+  const codeCitation = {
+    ...screenshotCitation,
+    content_digest: code.contentDigest,
+    source: code.source,
+    claim: "Both render branches append the same notice.",
+  };
+  const candidate = finding("screenshot", {
+    type: "diff",
+    path: "src/publisher.ts",
+    side: "RIGHT",
+    line: 42,
+  });
+  const cases = [
+    { evidence: [screenshotCitation], observations: [artifact, code], remainsRequired: false },
+    {
+      evidence: [{ ...screenshotCitation, exit_status: 0 }],
+      observations: [artifact, code],
+      remainsRequired: false,
+    },
+    {
+      evidence: [{ ...codeCitation, provenance_class: "operator_artifact" }],
+      observations: [{ ...code, support: "unavailable" as const }],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, { ...codeCitation, exit_status: 0 }],
+      observations: [artifact, code],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, codeCitation],
+      observations: [artifact],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, codeCitation],
+      observations: [artifact, { ...code, headSha: "a".repeat(40) }],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, codeCitation],
+      observations: [artifact, { ...code, runId: "another-run" }],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, codeCitation],
+      observations: [artifact, { ...code, support: "unavailable" as const }],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, codeCitation],
+      observations: [artifact, { ...code, source: "repo_changes:inventory" }],
+      remainsRequired: false,
+    },
+    {
+      evidence: [screenshotCitation, codeCitation],
+      observations: [artifact, code],
+      remainsRequired: true,
+    },
+  ];
+  for (const { evidence, observations, remainsRequired } of cases) {
+    const result = validateReviewOutput({
+      rawOutput: {
+        ...review,
+        conclusion: "CHANGES_REQUIRED",
+        findings: [{ ...candidate, evidence }],
+      },
+      request,
+      engine,
+      diff,
+      knownSecrets: [],
+      evidenceObservations: observations,
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.equal(
+      result.value.review.conclusion,
+      remainsRequired ? "CHANGES_REQUIRED" : "CHANGES_SUGGESTED",
+    );
+    assert.equal(
+      result.value.review.findings[0]?.actionability,
+      remainsRequired ? "required" : "suggested",
+    );
+  }
+  const suggested = validateReviewOutput({
+    rawOutput: {
+      ...review,
+      conclusion: "CHANGES_SUGGESTED",
+      findings: [
+        {
+          ...candidate,
+          actionability: "suggested",
+          evidence: [{ ...screenshotCitation, provenance_class: "operator_artifact" }],
+        },
+      ],
+    },
+    request,
+    engine,
+    diff,
+    knownSecrets: [],
+    evidenceObservations: [artifact],
+  });
+  assert.equal(suggested.ok, true);
+});
+
 test("missing conclusion or actionability fails the review.v5 schema", async () => {
   const input = await validCase();
   const { conclusion: _conclusion, ...withoutConclusion } = input.review;
