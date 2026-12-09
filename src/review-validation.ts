@@ -6,6 +6,8 @@ import Ajv2020Module, {
   type ValidateFunction,
 } from "ajv/dist/2020.js";
 import {
+  type EngineEffort,
+  isEngineEffort,
   digestJson,
   type EngineAdapterResult,
   type ReviewEngineRequest,
@@ -97,7 +99,7 @@ interface ReviewBase {
     readonly adapter_version: string;
     readonly model: string;
     readonly credential_mode: string;
-    readonly effort?: string;
+    readonly effort?: EngineEffort;
     readonly provider?: string;
   };
   readonly conclusion: ReviewConclusion;
@@ -732,6 +734,7 @@ for (const name of [
   "review.v5",
   "context-manifest.v1",
   "context-manifest.v4",
+  "local-review.v1",
 ]) {
   const schema = JSON.parse(
     readFileSync(new URL(`../schemas/${name}.schema.json`, import.meta.url), "utf8"),
@@ -742,6 +745,22 @@ function schemaValidator<T>(id: string): ValidateFunction<T> {
   const validator = ajv.getSchema<T>(id);
   if (!validator) throw new Error(`schema not loaded: ${id}`);
   return validator;
+}
+
+const validateLocalReviewSchema = schemaValidator("urn:grom:schema:local-review:v1");
+const validateLocalPriorReviewInput = schemaValidator(
+  "urn:grom:schema:local-review:v1#/$defs/priorReviewInput",
+);
+const validateFindingLocationSchema = schemaValidator<FindingLocationV1>(
+  "urn:grom:schema:finding-location:v1",
+);
+
+export function matchesLocalPriorReviewInput(value: unknown): boolean {
+  return validateLocalReviewSchema(value) || validateLocalPriorReviewInput(value);
+}
+
+export function matchesFindingLocation(value: unknown): value is FindingLocationV1 {
+  return validateFindingLocationSchema(value);
 }
 
 const validateReviewSchema = schemaValidator<ReviewV5>("urn:grom:schema:review:v5");
@@ -889,7 +908,7 @@ function isEngineSnapshot(value: unknown): value is EngineAdapterResult["engine"
       (item) => typeof item === "string" && item.length > 0,
     ) &&
     ["readable", "unreadable", "not_applicable"].includes(String(value.quotaVisibility)) &&
-    (value.effort === undefined || ["medium", "high", "xhigh"].includes(String(value.effort)))
+    (value.effort === undefined || isEngineEffort(value.effort))
   );
 }
 
@@ -952,6 +971,7 @@ function refsHaveKind(
 const operatorSourceKinds: ReadonlySet<string> = new Set([
   "operator_task",
   "operator_author_notes",
+  "operator_prior_review",
 ]);
 
 function validateContextManifestSnapshot(
@@ -1019,7 +1039,10 @@ function validateContextManifestSnapshot(
       sources,
       true,
     ) ||
-    !refsHaveKind(manifest.selection.prior_finding_source_ids, "prior_grom_finding", sources) ||
+    !manifest.selection.prior_finding_source_ids.every((id) => {
+      const kind = sources.get(id)?.kind;
+      return kind === "prior_grom_finding" || kind === "operator_prior_review";
+    }) ||
     !refsHaveKind(manifest.selection.dependency_source_ids, "dependency_version", sources) ||
     !refsHaveKind(manifest.selection.related_code_source_ids, "related_code", sources) ||
     !refsHaveKind(
@@ -1160,8 +1183,7 @@ function validateContextManifestSnapshot(
       ({ kind, provenance }) =>
         provenance?.provider === "operator_input" && !operatorSourceKinds.has(kind),
     ) ||
-    operatorTasks.length > 1 ||
-    operatorSources.length - operatorTasks.length > 1 ||
+    new Set(operatorSources.map(({ kind }) => kind)).size !== operatorSources.length ||
     (operatorSources.length > 0 &&
       allSources.some(({ provenance }) => provenance?.provider === "github"))
   ) {

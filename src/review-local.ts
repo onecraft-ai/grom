@@ -1,17 +1,11 @@
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, rmSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { crc32 } from "node:zlib";
+import { sweepAbandonedLocalContainers } from "./analysis-container.js";
 import {
-  type AnalysisContainerResources,
-  AnalysisContainerNotStartedError,
-  analysisContainerProcessFloorBytes,
-  analysisContainerTmpBytes,
-  resolveAnalysisContainerResources,
-  sweepAbandonedLocalContainers,
-} from "./analysis-container.js";
-import {
+  type EngineEffort,
+  engineEfforts,
   digestJson,
   EngineExecutionError,
   type EngineAdapterResult,
@@ -25,17 +19,19 @@ import {
   reviewSchemaId,
 } from "./engines/contract.js";
 import {
-  assertClaudeImageRuntime,
   createLocalReviewAdapter,
-  defaultLocalReviewImage,
   type LocalReviewCredential,
   type LocalReviewProvider,
-  LocalReviewSetupError,
   localReviewSecrets,
-  resolveDigestPinnedImage,
   resolveLocalReviewProvider,
 } from "./engines/local-review-engine.js";
-import { createLocalGitReviewSource, localGitEnvironment } from "./git-review-source.js";
+import {
+  findingScopeKey,
+  normalizedFindingFingerprint,
+  reducedFindingLocation,
+  reducedFindingPointKey,
+} from "./finding-fingerprint.js";
+import { createLocalGitReviewSource, createLocalSyntheticSnapshot } from "./git-review-source.js";
 import { resolveRepositoryEnvironment } from "./github-repository-snapshot.js";
 import { buildLocalReviewContext, type LocalReviewBrief } from "./github-review-context.js";
 import {
@@ -54,12 +50,31 @@ import { createReviewPolicy, type ReviewDecisionReason } from "./review-policy.j
 import { createReviewPublicationPlan } from "./review-renderer.js";
 import {
   hasMaterialContextGap,
+  matchesFindingLocation,
+  matchesLocalPriorReviewInput,
   type ReviewFindingV5,
   secretFreeReviewOutput,
   validateContextManifest,
   validateReviewOutput,
 } from "./review-validation.js";
 import { visibleText } from "./repository-tool-broker.js";
+import {
+  defaultLocalReviewIo,
+  failureCode,
+  failureReason,
+  parseLocalReviewFlags,
+  parseLocalReviewLimits,
+  readRegularTextFile,
+  redactSecrets,
+  repositoryTopLevel,
+  resolveCommit,
+  resolveEffectiveSandbox,
+  resolveLocalReviewImages,
+  type ReviewLocalDependencies,
+  ReviewLocalFailure,
+  type ReviewLocalIo,
+} from "./local-review-helpers.js";
+export type { ReviewLocalDependencies, ReviewLocalIo } from "./local-review-helpers.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
 const maxArtifacts = 8;
@@ -68,20 +83,26 @@ const maxTotalArtifactBytes = 16 * 1024 * 1024;
 const maxArtifactDimension = 8_000;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
-export const reviewLocalUsage = `Usage: grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
+export const reviewLocalUsage = `Usage: grom review-local <base> (<head> | --head <rev> | --staged | --working-tree [--include-untracked])
+    [--repo-root <path>] [--engine codex|claude]
     [--credential api_key|subscription|gateway] [--codex-profile <dir>] [--lock-wait <seconds>]
-    [--model <id>] [--effort medium|high|xhigh] [--language en|ru] [--config <path>]
+    [--model <id>] [--effort low|medium|high|xhigh] [--language en|ru] [--config <path>]
     [--task-file <path>] [--author-notes-file <path>] [--artifact <path>]...
+    [--prior-review <path>]
     [--format markdown|json] [--memory-mb <int>] [--cpus <num>] [--pids-limit <int>]
     [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
   grom review-local --help
 
 Runs one exact-head agentic review of merge-base(<base>, <head>)..<head> in a local Git
 checkout and prints it to stdout. GROM makes no GitHub API request and passes no GitHub
-credential, keeps no database, and reviews committed revisions only. Progress and diagnostics
+credential and keeps no database. Progress and diagnostics
 go to stderr. Without --task-file the review declares the change intent as missing.
 
 Options:
+  --head <rev>               Committed head (alternative to positional <head>)
+  --staged                   Review a synthetic snapshot of the staged Git index
+  --working-tree             Review tracked working-tree changes relative to HEAD
+  --include-untracked        Include non-ignored untracked files with --working-tree
   --repo-root <path>         Local Git checkout (default: the current directory)
   --engine codex|claude      Provider; with the default api_key credential it may be inferred
                              when exactly one of OPENAI_API_KEY / ANTHROPIC_API_KEY is set
@@ -99,7 +120,7 @@ Options:
                              subscription (overrides GROM_LOCAL_CODEX_PROFILE; locked exclusively)
   --lock-wait <seconds>      Seconds to wait if the Codex profile is locked (default: 0, fail fast)
   --model <id>               Model (default: engine.providers.<provider>.models.review)
-  --effort <level>           medium, high, or xhigh (default: .effort.review)
+  --effort <level>           low, medium, high, or xhigh (default: .effort.review)
   --language <lang>          en or ru (overrides output.language in config; with
                              output.language: auto and no --language, the language follows the
                              supplied task and author notes, defaulting to en)
@@ -112,6 +133,8 @@ Options:
                              never an override of exact-base policy
   --artifact <path>          PNG screenshot for artifact_view. Repeat up to ${String(maxArtifacts)} times.
                              Limits are ${String(localArtifactMaxBytes / 1_000_000)} MB per file, ${String(maxTotalArtifactBytes / (1024 * 1024))} MiB total, and ${String(maxArtifactDimension)} pixels per side
+  --prior-review <path>      Previous successful --format json output for the same repository
+                             and base revision. Starts the next round over the full merge-base diff
   --config <path>            Instance configuration YAML (default: built-in defaults); the
                              repository's exact-base .grom/grom.yaml always applies, and
                              engine.providers.claude.runtime selects agent_sdk (default) or
@@ -130,24 +153,27 @@ Options:
 Exit codes: 0 a review was produced (any verdict), 1 technical failure, 2 usage error.
 `;
 
-type Effort = "medium" | "high" | "xhigh";
 type OutputLanguage = "en" | "ru";
 
 export interface ReviewLocalOptions {
   readonly base: string;
-  readonly head: string;
+  readonly head?: string;
+  readonly staged?: boolean;
+  readonly workingTree?: boolean;
+  readonly includeUntracked?: boolean;
   readonly repoRoot?: string;
   readonly engine?: LocalReviewProvider;
   readonly credential?: LocalReviewCredential;
   readonly codexProfile?: string;
   readonly lockWaitSeconds?: number;
   readonly model?: string;
-  readonly effort?: Effort;
+  readonly effort?: EngineEffort;
   readonly language?: OutputLanguage;
   readonly config?: string;
   readonly taskFile?: string;
   readonly authorNotesFile?: string;
   readonly artifactPaths?: readonly string[];
+  readonly priorReview?: string;
   readonly format: "markdown" | "json";
   readonly memoryMb?: number;
   readonly cpus?: number;
@@ -159,6 +185,7 @@ export interface ReviewLocalOptions {
 }
 
 const valueFlags: ReadonlySet<string> = new Set([
+  "--head",
   "--repo-root",
   "--engine",
   "--credential",
@@ -171,6 +198,7 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--task-file",
   "--author-notes-file",
   "--artifact",
+  "--prior-review",
   "--format",
   "--memory-mb",
   "--cpus",
@@ -180,10 +208,17 @@ const valueFlags: ReadonlySet<string> = new Set([
   "--repository",
 ]);
 
+const switchFlags: ReadonlySet<string> = new Set([
+  "--pull",
+  "--staged",
+  "--working-tree",
+  "--include-untracked",
+]);
+
 const enumFlags: Readonly<Record<string, readonly string[]>> = {
   "--engine": ["codex", "claude"],
   "--credential": ["api_key", "subscription", "gateway"],
-  "--effort": ["medium", "high", "xhigh"],
+  "--effort": engineEfforts,
   "--language": ["en", "ru"],
   "--format": ["markdown", "json"],
 };
@@ -193,95 +228,59 @@ export function parseReviewLocalArguments(
   values: readonly string[],
 ): ReviewLocalOptions | "help" | null {
   if (values.some((value) => value === "--help" || value === "-h")) return "help";
-  const flags = new Map<string, string>();
-  const positionals: string[] = [];
-  const artifactPaths: string[] = [];
-  let pull = false;
-  for (let index = 0; index < values.length; index += 1) {
-    const token = values[index] ?? "";
-    if (!token.startsWith("-")) {
-      if (token.length === 0) return null;
-      positionals.push(token);
-      continue;
-    }
-    if (token === "--pull") {
-      if (pull) return null;
-      pull = true;
-      continue;
-    }
-    const separator = token.indexOf("=");
-    const name = separator === -1 ? token : token.slice(0, separator);
-    if (!valueFlags.has(name) || flags.has(name)) return null;
-    let value: string | undefined;
-    if (separator === -1) {
-      index += 1;
-      value = values[index];
-      if (value?.startsWith("--")) return null;
-    } else {
-      value = token.slice(separator + 1);
-    }
-    if (!value) return null;
-    const allowed = enumFlags[name];
-    if (allowed !== undefined && !allowed.includes(value)) return null;
-    if (name === "--artifact") artifactPaths.push(value);
-    else flags.set(name, value);
+  const parsed = parseLocalReviewFlags(
+    values,
+    valueFlags,
+    enumFlags,
+    [...switchFlags],
+    ["--artifact"],
+  );
+  if (parsed === null) return null;
+  const { flags, positionals, switches, repeatable } = parsed;
+  const artifactPaths = repeatable.get("--artifact") ?? [];
+  const [base, positionalHead] = positionals;
+  const explicitHead = flags.get("--head");
+  const head = explicitHead ?? positionalHead;
+  if (positionals.length > 2 || base === undefined) return null;
+  if (
+    !switches.has("--staged") &&
+    !switches.has("--working-tree") &&
+    !switches.has("--include-untracked") &&
+    (head === undefined || (positionalHead !== undefined && explicitHead !== undefined))
+  ) {
+    return null;
   }
-  const [base, head] = positionals;
-  if (positionals.length !== 2 || base === undefined || head === undefined) return null;
   const repository = parseRepositoryLabel(flags.get("--repository") ?? "local/repository");
   if (repository === null) return null;
-  const parseIntInRange = (flag: string, min: number, max: number): number | undefined | null => {
-    const raw = flags.get(flag);
-    if (raw === undefined) return undefined;
-    if (!/^(?:0|[1-9][0-9]*)$/u.test(raw)) return null;
-    const parsed = Number(raw);
-    return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
-  };
-  const minMemoryMb = Math.ceil(
-    (analysisContainerTmpBytes + analysisContainerProcessFloorBytes + 1024 * 1024) / (1024 * 1024),
-  );
-  const lockWaitSeconds = parseIntInRange("--lock-wait", 0, 86_400);
-  if (lockWaitSeconds === null) return null;
-  const memoryMb = parseIntInRange("--memory-mb", minMemoryMb, 1_048_576);
-  if (memoryMb === null) return null;
-  const pidsLimit = parseIntInRange("--pids-limit", 1, 1_048_576);
-  if (pidsLimit === null) return null;
-  const rawCpus = flags.get("--cpus");
-  let cpus: number | undefined;
-  if (rawCpus !== undefined) {
-    if (!/^(?:[1-9][0-9]*|0?\.[0-9]*[1-9][0-9]*|[1-9][0-9]*\.[0-9]+)$/u.test(rawCpus)) {
-      return null;
-    }
-    const parsed = Number(rawCpus);
-    if (!Number.isFinite(parsed) || parsed <= 0) return null;
-    cpus = parsed;
-  }
+  const resources = parseLocalReviewLimits(flags);
+  if (resources === null) return null;
   const optional = <K extends string>(key: K, flag: string) => {
     const value = flags.get(flag);
     return value === undefined ? {} : ({ [key]: value } as Record<K, string>);
   };
   return {
     base,
-    head,
+    ...(head === undefined ? {} : { head }),
+    ...(switches.has("--staged") ? { staged: true } : {}),
+    ...(switches.has("--working-tree") ? { workingTree: true } : {}),
+    ...(switches.has("--include-untracked") ? { includeUntracked: true } : {}),
     ...optional("repoRoot", "--repo-root"),
     ...(optional("engine", "--engine") as { engine?: LocalReviewProvider }),
     ...(optional("credential", "--credential") as { credential?: LocalReviewCredential }),
     ...optional("codexProfile", "--codex-profile"),
-    ...(lockWaitSeconds === undefined ? {} : { lockWaitSeconds }),
+    ...resources,
     ...optional("model", "--model"),
-    ...(optional("effort", "--effort") as { effort?: Effort }),
+    ...(optional("effort", "--effort") as { effort?: EngineEffort }),
     ...(optional("language", "--language") as { language?: OutputLanguage }),
     ...optional("config", "--config"),
     ...optional("taskFile", "--task-file"),
     ...optional("authorNotesFile", "--author-notes-file"),
     ...(artifactPaths.length === 0 ? {} : { artifactPaths }),
+    ...optional("priorReview", "--prior-review"),
     format: flags.get("--format") === "json" ? "json" : "markdown",
-    ...(memoryMb === undefined ? {} : { memoryMb }),
-    ...(cpus === undefined ? {} : { cpus }),
-    ...(pidsLimit === undefined ? {} : { pidsLimit }),
     ...optional("image", "--image"),
     ...optional("computeImage", "--compute-image"),
-    pull,
+    pull: switches.has("--pull"),
     repository,
   };
 }
@@ -296,27 +295,17 @@ function parseRepositoryLabel(
   return { owner, name };
 }
 
-export interface ReviewLocalIo {
-  readonly stdout: (text: string) => void;
-  readonly stderr: (text: string) => void;
-}
+const localFindingIdentity = { installationId: "1", repositoryId: "1", subjectNumber: 1 };
 
-export interface ReviewLocalDependencies {
-  readonly environment?: NodeJS.ProcessEnv;
-  readonly cwd?: string;
-  readonly now?: () => number;
-  readonly resolveImage?: typeof resolveDigestPinnedImage;
-  readonly assertImageRuntime?: typeof assertClaudeImageRuntime;
-  readonly createAdapter?: typeof createLocalReviewAdapter;
-  readonly sweepLocalContainers?: typeof sweepAbandonedLocalContainers;
-}
-
-const defaultIo: ReviewLocalIo = {
-  stdout: (text) => process.stdout.write(text),
-  stderr: (text) => process.stderr.write(text),
+type LocalFindingPoint = {
+  readonly category: ReviewFindingV5["category"];
+  readonly location: unknown;
 };
 
-class ReviewLocalFailure extends Error {}
+type LocalPublishedFinding = LocalFindingPoint & {
+  readonly fingerprint?: string;
+  readonly title: string;
+} & ({ readonly body: string } | { readonly claim: string });
 
 function readArtifact(
   path: string,
@@ -423,92 +412,85 @@ function hasPngChunks(bytes: Buffer): boolean {
   return false;
 }
 
-function resolveCommit(repositoryPath: string, revision: string): string {
-  const result = spawnSync(
-    "git",
-    ["rev-parse", "--verify", "--quiet", "--end-of-options", `${revision}^{commit}`],
-    { cwd: repositoryPath, encoding: "utf8", shell: false, env: localGitEnvironment(process.env) },
-  );
-  const sha = result.status === 0 ? result.stdout.trim() : "";
-  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(sha)) {
-    throw new ReviewLocalFailure(
-      `revision ${JSON.stringify(revision)} does not resolve to a commit in ${repositoryPath}`,
-    );
-  }
-  return sha;
+type LocalCarriedFinding = Omit<LocalFindingPoint, "location"> & {
+  readonly fingerprint: string;
+  readonly title: string;
+  readonly claim: string;
+  readonly location: ReviewFindingV5["location"];
+};
+
+interface PriorLocalReviewEnvelope {
+  readonly repository: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly round: number;
+  readonly findings: readonly LocalPublishedFinding[];
+  readonly suppressedFindings?: readonly { readonly finding: LocalFindingPoint }[];
+  readonly carriedPriorFindings?: readonly (Omit<LocalCarriedFinding, "location"> &
+    Pick<LocalFindingPoint, "location">)[];
+  readonly delta?: { readonly seenPoints?: readonly LocalFindingPoint[] } | null;
 }
 
-// An operator brief is passed to the model verbatim, so it must be real text: a missing file, a
-// directory, bytes that are not UTF-8, or a blank file is the operator's mistake to fix rather
-// than something to review against.
-function readBriefFile(flag: string, path: string): string {
-  let bytes: Buffer;
-  let fd: number | undefined;
+function readPriorReview(path: string, repository: string, baseSha: string) {
+  const raw = readRegularTextFile("--prior-review", path);
+  let parsed: unknown;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) {
-      throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is not a regular file`);
-    }
-    bytes = readFileSync(fd);
-  } catch (error) {
-    if (error instanceof ReviewLocalFailure) throw error;
-    const code = (error as NodeJS.ErrnoException).code;
-    throw new ReviewLocalFailure(
-      `${flag} ${JSON.stringify(path)} cannot be read${code === undefined ? "" : ` (${code})`}`,
-    );
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    parsed = JSON.parse(raw);
   } catch {
-    throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is not valid UTF-8 text`);
+    throw new ReviewLocalFailure("--prior-review is not valid JSON");
   }
-  if (text.trim().length === 0) {
-    throw new ReviewLocalFailure(`${flag} ${JSON.stringify(path)} is empty`);
+  if (!matchesLocalPriorReviewInput(parsed)) {
+    throw new ReviewLocalFailure("--prior-review does not match local-review.v1");
   }
-  return text;
-}
-
-function repositoryTopLevel(path: string): string {
-  const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-    cwd: path,
-    encoding: "utf8",
-    shell: false,
-    env: localGitEnvironment(process.env),
-  });
-  const topLevel = result.status === 0 ? result.stdout.trim() : "";
-  if (result.error !== undefined || topLevel.length === 0) {
-    // Git's own reason matters: "dubious ownership" needs a different fix than a wrong path.
-    const reason = (result.error?.message ?? result.stderr ?? "").trim();
-    throw new ReviewLocalFailure(
-      `${path} is not a usable Git checkout${reason.length === 0 ? "" : `: ${reason}`}`,
-    );
+  const envelope = parsed as PriorLocalReviewEnvelope | { readonly status: "failed" };
+  if ("status" in envelope) {
+    throw new ReviewLocalFailure("--prior-review must be a successful review");
   }
-  return topLevel;
+  if (envelope.repository !== repository || envelope.baseSha !== baseSha) {
+    throw new ReviewLocalFailure("--prior-review must match the repository label and base commit");
+  }
+  const round = envelope.round + 1;
+  if (!Number.isSafeInteger(round)) {
+    throw new ReviewLocalFailure("--prior-review round cannot be incremented safely");
+  }
+  const locationOf = (location: unknown): ReviewFindingV5["location"] => {
+    if (!matchesFindingLocation(location)) {
+      throw new ReviewLocalFailure("--prior-review contains an invalid finding location");
+    }
+    return location;
+  };
+  const findings = new Map<string, LocalCarriedFinding>();
+  for (const finding of envelope.findings) {
+    const { category, title, fingerprint } = finding;
+    const location = locationOf(finding.location);
+    const body = "body" in finding ? finding.body : finding.claim;
+    const id =
+      fingerprint ??
+      normalizedFindingFingerprint({
+        ...localFindingIdentity,
+        finding: { category, location, body },
+      });
+    if (findings.has(id)) {
+      throw new ReviewLocalFailure("--prior-review contains duplicate finding fingerprints");
+    }
+    findings.set(id, { fingerprint: id, title, category, location, claim: body });
+  }
+  for (const finding of envelope.carriedPriorFindings ?? []) {
+    const location = locationOf(finding.location);
+    if (!findings.has(finding.fingerprint)) {
+      findings.set(finding.fingerprint, { ...finding, location });
+    }
+  }
+  const seenPoints = [
+    ...(envelope.delta?.seenPoints ?? []),
+    ...(envelope.suppressedFindings ?? []).map(({ finding }) => finding),
+  ].map(({ category, location }) => ({ category, location: locationOf(location) }));
+  return { headSha: envelope.headSha, round, findings: [...findings.values()], seenPoints };
 }
 
 function withoutConfidence(finding: ReviewFindingV5): Record<string, unknown> {
   const { confidence: _confidence, ...published } = finding;
   return published;
-}
-
-function failureReason(error: unknown): string {
-  if (error instanceof EngineExecutionError) {
-    return `engine failure ${error.code}: ${error.message}${
-      error.operatorDiagnostic === null ? "" : ` (${error.operatorDiagnostic})`
-    }`;
-  }
-  if (error instanceof ReviewWorkflowError) return `${error.code}: ${error.message}`;
-  // Operator-fixable setup problems (LocalReviewSetupError) carry the full actionable text.
-  if (error instanceof Error) return error.message;
-  return "unknown error";
-}
-
-function redactSecrets(text: string, secrets: readonly string[]): string {
-  return secrets.reduce((current, secret) => current.split(secret).join("[redacted]"), text);
 }
 
 function redactTraceValue(value: JsonValue, secrets: readonly string[]): JsonValue {
@@ -518,47 +500,6 @@ function redactTraceValue(value: JsonValue, secrets: readonly string[]): JsonVal
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => [key, redactTraceValue(item, secrets)]),
   );
-}
-
-function failureCode(error: unknown): string {
-  if (error instanceof EngineExecutionError) return error.code;
-  if (error instanceof ReviewWorkflowError) return error.code;
-  if (error instanceof AnalysisContainerNotStartedError) return "container_not_started";
-  if (error instanceof LocalReviewSetupError) return "setup_error";
-  if (
-    error instanceof Error &&
-    "code" in error &&
-    typeof (error as { readonly code?: unknown }).code === "string"
-  ) {
-    return (error as { readonly code: string }).code;
-  }
-  return "local_review_failed";
-}
-
-function resolveEffectiveSandbox(
-  base: AnalysisContainerResources,
-  options: ReviewLocalOptions,
-): AnalysisContainerResources {
-  if (
-    options.memoryMb === undefined &&
-    options.cpus === undefined &&
-    options.pidsLimit === undefined
-  ) {
-    return base;
-  }
-  const memoryBytes =
-    options.memoryMb === undefined ? base.memoryBytes : options.memoryMb * 1024 * 1024;
-  const maxWorkspace = Math.max(
-    1024 * 1024,
-    memoryBytes - base.tmpBytes - analysisContainerProcessFloorBytes,
-  );
-  return resolveAnalysisContainerResources({
-    ...base,
-    memoryBytes,
-    workspaceBytes: Math.min(base.workspaceBytes, maxWorkspace),
-    ...(options.cpus === undefined ? {} : { cpus: options.cpus }),
-    ...(options.pidsLimit === undefined ? {} : { pidsLimit: options.pidsLimit }),
-  });
 }
 
 function toolBreakdown(counts: Readonly<Record<string, number>>): {
@@ -602,13 +543,11 @@ function tokenSummary(usage: EngineAdapterResult["usage"]): string {
 
 export async function runReviewLocal(
   options: ReviewLocalOptions,
-  io: ReviewLocalIo = defaultIo,
+  io: ReviewLocalIo = defaultLocalReviewIo,
   dependencies: ReviewLocalDependencies = {},
 ): Promise<number> {
   const environment = dependencies.environment ?? process.env;
   const now = dependencies.now ?? Date.now;
-  const resolveImage = dependencies.resolveImage ?? resolveDigestPinnedImage;
-  const assertImageRuntime = dependencies.assertImageRuntime ?? assertClaudeImageRuntime;
   const createAdapter = dependencies.createAdapter ?? createLocalReviewAdapter;
   const startedAtMs = now();
   const progress = (line: string): void => io.stderr(`review-local: ${line}\n`);
@@ -633,6 +572,26 @@ export async function runReviewLocal(
     totalMs: Math.max(0, now() - startedAtMs),
   });
   try {
+    const { head, staged, workingTree, includeUntracked } = options;
+    if (workingTree && (staged || head !== undefined)) {
+      throw new ReviewLocalFailure(
+        "--working-tree is mutually exclusive with --staged, --head and positional <head>",
+      );
+    }
+    if (includeUntracked && !workingTree) {
+      throw new ReviewLocalFailure("--include-untracked requires --working-tree");
+    }
+    if (staged && head !== undefined) {
+      throw new ReviewLocalFailure(
+        "--staged is mutually exclusive with --head and positional <head>",
+      );
+    }
+    if (!staged && !workingTree && head === undefined) {
+      throw new ReviewLocalFailure("specify a head revision, --staged or --working-tree");
+    }
+    const headKind = workingTree ? "working_tree" : staged ? "staged" : "commit";
+    const snapshotFlag = workingTree ? "--working-tree" : "--staged";
+    const snapshotLabel = workingTree ? "working tree" : "staged Git index";
     const resolveStartedMs = now();
     let provider!: LocalReviewProvider;
     let credential!: LocalReviewCredential;
@@ -643,10 +602,15 @@ export async function runReviewLocal(
     let repositoryPath!: string;
     let baseSha!: string;
     let headSha!: string;
+    let syntheticSourcePath: string | undefined;
+    let syntheticSnapshot: { readonly parentSha: string; readonly treeSha: string } | undefined;
     let providerImage!: string;
     let computeImage!: string;
     let brief: LocalReviewBrief = {};
     let operatorArtifacts: readonly LocalReviewArtifact[] = [];
+    let priorReview: ReturnType<typeof readPriorReview> | undefined;
+    const repository = { id: localFindingIdentity.repositoryId, ...options.repository };
+    const repositoryLabel = `${repository.owner}/${repository.name}`;
     try {
       sweepAbandonedLocalDirectories(environment);
       (dependencies.sweepLocalContainers ?? sweepAbandonedLocalContainers)(environment);
@@ -673,18 +637,52 @@ export async function runReviewLocal(
       repositoryPath = repositoryTopLevel(
         resolve(dependencies.cwd ?? process.cwd(), options.repoRoot ?? "."),
       );
-      progress(`resolving ${options.base} and ${options.head} in ${repositoryPath}`);
+      progress(
+        `resolving ${options.base} and ${head ?? `the ${snapshotLabel}`} in ${repositoryPath}`,
+      );
       baseSha = resolveCommit(repositoryPath, options.base);
-      headSha = resolveCommit(repositoryPath, options.head);
+      if (head !== undefined) {
+        headSha = resolveCommit(repositoryPath, head);
+      } else {
+        let parentSha: string;
+        try {
+          parentSha = resolveCommit(repositoryPath, "HEAD");
+        } catch {
+          throw new ReviewLocalFailure(
+            `${snapshotFlag} requires an existing HEAD commit in ${repositoryPath}`,
+          );
+        }
+        const snapshot = await createLocalSyntheticSnapshot({
+          repositoryPath,
+          parentSha,
+          ...(workingTree ? { workingTree: { includeUntracked: includeUntracked === true } } : {}),
+          signal: controller.signal,
+        });
+        if (snapshot === null) {
+          throw new ReviewLocalFailure(
+            `${snapshotFlag} found no ${workingTree ? "working-tree" : "staged"} changes relative to HEAD`,
+          );
+        }
+        cleanups.push(snapshot.dispose);
+        syntheticSourcePath = snapshot.repositoryPath;
+        syntheticSnapshot = { parentSha, treeSha: snapshot.treeSha };
+        headSha = snapshot.headSha;
+      }
       const briefPath = (path: string): string => resolve(dependencies.cwd ?? process.cwd(), path);
+      if (options.priorReview !== undefined) {
+        priorReview = readPriorReview(briefPath(options.priorReview), repositoryLabel, baseSha);
+      }
       brief = {
         ...(options.taskFile === undefined
           ? {}
-          : { task: readBriefFile("--task-file", briefPath(options.taskFile)) }),
+          : { task: readRegularTextFile("--task-file", briefPath(options.taskFile)) }),
         ...(options.authorNotesFile === undefined
           ? {}
           : {
-              authorNotes: readBriefFile("--author-notes-file", briefPath(options.authorNotesFile)),
+              authorNotes: readRegularTextFile(
+                "--author-notes-file",
+                briefPath(options.authorNotesFile),
+              ),
             }),
       };
       instanceConfig =
@@ -712,24 +710,13 @@ export async function runReviewLocal(
         runtime,
         environment,
       }));
-      const imageRuntime = provider === "claude" ? { runtime } : {};
       progress("resolving images");
-      providerImage = resolveImage({
-        ...(options.image === undefined ? {} : { image: options.image }),
-        defaultTag: defaultLocalReviewImage(provider, runtime),
-        pull: options.pull,
-        ...imageRuntime,
-      });
-      if (provider === "claude") assertImageRuntime({ image: providerImage, runtime });
-      computeImage =
-        options.computeImage === undefined
-          ? providerImage
-          : resolveImage({
-              image: options.computeImage,
-              defaultTag: defaultLocalReviewImage(provider, runtime),
-              pull: options.pull,
-              ...imageRuntime,
-            });
+      ({ providerImage, computeImage } = resolveLocalReviewImages(
+        provider,
+        runtime,
+        options,
+        dependencies,
+      ));
     } finally {
       resolveMs = Math.max(0, now() - resolveStartedMs);
     }
@@ -741,9 +728,10 @@ export async function runReviewLocal(
     let repositoryEnvironment!: Awaited<ReturnType<typeof resolveRepositoryEnvironment>>;
     try {
       source = await createLocalGitReviewSource({
-        repositoryPath,
+        repositoryPath: syntheticSourcePath ?? repositoryPath,
         baseSha,
         headSha,
+        ...(priorReview === undefined ? {} : { priorHeadSha: priorReview.headSha }),
         knownSecrets,
         signal: controller.signal,
       });
@@ -766,14 +754,22 @@ export async function runReviewLocal(
 
     const contextStartedMs = now();
     const runId = `review-local-${now().toString(36)}-${randomBytes(4).toString("hex")}`;
-    const repository = { id: "1", ...options.repository };
+    const changedPathsSincePriorHead =
+      source.changedPathsSincePriorHead === null
+        ? null
+        : new Set(source.changedPathsSincePriorHead);
+    if (priorReview !== undefined && changedPathsSincePriorHead === null) {
+      progress("delta.degraded (prior_head_unreachable): prior-head comparison unavailable");
+    }
+    const round = priorReview?.round ?? 1;
+    const priorFindings = priorReview?.findings ?? [];
     const context = buildLocalReviewContext({
       repository,
       installationId: "1",
       pullRequestNumber: 1,
-      title: `Local review of ${headSha}`,
+      title: `Local review of ${head === undefined ? `${snapshotLabel} snapshot ` : ""}${headSha}`,
       baseRef: options.base,
-      headRef: options.head,
+      headRef: head ?? `${snapshotLabel} snapshot`,
       baseSha,
       headSha,
       runId,
@@ -790,6 +786,25 @@ export async function runReviewLocal(
         snapshotFiles: source.snapshotFiles,
       },
       brief,
+      ...(priorReview === undefined
+        ? {}
+        : {
+            priorReview: {
+              round,
+              findings: priorFindings.map((finding) => {
+                const { location } = finding;
+                return {
+                  ...finding,
+                  comment_url: null,
+                  point_unchanged_since_prior_head:
+                    changedPathsSincePriorHead !== null &&
+                    (location.type === "diff" || location.type === "file")
+                      ? !changedPathsSincePriorHead.has(location.path)
+                      : null,
+                };
+              }),
+            },
+          }),
     });
     // Exact-base instructions and deleted diff lines never pass the exact-head workspace scan, so a
     // credential removed in head (or held only by base) would otherwise reach the provider via the
@@ -988,14 +1003,26 @@ export async function runReviewLocal(
         ...(context.obligationIds.length === 0 ? {} : { obligationIds: context.obligationIds }),
         knownSecrets,
       });
-      // A local run has no prior findings, so any prior status claim is refused exactly as in
-      // production rather than silently dropped.
       const observed = new Set(
-        (result.evidenceObservations ?? []).map(({ contentDigest }) => contentDigest),
+        (result.evidenceObservations ?? [])
+          .filter(
+            ({ runId: observedRun, headSha: observedHead, provenanceClass, support }) =>
+              observedRun === runId &&
+              observedHead === headSha &&
+              support !== "unavailable" &&
+              (provenanceClass === "repository_observation" ||
+                provenanceClass === "local_experiment"),
+          )
+          .map(({ contentDigest }) => contentDigest),
       );
-      const subject = subjectEvidence([], manifest.sources);
+      const subject = subjectEvidence(priorFindings, manifest.sources);
+      const knownFingerprints = new Set(priorFindings.map(({ fingerprint }) => fingerprint));
+      const declaredFingerprints = new Set<string>();
       for (const entry of evaluated.citedReview.review.prior_finding_statuses ?? []) {
-        const code = priorStatusRefusal(entry, new Set(), observed, subject);
+        const code = declaredFingerprints.has(entry.fingerprint)
+          ? "duplicate_fingerprint"
+          : priorStatusRefusal(entry, knownFingerprints, observed, subject);
+        declaredFingerprints.add(entry.fingerprint);
         if (code !== undefined) {
           throw new ReviewWorkflowError(
             "invalid_model_output",
@@ -1014,6 +1041,18 @@ export async function runReviewLocal(
         publicationMode: config.review.publicationMode,
         presentation: {
           language,
+          local: true,
+          iteration: round,
+          ...(priorReview === undefined
+            ? {}
+            : {
+                priorSubject: {
+                  ...localFindingIdentity,
+                  findings: priorFindings.map((finding) => ({ ...finding, remoteCommentId: null })),
+                  seenPoints: priorReview.seenPoints,
+                  changedPathsSincePriorHead,
+                },
+              }),
           visualStyle: config.output.visualStyle,
           openedDocuments: context.openedDocuments,
           linkedIssue: null,
@@ -1067,6 +1106,11 @@ export async function runReviewLocal(
       `- Verdict: ${plan.value.verdict}`,
       `- Reasons: ${plan.value.reasonCodes.length === 0 ? "none" : plan.value.reasonCodes.join(", ")}`,
       `- Revision: ${baseSha}..${headSha} (merge base ${source.mergeBaseSha})`,
+      ...(syntheticSnapshot === undefined
+        ? []
+        : [
+            `- Reviewed head: synthetic snapshot of the ${snapshotLabel} (parent ${syntheticSnapshot.parentSha}). This snapshot is outside repository history.`,
+          ]),
       `- Engine: ${provider}, ${engine.model}, ${engine.effort}, ${engine.credentialMode}`,
       `- Images: provider ${providerImage}, compute ${computeImage}`,
       `- Tool calls: ${String(tools.total)}${tools.text.length === 0 ? "" : ` (${tools.text})`}`,
@@ -1097,17 +1141,52 @@ export async function runReviewLocal(
       "---",
       `## Local run\n\n${footer.join("\n")}`,
     ].join("\n\n");
+    const findings = evaluated.decision.findings.flatMap(({ candidate, status }) =>
+      status === "rejected"
+        ? []
+        : [
+            {
+              candidate,
+              fingerprint: normalizedFindingFingerprint({
+                ...localFindingIdentity,
+                finding: candidate,
+              }),
+            },
+          ],
+    );
+    const currentScopes = new Set(
+      findings.map(({ candidate }) => findingScopeKey(candidate.category, candidate.location)),
+    );
+    const effectiveStatuses = new Map(
+      plan.priorFindingStatuses?.map(({ fingerprint, status }) => [fingerprint, status]),
+    );
+    const carriedPriorFindings = priorFindings.filter(({ category, location, fingerprint }) => {
+      const status = effectiveStatuses.get(fingerprint);
+      return (
+        (status === "still_open" || status === "not_examined") &&
+        !currentScopes.has(findingScopeKey(category, location))
+      );
+    });
+    // Retain earlier visible points when the next invocation only has this round's envelope.
+    const seenPoints = new Map(
+      [...(priorReview?.seenPoints ?? []), ...priorFindings].map(({ category, location }) => {
+        const point = reducedFindingLocation(location);
+        return [reducedFindingPointKey(category, point), { category, location: point }] as const;
+      }),
+    );
+    const delta = plan.delta;
     const output =
       options.format === "markdown"
         ? `${markdown}\n`
         : `${JSON.stringify(
             {
               schemaVersion: "local-review.v1",
-              round: 1,
-              headKind: "commit",
+              round,
+              headKind,
+              ...(syntheticSnapshot === undefined ? {} : { syntheticSnapshot }),
               verdict: plan.value.verdict,
               reasonCodes: plan.value.reasonCodes,
-              repository: `${repository.owner}/${repository.name}`,
+              repository: repositoryLabel,
               baseSha,
               headSha,
               mergeBaseSha: source.mergeBaseSha,
@@ -1119,9 +1198,10 @@ export async function runReviewLocal(
               durationMs,
               passes: { configured: configuredPasses, executed: 1 },
               context: contextSummary,
-              findings: evaluated.decision.findings.flatMap(({ candidate, status }) =>
-                status === "rejected" ? [] : [withoutConfidence(candidate)],
-              ),
+              findings: findings.map(({ candidate, fingerprint }) => ({
+                ...withoutConfidence(candidate),
+                fingerprint,
+              })),
               suppressedFindings: [
                 ...evaluated.suppressedForPublication.map(({ reason, candidate }) => ({
                   reason,
@@ -1133,8 +1213,28 @@ export async function runReviewLocal(
                     : [],
                 ),
               ],
-              carriedPriorFindings: [],
-              delta: null,
+              carriedPriorFindings,
+              delta:
+                delta === undefined || priorReview === undefined
+                  ? null
+                  : {
+                      priorHeadSha: priorReview.headSha,
+                      closed:
+                        delta.fixed.length + delta.withdrawn.length + delta.notExamined.length,
+                      open: delta.open.length + delta.openNew.length,
+                      previouslyMissed: delta.previouslyMissed.length,
+                      ...(changedPathsSincePriorHead === null
+                        ? { degradedReason: "prior_head_unreachable" }
+                        : {}),
+                      priorFindingStatuses: plan.priorFindingStatuses?.map(
+                        ({ fingerprint, status, reason }) => ({
+                          fingerprint,
+                          status,
+                          ...(reason === undefined ? {} : { reason }),
+                        }),
+                      ),
+                      seenPoints: [...seenPoints.values()],
+                    },
               inlineComments,
               markdown,
               diagnostics: {

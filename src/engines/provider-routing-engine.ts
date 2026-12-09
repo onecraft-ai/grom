@@ -3,11 +3,13 @@ import type { GromConfig } from "../grom-config.js";
 import type { UnreadableQuotaPolicy } from "../quota-aware-engine.js";
 import { QuotaAwareEngine } from "../quota-aware-engine.js";
 import {
+  type EngineEffort,
   EngineExecutionError,
   type EngineAdapter,
   type EngineAdapterResult,
   type EngineDescriptor,
   type EngineRequest,
+  type HostedEngineRequest,
   type EngineWorkflow,
   engineAdapterProtocolVersion,
   executeEngine,
@@ -32,7 +34,7 @@ export interface ProviderAssignment {
   readonly configurationHash: string;
   readonly provider: EngineProvider;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly fallback: boolean;
   readonly fallbackReason?: "rate_limited" | "transient_capacity" | "provider_unavailable";
 }
@@ -52,12 +54,9 @@ interface ProviderAssignmentRequest {
   readonly atMs: number;
 }
 
-type ProviderFactory = (
-  model: string,
-  effort: "medium" | "high" | "xhigh",
-) => EngineAdapter<EngineRequest>;
+type ProviderFactory = (model: string, effort: EngineEffort) => EngineAdapter<EngineRequest>;
 
-function profileFor(workflow: EngineWorkflow): EngineProfile {
+function profileFor(workflow: HostedEngineRequest["workflow"]): EngineProfile {
   switch (workflow) {
     case "issue_triage":
       return "triage";
@@ -81,7 +80,7 @@ function providerEffort(
   policy: GromConfig["engine"],
   provider: EngineProvider,
   profile: EngineProfile,
-): "medium" | "high" | "xhigh" {
+): EngineEffort {
   if (provider === "codex") return policy.providers.codex.effort[profile];
   return policy.providers.claude.effort[profile];
 }
@@ -91,7 +90,7 @@ function fallbackProvider(policy: GromConfig["engine"], primary: EngineProvider)
   return policy.fallback.provider;
 }
 
-function subjectNumber(request: EngineRequest): number {
+function subjectNumber(request: HostedEngineRequest): number {
   return request.workflow === "pull_request_review"
     ? request.pullRequestNumber
     : request.issueNumber;
@@ -104,7 +103,10 @@ function eligibleProviders(policy: GromConfig["engine"]): readonly EngineProvide
   );
 }
 
-function weightedProvider(request: EngineRequest, policy: GromConfig["engine"]): EngineProvider {
+function weightedProvider(
+  request: HostedEngineRequest,
+  policy: GromConfig["engine"],
+): EngineProvider {
   if (policy.routing.mode === "fixed") return policy.routing.provider;
   const candidates = eligibleProviders(policy);
   const total = candidates.reduce((sum, provider) => sum + policy.routing.weights[provider], 0);
@@ -138,7 +140,7 @@ function delegatedRequest(
   assignment: {
     readonly mode: "fixed" | "weighted";
     readonly provider: EngineProvider;
-    readonly effort: "medium" | "high" | "xhigh";
+    readonly effort: EngineEffort;
     readonly weights: { readonly codex: number; readonly claude: number };
     readonly fallbackReason?: "rate_limited" | "transient_capacity" | "provider_unavailable";
   },
@@ -243,7 +245,7 @@ export class ProviderRoutingEngine implements EngineAdapter<EngineRequest> {
     }
   }
 
-  resolveProvider(request: EngineRequest): EngineProvider {
+  resolveProvider(request: HostedEngineRequest): EngineProvider {
     const policy = this.#policies.get(request.configurationHash) ?? this.#defaultPolicy;
     const proposedProvider = weightedProvider(request, policy);
     // Disabled stickiness means the subject is never pinned: each admitted run is chosen by the
@@ -266,6 +268,11 @@ export class ProviderRoutingEngine implements EngineAdapter<EngineRequest> {
   }
 
   async execute(request: EngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
+    if (request.workflow === "plan_review")
+      throw new EngineExecutionError(
+        "plan review requires a local adapter",
+        "unsupported_contract",
+      );
     const policy = this.#policies.get(request.configurationHash) ?? this.#defaultPolicy;
     const routingMode = policy.routing.mode;
     const routingWeights = policy.routing.weights;
@@ -404,7 +411,7 @@ export class ProviderRoutingEngine implements EngineAdapter<EngineRequest> {
   }
 
   #recordAssignment(
-    request: EngineRequest,
+    request: HostedEngineRequest,
     provider: EngineProvider,
     policy: GromConfig["engine"],
     fallback: boolean,

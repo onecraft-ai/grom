@@ -1,6 +1,7 @@
 import { GROM_VERSION } from "../version.js";
 import {
   digestJson,
+  type EngineEffort,
   type EngineFailureCode,
   type JsonValue,
   type PngToolImage,
@@ -47,6 +48,14 @@ export interface CodexAppServerTurnResult {
     readonly reasoningTokens: number;
   };
 }
+
+const noInferenceUsage: CodexAppServerTurnResult["usage"] = Object.freeze({
+  inputTokens: 0,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  outputTokens: 0,
+  reasoningTokens: 0,
+});
 
 export class CodexAppServerProtocolError extends Error {
   readonly failureCode: EngineFailureCode;
@@ -169,7 +178,8 @@ export async function runCodexAppServerTurn(input: {
   readonly prompt: string;
   readonly outputSchema: JsonValue;
   readonly tools: readonly CodexDynamicToolSpec[];
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly disableHostedWeb?: boolean;
+  readonly effort: EngineEffort;
   readonly signal: AbortSignal;
   readonly executeTool: (input: {
     readonly callId: string;
@@ -201,7 +211,8 @@ export async function runCodexAppServerTurn(input: {
   const agentMessages: string[] = [];
   let threadId: string | null = null;
   let turnId: string | null = null;
-  let phase: "initialize" | "thread" | "turn" | "running" = "initialize";
+  let phase: "initialize" | "models" | "thread" | "turn" | "running" = "initialize";
+  const modelCursors = new Set<string>();
   let lastOpenedUrl: string | null = null;
   let usage: CodexAppServerTurnResult["usage"] | null = null;
   let completed: CodexAppServerTurnResult | null = null;
@@ -224,6 +235,48 @@ export async function runCodexAppServerTurn(input: {
           throw new CodexAppServerProtocolError("app-server initialize failed");
         }
         input.transport.send({ method: "initialized" });
+        phase = "models";
+        input.transport.send({ id: 4, method: "model/list", params: { includeHidden: true } });
+        continue;
+      }
+      if (message.id === 4 && phase === "models") {
+        const catalog = record(message.result, "model/list result");
+        if (!Array.isArray(catalog.data)) {
+          throw new CodexAppServerProtocolError("app-server model catalog has no data");
+        }
+        const model = catalog.data
+          .map((item) => record(item, "model/list entry"))
+          .find((item) => item.model === input.model);
+        if (model === undefined && catalog.nextCursor !== null) {
+          const cursor = string(catalog.nextCursor, "model/list cursor");
+          if (modelCursors.has(cursor)) {
+            throw new CodexAppServerProtocolError("app-server model catalog cursor was reused");
+          }
+          modelCursors.add(cursor);
+          input.transport.send({
+            id: 4,
+            method: "model/list",
+            params: { includeHidden: true, cursor },
+          });
+          continue;
+        }
+        const efforts = model?.supportedReasoningEfforts;
+        if (model !== undefined && !Array.isArray(efforts)) {
+          throw new CodexAppServerProtocolError("app-server model catalog has no effort levels");
+        }
+        if (
+          model !== undefined &&
+          (!Array.isArray(efforts) ||
+            !efforts.some(
+              (item) => record(item, "model/list effort").reasoningEffort === input.effort,
+            ))
+        ) {
+          throw new CodexAppServerProtocolError(
+            `Codex catalog does not advertise effort=${input.effort} for model ${input.model}`,
+            "unsupported_contract",
+            noInferenceUsage,
+          );
+        }
         phase = "thread";
         input.transport.send({
           id: 2,
@@ -231,7 +284,7 @@ export async function runCodexAppServerTurn(input: {
           params: {
             model: input.model,
             cwd: input.cwd,
-            config: { web_search: "live" },
+            config: { web_search: input.disableHostedWeb === true ? "disabled" : "live" },
             approvalPolicy: "never",
             permissions: "grom-provider-control-plane",
             ephemeral: true,

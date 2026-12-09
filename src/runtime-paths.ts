@@ -171,6 +171,7 @@ export function sweepAbandonedLocalDirectories(
     for (const entry of entries) {
       if (
         !entry.startsWith("grom-review-local-") &&
+        !entry.startsWith("grom-review-plan-") &&
         !entry.startsWith("grom-git-review-") &&
         !entry.startsWith("grom-git-snapshot-") &&
         !entry.startsWith("grom-provider-control-") &&

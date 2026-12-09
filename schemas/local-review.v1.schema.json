@@ -36,6 +36,16 @@
         "schemaVersion": { "const": "local-review.v1" },
         "round": { "type": "integer", "minimum": 1 },
         "headKind": { "enum": ["commit", "staged", "working_tree"] },
+        "syntheticSnapshot": {
+          "description": "Git index snapshot metadata. The associated headSha is synthetic and outside repository history.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["parentSha", "treeSha"],
+          "properties": {
+            "parentSha": { "$ref": "#/$defs/gitObjectId" },
+            "treeSha": { "$ref": "#/$defs/gitObjectId" }
+          }
+        },
         "verdict": {
           "enum": [
             "CLEAN",
@@ -71,7 +81,7 @@
             "provider": { "enum": ["codex", "claude"] },
             "adapterId": { "type": "string", "minLength": 1 },
             "model": { "type": "string", "minLength": 1 },
-            "effort": { "enum": ["medium", "high", "xhigh"] },
+            "effort": { "enum": ["low", "medium", "high", "xhigh"] },
             "credentialMode": { "type": "string", "minLength": 1 },
             "providerImage": { "type": "string", "minLength": 1 },
             "computeImage": { "type": "string", "minLength": 1 }
@@ -189,18 +199,7 @@
         },
         "carriedPriorFindings": {
           "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["fingerprint", "category", "title", "location", "claim"],
-            "properties": {
-              "fingerprint": { "type": "string", "minLength": 1 },
-              "category": { "type": "string", "minLength": 1 },
-              "title": { "type": "string", "minLength": 1 },
-              "location": { "type": "object" },
-              "claim": { "type": "string", "minLength": 1 }
-            }
-          }
+          "items": { "$ref": "#/$defs/priorFinding" }
         },
         "delta": {
           "oneOf": [
@@ -215,7 +214,33 @@
                 },
                 "closed": { "type": "integer", "minimum": 0 },
                 "open": { "type": "integer", "minimum": 0 },
-                "previouslyMissed": { "type": "integer", "minimum": 0 }
+                "previouslyMissed": { "type": "integer", "minimum": 0 },
+                "degradedReason": { "const": "prior_head_unreachable" },
+                "priorFindingStatuses": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["fingerprint", "status"],
+                    "properties": {
+                      "fingerprint": { "$ref": "#/$defs/digest" },
+                      "status": { "enum": ["fixed", "withdrawn", "still_open", "not_examined"] },
+                      "reason": { "type": "string" }
+                    }
+                  }
+                },
+                "seenPoints": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["category", "location"],
+                    "properties": {
+                      "category": { "$ref": "#/$defs/category" },
+                      "location": { "type": "object" }
+                    }
+                  }
+                }
               }
             }
           ]
@@ -289,6 +314,19 @@
             "phaseTimingsMs": { "$ref": "#/$defs/phaseTimingsMs" }
           }
         }
+      },
+      "if": {
+        "properties": { "headKind": { "enum": ["staged", "working_tree"] } }
+      },
+      "then": {
+        "properties": { "syntheticSnapshot": {} },
+        "required": ["syntheticSnapshot"]
+      },
+      "else": {
+        "not": {
+          "properties": { "syntheticSnapshot": {} },
+          "required": ["syntheticSnapshot"]
+        }
       }
     },
     {
@@ -327,6 +365,51 @@
         "totalMs": { "type": "integer", "minimum": 0 }
       }
     },
+    "category": {
+      "enum": [
+        "correctness",
+        "security",
+        "reliability",
+        "performance",
+        "maintainability",
+        "testing",
+        "documentation",
+        "policy"
+      ]
+    },
+    "priorReviewInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "repository", "baseSha", "headSha", "round", "findings"],
+      "properties": {
+        "schemaVersion": { "const": "local-review.v1" },
+        "repository": { "type": "string", "minLength": 3 },
+        "baseSha": { "$ref": "#/$defs/gitObjectId" },
+        "headSha": { "$ref": "#/$defs/gitObjectId" },
+        "round": { "type": "integer", "minimum": 1 },
+        "findings": {
+          "type": "array",
+          "items": {
+            "anyOf": [{ "$ref": "#/$defs/priorFinding" }, { "$ref": "#/$defs/publishedFinding" }],
+            "type": "object",
+            "required": ["fingerprint"],
+            "properties": { "fingerprint": { "$ref": "#/$defs/digest" } }
+          }
+        }
+      }
+    },
+    "priorFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fingerprint", "category", "title", "location", "claim"],
+      "properties": {
+        "fingerprint": { "$ref": "#/$defs/digest" },
+        "category": { "$ref": "#/$defs/category" },
+        "title": { "type": "string", "minLength": 1 },
+        "location": { "type": "object" },
+        "claim": { "type": "string", "minLength": 1 }
+      }
+    },
     "publishedFinding": {
       "type": "object",
       "additionalProperties": false,
@@ -334,18 +417,8 @@
       "properties": {
         "severity": { "enum": ["low", "medium", "high", "critical"] },
         "actionability": { "enum": ["informational", "suggested", "required"] },
-        "category": {
-          "enum": [
-            "correctness",
-            "security",
-            "reliability",
-            "performance",
-            "maintainability",
-            "testing",
-            "documentation",
-            "policy"
-          ]
-        },
+        "category": { "$ref": "#/$defs/category" },
+        "fingerprint": { "$ref": "#/$defs/digest" },
         "title": { "type": "string", "minLength": 1 },
         "body": { "type": "string", "minLength": 1 },
         "suggestion": { "type": "string", "minLength": 1 },

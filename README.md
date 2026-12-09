@@ -180,7 +180,9 @@ For full trust boundaries, threat assumptions, and container hardening guarantee
 
 ## 5-Minute Local Test-Drive
 
-`grom review-local <base> <head>` runs one real exact-head agentic review of `merge-base(base, head)..head` in a local Git checkout and prints the result in your terminal. It needs no GitHub App, webhook, or database: GROM itself makes no GitHub API request, supplies no GitHub credential, and posts no comment. The provider's hosted web search and fetch stay available to the model as in any GROM review, without GitHub authentication. Only committed revisions are reviewed; uncommitted changes are ignored. A local run has no pull request description, linked issue, or discussion. Pass `--task-file <path>` to state what the change must achieve; without it the review declares intent as missing, and a conclusion that depends on that intent comes back as `INSUFFICIENT_EVIDENCE` rather than a guess.
+`grom review-local <base> <head>` runs one real exact-head agentic review of `merge-base(base, head)..head` in a local Git checkout and prints the result in your terminal. It needs no GitHub App, webhook, or database: GROM itself makes no GitHub API request, supplies no GitHub credential, and posts no comment. The provider's hosted web search and fetch stay available to the model as in any GROM review, without GitHub authentication. A local run has no pull request description, linked issue, or discussion. Pass `--task-file <path>` to state what the change must achieve; without it the review declares intent as missing, and a conclusion that depends on that intent comes back as `INSUFFICIENT_EVIDENCE` rather than a guess.
+
+Use `grom review-local <base> --staged` to review a synthetic snapshot of the Git index. Use `grom review-local <base> --working-tree` to start with the index and capture on-disk changes and deletions to tracked files. Add `--include-untracked` to include non-ignored untracked files. Working-tree mode uses the submodule revisions recorded in the index. Stage a submodule revision to include a gitlink update in the review.
 
 <p align="center">
   <img src="docs/assets/review-local-demo.gif" alt="Recorded terminal session of grom review-local catching a documentation-vs-code field mismatch on exact head" width="880" />
@@ -276,11 +278,12 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | `--codex-profile <dir>` | `GROM_LOCAL_CODEX_PROFILE` | Dedicated auth-only Codex profile directory for `--credential subscription` (locked exclusively until container shutdown) |
 | `--lock-wait <seconds>` | `0` (fail fast) | Seconds to wait when the Codex subscription profile is locked by another run |
 | `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
-| `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
+| `--effort low\|medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
 | `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH`; also the source of the Claude `runtime` |
 | `--language en\|ru` | `output.language` | Output language. With `output.language: auto` and no flag, the language follows the supplied task and author notes, and is `en` without them |
 | `--task-file <path>` | none (intent `missing`) | UTF-8 file with the task brief: what the change must achieve, scope boundaries, and pointers to specifications in the repository. It becomes the stated intent (`operator_task`) as untrusted operator input and never overrides exact-base instructions |
 | `--author-notes-file <path>` | none | UTF-8 file with the author's notes and claims (what was done or tested). They are untrusted claims to verify: never the intent, never evidence, never an override of exact-base policy |
+| `--prior-review <path>` | Round 1 | Pass a previous successful `--format json` result for the same repository label and base commit. The next round still inspects the full merge-base diff and reports the fate of prior findings. Save that round's JSON to continue the sequence. |
 | `--format markdown\|json` | `markdown` | Output format on stdout |
 | `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` (Claude `agent_sdk`) / `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (Claude `messages_api`) | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>`. A Claude image must fit the configured runtime by its `org.onecraft-ai.grom.claude-runtime` label |
 | `--compute-image <ref>` | the provider image | Offline image for repository tools |
@@ -299,6 +302,16 @@ Exit codes: `0` a review was produced, whatever its verdict; `1` technical failu
 - Time and token budgets come from the configuration (by default 30 minutes and 1,000,000 tokens).
 - The review consumes real provider usage on your key or subscription.
 - The verdict and findings are model output validated by the coordinator, not a CI gate.
+
+## Review an implementation plan locally
+
+```sh
+grom review-plan --repo . --base main --plan-file plan.md --task-file task.md --engine codex
+```
+
+The command reviews the plan before implementation. It reads a single committed base and verifies the plan's repository claims against that revision. With no `--base`, it checks the locally stored `origin/HEAD`, `main`, and `master` before falling back to `HEAD`. It uses the same local provider images and API-key or subscription credentials as `review-local`.
+
+The default Markdown report includes findings, prerequisites, open questions, and coverage with repository citations. Use `--json` for the `plan-review.v1` success or technical failure envelope. Exit code 0 means an assessment was produced with verdict `approve`, `revise`, or `insufficient_evidence`. Technical failures exit 1 and usage errors exit 2. Run `grom review-plan --help` for all options.
 
 ## Reproducible Local Benchmarks (`grom review-local`)
 

@@ -1,0 +1,21 @@
+{
+  "schema_version": "plan-review.v1",
+  "status": "success",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verdict": "insufficient_evidence",
+  "findings": [],
+  "missing_prerequisites": [],
+  "open_questions": [],
+  "scope_assessment": "The plan could not be verified.",
+  "coverage": {
+    "verified_claims": [],
+    "unverified_claims": ["The target code path has not been verified."]
+  },
+  "usage": {
+    "weighted_tokens": 0,
+    "tool_calls": 0
+  },
+  "diagnostics": {
+    "duration_ms": 0
+  }
+}

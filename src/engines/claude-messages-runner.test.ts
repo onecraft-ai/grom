@@ -1640,6 +1640,29 @@ test("unsupported effort for Claude 4.6 fails pre-inference with zero usage", as
   assert.deepEqual(terminal.usage, zeroTurnUsage);
 });
 
+test("Claude Messages sends a distinct low budget to 4.5 and native low effort to adaptive models", async () => {
+  for (const [model, thinking, outputConfig] of [
+    ["claude-haiku-4-5-20251001", { type: "enabled", budget_tokens: 4_000 }, undefined],
+    ["claude-opus-5-5", { type: "adaptive" }, { effort: "low" }],
+  ] as const) {
+    const { calls, terminal } = await run(
+      [message("tool_use", [toolUse("StructuredOutput", finalOutput)])],
+      {
+        authorized: true,
+        request: { ...request, model, effort: "low" },
+      },
+    );
+    assert.equal(terminal.outcome, "completed");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]?.params.thinking, thinking);
+    assert.deepEqual(calls[0]?.params.output_config, outputConfig);
+  }
+  assert.deepEqual(modelRequestConfig("claude-haiku-4-5", "medium").thinking, {
+    type: "enabled",
+    budget_tokens: 8_000,
+  });
+});
+
 test("corrupted streamed server_tool_use JSON becomes web_unsupported rather than web_open", async () => {
   const sseLines = [
     `event: message_start\ndata: ${JSON.stringify({

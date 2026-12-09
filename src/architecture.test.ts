@@ -684,7 +684,7 @@ test("hosted web remains a provider capability without controller network stack"
   assert.doesNotMatch(packageManifest, /"cheerio"|"ipaddr\.js"/u);
 
   const codex = readFileSync("src/engines/codex-app-server-client.ts", "utf8");
-  assert.match(codex, /config: \{ web_search: "live" \}/u);
+  assert.match(codex, /web_search: input\.disableHostedWeb === true \? "disabled" : "live"/u);
   assert.match(codex, /item\.type === "webSearch"/u);
   const claude = readFileSync("src/engines/claude-review-runner.ts", "utf8");
   assert.match(claude, /\["WebSearch", "WebFetch"\]/u);
@@ -771,6 +771,29 @@ test("agentic review keeps provider control and repository compute in separate c
   assert.match(stand, /rmSync\(isolatedCredentialDirectory/u);
   assert.doesNotMatch(stand, /(?:installationId|repositoryId): "0"|repository: \{ id: "0"/u);
   assert.doesNotMatch(stand, /--case|--record|recording|review\.v1/u);
+});
+
+test("plan review ships its typed schema and enters through the local command", () => {
+  const schema = "schemas/plan-review.v1.schema.json";
+  const manifest = JSON.parse(readFileSync("package.json", "utf8")) as { files: string[] };
+  assert.ok(manifest.files.includes(schema));
+  assert.ok(readFileSync("Dockerfile", "utf8").includes(`COPY ${schema} ./${schema}`));
+
+  const cli = readFileSync("src/cli.ts", "utf8");
+  assert.match(cli, /firstArg === "review-plan"[\s\S]*import\("\.\/review-plan\.js"\)/u);
+  const local = readFileSync("src/review-plan.ts", "utf8");
+  assert.match(local, /createLocalGitSnapshot\(/u);
+  assert.doesNotMatch(
+    local,
+    /createGitHubGit|createLocalGitReviewSource|GitHubRestApi|installationId|pullRequestNumber|reviewArtifacts|node:https?|\bfetch\(/u,
+  );
+  assert.doesNotMatch(readFileSync("src/serve.ts", "utf8"), /plan_review|review-plan/u);
+  for (const path of [
+    "src/engines/codex-subscription-engine.ts",
+    "src/engines/claude-subscription-engine.ts",
+  ]) {
+    assert.match(readFileSync(path, "utf8"), /planReviewTurnOutputSchema/u, path);
+  }
 });
 
 test("live triage receives a host-visible exact-base Git checkout", () => {
@@ -1001,6 +1024,7 @@ test("output language is resolved only from input-side context", () => {
     "src/live-issue-triage-processor.ts",
     "src/live-review-processor.ts",
     "src/review-local.ts",
+    "src/review-plan.ts",
   ]);
 
   const issue = readFileSync("src/live-issue-triage-processor.ts", "utf8");
@@ -1376,6 +1400,7 @@ test("stray non-locale Cyrillic never creeps outside explicit Russian-locale fil
     "src/presentation.ts",
     "src/review-renderer.test.ts",
     "src/review-renderer.ts",
+    "src/review-plan-output.ts",
   ]);
   const unexpected = repositoryFiles(".", false)
     .filter((path) => /[\u0400-\u04FF]/u.test(readFileSync(path, "utf8")))

@@ -4,7 +4,7 @@ import {
   digestJson,
   type EngineAdapter,
   EngineExecutionError,
-  type EngineRequest,
+  type HostedEngineRequest,
   engineAdapterProtocolVersion,
 } from "./engines/contract.js";
 import { defaultUnreadableQuotaPolicy, QuotaAwareEngine } from "./quota-aware-engine.js";
@@ -46,7 +46,7 @@ test("unreadable quota is reserved durably before inference and cannot be bypass
     },
   } as unknown as CoordinatorRepository;
   let calls = 0;
-  const delegate: EngineAdapter<EngineRequest> = {
+  const delegate: EngineAdapter<HostedEngineRequest> = {
     descriptor: {
       protocolVersion: engineAdapterProtocolVersion,
       adapterId: "fixture",
@@ -117,7 +117,7 @@ test("unreadable quota is reserved durably before inference and cannot be bypass
           digest: `sha256:${"2".repeat(64)}`,
         },
       },
-    }) as unknown as EngineRequest;
+    }) as unknown as HostedEngineRequest;
   await engine.execute(request("a"), new AbortController().signal);
   await engine.execute(request("b"), new AbortController().signal);
   await assert.rejects(
@@ -171,7 +171,7 @@ test("readable provider quota bypasses fallback caps but still records the invoc
     failModelInvocation() {},
     assertDurableInferenceState() {},
   } as unknown as CoordinatorRepository;
-  const delegate: EngineAdapter<EngineRequest> = {
+  const delegate: EngineAdapter<HostedEngineRequest> = {
     descriptor: {
       protocolVersion: engineAdapterProtocolVersion,
       adapterId: "fixture",
@@ -212,7 +212,7 @@ test("readable provider quota bypasses fallback caps but still records the invoc
     installationId: "10",
     repository: { id: "20", owner: "acme", name: "service" },
     workflow: "pull_request_review",
-  } as unknown as EngineRequest;
+  } as unknown as HostedEngineRequest;
 
   await new QuotaAwareEngine({ delegate, repository, now: () => 500 }).execute(
     request,
@@ -267,7 +267,7 @@ test("provider process does not start when the reserved invocation is not durabl
         installationId: "10",
         repository: { id: "20" },
         workflow: "pull_request_review",
-      } as unknown as EngineRequest,
+      } as unknown as HostedEngineRequest,
       new AbortController().signal,
     ),
     (error: unknown) =>
@@ -321,7 +321,7 @@ test("engine failure records its exact code instead of the error class name", as
       installationId: "10",
       repository: { id: "20" },
       workflow: "pull_request_review",
-    }) as unknown as EngineRequest;
+    }) as unknown as HostedEngineRequest;
 
   await assert.rejects(
     engineFor(new EngineExecutionError("Codex process failed", "process_failed")).execute(
@@ -385,7 +385,7 @@ test("provider quota exhaustion records a zero-usage start failure", async () =>
         invocationId: "blocked",
         repository: { id: "20" },
         workflow: "pull_request_review",
-      } as unknown as EngineRequest,
+      } as unknown as HostedEngineRequest,
       new AbortController().signal,
     ),
     (error: unknown) =>
@@ -447,7 +447,7 @@ test("provider auth failure in the preflight proves zero usage before inference"
         installationId: "10",
         repository: { id: "20" },
         workflow: "pull_request_review",
-      } as unknown as EngineRequest,
+      } as unknown as HostedEngineRequest,
       new AbortController().signal,
     ),
     (error: unknown) => {
@@ -514,7 +514,7 @@ test("exact configuration hash selects the repository fallback quota", async () 
         repository: { id: "20" },
         workflow: "pull_request_review",
         configurationHash,
-      } as unknown as EngineRequest,
+      } as unknown as HostedEngineRequest,
       new AbortController().signal,
     ),
     EngineExecutionError,
@@ -538,7 +538,7 @@ test("unlimited unreadable quota skips cap enforcement while still recording inv
     completeModelInvocation() {},
     failModelInvocation() {},
   } as unknown as CoordinatorRepository;
-  const delegate: EngineAdapter<EngineRequest> = {
+  const delegate: EngineAdapter<HostedEngineRequest> = {
     descriptor: {
       protocolVersion: engineAdapterProtocolVersion,
       adapterId: "fixture",
@@ -585,7 +585,7 @@ test("unlimited unreadable quota skips cap enforcement while still recording inv
       repository: { id: "20" },
       workflow: "pull_request_review",
       configurationHash: `sha256:${"b".repeat(64)}`,
-    } as unknown as EngineRequest,
+    } as unknown as HostedEngineRequest,
     new AbortController().signal,
   );
 
@@ -638,7 +638,7 @@ test("instanceWindowMs separates instance quota window from repository quota win
         repository: { id: "20" },
         workflow: "pull_request_review",
         configurationHash,
-      } as unknown as EngineRequest,
+      } as unknown as HostedEngineRequest,
       new AbortController().signal,
     ),
     (error: unknown) => error instanceof EngineExecutionError && error.retryAfterMs === 2_500,

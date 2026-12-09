@@ -1,4 +1,5 @@
 import type {
+  EngineEffort,
   AgenticToolEventV1,
   DegradedEngineFailureCode,
   EngineFailureCode,
@@ -350,7 +351,7 @@ export interface ReserveModelInvocation {
   readonly routingWeights?: { readonly codex: number; readonly claude: number };
   readonly provider?: "codex" | "claude";
   readonly model?: string;
-  readonly effort?: "medium" | "high" | "xhigh";
+  readonly effort?: EngineEffort;
   readonly invocationRole?: "primary" | "fallback";
   readonly primaryInvocationId?: string;
   readonly fallbackReason?: string;

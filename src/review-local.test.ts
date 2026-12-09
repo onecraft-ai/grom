@@ -12,6 +12,8 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +21,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { crc32, deflateSync } from "node:zlib";
 import Ajv2020Module from "ajv/dist/2020.js";
+import { maxAnalysisWorkspaceBytes } from "./analysis-container.js";
 import {
   digestJson,
   type EngineAdapter,
@@ -35,6 +38,7 @@ import {
   type createLocalReviewAdapter,
   type resolveDigestPinnedImage,
 } from "./engines/local-review-engine.js";
+import { createLocalSyntheticSnapshot } from "./git-review-source.js";
 import {
   fixtureEngineIdentity,
   fixtureEvidenceId,
@@ -55,6 +59,11 @@ const stateRoot = mkdtempSync(join(tmpdir(), "grom-review-local-state-"));
 process.env.GROM_HOST_STATE_PATH = stateRoot;
 test.after(() => rmSync(stateRoot, { recursive: true, force: true }));
 
+const validateLocalReview = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(
+  JSON.parse(
+    readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
+  ),
+);
 const imageId = `sha256:${"a".repeat(64)}`;
 const credentialValue = "sk-review-local-test-credential-0123456789";
 const intentReason = "Local CLI review has no GitHub pull request body or linked issue context.";
@@ -105,7 +114,7 @@ class InProcessReviewAdapter implements EngineAdapter {
         adapterVersion: descriptor.adapterVersion,
         model: descriptor.model,
         credentialMode: descriptor.credentialMode,
-        effort: "high",
+        effort: "low",
         quotaVisibility: descriptor.quotaVisibility,
       },
       usage: {
@@ -266,6 +275,10 @@ async function run(
     repository: { owner: "acme", name: "service" },
     ...overrides,
   };
+  return await runWithOptions(h, options);
+}
+
+async function runWithOptions(h: Harness, options: ReviewLocalOptions) {
   const code = await runReviewLocal(
     options,
     { stdout: (text) => h.stdout.push(text), stderr: (text) => h.stderr.push(text) },
@@ -297,8 +310,9 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
     engine: "claude",
     credential: "gateway",
     model: "model-x",
-    effort: "xhigh",
+    effort: "low",
     config: "/srv/grom/config/grom.yaml",
+    priorReview: "/tmp/previous.json",
     format: "json",
     image: "grom-claude:local",
     computeImage: `repo@sha256:${"b".repeat(64)}`,
@@ -310,8 +324,9 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
     ["--engine", "claude"],
     ["--credential", "gateway"],
     ["--model", "model-x"],
-    ["--effort", "xhigh"],
+    ["--effort", "low"],
     ["--config", "/srv/grom/config/grom.yaml"],
+    ["--prior-review", "/tmp/previous.json"],
     ["--format", "json"],
     ["--image", "grom-claude:local"],
     ["--compute-image", `repo@sha256:${"b".repeat(64)}`],
@@ -321,6 +336,8 @@ test("argument parsing applies defaults and accepts both flag forms in any posit
   const joined = pairs.map(([flag, value]) => `${flag}=${value}`);
   for (const argv of [
     ["HEAD~1", "HEAD", ...separate, "--pull"],
+    ["HEAD~1", "--head", "HEAD", ...separate, "--pull"],
+    ["HEAD~1", "--head=HEAD", ...joined, "--pull"],
     [...joined, "--pull", "HEAD~1", "HEAD"],
     [...separate.slice(0, 6), "HEAD~1", "--pull", ...joined.slice(3), "HEAD"],
   ]) {
@@ -336,11 +353,19 @@ test("argument parsing reports help and rejects every usage error class", () => 
     [],
     ["main"],
     ["main", "feature", "extra"],
+    ["main", "feature", "--head", "other"],
+    ["main", "--staged", "--staged"],
+    ["main", "--staged=true"],
+    ["main", "--working-tree", "--working-tree"],
+    ["main", "--working-tree=true"],
+    ["main", "--working-tree", "--include-untracked", "--include-untracked"],
+    ["main", "--working-tree", "--include-untracked=true"],
     ["main", ""],
     ["main", "feature", "--unknown", "value"],
     ["main", "feature", "--unknown=value"],
     ["main", "feature", "-x"],
     ["main", "feature", "--model"],
+    ["main", "feature", "--prior-review"],
     ["main", "feature", "--model="],
     ["main", "feature", "--model", ""],
     ["main", "feature", "--model", "--pull"],
@@ -350,7 +375,7 @@ test("argument parsing reports help and rejects every usage error class", () => 
     ["main", "feature", "--pull=yes"],
     ["main", "feature", "--engine", "gemini"],
     ["main", "feature", "--credential=token"],
-    ["main", "feature", "--effort", "low"],
+    ["main", "feature", "--effort", "minimal"],
     ["main", "feature", "--format", "yaml"],
     ["main", "feature", "--repository", "acme"],
     ["main", "feature", "--repository", "acme/service/extra"],
@@ -369,11 +394,528 @@ test("argument parsing reports help and rejects every usage error class", () => 
   }
 });
 
+test("staged local review uses a shallow linked worktree's split index without changing the checkout", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "grom-review-local-staged-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const origin = join(root, "origin");
+  const repository = join(root, "repository");
+  const worktree = join(root, "worktree");
+  git(root, ["init", "-q", "-b", "main", origin]);
+  writeFileSync(join(origin, "mixed.txt"), "base\n");
+  writeFileSync(join(origin, "other.txt"), "tracked\n");
+  git(origin, ["add", "."]);
+  git(origin, ["commit", "-q", "-m", "initial"]);
+  git(origin, ["commit", "-q", "--allow-empty", "-m", "base"]);
+  git(root, ["clone", "-q", "--depth=1", `file://${origin}`, repository]);
+  git(repository, ["worktree", "add", "-qb", "feature", worktree]);
+  const parentSha = git(worktree, ["rev-parse", "HEAD"]).trim();
+  const headRef = git(worktree, ["symbolic-ref", "HEAD"]);
+  const refs = git(worktree, ["show-ref"]);
+  writeFileSync(join(worktree, "mixed.txt"), "staged edit\n");
+  writeFileSync(join(worktree, "added.txt"), "staged new file\n");
+  git(worktree, ["add", "mixed.txt", "added.txt"]);
+  git(worktree, ["update-index", "--split-index"]);
+  const indexPath = git(worktree, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "index",
+  ]).trim();
+  const indexBefore = readFileSync(indexPath);
+  const workingFiles = {
+    "mixed.txt": "staged edit\nunstaged edit in same file\n",
+    "other.txt": "unstaged edit in other file\n",
+    "added.txt": "unstaged replacement of staged addition\n",
+    "untracked.txt": "untracked file\n",
+  };
+  for (const [path, content] of Object.entries(workingFiles)) {
+    writeFileSync(join(worktree, path), content);
+  }
+  const sourceObjects = git(repository, ["count-objects", "-v"]);
+  const seen: { headSha: string; treeSha: string }[] = [];
+  for (const format of ["markdown", "json"]) {
+    const h = harness(
+      new InProcessReviewAdapter((request) => {
+        const { path, controllerRepositoryPath, reviewArtifacts } = request.snapshot;
+        assert.ok(controllerRepositoryPath && reviewArtifacts);
+        assert.equal(readFileSync(join(path, "mixed.txt"), "utf8"), "staged edit\n");
+        assert.equal(readFileSync(join(path, "added.txt"), "utf8"), "staged new file\n");
+        assert.equal(readFileSync(join(path, "other.txt"), "utf8"), "tracked\n");
+        assert.equal(existsSync(join(path, "untracked.txt")), false);
+        assert.equal(
+          git(controllerRepositoryPath, ["rev-parse", `${request.headSha}^1`]).trim(),
+          parentSha,
+        );
+        const treeSha = git(controllerRepositoryPath, [
+          "rev-parse",
+          `${request.headSha}^{tree}`,
+        ]).trim();
+        seen.push({ headSha: request.headSha, treeSha });
+        assert.deepEqual(
+          reviewArtifacts.inventory.map(({ path }) => path),
+          ["added.txt", "mixed.txt"],
+        );
+        const diff = readFileSync(reviewArtifacts.path, "utf8");
+        assert.match(diff, /^\+staged edit$/mu);
+        assert.match(diff, /^\+staged new file$/mu);
+        assert.doesNotMatch(diff, /unstaged|untracked|other\.txt/u);
+        return {
+          ...cleanOutput(request),
+          overview: {
+            purpose: "Review the staged edits.",
+            changes: [],
+            files: [{ path: "mixed.txt", role: "A file with staged and unstaged edits." }],
+          },
+          coverage: {
+            status: "complete",
+            context_manifest_digest: request.contextManifestDigest,
+            inventory_digest: reviewArtifacts.inventoryDigest,
+            reviewed: { count: 2, digest: digestJson(["added.txt", "mixed.txt"]) },
+            omitted: { count: 0, digest: digestJson([]) },
+          },
+        };
+      }),
+    );
+    const options = parseReviewLocalArguments([
+      "HEAD",
+      "--staged",
+      "--repo-root",
+      worktree,
+      "--format",
+      format,
+    ]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(h.adapter.requests.length, 1);
+    if (format === "json") {
+      const doc = JSON.parse(result.stdout) as Record<string, unknown>;
+      const schema = JSON.parse(
+        readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
+      );
+      const validate = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(schema);
+      assert.equal(validate(doc), true, JSON.stringify(validate.errors));
+      assert.equal(doc.headKind, "staged");
+      assert.deepEqual(doc.syntheticSnapshot, { parentSha, treeSha: seen[0]?.treeSha });
+      assert.equal(doc.headSha, seen[0]?.headSha);
+      assert.equal(doc.mergeBaseSha, parentSha);
+      assert.equal(typeof doc.markdown, "string");
+      assert.match(doc.markdown as string, /synthetic snapshot of the staged Git index/u);
+    } else {
+      assert.match(result.stdout, /synthetic snapshot of the staged Git index/u);
+    }
+    assertStateRemoved(h);
+    assert.equal(git(worktree, ["rev-parse", "HEAD"]).trim(), parentSha);
+    assert.equal(git(worktree, ["symbolic-ref", "HEAD"]), headRef);
+    assert.equal(git(worktree, ["show-ref"]), refs);
+    assert.deepEqual(readFileSync(indexPath), indexBefore);
+    assert.equal(git(repository, ["count-objects", "-v"]), sourceObjects);
+    for (const [path, content] of Object.entries(workingFiles)) {
+      assert.equal(readFileSync(join(worktree, path), "utf8"), content);
+    }
+  }
+  assert.deepEqual(seen[0], seen[1]);
+});
+
+test("--staged rejects both the explicit and positional head before setup", async () => {
+  for (const args of [["--head", "HEAD"], ["HEAD"]]) {
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const options = parseReviewLocalArguments(["HEAD", "--staged", ...args, "--format=json"]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /review-local failed: --staged is mutually exclusive with --head/u);
+    assert.match(result.stderr, /"code":"local_review_failed"/u);
+    assert.equal(h.imageRequests.length, 0);
+    assertStateRemoved(h);
+  }
+});
+
+test("--staged rejects an empty index diff even when the base differs from HEAD", async () => {
+  const h = harness(new InProcessReviewAdapter(cleanOutput));
+  const options = parseReviewLocalArguments(["HEAD~1", "--staged", "--format=json"]);
+  assert.ok(options && options !== "help");
+  const result = await runWithOptions(h, options);
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /review-local failed: --staged found no staged changes relative to HEAD/u,
+  );
+  assert.match(result.stderr, /"code":"local_review_failed"/u);
+  assert.equal(h.imageRequests.length, 0);
+  assertStateRemoved(h);
+});
+
+test("working-tree snapshots include tracked on-disk changes and opt in to non-ignored untracked files", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const parentDirectory = mkdtempSync(join(tmpdir(), "grom-working-tree-"));
+  t.after(() => rmSync(parentDirectory, { recursive: true, force: true }));
+  const worktree = join(parentDirectory, "checkout");
+  git(repository, ["worktree", "add", "-qb", "feature", worktree]);
+  const files = {
+    "modified.txt": "original\n",
+    "deleted.txt": "to be removed\n",
+    "reverted.txt": "original\n",
+    "assumed.txt": "original\n",
+    ".gitignore": "*.ignored\n",
+  };
+  for (const [path, content] of Object.entries(files)) writeFileSync(join(worktree, path), content);
+  git(worktree, ["add", "."]);
+  git(worktree, ["commit", "-qm", "Add tracked files"]);
+  const excludePath = git(worktree, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "info/exclude",
+  ]).trim();
+  writeFileSync(excludePath, "*.local\n");
+  writeFileSync(join(worktree, "modified.txt"), "staged edit\n");
+  writeFileSync(join(worktree, "added.txt"), "staged addition\n");
+  writeFileSync(join(worktree, "reverted.txt"), "staged edit to be reverted\n");
+  git(worktree, ["add", "modified.txt", "added.txt", "reverted.txt"]);
+  git(worktree, ["update-index", "--assume-unchanged", "assumed.txt"]);
+  git(worktree, ["update-index", "--split-index"]);
+  const workingFiles = {
+    "modified.txt": "working edit\n",
+    "added.txt": "working version of staged addition\n",
+    "reverted.txt": files["reverted.txt"],
+    "assumed.txt": "working edit despite assume-unchanged\n",
+    "-untracked file.txt": "untracked\n",
+    "untracked.ignored": "ignored by .gitignore\n",
+    "untracked.local": "ignored by info/exclude\n",
+  };
+  for (const [path, content] of Object.entries(workingFiles)) {
+    writeFileSync(join(worktree, path), content);
+  }
+  rmSync(join(worktree, "deleted.txt"));
+  const parentSha = git(worktree, ["rev-parse", "HEAD"]).trim();
+  const headRef = git(worktree, ["symbolic-ref", "HEAD"]);
+  const refs = git(worktree, ["show-ref"]);
+  const sourceObjects = git(repository, ["count-objects", "-v"]);
+  const indexPath = git(worktree, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "index",
+  ]).trim();
+  const index = readFileSync(indexPath);
+  const seen: string[] = [];
+  for (const [includeUntracked, format] of [
+    [false, "json"],
+    [true, "json"],
+    [true, "markdown"],
+  ] as const) {
+    const expectedPaths = [
+      ...(includeUntracked ? ["-untracked file.txt"] : []),
+      "added.txt",
+      "assumed.txt",
+      "deleted.txt",
+      "modified.txt",
+    ];
+    let treeSha: string | undefined;
+    const h = harness(
+      new InProcessReviewAdapter((request) => {
+        const { path, controllerRepositoryPath, reviewArtifacts } = request.snapshot;
+        assert.ok(controllerRepositoryPath && reviewArtifacts);
+        for (const name of ["deleted.txt", "untracked.ignored", "untracked.local"]) {
+          assert.equal(existsSync(join(path, name)), false, name);
+        }
+        for (const name of ["modified.txt", "added.txt", "reverted.txt", "assumed.txt"] as const) {
+          assert.equal(readFileSync(join(path, name), "utf8"), workingFiles[name]);
+        }
+        assert.equal(existsSync(join(path, "-untracked file.txt")), includeUntracked);
+        if (includeUntracked) {
+          assert.equal(readFileSync(join(path, "-untracked file.txt"), "utf8"), "untracked\n");
+        }
+        treeSha = git(controllerRepositoryPath, ["rev-parse", `${request.headSha}^{tree}`]).trim();
+        assert.equal(
+          git(controllerRepositoryPath, ["rev-parse", `${request.headSha}^1`]).trim(),
+          parentSha,
+        );
+        assert.deepEqual(
+          reviewArtifacts.inventory.map(({ path }) => path),
+          expectedPaths,
+        );
+        const diff = readFileSync(reviewArtifacts.path, "utf8");
+        assert.match(diff, /^\+working edit$/mu);
+        assert.match(diff, /^-to be removed$/mu);
+        assert.doesNotMatch(diff, /^\+staged (edit|addition)$|untracked\.(ignored|local)/mu);
+        return {
+          ...cleanOutput(request),
+          overview: {
+            purpose: "Review the working tree.",
+            changes: [],
+            files: [{ path: "modified.txt", role: "A modified tracked file." }],
+          },
+          coverage: {
+            status: "complete",
+            context_manifest_digest: request.contextManifestDigest,
+            inventory_digest: reviewArtifacts.inventoryDigest,
+            reviewed: { count: expectedPaths.length, digest: digestJson(expectedPaths) },
+            omitted: { count: 0, digest: digestJson([]) },
+          },
+        };
+      }),
+    );
+    const options = parseReviewLocalArguments([
+      "HEAD",
+      "--working-tree",
+      "--repo-root",
+      worktree,
+      `--format=${format}`,
+      ...(includeUntracked ? ["--include-untracked"] : []),
+    ]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(h.adapter.requests.length, 1);
+    const request = h.adapter.requests[0];
+    assert.ok(request);
+    if (format === "json") {
+      const doc = JSON.parse(result.stdout);
+      assert.equal(doc.headKind, "working_tree");
+      assert.deepEqual(doc.syntheticSnapshot, { parentSha, treeSha });
+      assert.equal(doc.headSha, request.headSha);
+      assert.equal(doc.mergeBaseSha, parentSha);
+      assert.match(doc.markdown, /synthetic snapshot of the working tree/u);
+    } else {
+      assert.match(result.stdout, /synthetic snapshot of the working tree/u);
+    }
+    seen.push(request.headSha);
+    assertStateRemoved(h);
+    assert.equal(git(worktree, ["rev-parse", "HEAD"]).trim(), parentSha);
+    assert.equal(git(worktree, ["symbolic-ref", "HEAD"]), headRef);
+    assert.equal(git(worktree, ["show-ref"]), refs);
+    assert.equal(git(repository, ["count-objects", "-v"]), sourceObjects);
+    assert.deepEqual(readFileSync(indexPath), index);
+    assert.equal(existsSync(join(worktree, "deleted.txt")), false);
+    for (const [path, content] of Object.entries(workingFiles)) {
+      assert.equal(readFileSync(join(worktree, path), "utf8"), content);
+    }
+  }
+  assert.notEqual(seen[0], seen[1]);
+  assert.equal(seen[1], seen[2]);
+});
+
+test("working-tree snapshots detect racy edits with the same mtime and size", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  git(repository, ["config", "core.trustctime", "false"]);
+  const file = join(repository, "racy.txt");
+  const timestamp = new Date("2020-01-01T00:00:00Z");
+  writeFileSync(file, "old\n");
+  utimesSync(file, timestamp, timestamp);
+  git(repository, ["add", "racy.txt"]);
+  git(repository, ["commit", "-qm", "Add file with cached stat data"]);
+  // Repeat with a rewritten split index and another entry whose assume-unchanged bit is cleared.
+  for (const splitIndex of [false, true]) {
+    if (splitIndex) {
+      git(repository, ["update-index", "--assume-unchanged", "src/publisher.ts"]);
+      git(repository, ["update-index", "--split-index"]);
+    }
+    const index = join(repository, ".git", "index");
+    utimesSync(index, timestamp, timestamp);
+    writeFileSync(file, "new\n");
+    utimesSync(file, timestamp, timestamp);
+    assert.equal(git(repository, ["ls-files", "--modified", "-z"]), "racy.txt\0");
+
+    const snapshot = await createLocalSyntheticSnapshot({
+      repositoryPath: repository,
+      parentSha: git(repository, ["rev-parse", "HEAD"]).trim(),
+      workingTree: { includeUntracked: false },
+      signal: t.signal,
+    });
+    t.after(() => snapshot?.dispose());
+    assert.ok(snapshot);
+    assert.equal(
+      git(repository, [
+        `--git-dir=${snapshot.repositoryPath}`,
+        "show",
+        `${snapshot.headSha}:racy.txt`,
+      ]),
+      "new\n",
+    );
+    snapshot.dispose();
+    writeFileSync(file, "old\n");
+    utimesSync(file, timestamp, timestamp);
+  }
+});
+
+test("working-tree snapshots capture tracked relative symlinks inside the checkout", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const linkPath = "src/link";
+  writeFileSync(join(repository, "target.txt"), "target\n");
+  symlinkSync("publisher.ts", join(repository, linkPath));
+  git(repository, ["add", linkPath, "target.txt"]);
+  git(repository, ["commit", "-qm", "Add a relative symlink"]);
+  rmSync(join(repository, linkPath));
+  symlinkSync("../target.txt", join(repository, linkPath));
+
+  const snapshot = await createLocalSyntheticSnapshot({
+    repositoryPath: repository,
+    parentSha: git(repository, ["rev-parse", "HEAD"]).trim(),
+    workingTree: { includeUntracked: false },
+    signal: t.signal,
+  });
+  t.after(() => snapshot?.dispose());
+  assert.ok(snapshot);
+  const snapshotGitDir = `--git-dir=${snapshot.repositoryPath}`;
+  assert.match(
+    git(repository, [snapshotGitDir, "ls-tree", snapshot.headSha, linkPath]),
+    /^120000 /u,
+  );
+  assert.equal(
+    git(repository, [snapshotGitDir, "show", `${snapshot.headSha}:${linkPath}`]),
+    "../target.txt",
+  );
+});
+
+test("working-tree flag conflicts fail before setup", async () => {
+  for (const [args, message] of [
+    [["--working-tree", "--staged"], /--working-tree is mutually exclusive/u],
+    [["--working-tree", "--head", "HEAD"], /--working-tree is mutually exclusive/u],
+    [["--working-tree", "HEAD"], /--working-tree is mutually exclusive/u],
+    [["--include-untracked", "HEAD"], /--include-untracked requires --working-tree/u],
+    [["--include-untracked", "--staged"], /--include-untracked requires --working-tree/u],
+    [["--include-untracked"], /--include-untracked requires --working-tree/u],
+  ] as const) {
+    const options = parseReviewLocalArguments(["HEAD", ...args, "--format=json"]);
+    assert.ok(options && options !== "help");
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
+    assert.match(result.stderr, /"code":"local_review_failed"/u);
+    assert.equal(h.imageRequests.length, 0);
+    assertStateRemoved(h);
+  }
+});
+
+test("working-tree mode compares against HEAD even with a different review base and ignored files", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const tracked = join(repository, "src", "publisher.ts");
+  const headContent = readFileSync(tracked);
+  writeFileSync(tracked, "staged change\n");
+  git(repository, ["add", "src/publisher.ts"]);
+  writeFileSync(tracked, headContent);
+  writeFileSync(join(repository, ".git", "info", "exclude"), "ignored.txt\n");
+  writeFileSync(join(repository, "ignored.txt"), "ignored\n");
+  for (const includeUntracked of [false, true]) {
+    if (!includeUntracked) writeFileSync(join(repository, "untracked.txt"), "untracked\n");
+    else rmSync(join(repository, "untracked.txt"));
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const options = parseReviewLocalArguments([
+      "HEAD~1",
+      "--working-tree",
+      "--repo-root",
+      repository,
+      "--format=json",
+      ...(includeUntracked ? ["--include-untracked"] : []),
+    ]);
+    assert.ok(options && options !== "help");
+    const result = await runWithOptions(h, options);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /--working-tree found no working-tree changes relative to HEAD/u);
+    assert.match(result.stderr, /"code":"local_review_failed"/u);
+    assert.equal(h.imageRequests.length, 0);
+    assertStateRemoved(h);
+  }
+});
+
+test("including untracked files can supply the only difference from HEAD", async (t) => {
+  const repository = createRepository();
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  writeFileSync(join(repository, "new.txt"), "new content\n");
+  const h = harness(
+    new InProcessReviewAdapter((request) => {
+      const { path, reviewArtifacts } = request.snapshot;
+      assert.equal(readFileSync(join(path, "new.txt"), "utf8"), "new content\n");
+      assert.deepEqual(
+        reviewArtifacts.inventory.map(({ path }) => path),
+        ["new.txt"],
+      );
+      return {
+        ...cleanOutput(request),
+        overview: {
+          purpose: "Review the new file.",
+          changes: [],
+          files: [{ path: "new.txt", role: "A new file." }],
+        },
+        coverage: {
+          status: "complete",
+          context_manifest_digest: request.contextManifestDigest,
+          inventory_digest: reviewArtifacts.inventoryDigest,
+          reviewed: { count: 1, digest: digestJson(["new.txt"]) },
+          omitted: { count: 0, digest: digestJson([]) },
+        },
+      };
+    }),
+  );
+  const options = parseReviewLocalArguments([
+    "HEAD",
+    "--working-tree",
+    "--include-untracked",
+    "--repo-root",
+    repository,
+  ]);
+  assert.ok(options && options !== "help");
+  const result = await runWithOptions(h, options);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(h.adapter.requests.length, 1);
+  assertStateRemoved(h);
+});
+
+test("working-tree snapshots reject unsafe entries, known credentials and oversized files", async (t) => {
+  for (const [kind, message] of [
+    ["symlink", /unsupported entry|broken symlink/u],
+    ["secret", /contains controller credential material/u],
+    ["oversize", /exceeds the review workspace capacity/u],
+  ] as const) {
+    for (const tracked of [false, true]) {
+      const repository = createRepository();
+      t.after(() => rmSync(repository, { recursive: true, force: true }));
+      const path = join(repository, tracked ? "src/publisher.ts" : "untracked.txt");
+      if (kind === "symlink") {
+        rmSync(path, { force: true });
+        symlinkSync("/outside-checkout", path);
+      } else {
+        writeFileSync(path, kind === "secret" ? credentialValue : "");
+        if (kind === "oversize") truncateSync(path, maxAnalysisWorkspaceBytes + 1);
+      }
+      const h = harness(new InProcessReviewAdapter(cleanOutput));
+      const options = parseReviewLocalArguments([
+        "HEAD",
+        "--working-tree",
+        "--repo-root",
+        repository,
+        "--format=json",
+        ...(tracked ? [] : ["--include-untracked"]),
+      ]);
+      assert.ok(options && options !== "help");
+      const result = await runWithOptions(h, options);
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, message);
+      assert.match(result.stderr, /"code":"workspace_content_rejected"/u);
+      assert.equal(result.stderr.includes(credentialValue), false);
+      assert.equal(h.adapter.requests.length, 0);
+      assertStateRemoved(h);
+    }
+  }
+});
+
 test("a local review prints Markdown with the plan body and the local run footer", async () => {
   const h = harness(
     new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
   );
-  const result = await run(h);
+  const result = await run(h, { effort: "low" });
   assert.equal(result.code, 0, result.stderr);
   assert.equal(h.adapter.requests.length, 1);
   assert.match(result.stdout, /\n## Inline findings\n\n### `src\/publisher\.ts:12` \(RIGHT\)\n/u);
@@ -383,7 +925,8 @@ test("a local review prints Markdown with the plan body and the local run footer
     result.stdout,
     /\n- Revision: [0-9a-f]{40}\.\.[0-9a-f]{40} \(merge base [0-9a-f]{40}\)\n/u,
   );
-  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, high, none\n/u);
+  assert.equal(h.adapterInputs[0]?.effort, "low");
+  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, low, none\n/u);
   assert.match(
     result.stdout,
     new RegExp(`\\n- Images: provider ${imageId}, compute ${imageId}\\n`, "u"),
@@ -408,12 +951,6 @@ test("JSON output is one document with every frozen key and no published confide
   const result = await run(h, { format: "json" });
   assert.equal(result.code, 0, result.stderr);
   const document = JSON.parse(result.stdout) as Record<string, unknown>;
-  const localReviewSchema = JSON.parse(
-    readFileSync(new URL("../schemas/local-review.v1.schema.json", import.meta.url), "utf8"),
-  );
-  const validateLocalReview = new Ajv2020Module.default({ allErrors: true, strict: true }).compile(
-    localReviewSchema,
-  );
   assert.equal(validateLocalReview(document), true, JSON.stringify(validateLocalReview.errors));
   assert.deepEqual(Object.keys(document), [
     "schemaVersion",
@@ -455,6 +992,27 @@ test("JSON output is one document with every frozen key and no published confide
   );
   assert.equal(validateLocalReview(validFixture), true, JSON.stringify(validateLocalReview.errors));
   assert.equal(validateLocalReview(invalidFixture), false);
+  const workingTreeFixture = JSON.parse(
+    readFileSync(
+      new URL("../fixtures/local-review/valid/working-tree.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  for (const headKind of ["staged", "working_tree"]) {
+    assert.equal(validateLocalReview({ ...workingTreeFixture, headKind }), true);
+  }
+  assert.equal(validateLocalReview({ ...workingTreeFixture, headKind: "commit" }), false);
+  assert.equal(validateLocalReview({ ...validFixture, headKind: "staged" }), false);
+  const missingSnapshot = JSON.parse(
+    readFileSync(
+      new URL(
+        "../fixtures/local-review/invalid/working-tree-without-snapshot.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(validateLocalReview(missingSnapshot), false);
   const request = h.adapter.requests[0];
   assert.ok(request !== undefined);
   assert.equal(document.verdict, "CHANGES_REQUIRED");
@@ -465,7 +1023,7 @@ test("JSON output is one document with every frozen key and no published confide
     provider: "codex",
     adapterId: "fixture",
     model: "deterministic-fixture",
-    effort: "high",
+    effort: "low",
     credentialMode: "none",
     providerImage: imageId,
     computeImage: imageId,
@@ -1356,4 +1914,366 @@ test("a provider diagnostic echoing an attached PNG is redacted", async (t) => {
   assert.equal(result.code, 1);
   assert.match(result.stderr, /data:image\/png;base64,\[redacted\]/u);
   assert.ok(!result.stderr.includes(data));
+});
+
+test("local rounds replay typed findings from JSON while inspecting the full merge-base diff", async () => {
+  const repository = createRepository();
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-rounds-"));
+  try {
+    const base = git(repository, ["rev-parse", "HEAD~1"]).trim();
+    writeFileSync(join(repository, "src", "other.ts"), "export const retryLimit = 1;\n");
+    git(repository, ["add", "."]);
+    git(repository, ["commit", "-qm", "add another reviewed file"]);
+    const firstHead = git(repository, ["rev-parse", "HEAD"]).trim();
+    const r1Path = join(inputs, "round-1.json");
+    const r2Path = join(inputs, "round-2.json");
+
+    const stillOpen = (request: ReviewEngineRequest) => ({
+      ...diffFinding(request),
+      category: "reliability",
+      title: "Retry state remains incomplete",
+    });
+    const first = harness(
+      new InProcessReviewAdapter((request) =>
+        fixtureReviewOutput(request, [
+          diffFinding(request),
+          stillOpen(request),
+          { ...diffFinding(request), category: "testing", title: "Overstated test gap" },
+          { ...diffFinding(request), category: "documentation", title: "Unexamined documentation" },
+        ]),
+      ),
+    );
+    const options = { base, repoRoot: repository, format: "json" as const };
+    const r1 = await run(first, options);
+    assert.equal(r1.code, 0, r1.stderr);
+    const firstDocument = JSON.parse(r1.stdout);
+    assert.match(firstDocument.markdown, /\*\*Round:\*\* #1/u);
+    assert.equal(firstDocument.delta, null);
+    const [fixed, open, withdrawn, unexamined] = firstDocument.findings.map(
+      ({ fingerprint }: { fingerprint: string }) => fingerprint,
+    );
+    assert.equal(new Set([fixed, open, withdrawn, unexamined]).size, 4);
+    // Older v1 output had no per-finding fingerprint. It must yield the same coordinator key.
+    delete firstDocument.findings[0].fingerprint;
+    writeFileSync(r1Path, JSON.stringify(firstDocument));
+
+    const publisher = join(repository, "src", "publisher.ts");
+    writeFileSync(
+      publisher,
+      readFileSync(publisher, "utf8").replace("publishBeforeOutbox()", "publishWithOutbox()"),
+    );
+    git(repository, ["commit", "-qam", "fix the outbox ordering"]);
+    const secondHead = git(repository, ["rev-parse", "HEAD"]).trim();
+    const r2Output = (request: ReviewEngineRequest) => ({
+      ...fixtureReviewOutput(request, [
+        stillOpen(request),
+        {
+          ...diffFinding(request),
+          title: "Retry limit can drop a pending attempt",
+          location: { type: "diff", path: "src/other.ts", side: "RIGHT", line: 1 },
+        },
+      ]),
+      prior_finding_statuses: [
+        { fingerprint: fixed, status: "fixed", evidence: diffFinding(request).evidence },
+        { fingerprint: open, status: "still_open" },
+        { fingerprint: withdrawn, status: "withdrawn", reason: "The test exercises the branch." },
+        { fingerprint: unexamined, status: "not_examined" },
+      ],
+    });
+    const second = harness(new InProcessReviewAdapter(r2Output));
+    const r2 = await run(second, { ...options, priorReview: r1Path });
+    assert.equal(r2.code, 0, r2.stderr);
+    const secondDocument = JSON.parse(r2.stdout);
+    assert.equal(
+      validateLocalReview(secondDocument),
+      true,
+      JSON.stringify(validateLocalReview.errors),
+    );
+    assert.equal(secondDocument.round, 2);
+    assert.equal(secondDocument.headSha, secondHead);
+    assert.equal(secondDocument.delta.priorHeadSha, firstHead);
+    assert.equal(secondDocument.delta.closed, 3);
+    assert.equal(secondDocument.delta.open, 1);
+    assert.equal(secondDocument.delta.previouslyMissed, 1);
+    assert.equal(secondDocument.delta.degradedReason, undefined);
+    assert.deepEqual(secondDocument.delta.priorFindingStatuses, [
+      { fingerprint: fixed, status: "fixed" },
+      { fingerprint: open, status: "still_open" },
+      { fingerprint: withdrawn, status: "withdrawn", reason: "The test exercises the branch." },
+      { fingerprint: unexamined, status: "not_examined" },
+    ]);
+    assert.deepEqual(
+      secondDocument.carriedPriorFindings.map(
+        ({ fingerprint }: { fingerprint: string }) => fingerprint,
+      ),
+      [unexamined],
+    );
+    assert.match(secondDocument.markdown, /\*\*Round:\*\* #2/u);
+    assert.match(secondDocument.markdown, /What changed since the previous run/u);
+    assert.match(secondDocument.markdown, /Closed 3 · Open 1 · Previously missed 1/u);
+    assert.match(
+      secondDocument.markdown,
+      /withdrawn by the model\. The test exercises the branch\./u,
+    );
+    assert.match(secondDocument.markdown, /not examined in this run/u);
+
+    const r2Request = second.adapter.requests[0];
+    assert.ok(r2Request);
+    assert.equal(r2Request.mergeBaseSha, base);
+    assert.deepEqual(
+      r2Request.snapshot.reviewArtifacts.inventory.map(({ path }) => path),
+      ["src/other.ts", "src/publisher.ts"],
+    );
+    const r2Prompt = JSON.parse(r2Request.prompt.content);
+    assert.equal(r2Prompt.local_review_round, 2);
+    assert.deepEqual(
+      r2Prompt.prior_findings.map(
+        ({
+          fingerprint,
+          point_unchanged_since_prior_head,
+        }: {
+          fingerprint: string;
+          point_unchanged_since_prior_head: boolean;
+        }) => [fingerprint, point_unchanged_since_prior_head],
+      ),
+      [
+        [fixed, false],
+        [open, false],
+        [withdrawn, false],
+        [unexamined, false],
+      ],
+    );
+    assert.equal(r2Prompt.pull_request.body, "");
+    const manifest = r2Request.contextManifest as {
+      sources: readonly { kind: string; trust: string; provenance: { provider: string } }[];
+    };
+    const priorSource = manifest.sources.find(({ kind }) => kind === "operator_prior_review");
+    assert.equal(priorSource?.trust, "untrusted");
+    assert.equal(priorSource?.provenance.provider, "operator_input");
+    writeFileSync(r2Path, r2.stdout);
+
+    for (const [entry, reason] of [
+      [{ fingerprint: digestJson("never supplied"), status: "still_open" }, "unknown_fingerprint"],
+      [{ fingerprint: fixed, status: "fixed" }, "fixed_without_evidence"],
+      [
+        {
+          fingerprint: fixed,
+          status: "fixed",
+          evidence: [
+            {
+              provenance_class: "repository_observation",
+              source: "src/publisher.ts",
+              claim: "The issue has been fixed.",
+              content_digest: digestJson("never observed"),
+            },
+          ],
+        },
+        "fixed_evidence_untrusted",
+      ],
+      [{ fingerprint: withdrawn, status: "withdrawn" }, "withdrawn_without_reason"],
+    ] as const) {
+      const bad = harness(
+        new InProcessReviewAdapter((request) => ({
+          ...cleanOutput(request),
+          prior_finding_statuses: [entry],
+        })),
+      );
+      const rejected = await run(bad, { ...options, priorReview: r1Path });
+      assert.equal(rejected.code, 1, rejected.stderr);
+      assert.equal(rejected.stdout, "");
+      assert.ok(rejected.stderr.includes(reason), rejected.stderr);
+      assertStateRemoved(bad);
+    }
+
+    const markdown = await run(harness(new InProcessReviewAdapter(r2Output)), {
+      ...options,
+      priorReview: r1Path,
+      format: "markdown",
+    });
+    assert.equal(markdown.code, 0, markdown.stderr);
+    const runMarker = /<!-- grom:review:v1 review-local-[a-z0-9-]+ -->/u;
+    assert.equal(
+      markdown.stdout.replace(runMarker, ""),
+      `${String(secondDocument.markdown).replace(runMarker, "")}\n`,
+    );
+
+    writeFileSync(join(repository, "src", "other.ts"), "export const retryLimit = 2;\n");
+    git(repository, ["commit", "-qam", "raise the retry limit"]);
+    const third = harness(
+      new InProcessReviewAdapter((request) =>
+        fixtureReviewOutput(request, [
+          {
+            ...diffFinding(request),
+            title: "A distinct ordering issue at the former outbox location",
+            location: { type: "file", path: "src/publisher.ts", line: 13 },
+          },
+        ]),
+      ),
+    );
+    const r3 = await run(third, { ...options, priorReview: r2Path });
+    assert.equal(r3.code, 0, r3.stderr);
+    const thirdDocument = JSON.parse(r3.stdout);
+    assert.equal(
+      validateLocalReview(thirdDocument),
+      true,
+      JSON.stringify(validateLocalReview.errors),
+    );
+    assert.equal(thirdDocument.round, 3);
+    assert.equal(thirdDocument.delta.priorHeadSha, secondHead);
+    assert.equal(
+      thirdDocument.delta.previouslyMissed,
+      0,
+      "R1 already displayed this category in this file",
+    );
+    assert.match(thirdDocument.markdown, /\*\*Round:\*\* #3/u);
+    const r3Request = third.adapter.requests[0];
+    assert.ok(r3Request);
+    const r3Prompt = JSON.parse(r3Request.prompt.content);
+    assert.deepEqual(
+      r3Prompt.prior_findings.map(({ fingerprint }: { fingerprint: string }) => fingerprint),
+      [
+        ...secondDocument.findings.map(({ fingerprint }: { fingerprint: string }) => fingerprint),
+        unexamined,
+      ],
+    );
+    assert.ok(
+      thirdDocument.delta.priorFindingStatuses.every(
+        ({ status }: { status: string }) => status === "not_examined",
+      ),
+    );
+    for (const h of [first, second, third]) assertStateRemoved(h);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(inputs, { recursive: true, force: true });
+  }
+});
+
+test("an unreachable prior head keeps the full review and leaves missed attribution unavailable", async () => {
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-unreachable-"));
+  try {
+    const path = join(inputs, "prior.json");
+    const baseSha = git(repositoryRoot, ["rev-parse", "HEAD~1"]).trim();
+    const headSha = "f".repeat(40);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        schemaVersion: "local-review.v1",
+        repository: "acme/service",
+        baseSha,
+        headSha,
+        round: 1,
+        findings: [
+          {
+            fingerprint: digestJson("old finding"),
+            category: "testing",
+            title: "Old finding",
+            claim: "A claim that still needs examination.",
+            location: { type: "file", path: "src/publisher.ts", line: 12 },
+          },
+        ],
+      }),
+    );
+    const h = harness(
+      new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
+    );
+    const result = await run(h, { priorReview: path, format: "json" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /delta\.degraded \(prior_head_unreachable\)/u);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.round, 2);
+    assert.equal(output.delta.priorHeadSha, headSha);
+    assert.equal(output.delta.degradedReason, "prior_head_unreachable");
+    assert.equal(output.delta.previouslyMissed, 0);
+    assert.equal(output.delta.open, 1);
+    assert.match(output.markdown, /Closed 1 · Open 1 · Previously missed 0/u);
+    const request = h.adapter.requests[0];
+    assert.ok(request);
+    assert.equal(request.mergeBaseSha, baseSha);
+    assert.deepEqual(
+      request.snapshot.reviewArtifacts.inventory.map(({ path }) => path),
+      ["src/publisher.ts"],
+    );
+    assert.equal(
+      JSON.parse(request.prompt.content).prior_findings[0].point_unchanged_since_prior_head,
+      null,
+    );
+    assertStateRemoved(h);
+  } finally {
+    rmSync(inputs, { recursive: true, force: true });
+  }
+});
+
+test("invalid prior reviews fail cleanly before images or inference", {
+  timeout: 5000,
+}, async () => {
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-invalid-"));
+  try {
+    const path = join(inputs, "prior.json");
+    const fifo = join(inputs, "pipe");
+    execFileSync("mkfifo", [fifo]);
+    const fixture = JSON.parse(
+      readFileSync(new URL("../fixtures/local-review/valid/minimal.json", import.meta.url), "utf8"),
+    );
+    const envelope = {
+      ...fixture,
+      repository: "acme/service",
+      baseSha: git(repositoryRoot, ["rev-parse", "HEAD~1"]).trim(),
+    };
+    for (const [contents, reason] of [
+      ["{ broken", /not valid JSON/u],
+      [JSON.stringify({ ...envelope, headSha: "--wrong" }), /does not match local-review\.v1/u],
+      [JSON.stringify({ ...envelope, round: Number.MAX_SAFE_INTEGER }), /incremented safely/u],
+      [
+        JSON.stringify({ ...envelope, repository: "other/service" }),
+        /repository label and base commit/u,
+      ],
+      [
+        JSON.stringify({ ...envelope, baseSha: "c".repeat(40) }),
+        /repository label and base commit/u,
+      ],
+      [
+        JSON.stringify({
+          ...envelope,
+          findings: [
+            {
+              severity: "low",
+              actionability: "informational",
+              category: "testing",
+              title: "Test",
+              body: "Claim",
+              location: {},
+            },
+          ],
+        }),
+        /invalid finding location/u,
+      ],
+      [
+        JSON.stringify({
+          schemaVersion: "local-review.v1",
+          status: "failed",
+          code: "test",
+          message: "Failed",
+          phaseTimingsMs: envelope.diagnostics.phaseTimingsMs,
+        }),
+        /must be a successful review/u,
+      ],
+      ["directory", /not a regular file/u],
+      ["fifo", /not a regular file/u],
+    ] as const) {
+      writeFileSync(path, contents);
+      const h = harness(new InProcessReviewAdapter(cleanOutput));
+      const result = await run(h, {
+        priorReview: contents === "directory" ? inputs : contents === "fifo" ? fifo : path,
+        format: "json",
+      });
+      assert.equal(result.code, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, reason);
+      assert.match(result.stderr, /"code":"local_review_failed"/u);
+      assert.equal(h.imageRequests.length, 0);
+      assert.equal(h.adapter.requests.length, 0);
+    }
+  } finally {
+    rmSync(inputs, { recursive: true, force: true });
+  }
 });

@@ -1,0 +1,279 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:plan-review:v1",
+  "type": "object",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/success"
+    },
+    {
+      "$ref": "#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "repositoryEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "path",
+        "evidence_id",
+        "content_digest",
+        "start_line",
+        "end_line",
+        "quote"
+      ],
+      "properties": {
+        "kind": {
+          "const": "repository"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "operatorEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "quote"],
+      "properties": {
+        "kind": {
+          "enum": ["plan", "task"]
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "success": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "status",
+        "base_sha",
+        "verdict",
+        "findings",
+        "missing_prerequisites",
+        "open_questions",
+        "scope_assessment",
+        "coverage",
+        "usage",
+        "diagnostics"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "plan-review.v1"
+        },
+        "status": {
+          "const": "success"
+        },
+        "base_sha": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"
+        },
+        "verdict": {
+          "enum": ["approve", "revise", "insufficient_evidence"]
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "severity",
+              "category",
+              "target_section_or_path",
+              "evidence",
+              "recommendation"
+            ],
+            "properties": {
+              "severity": {
+                "enum": ["info", "low", "medium", "high", "critical"]
+              },
+              "category": {
+                "enum": [
+                  "correctness",
+                  "requirements",
+                  "architecture",
+                  "compatibility",
+                  "security",
+                  "data_integrity",
+                  "performance",
+                  "testing",
+                  "policy"
+                ]
+              },
+              "target_section_or_path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/repositoryEvidence"
+                    },
+                    {
+                      "$ref": "#/$defs/operatorEvidence"
+                    }
+                  ]
+                },
+                "minItems": 1
+              },
+              "recommendation": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "missing_prerequisites": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "open_questions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "scope_assessment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verified_claims", "unverified_claims"],
+          "properties": {
+            "verified_claims": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["claim", "evidence"],
+                "properties": {
+                  "claim": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/repositoryEvidence"
+                    },
+                    "minItems": 1
+                  }
+                }
+              }
+            },
+            "unverified_claims": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weighted_tokens", "tool_calls"],
+          "properties": {
+            "weighted_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tool_calls": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "diagnostics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["duration_ms"],
+          "properties": {
+            "duration_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "status", "base_sha", "diagnostics"],
+      "properties": {
+        "schema_version": {
+          "const": "plan-review.v1"
+        },
+        "status": {
+          "const": "failure"
+        },
+        "base_sha": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["duration_ms", "code", "message"],
+          "properties": {
+            "duration_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}
