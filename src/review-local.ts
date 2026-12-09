@@ -77,7 +77,7 @@ import {
 export type { ReviewLocalDependencies, ReviewLocalIo } from "./local-review-helpers.js";
 import { createOperatorProbeDirectory, sweepAbandonedLocalDirectories } from "./runtime-paths.js";
 
-const maxArtifacts = 8;
+const maxArtifacts = 20;
 // Base64 expansion leaves room for other context in Bedrock's 25 MB request body.
 const maxTotalArtifactBytes = 16 * 1024 * 1024;
 const maxArtifactDimension = 8_000;

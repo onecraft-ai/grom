@@ -4,17 +4,142 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  type AnalysisContainerRequest,
   AnalysisContainerNotStartedError,
+  type AnalysisContainerRequest,
   analysisContainerCreateArguments,
   analysisContainerMemoryBytes,
   analysisContainerProcessFloorBytes,
   analysisContainerTmpBytes,
   dockerCallDiagnostic,
   maxAnalysisWorkspaceBytes,
+  resolveTrustedDockerExecutable,
   runAnalysisContainer,
   settleOwnedContainers,
 } from "./analysis-container.js";
+
+const localDockerPath = "/usr/local/bin/docker";
+const systemDockerPath = "/usr/bin/docker";
+const missingDockerEntry = Object.assign(new Error("Docker entry is missing"), { code: "ENOENT" });
+const trustedDockerFile = { isFile: () => true, mode: 0o755, uid: 0 };
+
+test("Linux uses the system Docker CLI when the local entry is absent", () => {
+  const probes: string[] = [];
+  const executable = resolveTrustedDockerExecutable("linux", {
+    lstatSync: (path) => {
+      probes.push(path);
+      if (path === localDockerPath) throw missingDockerEntry;
+      return { isSymbolicLink: () => false, mode: 0o755, uid: 0 };
+    },
+    realpathSync: (path) => path,
+    statSync: () => trustedDockerFile,
+  });
+  assert.equal(executable, systemDockerPath);
+  assert.deepEqual(probes, [localDockerPath, systemDockerPath]);
+});
+
+test("Linux rejects an untrusted local Docker CLI without probing the system entry", () => {
+  assert.throws(
+    () =>
+      resolveTrustedDockerExecutable("linux", {
+        lstatSync: (path) => {
+          assert.equal(path, localDockerPath);
+          return { isSymbolicLink: () => false, mode: 0o775, uid: 0 };
+        },
+        realpathSync: (path) => path,
+        statSync: () => ({ ...trustedDockerFile, mode: 0o775 }),
+      }),
+    {
+      name: AnalysisContainerNotStartedError.name,
+      message: "Docker CLI must be a trusted non-writable regular file",
+    },
+  );
+});
+
+test("Linux rejects a dangling local Docker symlink without probing the system entry", () => {
+  assert.throws(
+    () =>
+      resolveTrustedDockerExecutable("linux", {
+        lstatSync: (path) => {
+          assert.equal(path, localDockerPath);
+          return { isSymbolicLink: () => true, mode: 0o777, uid: 0 };
+        },
+        realpathSync: () => {
+          throw missingDockerEntry;
+        },
+        statSync: () => assert.fail("Cannot stat an unresolved target"),
+      }),
+    missingDockerEntry,
+  );
+});
+
+test("Linux refuses to start when both Docker CLI entries are absent", () => {
+  const probes: string[] = [];
+  assert.throws(
+    () =>
+      resolveTrustedDockerExecutable("linux", {
+        lstatSync: (path) => {
+          probes.push(path);
+          throw missingDockerEntry;
+        },
+        realpathSync: () => assert.fail("Cannot resolve a missing entry"),
+        statSync: () => assert.fail("Cannot stat a missing entry"),
+      }),
+    AnalysisContainerNotStartedError,
+  );
+  assert.deepEqual(probes, [localDockerPath, systemDockerPath]);
+});
+
+test("macOS does not fall back to the system Docker CLI when /usr/local/bin/docker is absent", () => {
+  const probes: string[] = [];
+  assert.throws(
+    () =>
+      resolveTrustedDockerExecutable("darwin", {
+        lstatSync: (path) => {
+          probes.push(path);
+          throw missingDockerEntry;
+        },
+        realpathSync: () => assert.fail("Cannot resolve a missing entry"),
+        statSync: () => assert.fail("Cannot stat a missing entry"),
+      }),
+    AnalysisContainerNotStartedError,
+  );
+  assert.deepEqual(probes, [localDockerPath]);
+});
+
+test("Linux does not fall back on non-ENOENT lstat errors and rejects untrusted system Docker", () => {
+  const permissionDenied = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+  assert.throws(
+    () =>
+      resolveTrustedDockerExecutable("linux", {
+        lstatSync: (path) => {
+          assert.equal(path, localDockerPath);
+          throw permissionDenied;
+        },
+        realpathSync: () => assert.fail("Cannot resolve a failed lstat"),
+        statSync: () => assert.fail("Cannot stat a failed lstat"),
+      }),
+    permissionDenied,
+  );
+  for (const [label, realpath, stat] of [
+    ["non-root owner", systemDockerPath, { ...trustedDockerFile, uid: 1000 }],
+    ["wrong basename", "/usr/bin/podman", trustedDockerFile],
+    ["group-writable", systemDockerPath, { ...trustedDockerFile, mode: 0o775 }],
+  ] as const) {
+    assert.throws(
+      () =>
+        resolveTrustedDockerExecutable("linux", {
+          lstatSync: (path) => {
+            if (path === localDockerPath) throw missingDockerEntry;
+            return { isSymbolicLink: () => false, mode: stat.mode, uid: stat.uid };
+          },
+          realpathSync: () => realpath,
+          statSync: () => stat,
+        }),
+      AnalysisContainerNotStartedError,
+      label,
+    );
+  }
+});
 
 function request(maxBytes: number, snapshotPath: string) {
   return {
