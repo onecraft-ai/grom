@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
-    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.25.0-0969DA?style=flat-square" alt="Version 0.25.0" /></a>
+    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.26.0-0969DA?style=flat-square" alt="Version 0.26.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2DA44E?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-26-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 26" />
     <img src="https://img.shields.io/badge/containers-Docker%20hardened-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker hardened" />
@@ -182,7 +182,7 @@ For full trust boundaries, threat assumptions, and container hardening guarantee
 
 `grom review-local <base> <head>` runs one real exact-head agentic review of `merge-base(base, head)..head` in a local Git checkout and prints the result in your terminal. It needs no GitHub App, webhook, or database: GROM itself makes no GitHub API request, supplies no GitHub credential, and posts no comment. The provider's hosted web search and fetch stay available to the model as in any GROM review, without GitHub authentication. A local run has no pull request description, linked issue, or discussion. Pass `--task-file <path>` to state what the change must achieve; without it the review declares intent as missing, and a conclusion that depends on that intent comes back as `INSUFFICIENT_EVIDENCE` rather than a guess.
 
-Use `grom review-local <base> --staged` to review a synthetic snapshot of the Git index. Use `grom review-local <base> --working-tree` to start with the index and capture on-disk changes and deletions to tracked files. Add `--include-untracked` to include non-ignored untracked files. Working-tree mode uses the submodule revisions recorded in the index. Stage a submodule revision to include a gitlink update in the review.
+Use `grom review-local <base> --staged` to review a synthetic snapshot of the Git index. Use `grom review-local <base> --working-tree` to start with the index and capture on-disk changes and deletions to tracked files. Add `--include-untracked` to include non-ignored untracked files. Working-tree mode uses the submodule revisions recorded in the index. Stage a submodule revision to include a gitlink update in the review. See [`docs/local-review.md`](docs/local-review.md) for the full guide, schema contracts, and troubleshooting.
 
 <p align="center">
   <img src="docs/assets/review-local-demo.gif" alt="Recorded terminal session of grom review-local catching a documentation-vs-code field mismatch on exact head" width="880" />
@@ -203,14 +203,14 @@ docker build -t grom:dev .
 docker build -t grom-codex:dev -f docker/codex.Dockerfile .
 ```
 
-Once a release (such as `0.25.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.25.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.25.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
+Once a release (such as `0.26.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.26.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.26.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
 
 ```bash
-docker pull ghcr.io/onecraft-ai/grom:0.25.0
-docker pull ghcr.io/onecraft-ai/grom-codex:0.25.0   # or pass --pull to review-local
+docker pull ghcr.io/onecraft-ai/grom:0.26.0
+docker pull ghcr.io/onecraft-ai/grom-codex:0.26.0   # or pass --pull to review-local
 ```
 
-Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.25.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.25.0`:
+Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.26.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.26.0`:
 
 ```bash
 GROM_CLAUDE_CONTEXT="$PWD" \
@@ -240,13 +240,13 @@ docker run --rm \
 rm -rf "$state"
 ```
 
-- `-v "$PWD:/repo:ro"`: your checkout is only read. GROM copies the two revisions into its own snapshot and never writes to the repository. `$PWD` must be a primary Git checkout: in a linked `git worktree`, `.git` is a file pointing to a Git directory outside `/repo`, which the container cannot see.
+- `-v "$PWD:/repo:ro"`: your checkout is only read. GROM copies the two revisions into its own snapshot and never writes to the repository. `$PWD` must be a primary Git checkout: in a linked `git worktree`, `.git` is a file pointing to a Git directory outside `/repo`, which the container cannot see. Also bind-mount any host files passed to `--task-file`, `--author-notes-file`, `--prior-review`, `--artifact`, or `--config` (for example `-v "$PWD/brief.md:/work/brief.md:ro"`) and pass their in-container paths.
 - `-v "$state:$state"` with `GROM_HOST_STATE_PATH`: the coordinator starts sibling provider and compute containers through the Docker socket, and they bind-mount the snapshot by host path, so the scratch directory must have the same path on the host and in the container. Use an isolated directory, never the state directory of a running GROM instance. Everything the run creates there is removed when it ends.
 - `--user`: the snapshot and the read of your checkout happen as you. Git refuses to read a repository owned by another user.
 - `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
 - `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
 
-Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.25.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.26.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
 
 Codex with your own ChatGPT subscription, for a personal local run on your own machine only: create a dedicated auth-only profile directory (`chmod 700 "$codex_profile"`, containing only `auth.json` and no `config.toml` so user MCP servers never enter the review sandbox), replace `-e OPENAI_API_KEY` with the two lines below (mounted at the same path on host and in the coordinator container), and add `--engine codex --credential subscription` after `review-local main HEAD`. `review-local` mounts that directory directly and holds an exclusive lock (`.grom-profile.lock`) until the provider container stops, preventing single-use refresh-token races (`--lock-wait <seconds>` waits instead of failing fast). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
@@ -272,6 +272,10 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 
 | Flag | Default | Meaning |
 | :--- | :--- | :--- |
+| `--head <rev>` | positional `<head>` | Committed head revision (mutually exclusive with positional `<head>`, `--staged`, and `--working-tree`) |
+| `--staged` | off | Review a synthetic snapshot of the staged Git index parented to `HEAD` |
+| `--working-tree` | off | Review tracked working-tree changes over the index, parented to `HEAD` |
+| `--include-untracked` | off | Include non-ignored untracked regular files (requires `--working-tree`) |
 | `--repo-root <path>` | current directory | Local Git repository to review |
 | `--engine codex\|claude` | from the environment | Provider. Without the flag (API-key mode only): Codex when only `OPENAI_API_KEY` is set, Claude when only `ANTHROPIC_API_KEY` is set, an error when neither or both are set |
 | `--credential api_key\|subscription\|gateway` | `api_key` (or with `--engine` and `--config`, the config's `gateway`/`api_key`; `subscription` always requires `--credential subscription`) | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: dedicated auth-only profile (`--codex-profile` or `GROM_LOCAL_CODEX_PROFILE`, mode `0700` with `auth.json` and no `config.toml`). Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` of an operator-controlled Anthropic-compatible gateway plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`); with the `agent_sdk` runtime `review-local` also accepts `CLAUDE_CODE_OAUTH_TOKEN` in place of it, but that variable is not a substitute for a gateway-issued credential (see [`docs/providers.md`](docs/providers.md) and [`docs/compliance.md`](docs/compliance.md)), and with the `messages_api` runtime an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the token's place. The `messages_api` runtime has no `subscription`. Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
@@ -283,17 +287,21 @@ Flags accept `--flag value` and `--flag=value`, in any position relative to `<ba
 | `--language en\|ru` | `output.language` | Output language. With `output.language: auto` and no flag, the language follows the supplied task and author notes, and is `en` without them |
 | `--task-file <path>` | none (intent `missing`) | UTF-8 file with the task brief: what the change must achieve, scope boundaries, and pointers to specifications in the repository. It becomes the stated intent (`operator_task`) as untrusted operator input and never overrides exact-base instructions |
 | `--author-notes-file <path>` | none | UTF-8 file with the author's notes and claims (what was done or tested). They are untrusted claims to verify: never the intent, never evidence, never an override of exact-base policy |
-| `--prior-review <path>` | Round 1 | Pass a previous successful `--format json` result for the same repository label and base commit. The next round still inspects the full merge-base diff and reports the fate of prior findings. Save that round's JSON to continue the sequence. |
+| `--artifact <path>` | none | Repeatable PNG screenshot (up to 8 files, 3.75 MB/file, 16 MiB total, 8,000 px/side) for `artifact_view` (`operator_artifact` provenance; subject to Invariant 7) |
+| `--prior-review <path>` | Round 1 | Previous successful `--format json` result for the same repository label and base commit. The next round still inspects the full merge-base diff and reports the fate of prior findings. Save that round's JSON to continue the sequence. |
 | `--format markdown\|json` | `markdown` | Output format on stdout |
 | `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` (Claude `agent_sdk`) / `ghcr.io/onecraft-ai/grom-claude-messages:<version>` (Claude `messages_api`) | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>`. A Claude image must fit the configured runtime by its `org.onecraft-ai.grom.claude-runtime` label |
 | `--compute-image <ref>` | the provider image | Offline image for repository tools |
 | `--pull` | off | Pull an image that is absent locally instead of failing |
+| `--memory-mb <int>` | `sandbox.memoryBytes` | Container memory limit in MiB |
+| `--cpus <num>` | `sandbox.cpus` | Container CPU limit |
+| `--pids-limit <int>` | `sandbox.pidsLimit` | Container PID limit |
 | `--repository <owner/name>` | `local/repository` | Label in the review identity; never triggers a GitHub request |
 
-Exit codes: `0` a review was produced, whatever its verdict; `1` technical failure (`review-local failed: <reason>` on stderr, nothing on stdout); `2` usage error (usage on stderr). Progress and diagnostics always go to stderr.
+Exit codes: `0` a review was produced, whatever its verdict; `1` technical failure (`review-local failed: <reason>` on stderr, followed by `review-local failure-json: {...}` when `--format json` is set, nothing on stdout); `2` usage error (usage on stderr). Progress and diagnostics always go to stderr.
 
 - **Markdown** (default): the same Review body GROM posts on a pull request, then an `Inline findings` section with each inline comment under its `path:line`, then a `Local run` footer with the verdict, reason codes, revision and merge base, provider, model, effort, and credential mode, image IDs, the tool-call breakdown, duration, tokens, cost shown as unmeasured, and the declared missing pull request context.
-- **JSON** (`--format json`): exactly one JSON document on stdout with the keys `verdict`, `reasonCodes`, `repository`, `baseSha`, `headSha`, `mergeBaseSha`, `engine`, `usage`, `toolCalls`, `durationMs`, `passes`, `context`, `findings`, `suppressedFindings`, `inlineComments`, and `markdown` (the full Markdown text); see [docs/local-stand.md](docs/local-stand.md#review-local-json-output) for field semantics and an example. Cost is not measured: `usage.costMicrounits` is `null` and `usage.costMeasured` is `false`. `findings` holds the findings that entered the verdict; `suppressedFindings` holds each quarantined one as `{ reason, finding }`, where `reason` is a policy-citation code or `rejected_candidate` for a finding whose typed location or evidence failed validation.
+- **JSON** (`--format json`): exactly one JSON document on stdout conforming to [`schemas/local-review.v1.schema.json`](schemas/local-review.v1.schema.json), with `schemaVersion`, `round`, `headKind`, `verdict`, `reasonCodes`, `repository`, `baseSha`, `headSha`, `mergeBaseSha`, `policyHash`, `configurationHash`, `engine`, `usage`, `toolCalls`, `durationMs`, `passes`, `context`, `findings`, `suppressedFindings`, `carriedPriorFindings`, `delta`, `inlineComments`, `markdown`, and `diagnostics`; see [docs/local-stand.md](docs/local-stand.md#review-local-json-output) for field semantics and an example. Cost is not measured: `usage.costMicrounits` is `null` and `usage.costMeasured` is `false`. `findings` holds the findings that entered the verdict; `suppressedFindings` holds each quarantined one as `{ reason, finding }`, where `reason` is a policy-citation code or `rejected_candidate` for a finding whose typed location or evidence failed validation.
 
 ### What to Expect
 
@@ -323,7 +331,7 @@ From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t gr
 node dist/cli.js review-local <base> <head> --engine codex --credential subscription --codex-profile <auth-only-dir> --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
-Once `0.25.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.25.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.25.0`.
+Once `0.26.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.26.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.26.0`.
 
 | Revision range (`onecraft-ai/grom`) | Change under review | Outcome | Tool calls | Duration | Weighted tokens (uncached input / cache-read input / output / reasoning) | Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -352,7 +360,7 @@ To try a review on your own repository before installing the GitHub App, see [5-
 
 ### 1. Scaffold an Instance Directory
 
-The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.25.0` for release `v0.25.0`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
+The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.26.0` for release `v0.26.0`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
 
 ```bash
 mkdir -p grom-instance
@@ -396,7 +404,7 @@ The optional Claude provider runs in one of two images, and `GROM_CLAUDE_IMAGE` 
 ```bash
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.25.0
+docker image inspect --format '{{.Id}}' grom-claude:0.26.0
 ```
 
 ### 3. Configure & Start the Stack
@@ -527,6 +535,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/product/review-invariants.md`](docs/product/review-invariants.md) | Behavioral PR review contract |
 | [`docs/product/issue-flow.md`](docs/product/issue-flow.md) | Issue triage and specification workflow |
 | [`docs/product/request-lifecycle.md`](docs/product/request-lifecycle.md) | End-to-end webhook, queue, execution, and publication lifecycle |
+| [`docs/local-review.md`](docs/local-review.md) | Operator guide for `grom review-local` and `grom review-plan` |
 | [`docs/local-stand.md`](docs/local-stand.md) | Maintainer evaluation stand and how it differs from `grom review-local` |
 | [`docs/decisions/grom-queue-architecture.md`](docs/decisions/grom-queue-architecture.md) | GROM Queue architectural decisions and trust boundaries |
 | [`docs/specs/grom-queue/README.md`](docs/specs/grom-queue/README.md) | GROM Queue state machine, git ORT, transport, and failure-mode specs |

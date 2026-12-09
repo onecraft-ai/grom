@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-09
+
+### Added
+- **Pre-code plan review (`grom review-plan`):** Added an operator-local command that evaluates a proposed implementation plan (`--plan-file`) and optional task brief (`--task-file`) against one committed base revision using read-only `repo_read`/`repo_search` tools with hosted web disabled, exact-base repository citation binding, terminal control-character sanitization, and `schemas/plan-review.v1.schema.json` output (`CONSTITUTION.md` §12, Review Invariant 28).
+- **Local review context, stateless delta rounds, and `effort: low`:** Added `--task-file`, `--author-notes-file`, `output.language: auto` detection from operator briefs, `--prior-review <path>` for stateless multi-round delta reviews (`round`, *What changed since the previous run*, `delta.degraded` / `delta.degradedReason`), and `low` reasoning effort across configuration, CLI, Codex, and Claude (`migrations/0002_effort_low.sql`).
+- **Staged and working-tree local review modes:** Added `--head <rev>`, `--staged`, `--working-tree`, and `--include-untracked` synthetic snapshot modes to `grom review-local` using temporary Git storage without modifying the checkout, index, `HEAD`, or refs.
+- **Multimodal PNG attachments (`--artifact`):** Added repeatable `--artifact <path>` (up to 8 PNGs, 3,750,000 bytes/file, 16 MiB total, 8,000 × 8,000 px) with `artifact_view` (`operator_artifact` provenance) for Codex (`inputImage`) and Claude (`image` blocks) while preserving Review Invariant 7 provenance checks.
+- **Hardened `grom review-local` operations and `local-review.v1` schema:** Added `schemas/local-review.v1.schema.json`, dedicated auth-only Codex profile locking (`--codex-profile`, `--lock-wait`), `--memory-mb` / `--cpus` / `--pids-limit` container overrides, `OOMKilled` diagnostics, orphan container/temp directory sweeps, symlink hardening, and streaming workspace/diff/tool-broker indexing.
+
+### Upgrade Notes
+- **SQLite migration `0002_effort_low.sql`:** Upgrading an existing `grom serve` instance applies `migrations/0002_effort_low.sql` (`PRAGMA user_version = 2`), which adds `'low'` to the effort CHECK constraints. Back up `state/grom.sqlite` before upgrading.
+
 ## [0.25.0] - 2026-12-08
 
 ### Added
