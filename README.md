@@ -307,7 +307,7 @@ These are eight sequential single-pass `grom review-local` runs over historical 
 From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t grom-codex:dev -f docker/codex.Dockerfile .`):
 
 ```bash
-node dist/cli.js review-local <base> <head> --engine codex --credential subscription --model gpt-6-sol --image grom-codex:dev --format json
+node dist/cli.js review-local <base> <head> --engine codex --credential subscription --codex-profile <auth-only-dir> --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
 Once `0.25.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.25.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.25.0`.
