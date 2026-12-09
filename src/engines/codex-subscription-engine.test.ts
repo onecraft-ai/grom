@@ -36,8 +36,11 @@ import {
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
   canonicalReviewSchema,
+  extractPriorFindingFingerprints,
   modelReviewSchema,
   planReviewTurnOutputSchema,
+  priorFindingFingerprintEnumLimit,
+  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 function assertOpenAiStrictObjectSchema(value: JsonValue): void {
@@ -1078,6 +1081,163 @@ test("Codex plan_review passes the normalized OpenAI strict output schema", asyn
   );
   assert.equal(result.workflow, "plan_review");
   assert.deepEqual(outputSchema, codexPlanReviewOutputSchema);
+});
+
+test("extractPriorFindingFingerprints collects unique sha256 fingerprints and ignores invalid input", () => {
+  const fp1 = `sha256:${"1".repeat(64)}`;
+  const fp2 = `sha256:${"2".repeat(64)}`;
+  assert.deepEqual(extractPriorFindingFingerprints("not json"), []);
+  assert.deepEqual(extractPriorFindingFingerprints(JSON.stringify({ prior_findings: "bad" })), []);
+  assert.deepEqual(
+    extractPriorFindingFingerprints(
+      JSON.stringify({
+        prior_findings: [
+          { fingerprint: fp1 },
+          { fingerprint: "invalid-fp" },
+          { fingerprint: fp1 },
+          null,
+          { fingerprint: fp2 },
+        ],
+      }),
+    ),
+    [fp1, fp2],
+  );
+});
+
+test("withPriorFindingFingerprintEnum narrows Codex prior_finding_statuses fingerprints under OpenAI strict mode", () => {
+  const fp1 = `sha256:${"a".repeat(64)}`;
+  const fp2 = `sha256:${"b".repeat(64)}`;
+  assert.equal(
+    withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, []),
+    codexAgenticReviewOutputSchema,
+  );
+  const tooMany = Array.from(
+    { length: priorFindingFingerprintEnumLimit + 1 },
+    (_, i) => `sha256:${i.toString(16).padStart(64, "0")}`,
+  );
+  assert.equal(
+    withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, tooMany),
+    codexAgenticReviewOutputSchema,
+  );
+
+  const atLimit = Array.from(
+    { length: priorFindingFingerprintEnumLimit },
+    (_, i) => `sha256:${i.toString(16).padStart(64, "0")}`,
+  );
+  const narrowedAtLimit = withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, atLimit);
+  assertOpenAiStrictObjectSchema(narrowedAtLimit);
+  const serializedAtLimit = JSON.stringify(narrowedAtLimit);
+  assert.ok(
+    serializedAtLimit.length <= 120_000,
+    `expected schema <= 120KB, got ${String(serializedAtLimit.length)}`,
+  );
+  let totalEnumValues = 0;
+  const countEnums = (node: JsonValue): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) countEnums(item);
+      return;
+    }
+    if (node === null || typeof node !== "object") return;
+    const rec = node as Record<string, JsonValue>;
+    if (Array.isArray(rec.enum)) totalEnumValues += rec.enum.length;
+    for (const child of Object.values(rec)) countEnums(child);
+  };
+  countEnums(narrowedAtLimit);
+  assert.ok(
+    totalEnumValues <= 1000,
+    `expected <= 1000 enum values, got ${String(totalEnumValues)}`,
+  );
+
+  const narrowed = withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, [fp1, fp2]);
+  assert.notEqual(narrowed, codexAgenticReviewOutputSchema);
+  assertOpenAiStrictObjectSchema(narrowed);
+  assert.equal(JSON.stringify(narrowed).includes('"oneOf"'), false);
+
+  const ajv = new Ajv2020Module.default({ allErrors: true, strict: false });
+  const validate = ajv.compile(narrowed as AnySchemaObject);
+  const {
+    findings: _findings,
+    coverage,
+    ...modelOwnedOutput
+  } = rawOutput as Record<string, JsonValue>;
+  const {
+    context_manifest_digest: _contextManifestDigest,
+    inventory_digest: _inventoryDigest,
+    ...modelOwnedCoverage
+  } = coverage as Record<string, JsonValue>;
+  const turnOutput = {
+    ...modelOwnedOutput,
+    coverage: modelOwnedCoverage,
+  };
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [{ fingerprint: fp1, status: "still_open" }],
+    }),
+    true,
+    JSON.stringify(validate.errors),
+  );
+  const mistyped = `sha256:${"a".repeat(62)}ff`;
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [{ fingerprint: mistyped, status: "still_open" }],
+    }),
+    false,
+  );
+});
+
+test("Codex pull_request_review narrows prior_finding_statuses fingerprint enum when prior_findings are present", async () => {
+  const nowMs = 1_000;
+  const fp1 = `sha256:${"c".repeat(64)}`;
+  const fp2 = `sha256:${"d".repeat(64)}`;
+  let outputSchema: JsonValue | undefined;
+  const adapter = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    codexHomePath: "/operator/codex-home",
+    credential: "subscription",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: [],
+    agenticReviewRunner: {
+      async run(_request, _prompt, _signal, turnOptions) {
+        outputSchema = turnOptions?.outputSchema;
+        const toolTrace = [{ tool: "repo_read", success: true }] as const;
+        return {
+          rawOutput,
+          observations: [],
+          toolTrace,
+          toolTraceDigest: digestJson(toolTrace as unknown as JsonValue),
+          toolCalls: 1,
+          usage: {
+            inputTokens: 100,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 50,
+            reasoningTokens: 0,
+          },
+        };
+      },
+    },
+    now: () => nowMs,
+  });
+  const baseReq = request(nowMs);
+  const promptContent = JSON.stringify({
+    prior_findings: [{ fingerprint: fp1 }, { fingerprint: fp2 }],
+  });
+  await executeEngine(
+    adapter,
+    {
+      ...baseReq,
+      prompt: { content: promptContent, digest: digestJson(promptContent) },
+    },
+    new AbortController().signal,
+    () => nowMs,
+  );
+  assert.deepEqual(
+    outputSchema,
+    withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, [fp1, fp2]),
+  );
 });
 
 test("Codex subscription mode keeps the readable quota contract and a credential home", () => {

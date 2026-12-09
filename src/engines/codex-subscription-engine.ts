@@ -38,10 +38,12 @@ import {
   canonicalFindingLocationSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
+  extractPriorFindingFingerprints,
   planReviewTurnOutputSchema,
   canonicalIssueSpecificationSchema,
   canonicalTriageSchema,
   modelReviewSchema,
+  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 export interface AnalysisContainerRunner {
@@ -621,7 +623,10 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
                 : issueSpecificationInstructions,
         outputSchema:
           request.workflow === "pull_request_review"
-            ? codexAgenticReviewOutputSchema
+            ? withPriorFindingFingerprintEnum(
+                codexAgenticReviewOutputSchema,
+                extractPriorFindingFingerprints(request.prompt.content),
+              )
             : request.workflow === "issue_triage"
               ? codexIssueAnalysisOutputSchema
               : request.workflow === "plan_review"
