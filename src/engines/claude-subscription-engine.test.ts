@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import Ajv2020Module, { type AnySchemaObject } from "ajv/dist/2020.js";
 import type { AnalysisContainerRequest, AnalysisContainerResult } from "../analysis-container.js";
 import type { AgenticTurnDriver } from "./agentic-review-runner.js";
 import {
@@ -24,8 +25,10 @@ import {
   triageSchemaId,
 } from "./contract.js";
 import {
+  canonicalAgenticReviewTurnOutputSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
+  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 const rawOutput = JSON.parse(
@@ -155,7 +158,17 @@ test("Claude issue analysis is one repository-aware directly typed agentic sessi
     effort: "low",
     forbiddenCredentialValues: [],
     turnDriver,
-    brokerFactory: () => ({ execute: async () => assert.fail("unexpected tool call") }) as never,
+    brokerFactory: () =>
+      ({
+        async execute(input: { tool: string }) {
+          assert.equal(input.tool, "repo_read");
+          return {
+            content: "fresh evidence",
+            success: true,
+            completionEvidenceIdentity: "read:fresh-evidence",
+          };
+        },
+      }) as never,
     now: () => nowMs,
   });
   const output = await executeEngine(
@@ -312,6 +325,219 @@ test("Claude issue specification receives the assembled canonical schema", async
   assert.deepEqual(output.rawOutput, specification);
   assert.deepEqual(outputSchema, canonicalIssueSpecificationOutputSchema);
   assert.deepEqual(tools, agenticToolNames);
+});
+
+test("Claude pull_request_review narrows prior_finding_statuses fingerprint enum when prior_findings are present", async () => {
+  const nowMs = 1_000;
+  const fp1 = `sha256:${"e".repeat(64)}`;
+  let outputSchema: JsonValue | undefined;
+  const review = JSON.parse(
+    readFileSync(
+      new URL("../../fixtures/review.v5/valid/no-findings.json", import.meta.url),
+      "utf8",
+    ),
+  ) as JsonValue;
+  const turnDriver: AgenticTurnDriver = {
+    cacheSemantics: "claude" as const,
+    async runTurn(input) {
+      outputSchema = input.outputSchema;
+      const requested = await input.executeTool({
+        callId: "request-completion",
+        tool: "request_review_completion",
+        arguments: {},
+      });
+      const challenge = JSON.parse(String(requested.content)) as { challenge_nonce: string };
+      await input.executeTool({
+        callId: "completion-evidence",
+        tool: "repo_read",
+        arguments: {
+          path: "src/completion-evidence.ts",
+          review_challenge_nonce: challenge.challenge_nonce,
+        },
+      });
+      return {
+        rawOutput: review,
+        toolTrace: [
+          {
+            ordinal: 1,
+            callId: "call-1",
+            tool: "repo_read",
+            arguments: { path: "src/serve.ts" },
+            responseDigest: digestJson("evidence"),
+            success: true,
+            observation: { evidence_id: "e1", source: "src/serve.ts" },
+          },
+        ],
+        usage: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 10,
+          reasoningTokens: 0,
+        },
+      };
+    },
+  };
+  const base = reviewRequest(nowMs);
+  const promptContent = JSON.stringify({ prior_findings: [{ fingerprint: fp1 }] });
+  const adapter = new ClaudeSubscriptionEngine({
+    image: `sha256:${"d".repeat(64)}`,
+    claudeHomePath: "/operator/claude-home",
+    credential: "subscription",
+    model: "claude-opus-4-7",
+    effort: "xhigh",
+    forbiddenCredentialValues: [],
+    turnDriver,
+    brokerFactory: () =>
+      ({
+        async execute(input: { tool: string }) {
+          assert.equal(input.tool, "repo_read");
+          return {
+            content: "fresh evidence",
+            success: true,
+            completionEvidenceIdentity: "read:fresh-evidence",
+          };
+        },
+      }) as never,
+    now: () => nowMs,
+  });
+  await executeEngine(
+    adapter,
+    {
+      ...base,
+      requestedEngine: {
+        adapterId: adapter.descriptor.adapterId,
+        model: adapter.descriptor.model,
+        credentialMode: adapter.descriptor.credentialMode,
+      },
+      prompt: { content: promptContent, digest: digestJson(promptContent) },
+    },
+    new AbortController().signal,
+    () => nowMs,
+  );
+  assert.deepEqual(
+    outputSchema,
+    withPriorFindingFingerprintEnum(canonicalAgenticReviewTurnOutputSchema, [fp1]),
+  );
+  const ajv = new Ajv2020Module.default({ allErrors: true, strict: false });
+  const validate = ajv.compile(outputSchema as AnySchemaObject);
+  const {
+    findings: _findings,
+    coverage,
+    ...modelOwnedOutput
+  } = review as Record<string, JsonValue>;
+  const {
+    context_manifest_digest: _contextManifestDigest,
+    inventory_digest: _inventoryDigest,
+    ...modelOwnedCoverage
+  } = coverage as Record<string, JsonValue>;
+  const turnOutput = { ...modelOwnedOutput, coverage: modelOwnedCoverage };
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [{ fingerprint: fp1, status: "still_open" }],
+    }),
+    true,
+    JSON.stringify(validate.errors),
+  );
+  assert.equal(
+    validate({
+      ...turnOutput,
+      prior_finding_statuses: [{ fingerprint: `sha256:${"e".repeat(62)}ff`, status: "still_open" }],
+    }),
+    false,
+  );
+});
+
+test("Claude messages_api keeps canonical schema without fingerprint enum narrowing", async () => {
+  const nowMs = 1_000;
+  const fp1 = `sha256:${"f".repeat(64)}`;
+  let outputSchema: JsonValue | undefined;
+  const review = JSON.parse(
+    readFileSync(
+      new URL("../../fixtures/review.v5/valid/no-findings.json", import.meta.url),
+      "utf8",
+    ),
+  ) as JsonValue;
+  const turnDriver: AgenticTurnDriver = {
+    cacheSemantics: "claude" as const,
+    async runTurn(input) {
+      outputSchema = input.outputSchema;
+      const requested = await input.executeTool({
+        callId: "request-completion",
+        tool: "request_review_completion",
+        arguments: {},
+      });
+      const challenge = JSON.parse(String(requested.content)) as { challenge_nonce: string };
+      await input.executeTool({
+        callId: "completion-evidence",
+        tool: "repo_read",
+        arguments: {
+          path: "src/completion-evidence.ts",
+          review_challenge_nonce: challenge.challenge_nonce,
+        },
+      });
+      return {
+        rawOutput: review,
+        toolTrace: [
+          {
+            ordinal: 1,
+            callId: "call-1",
+            tool: "repo_read",
+            arguments: { path: "src/serve.ts" },
+            responseDigest: digestJson("evidence"),
+            success: true,
+            observation: { evidence_id: "e1", source: "src/serve.ts" },
+          },
+        ],
+        usage: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 10,
+          reasoningTokens: 0,
+        },
+      };
+    },
+  };
+  const base = reviewRequest(nowMs);
+  const promptContent = JSON.stringify({ prior_findings: [{ fingerprint: fp1 }] });
+  const adapter = new ClaudeSubscriptionEngine({
+    image: `sha256:${"d".repeat(64)}`,
+    runtime: "messages_api",
+    credential: "api_key",
+    model: "claude-opus-4-7",
+    effort: "xhigh",
+    forbiddenCredentialValues: ["sk-ant-test"],
+    turnDriver,
+    brokerFactory: () =>
+      ({
+        async execute(input: { tool: string }) {
+          assert.equal(input.tool, "repo_read");
+          return {
+            content: "fresh evidence",
+            success: true,
+            completionEvidenceIdentity: "read:fresh-evidence",
+          };
+        },
+      }) as never,
+    now: () => nowMs,
+  });
+  await executeEngine(
+    adapter,
+    {
+      ...base,
+      requestedEngine: {
+        adapterId: adapter.descriptor.adapterId,
+        model: adapter.descriptor.model,
+        credentialMode: adapter.descriptor.credentialMode,
+      },
+      prompt: { content: promptContent, digest: digestJson(promptContent) },
+    },
+    new AbortController().signal,
+    () => nowMs,
+  );
+  assert.deepEqual(outputSchema, canonicalAgenticReviewTurnOutputSchema);
 });
 
 test("Claude adapter serves pull request review through one model-owned agentic session", async () => {
