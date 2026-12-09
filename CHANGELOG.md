@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-09
+
+### Fixed
+- **Codex strict JSON Schema for `grom review-plan` (`plan_review`):** Exported `codexPlanReviewOutputSchema` in `src/engines/codex-subscription-engine.ts` normalized via `withCodexReviewUnionKeyword(withoutUnsupportedRegexLookaround(withoutUnsupportedUniqueItems(planReviewTurnOutputSchema)))` (adding `"type": "string"` to `"const"` nodes such as `repositoryEvidence.properties.kind`) and passed it in `execute()` for `workflow: "plan_review"`, resolving OpenAI's `codex_output_schema` rejection on `grom review-plan --engine codex`. Added strict-subset, Ajv equivalence, and `executeEngine` routing regression tests (#209).
+
 ## [0.26.1] - 2026-12-09
 
 ### Fixed
