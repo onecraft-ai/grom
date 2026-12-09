@@ -3,6 +3,7 @@ import type { GromConfig } from "../grom-config.js";
 import type { UnreadableQuotaPolicy } from "../quota-aware-engine.js";
 import { QuotaAwareEngine } from "../quota-aware-engine.js";
 import {
+  type EngineEffort,
   EngineExecutionError,
   type EngineAdapter,
   type EngineAdapterResult,
@@ -33,7 +34,7 @@ export interface ProviderAssignment {
   readonly configurationHash: string;
   readonly provider: EngineProvider;
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly fallback: boolean;
   readonly fallbackReason?: "rate_limited" | "transient_capacity" | "provider_unavailable";
 }
@@ -53,10 +54,7 @@ interface ProviderAssignmentRequest {
   readonly atMs: number;
 }
 
-type ProviderFactory = (
-  model: string,
-  effort: "medium" | "high" | "xhigh",
-) => EngineAdapter<EngineRequest>;
+type ProviderFactory = (model: string, effort: EngineEffort) => EngineAdapter<EngineRequest>;
 
 function profileFor(workflow: HostedEngineRequest["workflow"]): EngineProfile {
   switch (workflow) {
@@ -82,7 +80,7 @@ function providerEffort(
   policy: GromConfig["engine"],
   provider: EngineProvider,
   profile: EngineProfile,
-): "medium" | "high" | "xhigh" {
+): EngineEffort {
   if (provider === "codex") return policy.providers.codex.effort[profile];
   return policy.providers.claude.effort[profile];
 }
@@ -142,7 +140,7 @@ function delegatedRequest(
   assignment: {
     readonly mode: "fixed" | "weighted";
     readonly provider: EngineProvider;
-    readonly effort: "medium" | "high" | "xhigh";
+    readonly effort: EngineEffort;
     readonly weights: { readonly codex: number; readonly claude: number };
     readonly fallbackReason?: "rate_limited" | "transient_capacity" | "provider_unavailable";
   },

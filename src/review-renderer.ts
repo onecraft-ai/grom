@@ -1,6 +1,5 @@
-import type { EngineEffort } from "./engines/contract.js";
 import { isDeepStrictEqual } from "node:util";
-import { digestJson, engineProvider } from "./engines/contract.js";
+import { type EngineEffort, digestJson, engineProvider } from "./engines/contract.js";
 import type { PolicyCitationRejection } from "./policy-citation.js";
 
 // The adapter class name is historical: credential_mode names the credential channel, and the
@@ -126,6 +125,8 @@ type ReviewPublicationPlanOutcome =
       readonly ok: true;
       readonly value: ReviewPublicationPlan;
       readonly closedPriorCommentIds: readonly string[];
+      readonly delta?: ReviewDelta;
+      readonly priorFindingStatuses?: readonly ReviewPriorFindingStatusV5[];
     }
   | {
       readonly ok: false;
@@ -158,6 +159,7 @@ interface PublicationInput {
     readonly linkedIssueSource?: "linked" | "mentioned";
     readonly obligationIds?: readonly string[];
     readonly iteration?: number;
+    readonly local?: boolean;
     readonly passes?: number;
     readonly template?: string;
     readonly sections?: ReviewSections;
@@ -165,13 +167,18 @@ interface PublicationInput {
       readonly installationId: string;
       readonly repositoryId: string;
       readonly subjectNumber: number;
-      readonly subjectUrl: string;
-      readonly findings: readonly PriorSubjectFinding[];
+      readonly subjectUrl?: string;
+      readonly findings: readonly DeltaPriorFinding[];
       readonly seenPoints: readonly PriorSubjectPoint[];
       readonly changedPathsSincePriorHead: ReadonlySet<string> | null;
     };
   };
 }
+
+type DeltaPriorFinding = Pick<
+  PriorSubjectFinding,
+  "category" | "fingerprint" | "location" | "title" | "remoteCommentId"
+>;
 
 type PriorSubjectPresentation = NonNullable<PublicationInput["presentation"]["priorSubject"]>;
 
@@ -205,10 +212,15 @@ function buildReviewDelta(
   currentFindings: readonly ReviewFindingV5[],
   publishedFindings: readonly ReviewFindingV5[],
   threadedFindings: readonly ReviewFindingV5[],
-): { readonly delta: ReviewDelta; readonly closedPriorCommentIds: readonly string[] } {
+  local: boolean,
+): {
+  readonly delta: ReviewDelta;
+  readonly closedPriorCommentIds: readonly string[];
+  readonly priorFindingStatuses: readonly ReviewPriorFindingStatusV5[];
+} {
   const declared = new Map(priorStatuses.map((entry) => [entry.fingerprint, entry]));
   const priorRow = (
-    finding: PriorSubjectFinding,
+    finding: DeltaPriorFinding,
     status: ReviewPriorFindingStatusV5["status"],
   ): ReviewDeltaFinding => {
     const entry = declared.get(finding.fingerprint);
@@ -216,7 +228,7 @@ function buildReviewDelta(
     return {
       title: finding.title,
       location: renderLocation(finding.location),
-      ...(finding.remoteCommentId === null
+      ...(finding.remoteCommentId === null || priorSubject.subjectUrl === undefined
         ? {}
         : { commentUrl: `${priorSubject.subjectUrl}#discussion_r${finding.remoteCommentId}` }),
       ...(reason === undefined ? {} : { reason }),
@@ -245,7 +257,7 @@ function buildReviewDelta(
   // Publishing a location in this same run outweighs a status the coordinator cannot verify:
   // withdrawal, silence, or unverified. A proven `fixed` loses its fate only on a proven
   // contradiction (the same normalized location), not on a mere file match (Constitution §12).
-  const effectiveStatus = (finding: PriorSubjectFinding): ReviewPriorFindingStatusV5["status"] => {
+  const effectiveStatus = (finding: DeltaPriorFinding): ReviewPriorFindingStatusV5["status"] => {
     const declaredStatus = declared.get(finding.fingerprint)?.status ?? "not_examined";
     const republished =
       declaredStatus === "fixed"
@@ -288,13 +300,25 @@ function buildReviewDelta(
       },
     ];
   });
+  const newLabelAvailable = changedPaths !== null || !local;
   return {
+    priorFindingStatuses: priorSubject.findings.map((finding) => {
+      const entry = declared.get(finding.fingerprint);
+      const status = effectiveStatus(finding);
+      return entry?.status === status ? entry : { fingerprint: finding.fingerprint, status };
+    }),
     delta: {
       fixed: byStatus("fixed"),
       withdrawn: byStatus("withdrawn"),
       notExamined: byStatus("not_examined"),
-      open: [...byStatus("still_open"), ...fresh.filter(({ seen }) => seen).map(({ row }) => row)],
-      openNew: fresh.filter(({ seen, missed }) => !seen && !missed).map(({ row }) => row),
+      open: [
+        ...byStatus("still_open"),
+        ...fresh.filter(({ seen }) => seen).map(({ row }) => row),
+        ...(newLabelAvailable ? [] : fresh.filter(({ seen }) => !seen).map(({ row }) => row)),
+      ],
+      openNew: fresh
+        .filter(({ seen, missed }) => !seen && !missed && newLabelAvailable)
+        .map(({ row }) => row),
       previouslyMissed: fresh.filter(({ missed }) => missed).map(({ row }) => row),
     },
     // A live defect for which this review opens a new thread is discussed there from now on: the old
@@ -760,6 +784,7 @@ function createReviewPublicationPlanInternal(
             ...(input.suppressedFindings ?? []).map(({ candidate }) => candidate),
           ],
           [...verifiedInline, ...candidateInline].map(({ candidate }) => candidate),
+          input.presentation.local === true,
         );
   const obligationIds = input.presentation.obligationIds ?? [];
   const mappedFileCount = review.overview.files.length;
@@ -808,6 +833,7 @@ function createReviewPublicationPlanInternal(
           },
         }),
     covered: reviewedNavigation,
+    ...(input.presentation.local === undefined ? {} : { local: input.presentation.local }),
     ...(input.presentation.iteration === undefined
       ? {}
       : { iteration: input.presentation.iteration }),
@@ -917,6 +943,9 @@ function createReviewPublicationPlanInternal(
     ok: true,
     value,
     closedPriorCommentIds: priorOutcome?.closedPriorCommentIds ?? [],
+    ...(priorOutcome === undefined
+      ? {}
+      : { delta: priorOutcome.delta, priorFindingStatuses: priorOutcome.priorFindingStatuses }),
   };
 }
 

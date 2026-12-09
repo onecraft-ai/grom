@@ -25,8 +25,8 @@ Usage:
   grom review-plan --plan-file <path> [--repo <path>] [--base <ref>]
   grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
       [--credential api_key|subscription|gateway] [--model <id>]
-      [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]
-      [--task-file <path>] [--author-notes-file <path>]
+      [--effort low|medium|high|xhigh] [--config <path>] [--format markdown|json]
+      [--task-file <path>] [--author-notes-file <path>] [--prior-review <path>]
       [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
 
 Options:

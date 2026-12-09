@@ -20,7 +20,14 @@ export type EngineWorkflow =
   | "issue_triage"
   | "issue_specification"
   | "plan_review";
-export type EngineEffort = "low" | "medium" | "high" | "xhigh";
+
+export const engineEfforts = ["low", "medium", "high", "xhigh"] as const;
+export type EngineEffort = (typeof engineEfforts)[number];
+
+export function isEngineEffort(value: unknown): value is EngineEffort {
+  return engineEfforts.some((effort) => effort === value);
+}
+
 type EngineOutputSchemaId =
   | typeof reviewSchemaId
   | typeof triageSchemaId
@@ -170,7 +177,7 @@ interface EngineRoutingAssignment {
   readonly mode: "fixed" | "weighted";
   readonly provider: "codex" | "claude";
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly weights: { readonly codex: number; readonly claude: number };
   readonly role: "primary" | "fallback";
   readonly primaryInvocationId?: string;
@@ -762,7 +769,7 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       !["codex", "claude"].includes(String(value.routingAssignment.provider)) ||
       typeof value.routingAssignment.model !== "string" ||
       value.routingAssignment.model.length === 0 ||
-      !["medium", "high", "xhigh"].includes(String(value.routingAssignment.effort)) ||
+      !isEngineEffort(value.routingAssignment.effort) ||
       !isRecord(value.routingAssignment.weights) ||
       Object.keys(value.routingAssignment.weights).sort().join(",") !== "claude,codex" ||
       !Number.isSafeInteger(value.routingAssignment.weights.codex) ||
@@ -1033,8 +1040,7 @@ export function assertEngineAdapterResult(
     result.workflow !== request.workflow ||
     result.outputContractVersion !== request.outputContractVersion ||
     result.outputSchemaId !== request.outputSchemaId ||
-    (result.engine.effort !== undefined &&
-      !["low", "medium", "high", "xhigh"].includes(String(result.engine.effort))) ||
+    (result.engine.effort !== undefined && !isEngineEffort(result.engine.effort)) ||
     (!descriptor.delegatedResultIdentity &&
       (result.engine.adapterId !== descriptor.adapterId ||
         result.engine.adapterVersion !== descriptor.adapterVersion ||

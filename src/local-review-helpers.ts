@@ -154,10 +154,8 @@ export function resolveDefaultBase(repositoryPath: string): string {
   return resolveCommit(repositoryPath, "HEAD");
 }
 
-// An operator brief is passed to the model verbatim, so it must be real text: a missing file, a
-// directory, bytes that are not UTF-8, or a blank file is the operator's mistake to fix rather
-// than something to review against.
-export function readBriefFile(flag: string, path: string): string {
+// Check the opened descriptor so a FIFO cannot block the CLI and a path swap cannot bypass the check.
+export function readRegularTextFile(flag: string, path: string): string {
   let bytes: Buffer;
   let fd: number | undefined;
   try {

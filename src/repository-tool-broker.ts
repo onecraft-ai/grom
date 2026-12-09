@@ -276,6 +276,7 @@ export class RepositoryToolBroker {
   readonly #maxSearchResults: number;
   readonly #now: () => number;
   readonly #runContainer: NonNullable<RepositoryToolBrokerOptions["runContainer"]>;
+  #indexedFiles?: ReturnType<typeof walk>;
 
   constructor(options: RepositoryToolBrokerOptions) {
     this.#options = options;
@@ -414,7 +415,10 @@ export class RepositoryToolBroker {
     const cursor = optionalCursor(argumentsRecord.cursor, "repo_search cursor");
     const matches: string[] = [];
     const collectLimit = cursor + this.#maxSearchResults + 1;
-    const indexed = walk(this.#sourcePath, this.#sourcePath, this.#maxReadBytes);
+    if (this.#indexedFiles === undefined) {
+      this.#indexedFiles = walk(this.#sourcePath, this.#sourcePath, this.#maxReadBytes);
+    }
+    const indexed = this.#indexedFiles;
     const inScope = (path: string): boolean =>
       prefix === "" || path === prefix || path.startsWith(`${prefix}/`);
     const files = indexed.files.filter(inScope);

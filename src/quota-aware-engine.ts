@@ -1,4 +1,5 @@
 import {
+  type EngineEffort,
   EngineExecutionError,
   type EngineAdapter,
   type EngineAdapterResult,
@@ -46,7 +47,7 @@ interface TerminalUsageEvent {
   readonly workflow: HostedEngineRequest["workflow"];
   readonly provider: "codex" | "claude";
   readonly model: string;
-  readonly effort: "medium" | "high" | "xhigh";
+  readonly effort: EngineEffort;
   readonly fallback: boolean;
   readonly usage: EngineAdapterResult["usage"];
 }

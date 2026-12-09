@@ -75,6 +75,17 @@ test("Codex turn driver preserves invalid_output and measured usage", async () =
     send(line) {
       const message = JSON.parse(line) as Record<string, unknown>;
       if (message.id === 1) lines.push({ id: 1, result: { userAgent: "codex" } });
+      if (message.method === "model/list" && typeof message.id === "number") {
+        lines.push({
+          id: message.id,
+          result: {
+            data: [
+              { model: "gpt-5.6-sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+            ],
+            nextCursor: null,
+          },
+        });
+      }
       if (message.id === 2) lines.push({ id: 2, result: { thread: { id: "thread-1" } } });
       if (message.id === 3) {
         lines.push({ id: 3, result: { turn: { id: "turn-1" } } });
@@ -167,6 +178,17 @@ test("Codex turn failure without provider counters keeps usage unknown", async (
     send(line) {
       const message = JSON.parse(line) as Record<string, unknown>;
       if (message.id === 1) lines.push({ id: 1, result: { userAgent: "codex" } });
+      if (message.method === "model/list" && typeof message.id === "number") {
+        lines.push({
+          id: message.id,
+          result: {
+            data: [
+              { model: "gpt-5.6-sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+            ],
+            nextCursor: null,
+          },
+        });
+      }
       if (message.id === 2) lines.push({ id: 2, result: { thread: { id: "thread-1" } } });
       if (message.id === 3) {
         lines.push({ id: 3, result: { turn: { id: "turn-1" } } });

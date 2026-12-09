@@ -1,6 +1,12 @@
-import { query, SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from "@anthropic-ai/claude-agent-sdk";
+import {
+  type Query,
+  query,
+  type SDKUserMessage,
+  SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+} from "@anthropic-ai/claude-agent-sdk";
 import { createClaudeMcpServer } from "./claude-output-channel.js";
 import {
+  claudeManualThinkingBudget,
   type ClaudeReviewRequest,
   type ClaudeReviewTerminal,
   type ClaudeTurnUsage,
@@ -11,7 +17,7 @@ import {
   type ToolResultMessage,
   zeroTurnUsage,
 } from "./claude-tool-bridge.js";
-import type { JsonValue } from "./contract.js";
+import type { EngineEffort, JsonValue } from "./contract.js";
 
 function jsonValue(value: unknown): JsonValue {
   const clone = structuredClone(value);
@@ -153,7 +159,69 @@ function unsafeInitReason(
   return reasons.length === 0 ? null : redact(reasons.join("; "));
 }
 
-type ClaudeQuery = (parameters: Parameters<typeof query>[0]) => AsyncIterable<unknown>;
+type ClaudeQueryParameters = {
+  readonly prompt: string;
+  readonly options: NonNullable<Parameters<typeof query>[0]["options"]> & {
+    readonly model: string;
+    readonly effort: EngineEffort;
+  };
+};
+type ClaudeQueryResult = AsyncIterable<unknown> | { readonly unsupportedEffort: string };
+type ClaudeQuery = (
+  parameters: ClaudeQueryParameters,
+) => ClaudeQueryResult | Promise<ClaudeQueryResult>;
+
+export async function queryWithEffort(
+  parameters: ClaudeQueryParameters,
+  startQuery: (
+    parameters: Parameters<typeof query>[0],
+  ) => Pick<Query, "supportedModels" | "close"> & AsyncIterable<unknown> = query,
+): Promise<ClaudeQueryResult> {
+  const { model, effort, ...options } = parameters.options;
+  const budgetTokens = claudeManualThinkingBudget(model, effort);
+  if (budgetTokens !== undefined) {
+    return startQuery({
+      prompt: parameters.prompt,
+      options: { ...options, model, thinking: { type: "enabled", budgetTokens } },
+    });
+  }
+  const dispatch = Promise.withResolvers<boolean>();
+  const prompt = async function* (): AsyncGenerator<SDKUserMessage> {
+    if (await dispatch.promise) {
+      yield {
+        type: "user",
+        message: { role: "user", content: parameters.prompt },
+        parent_tool_use_id: null,
+      };
+    }
+  };
+  // The SDK exposes its capabilities after initialization, while the input stream can wait.
+  const stream = startQuery({ ...parameters, prompt: prompt() });
+  try {
+    const models = await stream.supportedModels();
+    const selected =
+      models.find(({ value }) => value === model) ??
+      models.find(({ resolvedModel }) => resolvedModel !== undefined && resolvedModel === model);
+    if (
+      selected !== undefined &&
+      (selected.supportsEffort === false ||
+        (Array.isArray(selected.supportedEffortLevels) &&
+          !selected.supportedEffortLevels.includes(effort)))
+    ) {
+      dispatch.resolve(false);
+      stream.close();
+      return {
+        unsupportedEffort: `Claude SDK catalog does not advertise effort=${effort} for model ${model}`,
+      };
+    }
+    dispatch.resolve(true);
+    return stream;
+  } catch (error) {
+    dispatch.resolve(false);
+    stream.close();
+    throw error;
+  }
+}
 
 export async function runClaudeReviewTurn(input: {
   readonly request: ClaudeReviewRequest;
@@ -194,7 +262,7 @@ export async function runClaudeReviewTurn(input: {
     instructions: input.request.baseInstructions,
   });
 
-  const stream = (input.query ?? (query as unknown as ClaudeQuery))({
+  const parameters: ClaudeQueryParameters = {
     prompt: input.request.prompt,
     options: {
       cwd: "/workspace",
@@ -244,7 +312,7 @@ export async function runClaudeReviewTurn(input: {
         ],
       },
     },
-  });
+  };
 
   const allowed = new Set([...allowedTools, structuredOutputTool]);
   let initSeen = false;
@@ -306,6 +374,17 @@ export async function runClaudeReviewTurn(input: {
     });
   };
   try {
+    const stream = await (input.query ?? queryWithEffort)(parameters);
+    if ("unsupportedEffort" in stream) {
+      return {
+        type: "terminal",
+        outcome: "failed",
+        failureCode: "unsupported_contract",
+        diagnostic: redact(stream.unsupportedEffort),
+        usage: zeroTurnUsage,
+        stablePrefixChars: stablePrefix.length,
+      };
+    }
     for await (const raw of stream) {
       const message = schemaRecord(raw, "claude sdk message");
       if (message.type === "system" && message.subtype === "init") {

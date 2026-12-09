@@ -5,6 +5,7 @@ import { sweepAbandonedLocalContainers } from "./analysis-container.js";
 import {
   digestJson,
   type EngineEffort,
+  engineEfforts,
   EngineExecutionError,
   engineAdapterProtocolVersion,
   executeEngine,
@@ -28,7 +29,7 @@ import {
   type LocalReviewLimits,
   parseLocalReviewFlags,
   parseLocalReviewLimits,
-  readBriefFile,
+  readRegularTextFile,
   redactSecrets,
   repositoryTopLevel,
   resolveCommit,
@@ -80,7 +81,7 @@ interface ReviewPlanOptions extends LocalReviewLimits {
 const enumFlags = {
   "--engine": ["codex", "claude"],
   "--credential": ["api_key", "subscription"],
-  "--effort": ["low", "medium", "high", "xhigh"],
+  "--effort": engineEfforts,
   "--language": ["en", "ru", "auto"],
 } as const;
 const valueFlags = new Set([
@@ -159,11 +160,11 @@ export async function runReviewPlan(
   let baseSha: string | null = null;
   let language: "en" | "ru" = options.language === "ru" ? "ru" : "en";
   try {
-    const plan = readBriefFile("--plan-file", resolve(cwd, options.planFile));
+    const plan = readRegularTextFile("--plan-file", resolve(cwd, options.planFile));
     const task =
       options.taskFile === undefined
         ? undefined
-        : readBriefFile("--task-file", resolve(cwd, options.taskFile));
+        : readRegularTextFile("--task-file", resolve(cwd, options.taskFile));
     const repositoryPath = repositoryTopLevel(resolve(cwd, options.repo));
     baseSha =
       options.base === undefined
