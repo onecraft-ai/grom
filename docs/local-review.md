@@ -45,7 +45,7 @@ In `--staged` and `--working-tree` modes, JSON reports `headKind: "staged" | "wo
 
 ### Running from the Coordinator Container
 
-When running `grom:0.27.0` via `docker run`, mount any host files passed to `--task-file`, `--author-notes-file`, `--prior-review`, `--artifact`, or `--config` into the container (for example `-v "$PWD/brief.md:/work/brief.md:ro"`) and pass the container paths to `grom`. Linked `git worktree` checkouts are supported when running natively from Node.js 26; when running inside Docker, mount the primary checkout (`.git` directory) because linked worktrees point outside `/repo`.
+When running `grom:0.27.1` via `docker run`, mount any host files passed to `--task-file`, `--author-notes-file`, `--prior-review`, `--artifact`, or `--config` into the container (for example `-v "$PWD/brief.md:/work/brief.md:ro"`) and pass the container paths to `grom`. Linked `git worktree` checkouts are supported when running natively from Node.js 26; when running inside Docker, mount the primary checkout (`.git` directory) because linked worktrees point outside `/repo`.
 
 ### Output Schema
 
