@@ -35,11 +35,8 @@ import {
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
   canonicalReviewSchema,
-  extractPriorFindingFingerprints,
   modelReviewSchema,
   planReviewTurnOutputSchema,
-  priorFindingFingerprintEnumLimit,
-  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 function assertOpenAiStrictObjectSchema(value: JsonValue): void {
@@ -1075,80 +1072,12 @@ test("Codex plan_review passes the normalized OpenAI strict output schema", asyn
   assert.deepEqual(outputSchema, planReviewTurnOutputSchema);
 });
 
-test("extractPriorFindingFingerprints collects unique sha256 fingerprints and rejects malformed entries all-or-nothing", () => {
-  const fp1 = `sha256:${"1".repeat(64)}`;
-  const fp2 = `sha256:${"2".repeat(64)}`;
-  assert.deepEqual(extractPriorFindingFingerprints("not json"), []);
-  assert.deepEqual(extractPriorFindingFingerprints(JSON.stringify({ prior_findings: "bad" })), []);
-  assert.deepEqual(
-    extractPriorFindingFingerprints(
-      JSON.stringify({
-        prior_findings: [{ fingerprint: fp1 }, { fingerprint: "invalid-fp" }, { fingerprint: fp2 }],
-      }),
-    ),
-    [],
-  );
-  assert.deepEqual(
-    extractPriorFindingFingerprints(
-      JSON.stringify({
-        prior_findings: [{ fingerprint: fp1 }, { fingerprint: fp1 }, { fingerprint: fp2 }],
-      }),
-    ),
-    [fp1, fp2],
-  );
-});
-
-test("withPriorFindingFingerprintEnum narrows Codex prior_finding_statuses fingerprints under OpenAI strict mode", () => {
-  const fp1 = `sha256:${"a".repeat(64)}`;
-  const fp2 = `sha256:${"b".repeat(64)}`;
-  assert.equal(
-    withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, []),
-    codexAgenticReviewOutputSchema,
-  );
-  const tooMany = Array.from(
-    { length: priorFindingFingerprintEnumLimit + 1 },
-    (_, i) => `sha256:${i.toString(16).padStart(64, "0")}`,
-  );
-  assert.equal(
-    withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, tooMany),
-    codexAgenticReviewOutputSchema,
-  );
-
-  const atLimit = Array.from(
-    { length: priorFindingFingerprintEnumLimit },
-    (_, i) => `sha256:${i.toString(16).padStart(64, "0")}`,
-  );
-  const narrowedAtLimit = withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, atLimit);
-  assertOpenAiStrictObjectSchema(narrowedAtLimit);
-  const serializedAtLimit = JSON.stringify(narrowedAtLimit);
-  assert.ok(
-    serializedAtLimit.length <= 120_000,
-    `expected schema <= 120KB, got ${String(serializedAtLimit.length)}`,
-  );
-  let totalEnumValues = 0;
-  const countEnums = (node: JsonValue): void => {
-    if (Array.isArray(node)) {
-      for (const item of node) countEnums(item);
-      return;
-    }
-    if (node === null || typeof node !== "object") return;
-    const rec = node as Record<string, JsonValue>;
-    if (Array.isArray(rec.enum)) totalEnumValues += rec.enum.length;
-    for (const child of Object.values(rec)) countEnums(child);
-  };
-  countEnums(narrowedAtLimit);
-  assert.ok(
-    totalEnumValues <= 1000,
-    `expected <= 1000 enum values, got ${String(totalEnumValues)}`,
-  );
-
-  const narrowed = withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, [fp1, fp2]);
-  assert.notEqual(narrowed, codexAgenticReviewOutputSchema);
-  assertOpenAiStrictObjectSchema(narrowed);
-  assert.equal(JSON.stringify(narrowed).includes('"oneOf"'), false);
+test("codexAgenticReviewOutputSchema supports P1..Pn handles and coordinate-based fixed statuses in OpenAI strict mode", () => {
+  assertOpenAiStrictObjectSchema(codexAgenticReviewOutputSchema);
+  assert.equal(JSON.stringify(codexAgenticReviewOutputSchema).includes('"oneOf"'), false);
 
   const ajv = new Ajv2020Module.default({ allErrors: true, strict: false });
-  const validate = ajv.compile(narrowed as AnySchemaObject);
+  const validate = ajv.compile(codexAgenticReviewOutputSchema as AnySchemaObject);
   const {
     findings: _findings,
     coverage,
@@ -1166,73 +1095,30 @@ test("withPriorFindingFingerprintEnum narrows Codex prior_finding_statuses finge
   assert.equal(
     validate({
       ...turnOutput,
-      prior_finding_statuses: [{ fingerprint: fp1, status: "still_open" }],
+      prior_finding_statuses: [
+        { fingerprint: "P1", status: "still_open", reason: null, path: null, evidence: null },
+        {
+          fingerprint: "P2",
+          status: "fixed",
+          reason: "Guarded.",
+          path: "src/example.ts",
+          evidence: null,
+        },
+        {
+          fingerprint: `sha256:${"a".repeat(64)}`,
+          status: "withdrawn",
+          reason: "Not reproducible.",
+          path: null,
+          evidence: [{ claim: "Checked.", source: "src/example.ts:1-10", content_digest: null }],
+        },
+      ],
     }),
     true,
     JSON.stringify(validate.errors),
   );
-  const mistyped = `sha256:${"a".repeat(62)}ff`;
-  assert.equal(
-    validate({
-      ...turnOutput,
-      prior_finding_statuses: [{ fingerprint: mistyped, status: "still_open" }],
-    }),
-    false,
-  );
-  // Every anyOf variant must reject a mistyped fingerprint (with reason and/or evidence).
-  assert.equal(
-    validate({
-      ...turnOutput,
-      prior_finding_statuses: [
-        { fingerprint: mistyped, status: "withdrawn", reason: "Not reproducible." },
-      ],
-    }),
-    false,
-  );
-  assert.equal(
-    validate({
-      ...turnOutput,
-      prior_finding_statuses: [
-        {
-          fingerprint: mistyped,
-          status: "fixed",
-          evidence: [
-            {
-              provenance_class: "repository_observation",
-              source: "src/example.ts:1",
-              claim: "Fixed.",
-              content_digest: fp2,
-            },
-          ],
-        },
-      ],
-    }),
-    false,
-  );
-  assert.equal(
-    validate({
-      ...turnOutput,
-      prior_finding_statuses: [
-        {
-          fingerprint: mistyped,
-          status: "fixed",
-          reason: "Fixed.",
-          evidence: [
-            {
-              provenance_class: "repository_observation",
-              source: "src/example.ts:1",
-              claim: "Fixed.",
-              content_digest: fp2,
-            },
-          ],
-        },
-      ],
-    }),
-    false,
-  );
 });
 
-test("Codex pull_request_review narrows prior_finding_statuses fingerprint enum when prior_findings are present", async () => {
+test("Codex pull_request_review keeps codexAgenticReviewOutputSchema without per-run enum rewriting", async () => {
   const nowMs = 1_000;
   const fp1 = `sha256:${"c".repeat(64)}`;
   const fp2 = `sha256:${"d".repeat(64)}`;
@@ -1268,7 +1154,10 @@ test("Codex pull_request_review narrows prior_finding_statuses fingerprint enum 
   });
   const baseReq = request(nowMs);
   const promptContent = JSON.stringify({
-    prior_findings: [{ fingerprint: fp1 }, { fingerprint: fp2 }],
+    prior_findings: [
+      { id: "P1", fingerprint: fp1 },
+      { id: "P2", fingerprint: fp2 },
+    ],
   });
   await executeEngine(
     adapter,
@@ -1279,10 +1168,7 @@ test("Codex pull_request_review narrows prior_finding_statuses fingerprint enum 
     new AbortController().signal,
     () => nowMs,
   );
-  assert.deepEqual(
-    outputSchema,
-    withPriorFindingFingerprintEnum(codexAgenticReviewOutputSchema, [fp1, fp2]),
-  );
+  assert.deepEqual(outputSchema, codexAgenticReviewOutputSchema);
 });
 
 test("Codex subscription mode keeps the readable quota contract and a credential home", () => {

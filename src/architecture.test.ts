@@ -1175,28 +1175,19 @@ test("only a declared status backed by evidence marks a prior finding fixed", ()
     /\(\{ fingerprint, status \}\) => `\$\{fingerprint\}\\u0000\$\{status\}`/u,
   );
   // Evidence for "fixed" must identify content observed by the run via its digest rather than
-  // a `source` label; refusal of a model status belongs to the model, not the coordinator.
+  // a `source` label; unsupported `fixed` / `withdrawn` entries degrade per item to `not_examined`
+  // rather than discarding the entire run.
   const delivery = readFileSync("src/review-delivery.ts", "utf8");
   assert.match(delivery, /\.\.\.\(citedReview\.review\.prior_finding_statuses \?\? \[\]\),/u);
   assert.match(
     delivery,
     /entry\.status === "fixed" &&\s*!\(entry\.evidence \?\? \[\]\)\.some\(\(evidence\) => observedDigests\.has\(evidence\.content_digest\)\)/u,
   );
-  assert.match(delivery, /prior-finding-status-unsupported[\s\S]{0,400}?invalid_model_output/u);
-  // Four refusal reasons are distinguishable to the operator: the coordinator classifies them into
-  // the message, durable journal, and dropped-pass reason — never into `error.name`.
   assert.match(
     delivery,
     /if \(!knownFingerprints\.has\(entry\.fingerprint\)\) return "unknown_fingerprint";/u,
   );
-  assert.match(delivery, /is not supported: \$\{refusedPriorStatus\.code\}/u);
-  assert.match(delivery, /pass_prior_status_unsupported:\$\{refusal\.code\}/u);
-  // An invalid status belongs to its pass: that pass is dropped from the union, and the run fails
-  // only if no valid pass survives. Otherwise dual-pass would be twice as fragile as single-pass.
-  assert.match(
-    delivery,
-    /const supportedIndexes = passRefusals\.flatMap\(\(\{ index, refusal \}\) =>\s*refusal === undefined \? \[index\] : \[\],\s*\);\s*const unionCandidates =\s*supportedIndexes\.length > 0 \? supportedIndexes : validIndexes;/u,
-  );
+  assert.match(delivery, /sanitizePriorFindingStatuses/u);
 });
 
 // Calling something "previously missed" asserts about a prior run, not a guess: without proven

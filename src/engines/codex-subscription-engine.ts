@@ -38,12 +38,10 @@ import {
   canonicalFindingLocationSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
-  extractPriorFindingFingerprints,
   planReviewTurnOutputSchema,
   canonicalIssueSpecificationSchema,
   canonicalTriageSchema,
   modelReviewSchema,
-  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 export interface AnalysisContainerRunner {
@@ -198,22 +196,8 @@ function codexReviewSchema(): JsonValue {
   checks.items = codexReviewObjectVariants(checkItems as JsonValue, ["obligation_id", "evidence"]);
   // OpenAI structured output requires every root property to be required, and the root cannot be
   // anyOf: Codex always sends a status array, empty when there are no prior findings.
-  const priorStatuses = requiredSchemaProperty(properties, "prior_finding_statuses") as Record<
-    string,
-    JsonValue
-  >;
-  const priorItems = requiredSchemaProperty(priorStatuses, "items") as Record<string, JsonValue>;
-  const priorProperties = priorItems.properties as Record<string, JsonValue>;
-  const priorEvidence = requiredSchemaProperty(priorProperties, "evidence") as Record<
-    string,
-    JsonValue
-  >;
-  priorEvidence.items = codexReviewObjectVariants(requiredSchemaProperty(priorEvidence, "items"), [
-    "version",
-    "retrieved_at",
-    "exit_status",
-  ]);
-  priorStatuses.items = codexReviewObjectVariants(priorItems as JsonValue, ["reason", "evidence"]);
+  // prior_finding_statuses.items is already written in the OpenAI-strict subset.
+  requiredSchemaProperty(properties, "prior_finding_statuses");
   const required = schema.required;
   if (!Array.isArray(required) || !required.every((name) => typeof name === "string")) {
     throw new Error("Codex Review schema required list is invalid");
@@ -620,10 +604,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
                 : issueSpecificationInstructions,
         outputSchema:
           request.workflow === "pull_request_review"
-            ? withPriorFindingFingerprintEnum(
-                codexAgenticReviewOutputSchema,
-                extractPriorFindingFingerprints(request.prompt.content),
-              )
+            ? codexAgenticReviewOutputSchema
             : request.workflow === "issue_triage"
               ? codexIssueAnalysisOutputSchema
               : request.workflow === "plan_review"

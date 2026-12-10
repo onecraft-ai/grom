@@ -2089,9 +2089,13 @@ test("local rounds replay typed findings from JSON while inspecting the full mer
     assert.equal(priorSource?.provenance.provider, "operator_input");
     writeFileSync(r2Path, r2.stdout);
 
-    for (const [entry, reason] of [
-      [{ fingerprint: digestJson("never supplied"), status: "still_open" }, "unknown_fingerprint"],
-      [{ fingerprint: fixed, status: "fixed" }, "fixed_without_evidence"],
+    for (const [entry, reason, expectedStatus] of [
+      [
+        { fingerprint: digestJson("never supplied"), status: "still_open" },
+        "unknown_fingerprint",
+        null,
+      ],
+      [{ fingerprint: fixed, status: "fixed" }, "fixed_without_evidence", "not_examined"],
       [
         {
           fingerprint: fixed,
@@ -2106,25 +2110,33 @@ test("local rounds replay typed findings from JSON while inspecting the full mer
           ],
         },
         "fixed_evidence_untrusted",
+        "not_examined",
       ],
-      [{ fingerprint: withdrawn, status: "withdrawn" }, "withdrawn_without_reason"],
+      [{ fingerprint: withdrawn, status: "withdrawn" }, "withdrawn_without_reason", "not_examined"],
     ] as const) {
-      const bad = harness(
+      const degraded = harness(
         new InProcessReviewAdapter((request) => ({
           ...cleanOutput(request),
           prior_finding_statuses: [entry],
         })),
       );
-      const rejected = await run(bad, { ...options, priorReview: r1Path });
-      assert.equal(rejected.code, 1, rejected.stderr);
-      assertFailedJsonOutput(
-        rejected.stdout,
-        rejected.stderr,
-        "invalid_model_output",
-        new RegExp(reason, "u"),
-      );
-      assert.ok(rejected.stderr.includes(reason), rejected.stderr);
-      assertStateRemoved(bad);
+      const result = await run(degraded, { ...options, priorReview: r1Path });
+      assert.equal(result.code, 0, result.stderr);
+      assert.ok(result.stderr.includes(`prior_finding_status.degraded (${reason})`), result.stderr);
+      const doc = JSON.parse(result.stdout);
+      if (expectedStatus === null) {
+        assert.ok(
+          doc.delta.priorFindingStatuses.every(
+            ({ fingerprint }: { fingerprint: string }) => fingerprint !== entry.fingerprint,
+          ),
+        );
+      } else {
+        const updated = doc.delta.priorFindingStatuses.find(
+          ({ fingerprint }: { fingerprint: string }) => fingerprint === entry.fingerprint,
+        );
+        assert.equal(updated?.status, expectedStatus);
+      }
+      assertStateRemoved(degraded);
     }
 
     const markdown = await run(harness(new InProcessReviewAdapter(r2Output)), {
@@ -2267,11 +2279,7 @@ test("invalid prior reviews fail cleanly before images or inference", {
       [JSON.stringify({ ...envelope, round: Number.MAX_SAFE_INTEGER }), /incremented safely/u],
       [
         JSON.stringify({ ...envelope, repository: "other/service" }),
-        /repository label and base commit/u,
-      ],
-      [
-        JSON.stringify({ ...envelope, baseSha: "c".repeat(40) }),
-        /repository label and base commit/u,
+        /repository mismatch: expected acme\/service, got other\/service/u,
       ],
       [
         JSON.stringify({
@@ -2372,6 +2380,139 @@ test("invalid prior reviews fail cleanly before images or inference", {
       /unknown error/u,
     );
   } finally {
+    rmSync(inputs, { recursive: true, force: true });
+  }
+});
+
+test("--prior-review succeeds across base movement (rebase or merge main) and records priorBaseSha and baseChanged", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "grom-local-review-rebase-repo-"));
+  const inputs = mkdtempSync(join(tmpdir(), "grom-local-review-rebase-inputs-"));
+  try {
+    git(repository, ["init", "-q", "-b", "main"]);
+    git(repository, ["config", "user.email", "test@example.com"]);
+    git(repository, ["config", "user.name", "Test User"]);
+    mkdirSync(join(repository, "src"), { recursive: true });
+    writeFileSync(join(repository, "src/a.ts"), "export const a = 1;\n");
+    writeFileSync(join(repository, "src/b.ts"), "export const b = 1;\n");
+    git(repository, ["add", "."]);
+    git(repository, ["commit", "-q", "-m", "initial main"]);
+    const base1 = git(repository, ["rev-parse", "HEAD"]).trim();
+
+    git(repository, ["checkout", "-q", "-b", "feature"]);
+    writeFileSync(join(repository, "src/a.ts"), "export const a = 2;\n");
+    git(repository, ["add", "src/a.ts"]);
+    git(repository, ["commit", "-q", "-m", "feature commit"]);
+    const head1 = git(repository, ["rev-parse", "HEAD"]).trim();
+
+    const taskPath = join(inputs, "task.md");
+    writeFileSync(taskPath, "Guard a.ts.\n");
+
+    const r1Harness = harness(
+      new InProcessReviewAdapter((request) => {
+        const base = fixtureReviewOutput(request, [
+          {
+            severity: "medium",
+            actionability: "required",
+            category: "correctness",
+            title: "Missing guard in a.ts",
+            body: "a.ts needs a guard.",
+            confidence: 0.9,
+            location: { type: "file", path: "src/a.ts", line: 1 },
+            evidence: [
+              {
+                provenance_class: "repository_observation",
+                claim: "a.ts lacks a guard.",
+                source: "src/a.ts:1",
+                content_digest: digestJson({ evidence: request.runId }),
+              },
+            ],
+          },
+        ]);
+        const overview = base.overview as Record<string, unknown>;
+        return {
+          ...base,
+          overview: { ...overview, files: [{ path: "src/a.ts", role: "Updated a." }] },
+        };
+      }),
+    );
+    const r1 = await run(r1Harness, {
+      repoRoot: repository,
+      base: base1,
+      head: head1,
+      taskFile: taskPath,
+      format: "json",
+    });
+    assert.equal(r1.code, 0, r1.stderr);
+    const r1Path = join(inputs, "r1.json");
+    writeFileSync(r1Path, r1.stdout);
+
+    // Advance base (simulating another PR landing on main) and rebase/update feature onto base2.
+    git(repository, ["checkout", "-q", "main"]);
+    writeFileSync(join(repository, "src/b.ts"), "export const b = 2;\n");
+    git(repository, ["add", "src/b.ts"]);
+    git(repository, ["commit", "-q", "-m", "main moved"]);
+    const base2 = git(repository, ["rev-parse", "HEAD"]).trim();
+
+    git(repository, ["checkout", "-q", "feature"]);
+    git(repository, ["merge", "-q", "-m", "merge main", "main"]);
+    writeFileSync(join(repository, "src/a.ts"), "export const a = 3;\n");
+    git(repository, ["add", "src/a.ts"]);
+    git(repository, ["commit", "-q", "-m", "follow-up fix"]);
+    const head2 = git(repository, ["rev-parse", "HEAD"]).trim();
+
+    const r2Harness = harness(
+      new InProcessReviewAdapter((request) => {
+        const base = cleanOutput(request);
+        const overview = base.overview as Record<string, unknown>;
+        return {
+          ...base,
+          overview: { ...overview, files: [{ path: "src/a.ts", role: "Updated a." }] },
+          prior_finding_statuses: [
+            {
+              fingerprint: JSON.parse(r1.stdout).findings[0].fingerprint,
+              status: "fixed",
+              reason: "Guarded in follow-up commit.",
+              evidence: [
+                {
+                  provenance_class: "repository_observation",
+                  claim: "a.ts now has the guard.",
+                  source: "src/a.ts:1",
+                  content_digest: digestJson({ evidence: request.runId }),
+                },
+              ],
+            },
+          ],
+        };
+      }),
+    );
+    const r2 = await run(r2Harness, {
+      repoRoot: repository,
+      base: base2,
+      head: head2,
+      taskFile: taskPath,
+      priorReview: r1Path,
+      format: "json",
+    });
+    assert.equal(r2.code, 0, r2.stderr);
+    assert.match(r2.stderr, new RegExp(`prior base moved \\(${base1} -> ${base2}\\)`, "u"));
+    const r2Doc = JSON.parse(r2.stdout);
+    assert.equal(r2Doc.round, 2);
+    assert.equal(r2Doc.baseSha, base2);
+    assert.equal(r2Doc.delta.priorBaseSha, base1);
+    assert.equal(r2Doc.delta.baseChanged, true);
+    assert.equal(r2Doc.delta.priorHeadSha, head1);
+    assert.equal(r2Doc.delta.closed, 1);
+    assert.equal(r2Doc.delta.open, 0);
+    const r2Prompt = JSON.parse(r2Harness.adapter.requests[0]?.prompt.content ?? "{}");
+    assert.match(
+      String(r2Prompt.prior_findings_policy),
+      /The base commit moved since the prior run/u,
+    );
+    assert.equal(r2Prompt.prior_findings?.[0]?.id, "P1");
+    assertStateRemoved(r1Harness);
+    assertStateRemoved(r2Harness);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
     rmSync(inputs, { recursive: true, force: true });
   }
 });

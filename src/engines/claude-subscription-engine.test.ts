@@ -28,7 +28,6 @@ import {
   canonicalAgenticReviewTurnOutputSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
-  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 const rawOutput = JSON.parse(
@@ -334,7 +333,7 @@ test("Claude issue specification receives the assembled canonical schema", async
   assert.deepEqual(tools, agenticToolNames);
 });
 
-test("Claude pull_request_review narrows prior_finding_statuses fingerprint enum when prior_findings are present", async () => {
+test("Claude pull_request_review uses canonicalAgenticReviewTurnOutputSchema with P1..Pn handles", async () => {
   const nowMs = 1_000;
   const fp1 = `sha256:${"e".repeat(64)}`;
   let outputSchema: JsonValue | undefined;
@@ -386,7 +385,7 @@ test("Claude pull_request_review narrows prior_finding_statuses fingerprint enum
     },
   };
   const base = reviewRequest(nowMs);
-  const promptContent = JSON.stringify({ prior_findings: [{ fingerprint: fp1 }] });
+  const promptContent = JSON.stringify({ prior_findings: [{ id: "P1", fingerprint: fp1 }] });
   const adapter = new ClaudeSubscriptionEngine({
     image: `sha256:${"d".repeat(64)}`,
     claudeHomePath: "/operator/claude-home",
@@ -422,10 +421,7 @@ test("Claude pull_request_review narrows prior_finding_statuses fingerprint enum
     new AbortController().signal,
     () => nowMs,
   );
-  assert.deepEqual(
-    outputSchema,
-    withPriorFindingFingerprintEnum(canonicalAgenticReviewTurnOutputSchema, [fp1]),
-  );
+  assert.deepEqual(outputSchema, canonicalAgenticReviewTurnOutputSchema);
   const ajv = new Ajv2020Module.default({ allErrors: true, strict: false });
   const validate = ajv.compile(outputSchema as AnySchemaObject);
   const {
@@ -442,17 +438,12 @@ test("Claude pull_request_review narrows prior_finding_statuses fingerprint enum
   assert.equal(
     validate({
       ...turnOutput,
-      prior_finding_statuses: [{ fingerprint: fp1, status: "still_open" }],
+      prior_finding_statuses: [
+        { fingerprint: "P1", status: "still_open", reason: null, path: null, evidence: null },
+      ],
     }),
     true,
     JSON.stringify(validate.errors),
-  );
-  assert.equal(
-    validate({
-      ...turnOutput,
-      prior_finding_statuses: [{ fingerprint: `sha256:${"e".repeat(62)}ff`, status: "still_open" }],
-    }),
-    false,
   );
 });
 

@@ -1818,13 +1818,15 @@ function priorSubjectFixture(changedPaths: ReadonlySet<string> | null = new Set<
   };
 }
 
-test("a fixed status without a run observation is a model output failure", async () => {
+test("a fixed status without a run observation degrades to not_examined without closing the thread", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-prior-unsupported-"));
+  const refusals: { readonly code: string }[] = [];
   try {
-    const failure = await runDelivery({
+    const result = await runDelivery({
       databasePath: join(directory, "grom.sqlite"),
       runId: "run-prior-unsupported",
       priorSubject: priorSubjectFixture(),
+      onPriorStatusRefusal: (refusal) => refusals.push(refusal),
       engine: new ScriptedReviewEngine([
         (request) => ({
           ...fixtureReviewOutput(request, [
@@ -1847,31 +1849,28 @@ test("a fixed status without a run observation is a model output failure", async
           ],
         }),
       ]),
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
+    });
+    assert.equal(result.verdict, "CHANGES_REQUIRED");
+    assert.deepEqual(
+      refusals.map((r) => r.code),
+      ["fixed_evidence_untrusted"],
     );
-    assert.ok(failure instanceof Error);
-    assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
+    assert.deepEqual(result.closedPriorCommentIds, []);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test("a pass with an unknown fingerprint is dropped and the run continues", async () => {
+test("a pass with an unknown fingerprint degrades per item and keeps all valid passes in the union", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-prior-pass-drop-"));
+  const refusals: { readonly code: string }[] = [];
   try {
-    const rejections: {
-      readonly attemptId: string;
-      readonly passes: number;
-      readonly rejected: readonly string[];
-    }[] = [];
     const result = await runDelivery({
       databasePath: join(directory, "grom.sqlite"),
       runId: "run-prior-pass-drop",
       priorSubject: priorSubjectFixture(),
       passes: 2,
-      onPassRejections: (rejection) => rejections.push(rejection),
+      onPriorStatusRefusal: (refusal) => refusals.push(refusal),
       engine: new ScriptedReviewEngine([
         (request) => ({
           ...fixtureReviewOutput(request, [
@@ -1883,20 +1882,21 @@ test("a pass with an unknown fingerprint is dropped and the run continues", asyn
         }),
         (request) =>
           fixtureReviewOutput(request, [
-            fixtureReviewFinding(request, "Only the sound pass survived"),
+            {
+              ...fixtureReviewFinding(request, "Both passes stay in union"),
+              category: "testing",
+            },
           ]),
       ]),
     });
 
     assert.deepEqual(
       result.findings.map((finding) => (finding as { readonly title: string }).title),
-      ["Only the sound pass survived"],
+      ["Outbox row is written after the remote call", "Both passes stay in union"],
     );
-    // Record the dropped pass's reason through the same durable channel used for other pass
-    // failures.
     assert.deepEqual(
-      rejections.flatMap(({ rejected }) => rejected),
-      ["pass_prior_status_unsupported:unknown_fingerprint"],
+      refusals.map((r) => r.code),
+      ["unknown_fingerprint"],
     );
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -1906,7 +1906,6 @@ test("a pass with an unknown fingerprint is dropped and the run continues", asyn
 test("operators retain the rejected pass output and its claimed and expected outcome", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-pass-detail-"));
   const databasePath = join(directory, "grom.sqlite");
-  const unknown = `sha256:${"d".repeat(64)}`;
   const outputs: unknown[] = [];
   const recorded =
     (build: (request: ReviewEngineRequest) => unknown) => (request: ReviewEngineRequest) => {
@@ -1919,29 +1918,11 @@ test("operators retain the rejected pass output and its claimed and expected out
       databasePath,
       runId: "run-pass-detail",
       priorSubject: priorSubjectFixture(),
-      passes: 4,
+      passes: 3,
       engine: new ScriptedReviewEngine([
         recorded((request) => ({
           ...fixtureReviewOutput(request, [fixtureReviewFinding(request, "Mismatched pass")]),
           conclusion: "CLEAN",
-        })),
-        recorded((request) => ({
-          ...fixtureReviewOutput(request, [fixtureReviewFinding(request, "Refused pass")]),
-          prior_finding_statuses: [
-            {
-              fingerprint: unknown,
-              status: "fixed",
-              reason: "Gone.",
-              evidence: [
-                {
-                  provenance_class: "repository_observation",
-                  claim: "Gone.",
-                  source: "src/publisher.ts",
-                  content_digest: digestJson({ evidence: fixtureEvidenceId }),
-                },
-              ],
-            },
-          ],
         })),
         recorded((request) =>
           fixtureReviewOutput(request, [fixtureReviewFinding(request, "Sound pass survived")]),
@@ -1975,19 +1956,7 @@ test("operators retain the rejected pass output and its claimed and expected out
         },
         {
           attemptId: "run-pass-detail:attempt:1",
-          passNumber: 2,
-          reasonCode: "pass_prior_status_unsupported:unknown_fingerprint",
-          detail: {
-            fingerprint: unknown,
-            status: "fixed",
-            evidenceDigests: [digestJson({ evidence: fixtureEvidenceId })],
-            output: outputs[1],
-          },
-          recordedAtMs: 0,
-        },
-        {
-          attemptId: "run-pass-detail:attempt:1",
-          passNumber: 4,
+          passNumber: 3,
           reasonCode: "secret_exposure",
           detail: {
             stage: "secret",
@@ -2003,115 +1972,30 @@ test("operators retain the rejected pass output and its claimed and expected out
   }
 });
 
-test("operators retain outputs when every pass is rejected over a prior finding's status", async () => {
+test("passes with unsupported prior finding statuses degrade per item instead of failing the run", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-all-passes-refused-"));
   const databasePath = join(directory, "grom.sqlite");
   const unknown = `sha256:${"d".repeat(64)}`;
-  const outputs: unknown[] = [];
-  const refused = (title: string) => (request: ReviewEngineRequest) => {
-    const output = {
-      ...fixtureReviewOutput(request, [fixtureReviewFinding(request, title)]),
-      prior_finding_statuses: [{ fingerprint: unknown, status: "still_open" }],
-    };
-    outputs.push(output);
-    return output;
-  };
+  const refused = (title: string) => (request: ReviewEngineRequest) => ({
+    ...fixtureReviewOutput(request, [fixtureReviewFinding(request, title)]),
+    prior_finding_statuses: [{ fingerprint: unknown, status: "still_open" }],
+  });
+  const refusals: { readonly code: string; readonly fingerprint: string }[] = [];
   try {
-    const failure = await runDelivery({
+    const result = await runDelivery({
       databasePath,
       runId: "run-all-passes-refused",
       priorSubject: priorSubjectFixture(),
       passes: 2,
+      onPriorStatusRefusal: (refusal) => refusals.push(refusal),
       engine: new ScriptedReviewEngine([refused("First pass"), refused("Second pass")]),
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-    assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
-    const bundle = readSupportBundle(databasePath, "run-all-passes-refused") as {
-      readonly passRejections: readonly {
-        readonly passNumber: number;
-        readonly reasonCode: string;
-        readonly detail: { readonly output?: unknown };
-      }[];
-    };
+    });
+    assert.equal(result.verdict, "CHANGES_REQUIRED");
     assert.deepEqual(
-      bundle.passRejections.map(({ passNumber, reasonCode, detail }) => ({
-        passNumber,
-        reasonCode,
-        output: detail.output,
-      })),
-      [
-        {
-          passNumber: 1,
-          reasonCode: "pass_prior_status_unsupported:unknown_fingerprint",
-          output: outputs[0],
-        },
-        {
-          passNumber: 2,
-          reasonCode: "pass_prior_status_unsupported:unknown_fingerprint",
-          output: outputs[1],
-        },
-      ],
+      refusals.map((r) => r.code),
+      ["unknown_fingerprint"],
     );
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("status rejection of all passes takes precedence over engine divergence", async () => {
-  const directory = mkdtempSync(join(tmpdir(), "grom-review-all-refused-diverged-"));
-  const databasePath = join(directory, "grom.sqlite");
-  const unknown = `sha256:${"d".repeat(64)}`;
-  const refused = (title: string, model?: string) => (request: ReviewEngineRequest) => {
-    const output = fixtureReviewOutput(request, [fixtureReviewFinding(request, title)]);
-    const engine = output.engine as Record<string, unknown>;
-    return {
-      ...output,
-      ...(model === undefined ? {} : { engine: { ...engine, model } }),
-      prior_finding_statuses: [{ fingerprint: unknown, status: "still_open" }],
-    };
-  };
-  const rejected: string[] = [];
-  try {
-    const failure = await runDelivery({
-      databasePath,
-      runId: "run-all-refused-diverged",
-      priorSubject: priorSubjectFixture(),
-      passes: 2,
-      engine: new ScriptedReviewEngine(
-        [refused("First pass"), refused("Second pass", "fallback-model")],
-        [undefined, "fallback-model"],
-      ),
-      onPassRejections: (result) => rejected.push(...result.rejected),
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-    assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
-    const bundle = readSupportBundle(databasePath, "run-all-refused-diverged") as {
-      readonly passRejections: readonly {
-        readonly passNumber: number;
-        readonly reasonCode: string;
-        readonly detail: { readonly fingerprint?: string };
-      }[];
-    };
-    assert.deepEqual(
-      bundle.passRejections.map(({ passNumber, reasonCode, detail }) => ({
-        passNumber,
-        reasonCode,
-        fingerprint: detail.fingerprint,
-      })),
-      [1, 2].map((passNumber) => ({
-        passNumber,
-        reasonCode: "pass_prior_status_unsupported:unknown_fingerprint",
-        fingerprint: unknown,
-      })),
-    );
-    assert.deepEqual(rejected.sort(), [
-      "pass_prior_status_unsupported:unknown_fingerprint",
-      "pass_prior_status_unsupported:unknown_fingerprint",
-    ]);
+    assert.deepEqual(result.closedPriorCommentIds, []);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -2235,7 +2119,7 @@ test("a pass can support a fixed status with an inherited observation", async ()
   }
 });
 
-test("each failure validating a prior finding's status reports its own code", async () => {
+test("each unsupported prior finding status reports its refusal code and degrades per item", async () => {
   const untrustedEvidence = (headSha: string) => [
     {
       provenance_class: "repository_observation" as const,
@@ -2280,7 +2164,7 @@ test("each failure validating a prior finding's status reports its own code", as
     const directory = mkdtempSync(join(tmpdir(), `grom-review-prior-${code}-`));
     try {
       const refusals: { readonly code: string; readonly fingerprint: string }[] = [];
-      const failure = await runDelivery({
+      const result = await runDelivery({
         databasePath: join(directory, "grom.sqlite"),
         runId: `run-prior-${code}`,
         priorSubject: priorSubjectFixture(),
@@ -2293,31 +2177,28 @@ test("each failure validating a prior finding's status reports its own code", as
             prior_finding_statuses: [status(request.headSha)],
           }),
         ]),
-      }).then(
-        () => undefined,
-        (error: unknown) => error,
-      );
-      assert.ok(failure instanceof Error);
-      assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
-      assert.equal(failure.name, "ReviewWorkflowError");
-      assert.match(failure.message, new RegExp(`is not supported: ${code}$`));
+      });
+      assert.equal(result.verdict, "CHANGES_REQUIRED");
       assert.deepEqual(
         refusals.map((refusal) => refusal.code),
         [code],
       );
+      assert.deepEqual(result.closedPriorCommentIds, []);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
   }
 });
 
-test("a withdrawal without a reason cannot be published as a prior finding's status", async () => {
+test("a withdrawal without a reason degrades to not_examined rather than failing the run", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-prior-withdrawn-"));
+  const refusals: { readonly code: string }[] = [];
   try {
-    const failure = await runDelivery({
+    const result = await runDelivery({
       databasePath: join(directory, "grom.sqlite"),
       runId: "run-prior-withdrawn",
       priorSubject: priorSubjectFixture(),
+      onPriorStatusRefusal: (refusal) => refusals.push(refusal),
       engine: new ScriptedReviewEngine([
         (request) => ({
           ...fixtureReviewOutput(request, [
@@ -2326,12 +2207,13 @@ test("a withdrawal without a reason cannot be published as a prior finding's sta
           prior_finding_statuses: [{ fingerprint: priorFingerprint, status: "withdrawn" }],
         }),
       ]),
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
+    });
+    assert.equal(result.verdict, "CHANGES_REQUIRED");
+    assert.deepEqual(
+      refusals.map((refusal) => refusal.code),
+      ["withdrawn_without_reason"],
     );
-    assert.ok(failure instanceof Error);
-    assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
+    assert.deepEqual(result.closedPriorCommentIds, []);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -2502,18 +2384,21 @@ test("the PR body supports a fixed status only for PR findings and repository po
 
 test("the PR body in context cannot support a fixed status for a code finding", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-prior-body-code-"));
+  const refusals: { readonly code: string }[] = [];
   try {
-    const failure = await runDelivery({
+    const result = await runDelivery({
       databasePath: join(directory, "grom.sqlite"),
       runId: "run-prior-body-code",
       priorSubject: priorSubjectFixture(),
+      onPriorStatusRefusal: (refusal) => refusals.push(refusal),
       engine: fixedByDigest(`sha256:${"8".repeat(64)}`),
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
+    });
+    assert.equal(result.verdict, "CHANGES_REQUIRED");
+    assert.deepEqual(
+      refusals.map((r) => r.code),
+      ["fixed_evidence_untrusted"],
     );
-    assert.ok(failure instanceof Error);
-    assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
+    assert.deepEqual(result.closedPriorCommentIds, []);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -2556,18 +2441,21 @@ test("a referenced issue in context can support publication of a fixed status", 
 
 test("the full diff digest from context cannot support a fixed status", async () => {
   const directory = mkdtempSync(join(tmpdir(), "grom-review-prior-diff-source-"));
+  const refusals: { readonly code: string }[] = [];
   try {
-    const failure = await runDelivery({
+    const result = await runDelivery({
       databasePath: join(directory, "grom.sqlite"),
       runId: "run-prior-diff-source",
       priorSubject: priorBodyFindingFixture(),
+      onPriorStatusRefusal: (refusal) => refusals.push(refusal),
       engine: fixedByDigest(`sha256:${"7".repeat(64)}`),
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
+    });
+    assert.equal(result.verdict, "CHANGES_REQUIRED");
+    assert.deepEqual(
+      refusals.map((r) => r.code),
+      ["fixed_evidence_untrusted"],
     );
-    assert.ok(failure instanceof Error);
-    assert.equal((failure as Error & { readonly code?: string }).code, "invalid_model_output");
+    assert.deepEqual(result.closedPriorCommentIds, []);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

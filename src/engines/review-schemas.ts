@@ -80,6 +80,8 @@ export const canonicalAgenticReviewOutputSchema = dereferenceOutputSchema(
 );
 
 // The final turn does not repeat findings: the coordinator assembles them from typed submit_finding calls.
+// prior_finding_statuses uses an OpenAI-strict and Claude-compatible coordinate/handle shape so
+// the model can reference P1..Pn handles and exact-head paths without copying 64-hex hashes.
 export const canonicalAgenticReviewTurnOutputSchema: JsonValue = (() => {
   const schema = structuredClone(canonicalAgenticReviewOutputSchema) as {
     properties: Record<string, JsonValue>;
@@ -87,6 +89,36 @@ export const canonicalAgenticReviewTurnOutputSchema: JsonValue = (() => {
   } & Record<string, JsonValue>;
   delete schema.properties.findings;
   schema.required = schema.required.filter((name) => name !== "findings");
+  schema.properties.prior_finding_statuses = {
+    type: "array",
+    items: {
+      type: "object",
+      additionalProperties: false,
+      required: ["fingerprint", "status", "reason", "path", "evidence"],
+      properties: {
+        fingerprint: { type: "string", minLength: 1 },
+        status: {
+          type: "string",
+          enum: ["fixed", "still_open", "withdrawn", "not_examined"],
+        },
+        reason: { type: ["string", "null"] },
+        path: { type: ["string", "null"] },
+        evidence: {
+          type: ["array", "null"],
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["claim", "source", "content_digest"],
+            properties: {
+              claim: { type: "string", minLength: 1 },
+              source: { type: "string", minLength: 1 },
+              content_digest: { type: ["string", "null"] },
+            },
+          },
+        },
+      },
+    },
+  };
   return schema as JsonValue;
 })();
 
@@ -197,70 +229,3 @@ export const planReviewTurnOutputSchema: JsonValue = {
     },
   },
 };
-
-// 100 * 4 anyOf variants = 400 enum values (+ 397 base = 797, below OpenAI's 1,000 total enum
-// value limit, ~37 KB total string/name/enum chars vs 120,000 limit).
-export const priorFindingFingerprintEnumLimit = 100;
-const sha256FingerprintPattern = /^sha256:[0-9a-f]{64}$/u;
-
-export function extractPriorFindingFingerprints(promptContent: string): readonly string[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(promptContent);
-  } catch {
-    return [];
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-  const priorFindings = (parsed as Record<string, unknown>).prior_findings;
-  if (!Array.isArray(priorFindings)) return [];
-  const fingerprints: string[] = [];
-  const seen = new Set<string>();
-  for (const item of priorFindings) {
-    if (item === null || typeof item !== "object" || Array.isArray(item)) return [];
-    const fp = (item as Record<string, unknown>).fingerprint;
-    if (typeof fp !== "string" || !sha256FingerprintPattern.test(fp)) return [];
-    if (!seen.has(fp)) {
-      seen.add(fp);
-      fingerprints.push(fp);
-    }
-  }
-  return fingerprints;
-}
-
-function narrowFingerprintProperty(item: JsonValue, fingerprints: readonly string[]): void {
-  if (item === null || typeof item !== "object" || Array.isArray(item)) return;
-  const props = (item as Record<string, JsonValue>).properties;
-  if (props === null || typeof props !== "object" || Array.isArray(props)) return;
-  const propsRecord = props as Record<string, JsonValue>;
-  if ("fingerprint" in propsRecord) {
-    propsRecord.fingerprint = { type: "string", enum: [...fingerprints] };
-  }
-}
-
-export function withPriorFindingFingerprintEnum(
-  schema: JsonValue,
-  fingerprints: readonly string[],
-): JsonValue {
-  if (fingerprints.length === 0 || fingerprints.length > priorFindingFingerprintEnumLimit) {
-    return schema;
-  }
-  const cloned = structuredClone(schema);
-  if (cloned === null || typeof cloned !== "object" || Array.isArray(cloned)) return cloned;
-  const properties = (cloned as Record<string, JsonValue>).properties;
-  if (properties === null || typeof properties !== "object" || Array.isArray(properties)) {
-    return cloned;
-  }
-  const priorStatuses = (properties as Record<string, JsonValue>).prior_finding_statuses;
-  if (priorStatuses === null || typeof priorStatuses !== "object" || Array.isArray(priorStatuses)) {
-    return cloned;
-  }
-  const items = (priorStatuses as Record<string, JsonValue>).items;
-  if (items === null || typeof items !== "object" || Array.isArray(items)) return cloned;
-  const variants = (items as Record<string, JsonValue>).anyOf;
-  if (Array.isArray(variants)) {
-    for (const variant of variants) narrowFingerprintProperty(variant, fingerprints);
-  } else {
-    narrowFingerprintProperty(items, fingerprints);
-  }
-  return cloned;
-}
