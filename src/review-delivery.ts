@@ -55,6 +55,7 @@ import {
   validateContextManifest,
   validateReviewOutput,
   validationFailureCode,
+  withSanitizedPriorFindingStatuses,
 } from "./review-validation.js";
 import type {
   CoordinatorRepository,
@@ -133,7 +134,7 @@ interface ExecuteReviewDeliveryOptions {
   }) => void;
   readonly onObservationFailure?: (failure: PublicationObservationFailure) => void;
   readonly onPriorStatusRefusal?: (result: {
-    readonly code: PriorStatusRefusalCode;
+    readonly code: PriorStatusRefusalCode | "duplicate_fingerprint";
     readonly status: string;
     readonly fingerprint: string;
   }) => void;
@@ -454,6 +455,52 @@ export function subjectEvidence(
   };
 }
 
+export function sanitizePriorFindingStatuses(input: {
+  readonly statuses: readonly ReviewPriorFindingStatusV5[] | undefined;
+  readonly knownFingerprints: ReadonlySet<string>;
+  readonly observed: ReadonlySet<string>;
+  readonly subject: SubjectEvidence;
+  readonly onRefusal?: (refusal: {
+    readonly code: PriorStatusRefusalCode | "duplicate_fingerprint";
+    readonly status: ReviewPriorFindingStatusV5["status"];
+    readonly fingerprint: string;
+  }) => void;
+}): readonly ReviewPriorFindingStatusV5[] {
+  const sanitized: ReviewPriorFindingStatusV5[] = [];
+  const seenFingerprints = new Set<string>();
+  for (const entry of input.statuses ?? []) {
+    if (seenFingerprints.has(entry.fingerprint)) {
+      input.onRefusal?.({
+        code: "duplicate_fingerprint",
+        status: entry.status,
+        fingerprint: entry.fingerprint,
+      });
+      continue;
+    }
+    const code = priorStatusRefusal(entry, input.knownFingerprints, input.observed, input.subject);
+    seenFingerprints.add(entry.fingerprint);
+    if (code === undefined) {
+      sanitized.push(entry);
+      continue;
+    }
+    input.onRefusal?.({
+      code,
+      status: entry.status,
+      fingerprint: entry.fingerprint,
+    });
+    if (code === "unknown_fingerprint") continue;
+    sanitized.push({
+      fingerprint: entry.fingerprint,
+      status: "not_examined",
+      reason:
+        code === "withdrawn_without_reason"
+          ? "Downgraded from withdrawn: no reason supplied"
+          : "Downgraded from fixed: exact-head observation not verified",
+    });
+  }
+  return sanitized;
+}
+
 export class ReviewWorkflowError extends Error {
   readonly code: string;
   constructor(code: string, diagnostic: string) {
@@ -703,7 +750,6 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
 
   let engineResult: EngineAdapterResult | undefined;
   let validation: ReturnType<typeof validateReviewOutput> | undefined;
-  let recordRefusedPasses: (() => void) | undefined;
   let unionPasses: number | undefined;
   let validationDurationMs = 0;
   const coordinator = new InferenceCoordinator(repositoryStore, now);
@@ -820,34 +866,9 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
       // There is one fallback right per run, but any pass may spend it: one moves to the second
       // provider while the rest stay on the primary. Only passes with matching engines are merged,
       // otherwise the Review would misstate its provenance.
-      // An invalid prior-finding status is a property of the pass, not the run: the pass drops out of
-      // the union like any rejected one. When all are invalid, the union stays as is, and the run
-      // fails below through the common path with a terminal `invalid_model_output`.
-      const knownPriorFingerprints = new Set(
-        (options.presentation.priorSubject?.findings ?? []).map(({ fingerprint }) => fingerprint),
-      );
-      const passStatusRefusal = (index: number) => {
-        const outcome = outcomes[index];
-        if (outcome?.ok !== true) return undefined;
-        const observed = new Set(
-          [
-            ...(accepted[index]?.evidenceObservations ?? []),
-            ...(options.inheritedObservations ?? []),
-          ].map(({ contentDigest }) => contentDigest),
-        );
-        return (outcome.value.review.prior_finding_statuses ?? []).flatMap((entry) => {
-          const code = priorStatusRefusal(entry, knownPriorFingerprints, observed, subject);
-          return code === undefined ? [] : [{ code, entry }];
-        })[0];
-      };
-      const passRefusals = validIndexes.map((index) => ({
-        index,
-        refusal: passStatusRefusal(index),
-      }));
-      const supportedIndexes = passRefusals.flatMap(({ index, refusal }) =>
-        refusal === undefined ? [index] : [],
-      );
-      const unionCandidates = supportedIndexes.length > 0 ? supportedIndexes : validIndexes;
+      // Unsupported prior-finding statuses degrade per item after merging rather than dropping
+      // structurally valid passes from the union.
+      const unionCandidates = validIndexes;
       const engineGroups = new Map<string, number[]>();
       for (const index of unionCandidates) {
         const key = digestJson(accepted[index]?.engine ?? null);
@@ -918,47 +939,6 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
         const output = (accepted[index]?.rawOutput ?? null) as JsonValue;
         return secretFreeReviewOutput(output, knownSecrets) ? { output } : {};
       };
-      const priorStatusRows = passRefusals.flatMap(({ index, refusal }) =>
-        refusal === undefined
-          ? []
-          : [
-              {
-                index,
-                passNumber: passNumber(index),
-                reasonCode: `pass_prior_status_unsupported:${refusal.code}`,
-                detail: {
-                  fingerprint: refusal.entry.fingerprint,
-                  status: refusal.entry.status,
-                  evidenceDigests: (refusal.entry.evidence ?? []).map(
-                    ({ content_digest }) => content_digest,
-                  ),
-                  ...passOutput(index),
-                },
-              },
-            ],
-      );
-      // All were rejected: the union comes from all of them, and its passes become dropped only if
-      // the run fails. A pass outside the union has already dropped out, and its status failure
-      // outweighs the divergence.
-      const allRefused = supportedIndexes.length !== unionCandidates.length;
-      const deferredRows = priorStatusRows
-        .filter(({ index }) => allRefused && unionIndexes.includes(index))
-        .map(({ index: _, ...row }) => row);
-      const immediateStatusRows = priorStatusRows
-        .filter(({ index }) => !(allRefused && unionIndexes.includes(index)))
-        .map(({ index: _, ...row }) => row);
-      const refusedIndexes = new Set(priorStatusRows.map(({ index }) => index));
-      recordRefusedPasses =
-        deferredRows.length === 0
-          ? undefined
-          : () => {
-              recordPassRejections(deferredRows);
-              options.onPassRejections?.({
-                attemptId: attempt.attemptId,
-                passes: passCount,
-                rejected: deferredRows.map(({ reasonCode }) => reasonCode),
-              });
-            };
       const rejectionRows: readonly PassRejectionRow[] = [
         ...engineFailureRows,
         ...outcomes.flatMap((outcome, index) =>
@@ -976,14 +956,11 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
                 },
               ],
         ),
-        ...divergedIndexes
-          .filter((index) => !refusedIndexes.has(index))
-          .map((index) => ({
-            passNumber: passNumber(index),
-            reasonCode: "pass_engine_divergence",
-            detail: { model: accepted[index]?.engine.model ?? null, ...passOutput(index) },
-          })),
-        ...immediateStatusRows,
+        ...divergedIndexes.map((index) => ({
+          passNumber: passNumber(index),
+          reasonCode: "pass_engine_divergence",
+          detail: { model: accepted[index]?.engine.model ?? null, ...passOutput(index) },
+        })),
       ];
       recordPassRejections(rejectionRows);
       const rejectedPasses = [
@@ -1031,10 +1008,47 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
       `review validation failed: ${JSON.stringify(validation)}`,
     );
   }
+  const isUsableObservation = (
+    observation: TrustedEvidenceObservation,
+    requireRunId: boolean,
+  ): boolean =>
+    (!requireRunId || observation.runId === runId) &&
+    observation.headSha === request.headSha &&
+    observation.support !== "unavailable" &&
+    (observation.provenanceClass === "repository_observation" ||
+      observation.provenanceClass === "local_experiment");
+  const observedDigests = new Set([
+    ...(engineResult.evidenceObservations ?? [])
+      .filter((observation) => isUsableObservation(observation, true))
+      .map(({ contentDigest }) => contentDigest),
+    ...(options.inheritedObservations ?? [])
+      .filter((observation) => isUsableObservation(observation, false))
+      .map(({ contentDigest }) => contentDigest),
+  ]);
+  const knownPriorFingerprints = new Set(
+    (options.presentation.priorSubject?.findings ?? []).map(({ fingerprint }) => fingerprint),
+  );
+  // Unsupported `fixed` or `withdrawn` entries degrade per item to `not_examined` before decision
+  // and publication so SQLite snapshots and rendered delta stay consistent.
+  const sanitizedValidationValue =
+    validation.value.review.prior_finding_statuses === undefined
+      ? validation.value
+      : withSanitizedPriorFindingStatuses(
+          validation.value,
+          sanitizePriorFindingStatuses({
+            statuses: validation.value.review.prior_finding_statuses,
+            knownFingerprints: knownPriorFingerprints,
+            observed: observedDigests,
+            subject,
+            ...(options.onPriorStatusRefusal === undefined
+              ? {}
+              : { onRefusal: options.onPriorStatusRefusal }),
+          }),
+        );
   let evaluated: EvaluatedReview;
   try {
     evaluated = evaluateValidatedReview({
-      validatedReview: validation.value,
+      validatedReview: sanitizedValidationValue,
       instructions: options.instructions ?? [],
       policy,
       installationId: request.installationId,
@@ -1077,48 +1091,12 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
     throw error;
   }
   const { citedReview, decision, suppressedForPublication, suppressedForStorage } = evaluated;
-  const observedDigests = new Set(
-    [...(engineResult.evidenceObservations ?? []), ...(options.inheritedObservations ?? [])].map(
-      ({ contentDigest }) => contentDigest,
-    ),
-  );
-  const knownPriorFingerprints = new Set(
-    (options.presentation.priorSubject?.findings ?? []).map(({ fingerprint }) => fingerprint),
-  );
-  // "Fixed" without content the run actually saw would close a defect by coincidence. The failure
-  // belongs to the model: it is the model's conclusion, not a coordinator fault.
-  const refusedPriorStatus = (citedReview.review.prior_finding_statuses ?? []).flatMap((entry) => {
-    const code = priorStatusRefusal(entry, knownPriorFingerprints, observedDigests, subject);
-    return code === undefined ? [] : [{ entry, code }];
-  })[0];
-  if (refusedPriorStatus !== undefined) {
-    recordRefusedPasses?.();
-    options.onPriorStatusRefusal?.({
-      code: refusedPriorStatus.code,
-      status: refusedPriorStatus.entry.status,
-      fingerprint: refusedPriorStatus.entry.fingerprint,
-    });
-    repositoryStore.transitionRun({
-      eventId: `${runId}:prior-finding-status-unsupported`,
-      runId,
-      expectedState: "validating",
-      expectedVersion: inferenceResult.runVersion,
-      to: "failed",
-      reasonCode: "invalid_model_output",
-      observation: exactObservation(request),
-      atMs: now(),
-    });
-    throw new ReviewWorkflowError(
-      "invalid_model_output",
-      `prior finding status ${refusedPriorStatus.entry.status} for ${refusedPriorStatus.entry.fingerprint} is not supported: ${refusedPriorStatus.code}`,
-    );
-  }
   const plan = createReviewPublicationPlan({
     validatedReview: citedReview,
     decision,
     policy,
     suppressedFindings: suppressedForPublication,
-    suppressionSource: validation.value,
+    suppressionSource: sanitizedValidationValue,
     ...(engineResult.toolTrace === undefined ? {} : { toolTrace: engineResult.toolTrace }),
     ...(engineResult.engine.effort === undefined
       ? {}

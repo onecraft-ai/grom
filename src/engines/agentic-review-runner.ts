@@ -574,6 +574,180 @@ function hostedWebResult(input: {
   });
 }
 
+function parsePathAndRange(source: string): {
+  readonly path: string;
+  readonly startLine: number | null;
+  readonly endLine: number | null;
+} {
+  const match = /^(.*?):([0-9]+)(?:-([0-9]+))?$/u.exec(source.trim());
+  if (match === null) {
+    return { path: source.trim(), startLine: null, endLine: null };
+  }
+  const path = (match[1] ?? "").trim();
+  const startLine = Number.parseInt(match[2] ?? "", 10);
+  const endLine = Number.parseInt(match[3] ?? match[2] ?? "", 10);
+  if (
+    path.length === 0 ||
+    !Number.isSafeInteger(startLine) ||
+    !Number.isSafeInteger(endLine) ||
+    startLine < 1 ||
+    endLine < startLine
+  ) {
+    return { path: source.trim(), startLine: null, endLine: null };
+  }
+  return { path, startLine, endLine };
+}
+
+function normalizePriorFindingStatuses(
+  rawOutput: JsonValue,
+  promptContent: string,
+  observations: readonly TrustedEvidenceObservation[],
+  deliveredRanges: readonly DeliveredRepositoryRange[],
+): JsonValue {
+  if (rawOutput === null || Array.isArray(rawOutput) || typeof rawOutput !== "object") {
+    return rawOutput;
+  }
+  const output = rawOutput as Record<string, JsonValue>;
+  if (!Array.isArray(output.prior_finding_statuses)) {
+    return rawOutput;
+  }
+  const idToFingerprint = new Map<string, string>();
+  try {
+    const parsedPrompt = JSON.parse(promptContent) as Record<string, unknown>;
+    if (Array.isArray(parsedPrompt.prior_findings)) {
+      for (const item of parsedPrompt.prior_findings) {
+        if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          const { id, fingerprint } = item as Record<string, unknown>;
+          if (typeof id === "string" && typeof fingerprint === "string") {
+            idToFingerprint.set(id, fingerprint);
+          }
+        }
+      }
+    }
+  } catch {
+    // Prompt may be plain text in unit tests; fall back to identity mapping.
+  }
+  const usableObservations = observations.filter(
+    (observation) =>
+      observation.support !== "unavailable" &&
+      (observation.provenanceClass === "repository_observation" ||
+        observation.provenanceClass === "local_experiment"),
+  );
+  const observedDigests = new Set(usableObservations.map((obs) => obs.contentDigest));
+  const evidenceIdToObservation = new Map(
+    usableObservations.map((obs) => [obs.evidenceId, obs] as const),
+  );
+  const findObservedForPath = (target: {
+    readonly path: string;
+    readonly startLine: number | null;
+    readonly endLine: number | null;
+  }): { readonly source: string; readonly contentDigest: string } | undefined => {
+    for (let i = deliveredRanges.length - 1; i >= 0; i -= 1) {
+      const range = deliveredRanges[i];
+      if (range === undefined || range.path !== target.path) continue;
+      if (
+        target.startLine !== null &&
+        target.endLine !== null &&
+        (range.startLine > target.startLine || range.endLine < target.endLine)
+      ) {
+        continue;
+      }
+      if (observedDigests.has(range.contentDigest)) {
+        return {
+          source: `${range.path}:${String(range.startLine)}-${String(range.endLine)}`,
+          contentDigest: range.contentDigest,
+        };
+      }
+      const linked = evidenceIdToObservation.get(range.evidenceId);
+      if (linked !== undefined) {
+        return {
+          source: `${range.path}:${String(range.startLine)}-${String(range.endLine)}`,
+          contentDigest: linked.contentDigest,
+        };
+      }
+    }
+    if (target.startLine !== null) return undefined;
+    const directObs = usableObservations.find(
+      (obs) => obs.source === target.path || obs.source.startsWith(`${target.path}:`),
+    );
+    return directObs === undefined
+      ? undefined
+      : { source: directObs.source, contentDigest: directObs.contentDigest };
+  };
+  const sha256Pattern = /^sha256:[0-9a-f]{64}$/u;
+  return {
+    ...output,
+    prior_finding_statuses: output.prior_finding_statuses.flatMap((candidate) => {
+      if (candidate === null || Array.isArray(candidate) || typeof candidate !== "object") {
+        return [candidate];
+      }
+      const entry = candidate as Record<string, JsonValue>;
+      const rawFingerprint = typeof entry.fingerprint === "string" ? entry.fingerprint : "";
+      const fingerprint = idToFingerprint.get(rawFingerprint) ?? rawFingerprint;
+      if (!sha256Pattern.test(fingerprint)) {
+        return [];
+      }
+      const reason =
+        typeof entry.reason === "string" && entry.reason.trim().length > 0
+          ? entry.reason
+          : undefined;
+      const rawEvidence = Array.isArray(entry.evidence) ? entry.evidence : [];
+      const normalizedEvidence: Array<Record<string, JsonValue>> = [];
+      const candidateTargets: Array<{
+        readonly path: string;
+        readonly startLine: number | null;
+        readonly endLine: number | null;
+      }> = [];
+      if (typeof entry.path === "string" && entry.path.trim().length > 0) {
+        candidateTargets.push(parsePathAndRange(entry.path));
+      }
+      for (const item of rawEvidence) {
+        if (item === null || Array.isArray(item) || typeof item !== "object") continue;
+        const ev = item as Record<string, JsonValue>;
+        if (typeof ev.source === "string" && ev.source.trim().length > 0) {
+          candidateTargets.push(parsePathAndRange(ev.source));
+        }
+        if (typeof ev.content_digest === "string" && sha256Pattern.test(ev.content_digest)) {
+          normalizedEvidence.push({
+            ...ev,
+            provenance_class:
+              typeof ev.provenance_class === "string" && ev.provenance_class.length > 0
+                ? ev.provenance_class
+                : "repository_observation",
+          });
+        }
+      }
+      if (
+        entry.status === "fixed" &&
+        !normalizedEvidence.some(
+          (ev) => typeof ev.content_digest === "string" && observedDigests.has(ev.content_digest),
+        )
+      ) {
+        for (const candidateTarget of candidateTargets) {
+          const matched = findObservedForPath(candidateTarget);
+          if (matched !== undefined) {
+            normalizedEvidence.push({
+              claim: reason ?? "Verified fixed on exact head",
+              source: matched.source,
+              provenance_class: "repository_observation",
+              content_digest: matched.contentDigest,
+            });
+            break;
+          }
+        }
+      }
+      return [
+        {
+          fingerprint,
+          status: entry.status ?? "not_examined",
+          ...(reason === undefined ? {} : { reason }),
+          ...(normalizedEvidence.length === 0 ? {} : { evidence: normalizedEvidence }),
+        },
+      ];
+    }),
+  };
+}
+
 function bindHostedEvidence(
   rawOutput: JsonValue,
   observations: readonly TrustedEvidenceObservation[],
@@ -899,16 +1073,21 @@ export async function runAgenticReview(
         findings: [...recordedFindings.findings.values()].map(({ finding }) => finding),
       }
     : turn.rawOutput;
-  const deliveredRanges =
-    planReview &&
+  const brokerDeliveredRanges =
     typeof (broker as { deliveredRanges?: () => readonly DeliveredRepositoryRange[] })
       .deliveredRanges === "function"
       ? broker.deliveredRanges()
       : undefined;
+  const deliveredRanges = planReview ? brokerDeliveredRanges : undefined;
   return Object.freeze({
     rawOutput: planReview
       ? aggregatedOutput
-      : bindHostedEvidence(aggregatedOutput, observations, inheritedFindings),
+      : normalizePriorFindingStatuses(
+          bindHostedEvidence(aggregatedOutput, observations, inheritedFindings),
+          request.prompt?.content ?? "",
+          observations,
+          brokerDeliveredRanges ?? [],
+        ),
     observations: Object.freeze(observations),
     ...(deliveredRanges === undefined ? {} : { deliveredRanges }),
     toolTrace: Object.freeze(toolTrace),

@@ -39,9 +39,7 @@ import {
   canonicalAgenticReviewTurnOutputSchema,
   canonicalIssueAnalysisOutputSchema,
   canonicalIssueSpecificationOutputSchema,
-  extractPriorFindingFingerprints,
   planReviewTurnOutputSchema,
-  withPriorFindingFingerprintEnum,
 } from "./review-schemas.js";
 
 interface ClaudeSubscriptionEngineOptions {
@@ -208,14 +206,7 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
                 : issueSpecificationInstructions,
         outputSchema:
           request.workflow === "pull_request_review"
-            ? // Messages uses non-strict StructuredOutput with local Ajv validation, so narrowing
-              // here would mask coordinator `unknown_fingerprint` behind generic `invalid_output`.
-              runtime === "messages_api"
-              ? canonicalAgenticReviewTurnOutputSchema
-              : withPriorFindingFingerprintEnum(
-                  canonicalAgenticReviewTurnOutputSchema,
-                  extractPriorFindingFingerprints(request.prompt.content),
-                )
+            ? canonicalAgenticReviewTurnOutputSchema
             : request.workflow === "issue_triage"
               ? canonicalIssueAnalysisOutputSchema
               : request.workflow === "plan_review"

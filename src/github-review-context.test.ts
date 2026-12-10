@@ -2160,6 +2160,7 @@ test("prior subject findings enter the prompt as coordinator facts with provenan
 
   const prompt = JSON.parse(enriched.promptContent) as Record<string, unknown>;
   assert.equal((prompt.prior_findings as readonly unknown[]).length, 1);
+  assert.equal((prompt.prior_findings as readonly { id?: string }[])[0]?.id, "P1");
   assert.match(
     String(prompt.prior_findings_policy),
     /Silence about a fingerprint is read as not_examined/,

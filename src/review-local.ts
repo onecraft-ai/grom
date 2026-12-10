@@ -42,8 +42,8 @@ import {
 } from "./grom-config.js";
 import {
   evaluateValidatedReview,
-  priorStatusRefusal,
   ReviewWorkflowError,
+  sanitizePriorFindingStatuses,
   subjectEvidence,
 } from "./review-delivery.js";
 import { createReviewPolicy, type ReviewDecisionReason } from "./review-policy.js";
@@ -56,6 +56,7 @@ import {
   secretFreeReviewOutput,
   validateContextManifest,
   validateReviewOutput,
+  withSanitizedPriorFindingStatuses,
 } from "./review-validation.js";
 import { visibleText } from "./repository-tool-broker.js";
 import {
@@ -431,7 +432,7 @@ interface PriorLocalReviewEnvelope {
   readonly delta?: { readonly seenPoints?: readonly LocalFindingPoint[] } | null;
 }
 
-function readPriorReview(path: string, repository: string, baseSha: string) {
+function readPriorReview(path: string, repository: string) {
   const raw = readRegularTextFile("--prior-review", path);
   let parsed: unknown;
   try {
@@ -446,8 +447,10 @@ function readPriorReview(path: string, repository: string, baseSha: string) {
   if ("status" in envelope) {
     throw new ReviewLocalFailure("--prior-review must be a successful review");
   }
-  if (envelope.repository !== repository || envelope.baseSha !== baseSha) {
-    throw new ReviewLocalFailure("--prior-review must match the repository label and base commit");
+  if (envelope.repository !== repository) {
+    throw new ReviewLocalFailure(
+      `--prior-review repository mismatch: expected ${repository}, got ${envelope.repository}`,
+    );
   }
   const round = envelope.round + 1;
   if (!Number.isSafeInteger(round)) {
@@ -485,7 +488,13 @@ function readPriorReview(path: string, repository: string, baseSha: string) {
     ...(envelope.delta?.seenPoints ?? []),
     ...(envelope.suppressedFindings ?? []).map(({ finding }) => finding),
   ].map(({ category, location }) => ({ category, location: locationOf(location) }));
-  return { headSha: envelope.headSha, round, findings: [...findings.values()], seenPoints };
+  return {
+    baseSha: envelope.baseSha,
+    headSha: envelope.headSha,
+    round,
+    findings: [...findings.values()],
+    seenPoints,
+  };
 }
 
 function withoutConfidence(finding: ReviewFindingV5): Record<string, unknown> {
@@ -670,7 +679,7 @@ export async function runReviewLocal(
       }
       const briefPath = (path: string): string => resolve(dependencies.cwd ?? process.cwd(), path);
       if (options.priorReview !== undefined) {
-        priorReview = readPriorReview(briefPath(options.priorReview), repositoryLabel, baseSha);
+        priorReview = readPriorReview(briefPath(options.priorReview), repositoryLabel);
       }
       brief = {
         ...(options.taskFile === undefined
@@ -761,6 +770,12 @@ export async function runReviewLocal(
     if (priorReview !== undefined && changedPathsSincePriorHead === null) {
       progress("delta.degraded (prior_head_unreachable): prior-head comparison unavailable");
     }
+    const priorBaseChanged = priorReview !== undefined && priorReview.baseSha !== baseSha;
+    if (priorReview !== undefined && priorBaseChanged) {
+      progress(
+        `prior base moved (${priorReview.baseSha} -> ${baseSha}); continuing full merge-base review`,
+      );
+    }
     const round = priorReview?.round ?? 1;
     const priorFindings = priorReview?.findings ?? [];
     const context = buildLocalReviewContext({
@@ -791,6 +806,7 @@ export async function runReviewLocal(
         : {
             priorReview: {
               round,
+              ...(priorBaseChanged ? { baseChanged: true } : {}),
               findings: priorFindings.map((finding) => {
                 const { location } = finding;
                 return {
@@ -979,8 +995,37 @@ export async function runReviewLocal(
         instructionOmissionsCount === 0 &&
         sourceOmissionsCount === 0 &&
         !materialContextGap;
+      const observed = new Set(
+        (result.evidenceObservations ?? [])
+          .filter(
+            ({ runId: observedRun, headSha: observedHead, provenanceClass, support }) =>
+              observedRun === runId &&
+              observedHead === headSha &&
+              support !== "unavailable" &&
+              (provenanceClass === "repository_observation" ||
+                provenanceClass === "local_experiment"),
+          )
+          .map(({ contentDigest }) => contentDigest),
+      );
+      const subject = subjectEvidence(priorFindings, manifest.sources);
+      const knownFingerprints = new Set(priorFindings.map(({ fingerprint }) => fingerprint));
+      const sanitizedValidationValue =
+        validation.value.review.prior_finding_statuses === undefined
+          ? validation.value
+          : withSanitizedPriorFindingStatuses(
+              validation.value,
+              sanitizePriorFindingStatuses({
+                statuses: validation.value.review.prior_finding_statuses,
+                knownFingerprints,
+                observed,
+                subject,
+                onRefusal: ({ code, status, fingerprint }) => {
+                  progress(`prior_finding_status.degraded (${code}): ${status} for ${fingerprint}`);
+                },
+              }),
+            );
       evaluated = evaluateValidatedReview({
-        validatedReview: validation.value,
+        validatedReview: sanitizedValidationValue,
         instructions: repositoryEnvironment.instructionManifest.entries.map((entry) => ({
           path: entry.path,
           contentDigest: entry.content_digest,
@@ -1003,39 +1048,12 @@ export async function runReviewLocal(
         ...(context.obligationIds.length === 0 ? {} : { obligationIds: context.obligationIds }),
         knownSecrets,
       });
-      const observed = new Set(
-        (result.evidenceObservations ?? [])
-          .filter(
-            ({ runId: observedRun, headSha: observedHead, provenanceClass, support }) =>
-              observedRun === runId &&
-              observedHead === headSha &&
-              support !== "unavailable" &&
-              (provenanceClass === "repository_observation" ||
-                provenanceClass === "local_experiment"),
-          )
-          .map(({ contentDigest }) => contentDigest),
-      );
-      const subject = subjectEvidence(priorFindings, manifest.sources);
-      const knownFingerprints = new Set(priorFindings.map(({ fingerprint }) => fingerprint));
-      const declaredFingerprints = new Set<string>();
-      for (const entry of evaluated.citedReview.review.prior_finding_statuses ?? []) {
-        const code = declaredFingerprints.has(entry.fingerprint)
-          ? "duplicate_fingerprint"
-          : priorStatusRefusal(entry, knownFingerprints, observed, subject);
-        declaredFingerprints.add(entry.fingerprint);
-        if (code !== undefined) {
-          throw new ReviewWorkflowError(
-            "invalid_model_output",
-            `prior finding status ${entry.status} for ${entry.fingerprint} is not supported: ${code}`,
-          );
-        }
-      }
       plan = createReviewPublicationPlan({
         validatedReview: evaluated.citedReview,
         decision: evaluated.decision,
         policy,
         suppressedFindings: evaluated.suppressedForPublication,
-        suppressionSource: validation.value,
+        suppressionSource: sanitizedValidationValue,
         ...(result.toolTrace === undefined ? {} : { toolTrace: result.toolTrace }),
         ...(result.engine.effort === undefined ? {} : { engineEffort: result.engine.effort }),
         publicationMode: config.review.publicationMode,
@@ -1050,7 +1068,7 @@ export async function runReviewLocal(
                   ...localFindingIdentity,
                   findings: priorFindings.map((finding) => ({ ...finding, remoteCommentId: null })),
                   seenPoints: priorReview.seenPoints,
-                  changedPathsSincePriorHead,
+                  changedPathsSincePriorHead: priorBaseChanged ? null : changedPathsSincePriorHead,
                 },
               }),
           visualStyle: config.output.visualStyle,
@@ -1218,6 +1236,8 @@ export async function runReviewLocal(
                 delta === undefined || priorReview === undefined
                   ? null
                   : {
+                      priorBaseSha: priorReview.baseSha,
+                      ...(priorBaseChanged ? { baseChanged: true } : {}),
                       priorHeadSha: priorReview.headSha,
                       closed:
                         delta.fixed.length + delta.withdrawn.length + delta.notExamined.length,

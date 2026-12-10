@@ -209,6 +209,8 @@
               "additionalProperties": false,
               "required": ["priorHeadSha", "closed", "open", "previouslyMissed"],
               "properties": {
+                "priorBaseSha": { "$ref": "#/$defs/gitObjectId" },
+                "baseChanged": { "type": "boolean" },
                 "priorHeadSha": {
                   "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/gitObjectId" }]
                 },

@@ -381,6 +381,25 @@ export function filterStructurallyValidatedReview(
   return validated;
 }
 
+export function withSanitizedPriorFindingStatuses(
+  value: StructurallyValidatedReview,
+  statuses: readonly ReviewPriorFindingStatusV5[],
+): StructurallyValidatedReview {
+  if (!isTrustedStructurallyValidatedReview(value)) {
+    throw new Error("prior finding status sanitization requires trusted validation output");
+  }
+  const validated = deepFreeze({
+    review: {
+      ...structuredClone(value.review),
+      prior_finding_statuses: structuredClone(statuses),
+    },
+    findings: structuredClone(value.findings),
+    changedFileCount: value.changedFileCount,
+  });
+  trustedValidatedReviews.add(validated);
+  return validated;
+}
+
 const riskOrder = ["none", "low", "medium", "high", "critical"] as const;
 const coverageOrder = ["complete", "partial", "insufficient"] as const;
 const checkStatusOrder = ["passed", "skipped", "unavailable", "failed"] as const;
@@ -627,9 +646,17 @@ export function mergeStructurallyValidatedReviews(
   );
   // The fate of a prior finding belongs to every pass: without merging by fingerprint only the first
   // pass's verdict would survive and the rest would vanish silently, exactly what the section exists to prevent.
-  const priorStatusLists = reviews.map(
-    ({ prior_finding_statuses }) => prior_finding_statuses ?? [],
-  );
+  // Deduplicate within each pass first (first-wins) to match single-pass sanitizePriorFindingStatuses.
+  const priorStatusLists = reviews.map(({ prior_finding_statuses }) => {
+    const seen = new Set<string>();
+    const deduped: ReviewPriorFindingStatusV5[] = [];
+    for (const entry of prior_finding_statuses ?? []) {
+      if (seen.has(entry.fingerprint)) continue;
+      seen.add(entry.fingerprint);
+      deduped.push(entry);
+    }
+    return deduped;
+  });
   // The reason belongs to the status, not the fingerprint: without the status in the key, "Open"
   // would be printed with another pass's withdrawal rationale.
   const priorStatusReasons = proseByKey(

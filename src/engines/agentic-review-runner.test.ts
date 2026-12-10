@@ -1791,3 +1791,161 @@ test("repo_shell derives commandTimeoutMs and maxCommandOutputBytes from budgets
   assert.equal(captured?.maxCommandOutputBytes, 2 * 1024 * 1024);
   assert.deepEqual(captured?.sandboxResources, largeSandbox);
 });
+
+test("runAgenticReview resolves P1..Pn prior finding handles and coordinate-based fixed evidence from deliveredRanges", async () => {
+  const fp1 = `sha256:${"a".repeat(64)}`;
+  const fp2 = `sha256:${"b".repeat(64)}`;
+  const observedDigest = `sha256:${"c".repeat(64)}`;
+  const req = request();
+  const promptContent = JSON.stringify({
+    prior_findings: [
+      { id: "P1", fingerprint: fp1 },
+      { id: "P2", fingerprint: fp2 },
+    ],
+  });
+  const result = await runAgenticReview({
+    request: {
+      ...req,
+      prompt: { content: promptContent, digest: digestJson(promptContent) },
+    },
+    prompt: "provider prompt",
+    signal: new AbortController().signal,
+    driver: {
+      cacheSemantics: "codex" as const,
+      async runTurn(input) {
+        await input.executeTool({
+          callId: "read-1",
+          tool: "repo_read",
+          arguments: { path: "src/fixed.ts", start_line: 1, end_line: 20 },
+        });
+        const requested = await input.executeTool({
+          callId: "req-comp",
+          tool: "request_review_completion",
+          arguments: {},
+        });
+        const challenge = JSON.parse(String(requested.content)) as { challenge_nonce: string };
+        await input.executeTool({
+          callId: "read-2",
+          tool: "repo_read",
+          arguments: { path: "src/other.ts", review_challenge_nonce: challenge.challenge_nonce },
+        });
+        return {
+          rawOutput: {
+            prior_finding_statuses: [
+              {
+                fingerprint: "P1",
+                status: "fixed",
+                reason: "Guard added.",
+                path: "src/fixed.ts",
+                evidence: null,
+              },
+              {
+                fingerprint: "P2",
+                status: "still_open",
+                reason: null,
+                path: null,
+                evidence: null,
+              },
+              {
+                fingerprint: "P99",
+                status: "still_open",
+                reason: null,
+                path: null,
+                evidence: null,
+              },
+            ],
+          },
+          toolTrace: [
+            {
+              ordinal: 1,
+              callId: "read-1",
+              tool: "repo_read",
+              arguments: { path: "src/fixed.ts", start_line: 1, end_line: 20 },
+              responseDigest: observedDigest,
+              success: true,
+              observation: {
+                evidenceId: "ev-1",
+                runId: req.runId,
+                headSha: req.headSha,
+                provenanceClass: "repository_observation",
+                source: "src/fixed.ts:1-20",
+                contentDigest: observedDigest,
+                support: "supports",
+              },
+            },
+          ],
+          usage: turnUsage,
+        };
+      },
+    },
+    tools: [],
+    baseInstructions: "controller owns policy",
+    outputSchema: { type: "object" },
+    computeImage: `sha256:${"6".repeat(64)}`,
+    forbiddenCredentialValues: [],
+    brokerFactory: () =>
+      ({
+        deliveredRanges: () => [
+          {
+            path: "src/fixed.ts",
+            startLine: 1,
+            endLine: 20,
+            evidenceId: "ev-1",
+            contentDigest: observedDigest,
+            lines: ["export const ok = true;"],
+          },
+        ],
+        async execute(input: { tool: string; arguments: { path?: string } }) {
+          if (input.arguments.path === "src/fixed.ts") {
+            return {
+              content: "export const ok = true;",
+              success: true,
+              observation: {
+                evidenceId: "ev-1",
+                runId: req.runId,
+                headSha: req.headSha,
+                provenanceClass: "repository_observation",
+                source: "src/fixed.ts:1-20",
+                contentDigest: observedDigest,
+                support: "supports",
+              },
+            };
+          }
+          return {
+            content: "other",
+            success: true,
+            completionEvidenceIdentity: "read:other",
+          };
+        },
+      }) as never,
+    now: () => 1_000,
+  });
+
+  const output = result.rawOutput as {
+    prior_finding_statuses: readonly {
+      fingerprint: string;
+      status: string;
+      reason?: string;
+      evidence?: readonly { content_digest: string; source: string; provenance_class: string }[];
+    }[];
+  };
+  assert.deepEqual(output.prior_finding_statuses, [
+    {
+      fingerprint: fp1,
+      status: "fixed",
+      reason: "Guard added.",
+      evidence: [
+        {
+          claim: "Guard added.",
+          source: "src/fixed.ts:1-20",
+          provenance_class: "repository_observation",
+          content_digest: observedDigest,
+        },
+      ],
+    },
+    {
+      fingerprint: fp2,
+      status: "still_open",
+    },
+  ]);
+});
