@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-10
+
+### Fixed
+- **Allow `grom review-local --prior-review` across base movement (rebase / `merge main`) (#216):**
+  - `readPriorReview` now validates `--repository` with explicit `expected`/`got` diagnostics and permits `baseSha` shifts across rounds instead of failing with a generic mismatch error.
+  - Logs base movement to stderr, records `delta.priorBaseSha` and `delta.baseChanged: true` in `local-review.v1`, notifies the model that prior line numbers may have shifted, and suppresses `previouslyMissed` attribution when the base moved.
+- **Model-friendly `prior_finding_statuses` resolution and per-item graceful degradation (#216):**
+  - Added short `P1..Pn` handles on `prompt.prior_findings` and replaced per-run `withPriorFindingFingerprintEnum` schema rewriting with a native OpenAI-strict and Claude-compatible `prior_finding_statuses` turn schema accepting `P1..Pn` handles and exact-head `path` / `source` coordinates.
+  - Added `normalizePriorFindingStatuses` in `agentic-review-runner.ts` to resolve `P1..Pn` handles and attach verified `content_digest` evidence from `deliveredRanges` / `observations` when the cited file or line range was observed on the exact head.
+  - Replaced full-run `invalid_model_output` crashes on unsupported `fixed` or `withdrawn` entries with per-item degradation to `not_examined` via `sanitizePriorFindingStatuses` and `withSanitizedPriorFindingStatuses` across single-pass, multi-pass, and local review.
+
 ## [0.27.0] - 2026-12-10
 
 ### Changed
