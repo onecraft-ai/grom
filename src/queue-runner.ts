@@ -92,7 +92,6 @@ export type QueueCandidateInLane = QueueItemRecord & {
 // mode lands it as one unit, ranked among fast-path candidates by its top member.
 export interface QueueStackCandidate {
   readonly top: QueueCandidateInLane;
-  readonly stackId: number;
   readonly stackNumber: number;
   // The landing prefix from bottom to top.
   readonly members: readonly { readonly prNumber: number; readonly headSha: string }[];
@@ -1616,8 +1615,7 @@ export class QueueRunner {
         continue;
       }
       stacks.push({
-        top: { ...top, barrier: false, cohortLane: `stack:${String(plan.id)}` },
-        stackId: plan.id,
+        top: { ...top, barrier: false, cohortLane: `stack:${String(plan.number)}` },
         stackNumber: plan.number,
         members: plan.prefix.map(({ prNumber, headSha }) => ({ prNumber, headSha })),
       });

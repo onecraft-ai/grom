@@ -22,7 +22,7 @@ function member(
     prNumber,
     headSha: sha(String(prNumber)),
     baseRef: position === 1 ? "main" : `layer-${position - 1}`,
-    stack: { id: 77, number: 5, position, size: 3, baseRef: "main" },
+    stack: { number: 5, position, size: 3, baseRef: "main" },
     optedIn: false,
     readiness: eligible,
     ...overrides,
@@ -117,7 +117,7 @@ test("without an opt-in there is no prefix, and outside active mode stacks are n
   // A stack whose trunk is another branch is not this queue's.
   const elsewhere = member(1, 1, {
     optedIn: true,
-    stack: { id: 9, number: 1, position: 1, size: 1, baseRef: "release" },
+    stack: { number: 1, position: 1, size: 1, baseRef: "release" },
   });
   assert.deepEqual(planQueueStacks([elsewhere], { targetRef: "main", active: true }), []);
 });

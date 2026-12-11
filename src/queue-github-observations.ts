@@ -1,3 +1,4 @@
+import { parsePullRequestStack } from "./pull-request-stack.js";
 import type { QueueCiObservation } from "./queue-ci-gate.js";
 import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
@@ -56,28 +57,29 @@ export async function read<T>(
 }
 
 /**
- * GitHub's native stack membership of a pull request. `baseRef` is the stack's trunk; GitHub's
- * `stack.base.sha` may be null and is never used. Positions are 1-based from bottom to top.
+ * GitHub's native stack membership of a pull request. `number` identifies the stack within the
+ * repository and `baseRef` is its trunk; GitHub's `stack.base.sha` may be null and is never used.
+ * Positions are 1-based from bottom to top.
  */
 export interface QueuePullStack {
-  readonly id: number;
   readonly number: number;
   readonly position: number;
   readonly size: number;
   readonly baseRef: string;
 }
 
-function parseStack(value: unknown): QueuePullStack | null {
-  if (value === undefined || value === null) return null;
-  const stack = object(value);
-  const parsed = {
-    id: id(stack.id),
-    number: id(stack.number),
-    position: id(stack.position),
-    size: id(stack.size),
-    baseRef: string(object(stack.base).ref),
-  };
-  return parsed.position <= parsed.size ? parsed : invalid();
+// Parsing belongs to the shared `parsePullRequestStack`; a malformed stack is an invalid
+// observation like any other malformed pull request field.
+function parseStack(pull: Record<string, unknown>): QueuePullStack | null {
+  let stack: ReturnType<typeof parsePullRequestStack>;
+  try {
+    stack = parsePullRequestStack(pull);
+  } catch {
+    invalid();
+  }
+  if (stack === null) return null;
+  const { number, position, size, base } = stack;
+  return { number, position, size, baseRef: base.ref };
 }
 
 /**
@@ -106,7 +108,7 @@ export function parsePull(body: unknown) {
     baseRef: string(object(pull.base).ref),
     baseSha: sha(object(pull.base).sha),
     baseRepositoryId: id(object(object(pull.base).repo).id),
-    stack: parseStack(pull.stack),
+    stack: parseStack(pull),
     draft: pull.draft,
     open,
     mergeableState,
@@ -137,9 +139,7 @@ export function openPullListing(body: unknown) {
       number: id(pull.number),
       updatedAtMs: timestamp(pull.updated_at) ?? invalid(),
       queueBaseRef:
-        base === null
-          ? null
-          : queueBaseRef({ baseRef: string(base.ref), stack: parseStack(pull.stack) }),
+        base === null ? null : queueBaseRef({ baseRef: string(base.ref), stack: parseStack(pull) }),
     };
   });
 }

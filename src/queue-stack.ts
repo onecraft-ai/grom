@@ -67,7 +67,7 @@ export interface QueueStackMember {
 }
 
 export interface QueueStackPlan {
-  readonly id: number;
+  // GitHub's stack number, which identifies the stack within the repository.
   readonly number: number;
   readonly size: number;
   // Every open member whose stack trunk is the target, from bottom to top.
@@ -93,13 +93,13 @@ export function planQueueStacks(
   const stacks = new Map<number, QueueStackMemberInput[]>();
   for (const input of inputs) {
     if (input.stack.baseRef !== options.targetRef) continue;
-    const members = stacks.get(input.stack.id) ?? [];
+    const members = stacks.get(input.stack.number) ?? [];
     members.push(input);
-    stacks.set(input.stack.id, members);
+    stacks.set(input.stack.number, members);
   }
   return [...stacks.entries()]
     .sort(([a], [b]) => a - b)
-    .map(([id, unsorted]) => {
+    .map(([number, unsorted]) => {
       const members = [...unsorted].sort(
         (a, b) => a.stack.position - b.stack.position || a.prNumber - b.prNumber,
       );
@@ -110,12 +110,10 @@ export function planQueueStacks(
         for (const { prNumber } of prefix) readiness.set(prNumber, value);
       };
       let blocking: QueueStackPlan["blocking"] = null;
-      const gap = prefix.findIndex(
-        (member, index) =>
-          (index === 0
-            ? member.baseRef !== options.targetRef
-            : member.stack.position !== (prefix[index - 1]?.stack.position ?? 0) + 1) ||
-          member.stack.number !== prefix[0]?.stack.number,
+      const gap = prefix.findIndex((member, index) =>
+        index === 0
+          ? member.baseRef !== options.targetRef
+          : member.stack.position !== (prefix[index - 1]?.stack.position ?? 0) + 1,
       );
       if (prefix.length === 0) {
         // Nothing is opted in, so each member keeps its own gated readiness.
@@ -139,10 +137,8 @@ export function planQueueStacks(
         headSha,
         position: stack.position,
       });
-      const [first] = members;
       return {
-        id,
-        number: first?.stack.number ?? 0,
+        number,
         size: Math.max(...members.map(({ stack }) => stack.size)),
         members: members.map(view),
         prefix: prefix.map(view),

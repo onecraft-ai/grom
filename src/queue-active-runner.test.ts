@@ -962,7 +962,7 @@ test("an opted-in stack top lands the whole native stack as one active unit", as
     assert.equal(stack.landings.length, 1);
     const [landing] = stack.landings;
     assert.equal(landing?.mode, "stack");
-    assert.deepEqual(landing?.stack, { id: 900, number: 4 });
+    assert.deepEqual(landing?.stack, { number: 4 });
     assert.equal(landing?.baseSha, stack.base);
     assert.equal(landing?.candidateSha, stack.heads.get(3));
     assert.deepEqual(

@@ -230,7 +230,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
             targetRef,
             baseSha,
             "stack",
-            member.stack.stackId,
+            member.stack.stackNumber,
             ...member.stack.members.flatMap(({ prNumber, headSha }) => [prNumber, headSha]),
           ];
     const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -348,7 +348,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       baseSha,
       candidateSha: top.headSha,
       mode: queueLandingModes.stack,
-      stack: { id: stack.stackId, number: stack.stackNumber },
+      stack: { number: stack.stackNumber },
       members: stack.members,
     });
     onLanding?.(outcome);

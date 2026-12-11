@@ -768,7 +768,7 @@ export interface QueueLandingRequest {
   // In batch order; for a stack, its landing prefix from bottom to top.
   readonly members: readonly QueueLandingMember[];
   // GitHub's native stack identity; present exactly in stack mode.
-  readonly stack?: { readonly id: number; readonly number: number };
+  readonly stack?: { readonly number: number };
 }
 
 export type QueueLandingOutcome =
@@ -957,9 +957,7 @@ function assertLandingRequest(request: QueueLandingRequest): string {
   if (
     stack !== (request.stack !== undefined) ||
     (request.stack !== undefined &&
-      (!Number.isSafeInteger(request.stack.id) ||
-        request.stack.id < 1 ||
-        !Number.isSafeInteger(request.stack.number) ||
+      (!Number.isSafeInteger(request.stack.number) ||
         request.stack.number < 1 ||
         request.members.at(-1)?.headSha !== request.candidateSha))
   ) {
@@ -1167,7 +1165,7 @@ export class QueueLander {
     if (transport === undefined) {
       return { status: "not_ready", reason: "landing_authority_unavailable" };
     }
-    const verified = await this.#verifyStack(request, stack.id);
+    const verified = await this.#verifyStack(request, stack.number);
     if (!("mergeMethod" in verified)) return verified;
     const authority = await this.#verifyAuthority(request);
     if (authority === "not_opted_in") return { status: "superseded", reason: authority };
@@ -1206,7 +1204,7 @@ export class QueueLander {
 
   async #verifyStack(
     request: QueueLandingRequest,
-    stackId: number,
+    stackNumber: number,
   ): Promise<QueueLandingOutcome | { readonly mergeMethod: QueueStackMergeMethod }> {
     const target = await this.#observer.target(request.targetBranch);
     if (target.unsupportedRule !== null) {
@@ -1232,7 +1230,7 @@ export class QueueLander {
       // The prefix is one contiguous run of the same stack, and its bottom sits on the target.
       if (
         stack === null ||
-        stack.id !== stackId ||
+        stack.number !== stackNumber ||
         stack.baseRef !== request.targetBranch ||
         (index === 0 ? live.baseRef !== request.targetBranch : stack.position !== position + 1)
       ) {

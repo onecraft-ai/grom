@@ -1623,7 +1623,6 @@ const stackLayers = [
   { prNumber: 13, headSha: layer3 },
 ] as const;
 const stackOf = (position: number) => ({
-  id: 900,
   number: 4,
   position,
   size: 3,
@@ -1659,7 +1658,7 @@ function stackRequest(
     baseSha: base,
     candidateSha: layer3,
     mode: "stack",
-    stack: { id: 900, number: 4 },
+    stack: { number: 4 },
     members: stackLayers,
     ...overrides,
   };
@@ -2254,9 +2253,10 @@ test("parsePull reads native stack membership from REST and webhook payloads", (
   assert.equal(queueBaseRef(plain), "main");
   assert.equal(parsePull({ ...pull, stack: null }).stack, null);
   for (const broken of [
-    { ...stack, id: 0 },
+    { ...stack, number: 0 },
     { ...stack, position: 4 },
     { ...stack, base: { sha: null } },
+    { ...stack, base: { ref: "main", sha: "not-a-sha" } },
     { ...stack, number: undefined },
   ]) {
     assert.throws(() => parsePull({ ...pull, stack: broken }), /Invalid Queue GitHub observation/u);
