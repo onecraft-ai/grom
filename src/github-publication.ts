@@ -263,59 +263,69 @@ interface GitHubPublicationAuthorityOptions {
   readonly configurationHash?: string;
 }
 
-function stackPolicyUnresolved(): Error & { readonly code: string } {
+function stackPolicyUnresolved(cause?: unknown): Error & { readonly code: string } {
   return Object.assign(
     new Error("the policy revision of the stacked pull request could not be resolved"),
     { code: "stack_policy_base_unresolved" },
+    cause === undefined ? {} : { cause },
   );
 }
 
-// GitHub evaluates every layer of a stack against the stack trunk, and the branch below a layer
-// holds unmerged code. The policy revision is therefore the newest trunk commit the head already
-// contains: the merge base of the live trunk tip and the head. The SHA inside the stack object is a
-// snapshot that may be null, so the trunk tip is read live instead.
+function fieldsOf(value: unknown): Record<string, unknown> {
+  if (value === null || Array.isArray(value) || typeof value !== "object") {
+    throw stackPolicyUnresolved();
+  }
+  return value as Record<string, unknown>;
+}
+
+// Only GitHub's deterministic answers (the ref or a common history does not exist, or the
+// comparison is refused) prove the policy revision unresolvable. Transient and authority failures
+// (408, 429, 5xx, a 403 secondary rate limit, a network error) surface unchanged, exactly as they
+// would for an ordinary pull request.
+async function stackRequest(api: GitHubRestApi, path: string): Promise<Record<string, unknown>> {
+  try {
+    return fieldsOf(await api.request("GET", path));
+  } catch (error) {
+    if (error instanceof GitHubRestError && [404, 409, 422].includes(error.status)) {
+      throw stackPolicyUnresolved(error);
+    }
+    throw error;
+  }
+}
+
+// The branch below a stacked layer holds unmerged code, so the policy revision is the layer's fork
+// point on the trunk: the merge base of the live trunk tip and the head. The SHA inside the stack
+// object is a snapshot that may be null, so the trunk tip is read live instead. Stack fields:
+// docs.github.com/en/pull-requests/reference/stacked-pull-requests-apis-and-webhooks
 async function resolveStackPolicyBaseSha(
   api: GitHubRestApi,
   repositoryPath: string,
   trunkRef: string,
   headSha: string,
 ): Promise<string> {
-  try {
-    const ref = object(
-      await api.request(
-        "GET",
-        `${repositoryPath}/git/ref/heads/${trunkRef.split("/").map(pathSegment).join("/")}`,
-      ),
-      "stack trunk ref",
-    );
-    const target = object(ref.object, "stack trunk ref target");
-    const trunkSha = target.sha;
-    if (
-      ref.ref !== `refs/heads/${trunkRef}` ||
-      target.type !== "commit" ||
-      typeof trunkSha !== "string" ||
-      !gitObjectIdPattern.test(trunkSha)
-    ) {
-      throw stackPolicyUnresolved();
-    }
-    const comparison = object(
-      await api.request(
-        "GET",
-        `${repositoryPath}/compare/${pathSegment(trunkSha)}...${pathSegment(headSha)}`,
-      ),
-      "stack trunk comparison",
-    );
-    const policyBaseSha = object(comparison.merge_base_commit, "stack merge-base commit").sha;
-    if (typeof policyBaseSha !== "string" || !gitObjectIdPattern.test(policyBaseSha)) {
-      throw stackPolicyUnresolved();
-    }
-    return policyBaseSha;
-  } catch (error) {
-    // A network failure keeps its own classification; everything GitHub answered is final.
-    if (error instanceof TypeError && error.message === "fetch failed") throw error;
-    if ((error as { readonly code?: unknown }).code === "stack_policy_base_unresolved") throw error;
-    throw Object.assign(stackPolicyUnresolved(), { cause: error });
+  const ref = await stackRequest(
+    api,
+    `${repositoryPath}/git/ref/heads/${trunkRef.split("/").map(pathSegment).join("/")}`,
+  );
+  const target = fieldsOf(ref.object);
+  const trunkSha = target.sha;
+  if (
+    ref.ref !== `refs/heads/${trunkRef}` ||
+    target.type !== "commit" ||
+    typeof trunkSha !== "string" ||
+    !gitObjectIdPattern.test(trunkSha)
+  ) {
+    throw stackPolicyUnresolved();
   }
+  const comparison = await stackRequest(
+    api,
+    `${repositoryPath}/compare/${pathSegment(trunkSha)}...${pathSegment(headSha)}`,
+  );
+  const policyBaseSha = fieldsOf(comparison.merge_base_commit).sha;
+  if (typeof policyBaseSha !== "string" || !gitObjectIdPattern.test(policyBaseSha)) {
+    throw stackPolicyUnresolved();
+  }
+  return policyBaseSha;
 }
 
 export interface ObservedGitHubPullRequest {

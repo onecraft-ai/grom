@@ -26,7 +26,9 @@ function positiveInteger(value: unknown): number {
 }
 
 // The same `stack` object arrives in the REST pull request resource and in the `pull_request`
-// webhook payload; it is absent or null when the pull request is not part of a stack.
+// webhook payload; it is absent or null when the pull request is not part of a stack. Shape:
+// docs.github.com/en/pull-requests/reference/stacked-pull-requests-apis-and-webhooks, recorded
+// in fixtures/github-pull-request-stack.
 export function parsePullRequestStack(
   pullRequest: Readonly<Record<string, unknown>>,
 ): PullRequestStack | null {
