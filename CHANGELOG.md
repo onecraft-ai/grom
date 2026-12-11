@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.2] - 2026-12-11
+
+### Changed
+- **Dependencies (#224):** Bumped the transitive dev dependency `@hono/node-server` from 1.19.17 to 2.1.11 (lockfile only; security fixes GHSA-qhm2-7mpr-ghjp and GHSA-8wcc-wqxr-28qp).
+
 ### Fixed
-- Workflow barrier admission uses the target branch's approval rule (the same as landing) instead of requiring a human write-holder approval, so a branch whose approvals come from a GitHub App code owner, or that requires no reviews, gets the barrier. Branches with classic protection or an advanced pull request review rule (code-owner review, last-push approval, required review-thread resolution, or required reviewers) still report approvals as unreadable while checks are pending, so the barrier does not engage there.
+- **Workflow barrier admission (#228):** Admission now uses the target branch's approval rule (the same as landing) instead of requiring a human write-holder approval, so a branch whose approvals come from a GitHub App code owner, or that requires no reviews, gets the barrier. Branches with classic protection or an advanced pull request review rule (code-owner review, last-push approval, required review-thread resolution, or required reviewers) still report approvals as unreadable while checks are pending, so the barrier does not engage there.
 
 ## [0.28.1] - 2026-12-11
 

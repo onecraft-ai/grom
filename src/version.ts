@@ -1,1 +1,1 @@
-export const GROM_VERSION = "0.28.1";
+export const GROM_VERSION = "0.28.2";
