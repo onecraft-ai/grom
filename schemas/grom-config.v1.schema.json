@@ -505,6 +505,10 @@
             }
           }
         },
+        "workflowChanges": {
+          "description": "block refuses pull requests that change .github/workflows/ in canary and active mode. isolated lets active mode land each one alone at its exact head on the fast path with a dedicated workflow-capable token. Both the instance and the repository must set isolated.",
+          "enum": ["block", "isolated"]
+        },
         "poller": {
           "type": "object",
           "additionalProperties": false,

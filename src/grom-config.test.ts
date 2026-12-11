@@ -915,6 +915,10 @@ test("queue configuration validates a closed schema", () => {
     assert.equal(parseGromConfig(text).queue?.batch.minWaitSeconds, seconds);
   }
   assert.equal(parseGromConfig("version: 1\nqueue:\n  mode: canary\n").queue?.mode, "canary");
+  for (const value of ["block", "isolated"] as const) {
+    const text = `version: 1\nqueue:\n  workflowChanges: ${value}\n`;
+    assert.equal(parseGromConfig(text).queue?.workflowChanges, value);
+  }
   assert.deepEqual(valid.queue?.lanes.barrierGlobs, ["package-lock.json", "migrations/**"]);
   for (const invalid of [
     "queue:\n  unknown: true\n",
@@ -941,6 +945,8 @@ test("queue configuration validates a closed schema", () => {
     "queue:\n  speculation:\n    confirmFailedSingleton: 1\n",
     "queue:\n  speculation:\n    cancelSupersededRuns: 1\n",
     "queue:\n  speculation:\n    retries: 2\n",
+    "queue:\n  workflowChanges: allow\n",
+    "queue:\n  workflowChanges: true\n",
   ]) {
     assert.throws(() => parseGromConfig(`version: 1\n${invalid}`), GromConfigError, invalid);
   }
@@ -964,6 +970,7 @@ test("queue defaults are disabled, shadow, and keep the default digest stable", 
       speculativeAttempts: 3,
     },
     landing: { fastPathAttempts: 3 },
+    workflowChanges: "block",
     poller: { maxPages: 100 },
     advisor: {
       enabled: false,
@@ -1088,6 +1095,18 @@ test("queue merge fails closed across instance and repository", () => {
   assert.equal(cancelsRuns(cancelRuns, undefined), false);
   assert.equal(cancelsRuns(undefined, cancelRuns), false);
   assert.equal(cancelsRuns(cancelRuns, noCancelRuns), false);
+
+  // Landing workflow changes needs a workflow-capable token, so both sides must say isolated.
+  const isolated = "  workflowChanges: isolated\n";
+  const block = "  workflowChanges: block\n";
+  const workflowChanges = (instance: string | undefined, repository: string | undefined) =>
+    queue(instance, repository).workflowChanges;
+  assert.equal(workflowChanges(isolated, isolated), "isolated");
+  assert.equal(workflowChanges(undefined, undefined), "block");
+  assert.equal(workflowChanges(isolated, undefined), "block");
+  assert.equal(workflowChanges(undefined, isolated), "block");
+  assert.equal(workflowChanges(isolated, block), "block");
+  assert.equal(workflowChanges(block, isolated), "block");
   assert.equal(cancelsRuns(noCancelRuns, cancelRuns), false);
 
   const noCommands = "  optIn:\n    commands: false\n";
@@ -1254,6 +1273,8 @@ test("queue configuration is documented in the configuration reference", () => {
     "queue.speculation.siblingTransitionGraceMs",
     "queue.speculation.speculativeAttempts",
     "queue.landing.fastPathAttempts",
+    "queue.workflowChanges",
+    "workflow_isolated",
     "queue.poller.maxPages",
     "singleton_failure_confirmed",
     "/grom queue remove",

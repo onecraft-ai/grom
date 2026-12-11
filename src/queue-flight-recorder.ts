@@ -82,6 +82,8 @@ export interface QueueFlightStackLanding {
   readonly repositoryId: string;
   readonly targetRef: string;
   readonly stackNumber: number;
+  // The isolated workflow path, when the stack changes `.github/workflows/`.
+  readonly path?: string;
   readonly members: readonly { readonly prNumber: number; readonly headSha: string }[];
   readonly baseSha: string;
   // The landing outcome status, from the landing vocabulary.
@@ -98,6 +100,7 @@ export function serializeQueueFlightStackLanding(entry: QueueFlightStackLanding)
     repository_id: entry.repositoryId,
     target_ref: entry.targetRef,
     stack_number: entry.stackNumber,
+    ...(entry.path === undefined ? {} : { landing_path: entry.path }),
     members: entry.members.map(({ prNumber, headSha }) => ({
       pr_number: prNumber,
       head_sha: headSha,

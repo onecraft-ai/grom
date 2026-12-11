@@ -36,6 +36,9 @@ import {
   type QueueStackMergeResult,
   type QueueStackMergeSubmission,
   type QueueStackMergeTransport,
+  QueueWorkflowLandingTokenProvider,
+  QueueWorkflowLandingTokenRejected,
+  queueLandingLogFields,
   queueLandingReceiptGraceMs,
   queueRefPushOutcome,
   queueStackMergeMethod,
@@ -43,6 +46,11 @@ import {
   queueStackMergeWaitMs,
 } from "./queue-landing.js";
 import type { QueueEventBody } from "./queue-state-machine.js";
+import {
+  queueLandingWriteAuthority,
+  queueWorkflowIsolatedPath,
+  touchesQueueWorkflows,
+} from "./queue-workflow-landing.js";
 import { queueOutboxStatuses } from "./storage/queue-repository.js";
 import {
   openQueueRepository,
@@ -1349,6 +1357,296 @@ test("the landing token is repository-scoped and must carry exactly the narrowed
   }
 });
 
+test("the workflow landing token is minted fresh per landing and must carry exactly its grants", async () => {
+  const bodies: unknown[] = [];
+  const exact = { metadata: "read", contents: "write", workflows: "write" };
+  const provider = (granted: Record<string, string>) =>
+    new QueueWorkflowLandingTokenProvider({
+      appId: "3",
+      installationId: "17",
+      privateKey,
+      repositoryId,
+      fetch: tokenFetch(granted, bodies),
+    });
+  const tokens = provider(exact);
+  assert.equal(await tokens.token(), "landing-token");
+  assert.equal(await tokens.token(), "landing-token");
+  // Never cached: every landing requests its own repository-scoped token with the exact set.
+  const requested = { repository_ids: [20002], permissions: exact };
+  assert.deepEqual(bodies, [requested, requested]);
+  for (const granted of [
+    { metadata: "read", contents: "write" },
+    { metadata: "read", contents: "write", workflows: "read" },
+    { metadata: "read", contents: "read", workflows: "write" },
+    { metadata: "read", workflows: "write" },
+    { metadata: "read", contents: "write", workflows: "write", pull_requests: "write" },
+  ]) {
+    await assert.rejects(provider(granted).token(), QueueWorkflowLandingTokenRejected);
+  }
+});
+
+test("only an isolated single-member fast-path landing of a workflow change gets the workflow write", () => {
+  const fastPath = {
+    mode: "fast_path",
+    members: [{ prNumber: 7, headSha: head }],
+    candidateSha: head,
+  } as const;
+  const isolatedRequest = { ...fastPath, path: queueWorkflowIsolatedPath };
+  const decide = (
+    workflowChanges: "block" | "isolated",
+    touchesWorkflows: boolean,
+    request: Parameters<typeof queueLandingWriteAuthority>[0]["request"],
+  ) => queueLandingWriteAuthority({ workflowChanges, touchesWorkflows, request });
+  assert.equal(decide("isolated", true, isolatedRequest), "workflow");
+  assert.equal(decide("block", true, isolatedRequest), "refused");
+  assert.equal(decide("isolated", true, fastPath), "refused");
+  assert.equal(decide("block", true, fastPath), "refused");
+  assert.equal(
+    decide("isolated", true, {
+      ...isolatedRequest,
+      mode: "speculative",
+      candidateSha: batch,
+      members: batchMembers,
+    }),
+    "refused",
+  );
+  assert.equal(
+    decide("isolated", true, {
+      ...isolatedRequest,
+      members: [
+        { prNumber: 7, headSha: head },
+        { prNumber: 8, headSha: otherHead },
+      ],
+    }),
+    "refused",
+  );
+  assert.equal(decide("isolated", true, { ...isolatedRequest, candidateSha: batch }), "refused");
+  assert.equal(decide("isolated", false, fastPath), "standard");
+  assert.equal(decide("block", false, fastPath), "standard");
+  assert.equal(decide("isolated", false, isolatedRequest), "refused");
+  // A native stack's prefix may carry a workflow change only on the planned isolated path, at its
+  // top head, under `isolated`.
+  const stackRequest = {
+    mode: "stack",
+    members: [
+      { prNumber: 7, headSha: head },
+      { prNumber: 8, headSha: otherHead },
+    ],
+    candidateSha: otherHead,
+  } as const;
+  const isolatedStack = { ...stackRequest, path: queueWorkflowIsolatedPath };
+  assert.equal(decide("isolated", true, isolatedStack), "workflow");
+  assert.equal(decide("block", true, isolatedStack), "refused");
+  assert.equal(decide("isolated", true, stackRequest), "refused");
+  assert.equal(decide("isolated", true, { ...isolatedStack, candidateSha: head }), "refused");
+  assert.equal(decide("isolated", false, stackRequest), "standard");
+  assert.equal(decide("isolated", false, isolatedStack), "refused");
+  assert.equal(touchesQueueWorkflows([".github/workflows/ci.yml"]), true);
+  assert.equal(touchesQueueWorkflows(["src/a.ts", ".github/workflows"]), true);
+  assert.equal(touchesQueueWorkflows([".github/actions/setup/action.yml"]), false);
+  assert.equal(touchesQueueWorkflows([".github/workflows-old/ci.yml", "src/a.ts"]), false);
+});
+
+test("an isolated workflow landing writes once through a freshly opened workflow transport", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    github.pull(7, head);
+    github.descends(head, base);
+    github.green(head);
+    const workflowUpdates: QueueRefUpdate[] = [];
+    let opened = 0;
+    let authority: Awaited<ReturnType<QueueLanderOptions["verifyAuthority"]>> =
+      "verified_workflow_isolated";
+    let openWorkflowLanding: QueueLanderOptions["openWorkflowLanding"] = async () => {
+      opened += 1;
+      // The workflow token is minted before the durable intent, so a refusal records nothing.
+      assert.deepEqual(ledger.listUnresolvedOutbox(repositoryId), []);
+      return {
+        updateRef: (update) => {
+          workflowUpdates.push(update);
+          return github.updateRef(update);
+        },
+      };
+    };
+    const queue = () =>
+      new QueueLander({
+        repositoryId,
+        ledger,
+        transport: github,
+        observer: github,
+        now: () => 5_000,
+        verifyAuthority: async () => authority,
+        ...(openWorkflowLanding === undefined ? {} : { openWorkflowLanding }),
+      });
+    const members = [{ prNumber: 7, headSha: head }];
+    const request = (batchId: string, overrides: Partial<QueueLandingRequest> = {}) => ({
+      batchId,
+      targetBranch: "main",
+      baseSha: base,
+      candidateSha: head,
+      mode: "fast_path" as const,
+      members,
+      path: queueWorkflowIsolatedPath,
+      ...overrides,
+    });
+
+    // A moved head, a red required check, or a head behind the base never opens the write.
+    github.pull(7, otherHead);
+    assert.deepEqual(await queue().land(request("moved")), {
+      status: "superseded",
+      reason: "member_head_changed",
+    });
+    github.pull(7, head);
+    github.checkRuns.set(head, [{ ...build, conclusion: "failure" }]);
+    assert.deepEqual(await queue().land(request("red")), {
+      status: "checks_unsatisfied",
+      gate: { status: "failed", reason: "required_check_failed" },
+    });
+    github.green(head);
+    github.ancestry.clear();
+    assert.deepEqual(await queue().land(request("behind")), {
+      status: "not_ready",
+      reason: "candidate_not_fast_forward",
+    });
+    assert.deepEqual(
+      await queue().selectFastPath({ targetBranch: "main", baseSha: base, members }),
+      { eligible: false, reason: "behind_base" },
+    );
+    github.descends(head, base);
+
+    // The landing must be planned as isolated, and the authority must confirm a workflow change.
+    authority = "verified";
+    assert.deepEqual(await queue().land(request("unconfirmed")), {
+      status: "not_ready",
+      reason: "landing_authority_unavailable",
+    });
+    authority = "verified_workflow_isolated";
+    const { path: _isolated, ...unplanned } = request("unplanned");
+    assert.deepEqual(await queue().land(unplanned), {
+      status: "blocked",
+      reason: "workflow_permission_required",
+    });
+    await assert.rejects(
+      queue().land(request("speculative", { mode: "speculative", candidateSha: batch })),
+      /Invalid queue landing request/u,
+    );
+
+    // A token GitHub would not grant exactly, or no workflow transport at all, fails closed.
+    const unavailable = openWorkflowLanding;
+    openWorkflowLanding = async () => {
+      throw new QueueWorkflowLandingTokenRejected();
+    };
+    assert.deepEqual(await queue().land(request("rejected")), {
+      status: "not_ready",
+      reason: "workflow_permission_unavailable",
+    });
+    openWorkflowLanding = undefined;
+    assert.deepEqual(await queue().land(request("missing")), {
+      status: "not_ready",
+      reason: "workflow_permission_unavailable",
+    });
+    assert.deepEqual(github.updates, []);
+    assert.deepEqual(ledger.listUnresolvedOutbox(repositoryId), []);
+    assert.equal(opened, 0);
+
+    openWorkflowLanding = unavailable;
+    github.beforeUpdate = () => {
+      const [intent] = ledger.listUnresolvedOutbox(repositoryId);
+      assert.equal(intent?.status, queueOutboxStatuses.pending);
+      assert.equal(
+        intent?.payloadJson,
+        JSON.stringify({
+          mode: "fast_path",
+          path: "workflow_isolated",
+          members: [{ prNumber: 7, headSha: head }],
+        }),
+      );
+    };
+    assert.deepEqual(await queue().land(request("isolated")), {
+      status: "landed",
+      intentId: `land:${repositoryId}:isolated`,
+      landedSha: head,
+      path: "workflow_isolated",
+    });
+    assert.equal(opened, 1);
+    const landed = [{ ref: main, beforeOid: base, afterOid: head, force: false }];
+    assert.deepEqual(workflowUpdates, landed);
+    assert.deepEqual(github.updates, landed);
+    // A retry reports the recorded landing without minting another workflow token.
+    assert.equal((await queue().land(request("isolated"))).status, "landed");
+    assert.equal(opened, 1);
+  });
+});
+
+test("the fast path tells a head behind the base from unreadable ancestry", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    github.pull(7, head);
+    github.green(head);
+    const members = [{ prNumber: 7, headSha: head }];
+    const select = () =>
+      lander(ledger, github).selectFastPath({ targetBranch: "main", baseSha: base, members });
+    assert.deepEqual(await select(), { eligible: false, reason: "behind_base" });
+    github.contains = async () => {
+      throw new Error("GitHub compare is unavailable");
+    };
+    assert.deepEqual(await select(), { eligible: false, reason: "ancestry_unreadable" });
+  });
+});
+
+test("a lost isolated workflow landing reconciles with its path and landed head", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    github.pull(7, head);
+    github.descends(head, base);
+    github.green(head);
+    github.updateFailure = "after_apply";
+    const queue = new QueueLander({
+      repositoryId,
+      ledger,
+      transport: github,
+      observer: github,
+      now: () => 5_000,
+      verifyAuthority: async () => "verified_workflow_isolated",
+      openWorkflowLanding: async () => github,
+    });
+    const intentId = `land:${repositoryId}:lost`;
+    const pending = await queue.land({
+      batchId: "lost",
+      targetBranch: "main",
+      baseSha: base,
+      candidateSha: head,
+      mode: "fast_path",
+      members: [{ prNumber: 7, headSha: head }],
+      path: queueWorkflowIsolatedPath,
+    });
+    assert.deepEqual(pending, { status: "receipt_pending", intentId });
+    assert.deepEqual(queueLandingLogFields(pending, queueWorkflowIsolatedPath), {
+      status: "receipt_pending",
+      landingPath: "workflow_isolated",
+    });
+    const { outcomes } = await queue.reconcile();
+    assert.deepEqual(outcomes, [
+      { status: "landed", intentId, landedSha: head, path: "workflow_isolated" },
+    ]);
+    // The reconciled log line names the path and the landed head without the caller's help.
+    assert.deepEqual(queueLandingLogFields(outcomes[0]), {
+      status: "landed",
+      landingPath: "workflow_isolated",
+      exactHead: head,
+    });
+    assert.deepEqual(
+      queueLandingLogFields({ status: "landed", intentId: "other", landedSha: batch }),
+      { status: "landed" },
+    );
+    assert.equal(queueLandingLogFields("landed"), null);
+    assert.equal(queueLandingLogFields({ status: 1 }), null);
+  });
+});
+
 test("the GitHub transport uses GraphQL updateRefs with beforeOid and classifies receipts", async () => {
   const requests: { method: string; url: string; body: unknown; auth: string | null }[] = [];
   let reply = (): Response => Response.json({ data: { updateRefs: { clientMutationId: null } } });
@@ -2142,6 +2440,119 @@ test("live evidence contradicting a reported stack merge resolves it and release
     const landed = await pendingQueue.reconcile();
     assert.equal(landed.ready, true);
     assert.equal((landed.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+  });
+});
+
+test("an isolated workflow stack merges through a freshly minted workflow token", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    const exact = { metadata: "read", contents: "write", workflows: "write" };
+    const github = stackedGitHub();
+    const tokenRequests: unknown[] = [];
+    let granted: Record<string, string> = exact;
+    const requests: { method: string; url: string; body: unknown; auth: string | null }[] = [];
+    const openWorkflowStackLanding = async () => {
+      const token = await new QueueWorkflowLandingTokenProvider({
+        appId: "3",
+        installationId: "17",
+        privateKey,
+        repositoryId,
+        fetch: tokenFetch(granted, tokenRequests),
+      }).token();
+      return new GitHubQueueRefTransport({
+        tokens: { token: async () => `workflow:${token}` },
+        reader: github,
+        owner: "octo",
+        name: "repo",
+        repositoryNodeId: "R_kgDOAbc",
+        fetch: async (target, init = {}) => {
+          requests.push({
+            method: String(init.method),
+            url: String(target),
+            body: init.body === undefined ? null : JSON.parse(String(init.body)),
+            auth: new Headers(init.headers).get("authorization"),
+          });
+          applyStackMerge(github);
+          return Response.json({ status: "merged", details: { message: "", sha: stackMerge } });
+        },
+      });
+    };
+    // The regular stack transport must never carry a workflow change.
+    const standard = new FakeStackMerge();
+    const isolatedLander = (verifyAuthority: QueueLanderOptions["verifyAuthority"]) =>
+      new QueueLander({
+        repositoryId,
+        ledger,
+        transport: github,
+        observer: github,
+        stackTransport: standard,
+        openWorkflowStackLanding,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms;
+        },
+        verifyAuthority,
+      });
+    const isolatedRequest = (batchId: string) =>
+      stackRequest(batchId, { path: queueWorkflowIsolatedPath });
+
+    // A narrower grant ends the attempt before any intent or submission.
+    granted = { metadata: "read", contents: "write" };
+    assert.deepEqual(
+      await isolatedLander(async () => "verified_workflow_isolated").land(
+        isolatedRequest("narrow-grant"),
+      ),
+      { status: "not_ready", reason: "workflow_permission_unavailable" },
+    );
+    assert.equal(ledger.getOutboxIntent(repositoryId, stackIntentId("narrow-grant")), undefined);
+    assert.deepEqual(requests, []);
+
+    // A workflow change not planned as isolated never gets the workflow write; under `block` the
+    // authority refuses it outright.
+    assert.deepEqual(
+      await isolatedLander(async () => "verified_workflow_isolated").land(
+        stackRequest("unplanned"),
+      ),
+      { status: "blocked", reason: "workflow_permission_required" },
+    );
+    assert.deepEqual(
+      await isolatedLander(async () => "workflow_permission_required").land(
+        isolatedRequest("blocked"),
+      ),
+      { status: "blocked", reason: "workflow_permission_required" },
+    );
+
+    granted = exact;
+    tokenRequests.length = 0;
+    const outcome = await isolatedLander(async () => "verified_workflow_isolated").land(
+      isolatedRequest("isolated"),
+    );
+    assert.deepEqual(outcome, {
+      status: "landed",
+      intentId: stackIntentId("isolated"),
+      landedSha: stackMerge,
+      landedOnMovedBase: false,
+      path: queueWorkflowIsolatedPath,
+    });
+    // One token with exactly the workflow grants, used for the one guarded stack merge.
+    assert.deepEqual(tokenRequests, [{ repository_ids: [20002], permissions: exact }]);
+    assert.deepEqual(requests, [
+      {
+        method: "PUT",
+        url: "https://api.github.com/repos/octo/repo/pulls/13/merge-async",
+        body: { sha: layer3, merge_action: "direct_merge", merge_method: "merge" },
+        auth: "Bearer workflow:landing-token",
+      },
+    ]);
+    assert.deepEqual(standard.submissions, []);
+    const intent = ledger.getOutboxIntent(repositoryId, stackIntentId("isolated"));
+    assert.equal(JSON.parse(intent?.payloadJson ?? "{}").path, queueWorkflowIsolatedPath);
+    assert.deepEqual(queueLandingLogFields(outcome), {
+      status: "landed",
+      landingPath: queueWorkflowIsolatedPath,
+      exactHead: stackMerge,
+    });
   });
 });
 

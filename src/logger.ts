@@ -64,6 +64,7 @@ interface LogFields {
   readonly invocationId?: string;
   readonly publicationId?: string;
   readonly exactHead?: string;
+  readonly landingPath?: string;
   readonly state?: string;
   readonly reasonCode?: string;
   readonly verdict?: string;
@@ -166,6 +167,7 @@ const fieldNames = new Set([
   "invocationId",
   "publicationId",
   "exactHead",
+  "landingPath",
   "state",
   "reasonCode",
   "verdict",

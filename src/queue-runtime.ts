@@ -54,6 +54,8 @@ import {
   QueueEphemeralRefPublisher,
   QueueLander,
   QueueLandingTokenProvider,
+  QueueWorkflowLandingTokenProvider,
+  queueLandingLogFields,
 } from "./queue-landing.js";
 import { QueueRunner } from "./queue-runner.js";
 import {
@@ -582,8 +584,11 @@ async function startRepositoryQueue(
     canary?: CanaryQueueRunner;
     active?: ActiveQueueRunner;
   } = { shadow: new ShadowQueueRunner(resources) };
-  const logLanding = (status: string) =>
-    logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
+  const logLanding = (fields: ReturnType<typeof queueLandingLogFields>) => {
+    if (fields !== null) {
+      logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, ...fields });
+    }
+  };
   const actionsCancelApi = createQueueActionsCancelApi({
     appId: config.appId,
     installationId: config.installationId,
@@ -604,13 +609,32 @@ async function startRepositoryQueue(
       privateKey,
       repositoryId,
     });
+    const reader = createGitHubQueueRefReader(api, root);
+    const repositoryNodeId = identity.repositoryNodeId;
     const transport = new GitHubQueueRefTransport({
       tokens,
-      reader: createGitHubQueueRefReader(api, root),
+      reader,
       owner: config.owner,
       name: config.name,
-      repositoryNodeId: identity.repositoryNodeId,
+      repositoryNodeId,
     });
+    const workflowTokens = new QueueWorkflowLandingTokenProvider({
+      appId: config.appId,
+      installationId: config.installationId,
+      privateKey,
+      repositoryId,
+    });
+    // Each isolated workflow landing mints its own token for its one ref update or stack merge.
+    const openWorkflowTransport = async () => {
+      const token = await workflowTokens.token();
+      return new GitHubQueueRefTransport({
+        tokens: { token: async () => token },
+        reader,
+        owner: config.owner,
+        name: config.name,
+        repositoryNodeId,
+      });
+    };
     lander = new QueueLander({
       repositoryId,
       ledger: repository,
@@ -619,6 +643,8 @@ async function startRepositoryQueue(
       signal,
       observer: createGitHubQueueLandingObserver(api, root),
       verifyAuthority: (request) => runner.verifyLandingAuthority(request),
+      openWorkflowLanding: openWorkflowTransport,
+      openWorkflowStackLanding: openWorkflowTransport,
     });
     const refPublisher = new QueueEphemeralRefPublisher(transport, {
       push: createGitQueueRefPush({
@@ -669,7 +695,7 @@ async function startRepositoryQueue(
       ...resources,
       lander,
       speculation,
-      onLanding: ({ status }) => logLanding(status),
+      onLanding: (outcome, path) => logLanding(queueLandingLogFields(outcome, path)),
     });
   }
   const commands = new QueueCommandLedger();
@@ -713,16 +739,7 @@ async function startRepositoryQueue(
       : {
           landingReconciler: lander,
           onLandingReconciled: (outcomes: readonly unknown[]) => {
-            for (const outcome of outcomes) {
-              if (
-                typeof outcome === "object" &&
-                outcome !== null &&
-                "status" in outcome &&
-                typeof outcome.status === "string"
-              ) {
-                logLanding(outcome.status);
-              }
-            }
+            for (const outcome of outcomes) logLanding(queueLandingLogFields(outcome));
           },
         }),
     queuePolicy: new QueueExactBasePolicy({

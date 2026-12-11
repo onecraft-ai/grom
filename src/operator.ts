@@ -271,6 +271,20 @@ export async function runDoctor(
       );
     }
   }
+  // Isolated workflow landings need the App's opt-in `workflows` grant, which the default App
+  // manifest does not request; it is checked only for instances that enable them.
+  const workflowLanding = instanceConfig.queue?.workflowChanges === "isolated";
+  const requireWorkflowGrant = (
+    permissions: Readonly<Record<string, string>>,
+    installationId: string,
+  ) => {
+    if (workflowLanding && permissions.workflows !== "write") {
+      throw new Error(
+        `GitHub App permission workflows:write is required for installation ${installationId} because queue.workflowChanges is isolated`,
+      );
+    }
+  };
+  requireWorkflowGrant(token.permissions, configuration.githubInstallationId);
   const additionalQueueInstallations = new Set(
     queueConfigs
       .map(({ installationId }) => installationId)
@@ -287,6 +301,7 @@ export async function runDoctor(
         `GitHub App permission issues:write is required for queue installation ${installationId}`,
       );
     }
+    requireWorkflowGrant(queueToken.permissions, installationId);
   }
   const api = new InstallationGitHubRestApi(provider);
   const repositoryResults: Array<{
@@ -505,6 +520,7 @@ export async function runDoctor(
     ready: true,
     app: identity,
     permissions: requiredPermissions,
+    ...(workflowLanding ? { workflowLanding: { permission: "workflows:write" } } : {}),
     repositories: repositoryResults,
     ...(queue === undefined ? {} : { queue }),
     ...(warnings.length === 0 ? {} : { warnings }),

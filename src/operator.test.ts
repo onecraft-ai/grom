@@ -659,6 +659,37 @@ for (const permission of ["statuses", "actions"]) {
   });
 }
 
+test("doctor checks workflows:write only when the instance opts in to isolated workflow landings", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const granted: Record<string, string | undefined> = {};
+  prepareDoctor(t, directory, granted);
+  const environment = {
+    ...queueEnvironment(directory),
+    OPENAI_API_KEY: undefined,
+    ANTHROPIC_API_KEY: undefined,
+  };
+  // The default `block` keeps today's permission set: no workflow grant is expected or reported.
+  const blocked = (await runDoctor(environment)) as Record<string, unknown>;
+  assert.equal(blocked.ready, true);
+  assert.equal("workflowLanding" in blocked, false);
+  assert.equal(JSON.stringify(blocked).includes("workflows"), false);
+
+  appendFileSync(join(directory, "grom.yaml"), "  workflowChanges: isolated\n");
+  await assert.rejects(
+    runDoctor(environment),
+    new Error(
+      "GitHub App permission workflows:write is required for installation 100000001 because queue.workflowChanges is isolated",
+    ),
+  );
+  granted.workflows = "read";
+  await assert.rejects(runDoctor(environment), /workflows:write is required/u);
+  granted.workflows = "write";
+  const isolated = (await runDoctor(environment)) as Record<string, unknown>;
+  assert.equal(isolated.ready, true);
+  assert.deepEqual(isolated.workflowLanding, { permission: "workflows:write" });
+});
+
 test("doctor checks issues:write across all distinct queue installations and names failing installation", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

@@ -7,12 +7,14 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { defaultGromConfig } from "./grom-config.js";
+import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
+import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import { openQueueRepository, verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
 test("a fast-path candidate that is refused or out of attempts never stalls the next one", async (t) => {
@@ -130,6 +132,40 @@ speculativeQueueScenario("fast_land");
 speculativeQueueScenario("fast_opt_out");
 speculativeQueueScenario("speculative_opt_out");
 speculativeQueueScenario("workflow");
+speculativeQueueScenario("workflow_isolated");
+speculativeQueueScenario("workflow_isolated_behind");
+speculativeQueueScenario("workflow_isolated_canary");
+speculativeQueueScenario("workflow_isolated_mixed");
+speculativeQueueScenario("workflow_barrier");
+speculativeQueueScenario("workflow_barrier_batch");
+speculativeQueueScenario("workflow_barrier_bound");
+speculativeQueueScenario("workflow_barrier_behind");
+speculativeQueueScenario("workflow_barrier_failed");
+speculativeQueueScenario("workflow_barrier_moved");
+speculativeQueueScenario("workflow_barrier_block");
+speculativeQueueScenario("workflow_barrier_unapproved");
+speculativeQueueScenario("workflow_barrier_refused_approval");
+speculativeQueueScenario("workflow_barrier_refused_mergeability");
+speculativeQueueScenario("workflow_barrier_exhausted");
+speculativeQueueScenario("workflow_barrier_refused_behind");
+speculativeQueueScenario("workflow_barrier_refused_checks");
+speculativeQueueScenario("workflow_barrier_transient_approvals");
+speculativeQueueScenario("workflow_barrier_transient_ancestry");
+speculativeQueueScenario("workflow_barrier_transient_token");
+speculativeQueueScenario("workflow_barrier_transient_mergeability");
+speculativeQueueScenario("workflow_barrier_sticky_reviews");
+speculativeQueueScenario("workflow_barrier_sticky_permission");
+speculativeQueueScenario("workflow_barrier_sticky_ci");
+speculativeQueueScenario("workflow_barrier_unreadable_first");
+speculativeQueueScenario("workflow_barrier_no_revival");
+speculativeQueueScenario("workflow_barrier_matrix_closed");
+speculativeQueueScenario("workflow_barrier_matrix_retargeted");
+speculativeQueueScenario("workflow_barrier_matrix_unlabeled");
+speculativeQueueScenario("workflow_barrier_matrix_tip_moved");
+speculativeQueueScenario("workflow_barrier_matrix_mirror_unavailable");
+speculativeQueueScenario("workflow_barrier_matrix_pull_unreadable");
+speculativeQueueScenario("workflow_barrier_matrix_targeted_wake");
+speculativeQueueScenario("workflow_barrier_matrix_restart");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
 speculativeQueueScenario("hung");
@@ -472,6 +508,8 @@ test("fast-path skips merge_conflict and github_merge_blocked candidates, and sp
         attemptRead: async (_gap, op) => op(),
         requestWake: () => {},
         verifySpeculation: async () => true,
+        holdWorkflowBarrier: () => {},
+        ledgerWorkflowBarrier: () => [],
       });
       const finished = repo.getBatch(repoKey, batchId)?.batch;
       assert.equal(finished?.state, "cancelled");
@@ -669,8 +707,15 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
       attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
       requestWake: () => {},
       verifySpeculation: async (checkBase: string) => checkBase === targetTip,
+      holdWorkflowBarrier: () => {},
+      ledgerWorkflowBarrier: () => [],
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items }),
+      prepareCandidates: async () => ({
+        paths: items,
+        candidates: items,
+        isolated: [],
+        barrier: [],
+      }),
     };
   };
 
@@ -716,7 +761,11 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
 // others are based on the branch below them. Only the top carries the queue label.
 async function setupStackRepo(
   root: string,
-  options: { readonly mode: QueuePolicy["mode"]; readonly workflowLayer?: number },
+  options: {
+    readonly mode: QueuePolicy["mode"];
+    readonly workflowLayer?: number;
+    readonly workflowChanges?: QueuePolicy["workflowChanges"];
+  },
 ) {
   const work = join(root, "work");
   const remote = join(root, "remote.git");
@@ -896,6 +945,7 @@ async function setupStackRepo(
         enabled: true,
         mode: options.mode,
         checkRun: { enabled: true },
+        workflowChanges: options.workflowChanges ?? "block",
       }),
     },
     commands: new QueueCommandLedger(),
@@ -1087,7 +1137,7 @@ test("stacks are reported but never assembled or published outside active mode",
   }
 });
 
-test("a stack whose prefix touches workflows is refused before any landing", async (t) => {
+test("a stack whose prefix touches workflows is refused under `block`", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "queue-active-stack-workflow-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const stack = await setupStackRepo(root, { mode: "active", workflowLayer: 2 });
@@ -1099,4 +1149,133 @@ test("a stack whose prefix touches workflows is refused before any landing", asy
   } finally {
     await stack.close();
   }
+});
+
+test("a stack whose prefix touches workflows lands on the isolated path under `isolated`", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-isolated-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, {
+    mode: "active",
+    workflowLayer: 2,
+    workflowChanges: "isolated",
+  });
+  try {
+    await stack.cycle();
+    assert.deepEqual(stack.readiness(), { 1: "eligible", 2: "eligible", 3: "eligible" });
+    assert.equal(stack.landings.length, 1);
+    const [landing] = stack.landings;
+    assert.equal(landing?.mode, "stack");
+    assert.equal(landing?.path, queueWorkflowIsolatedPath);
+    assert.equal(landing?.candidateSha, stack.heads.get(3));
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a held workflow barrier keeps a ready stack from landing until it is released", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-barrier-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+  const base = "a".repeat(40);
+  const workflowHead = "d".repeat(40);
+  const candidate = (prNumber: number, headSha: string, cohortLane: string) => ({
+    id: `item-${String(prNumber)}`,
+    repositoryId: "61",
+    prNumber,
+    generation: 1,
+    headSha,
+    baseRef: "main",
+    state: "queued" as const,
+    laneKey: "fifo",
+    priority: 0,
+    eligibleAtMs: 1_000,
+    enqueuedAtMs: 1_000,
+    bypassCount: 0,
+    stateVersion: 1,
+    terminalReason: null,
+    terminalAtMs: null,
+    simulated: true,
+    barrier: false,
+    cohortLane,
+    fastPathAllowed: true,
+  });
+  // An isolated workflow pull request waiting on its own mergeability holds the barrier.
+  const workflowMember = {
+    ...candidate(5, workflowHead, queueWorkflowIsolatedPath),
+    barrier: true,
+  };
+  const members = [
+    { prNumber: 11, headSha: "1".repeat(40) },
+    { prNumber: 12, headSha: "2".repeat(40) },
+  ];
+  const stackCandidate = {
+    top: candidate(12, "2".repeat(40), "stack:4"),
+    stackNumber: 4,
+    members,
+  };
+  const landings: QueueLandingRequest[] = [];
+  const selections: number[] = [];
+  const active = new ActiveQueueRunner({
+    repositoryId: 61,
+    repository,
+    targetRef: "main",
+    lander: {
+      async selectFastPath(input) {
+        selections.push(...input.members.map(({ prNumber }) => prNumber));
+        return { eligible: false, reason: "mergeability_pending" };
+      },
+      async land(request) {
+        landings.push(request);
+        return { status: "landed", intentId: "stack-intent", landedSha: request.candidateSha };
+      },
+    },
+    speculation: {
+      advance: async () => assert.fail("a held or landed cycle starts no speculation"),
+    } as never,
+  });
+  const cycle = (held: boolean) => {
+    const detail: Record<string, unknown> = {};
+    return {
+      detail,
+      value: {
+        baseSha: base,
+        policy: {
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active" as const,
+          workflowChanges: "isolated" as const,
+        },
+        startedAtMs: 1_000,
+        detail,
+        attemptRead: async <T>(_gap: string, operation: () => Promise<T>) => operation(),
+        requestWake: () => {},
+        prepareCandidates: async () => ({
+          candidates: [],
+          paths: [],
+          isolated: held ? [workflowMember] : [],
+          barrier: held ? [{ prNumber: 5, headSha: workflowHead, untilMs: 60_000 }] : [],
+          stacks: [stackCandidate],
+        }),
+        ledgerWorkflowBarrier: () => [],
+        holdWorkflowBarrier: () => {},
+        noteStackLanding: () => {},
+      },
+    };
+  };
+
+  // While the barrier holds, only its member is offered the fast path: the stack waits.
+  const heldCycle = cycle(true);
+  await active.advance(heldCycle.value as never);
+  assert.deepEqual(selections, [5]);
+  assert.equal(landings.length, 0);
+  assert.deepEqual(heldCycle.detail.stacksHeld, { reason: "workflow_barrier", stacks: [4] });
+
+  // Once the barrier ends, the stack lands as one unit.
+  const released = cycle(false);
+  await active.advance(released.value as never);
+  assert.equal(landings.length, 1);
+  assert.equal(landings[0]?.mode, "stack");
+  assert.deepEqual(landings[0]?.members, members);
+  assert.equal(released.detail.stacksHeld, undefined);
 });
