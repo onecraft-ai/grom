@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-11
+
+### Upgrade Notes
+- The queue ledger gains append-only migration `0008_queue_outbox_receipts` (applied at open). Back up `grom-queue.sqlite` before the rollout: an older image cannot open the migrated ledger.
+- The new `queue.workflowChanges: isolated` mode needs the GitHub App installation's optional **Workflows: write** permission. With the default `block`, no permission change is needed.
+- Landing native stacks needs nothing new: `merge-async` uses the existing `contents: write` landing token.
+
 ### Added
 - **GROM Queue lands native GitHub stacked pull requests (#218):**
   - A pull request's queue base is its native stack's trunk (`stack.base.ref`), so stacked members based on a parent branch are observed, opted in, approved under the trunk's policy, and tracked like other pull requests. Open pull requests are listed without a base filter so upper layers are found.
