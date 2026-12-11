@@ -2447,6 +2447,88 @@ test("live evidence contradicting a reported stack merge resolves it and release
   });
 });
 
+test("an unreadable stack merge receipt falls back to the live top pull request", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    // Leaves an intent with a stored receipt that GitHub still reported pending.
+    const pendingIntent = async (batchId: string) => {
+      const github = stackedGitHub();
+      const merges = new FakeStackMerge();
+      const queue = stackLander(ledger, github, merges, clock);
+      assert.equal((await queue.land(stackRequest(batchId))).status, "receipt_pending");
+      assert.equal(
+        ledger.getOutboxIntent(repositoryId, stackIntentId(batchId))?.receiptRef,
+        "merge-uuid-1",
+      );
+      return { github, merges, queue };
+    };
+
+    // The receipt read fails in every way a write-path read can, yet the top shows merged.
+    for (const [name, failure] of [
+      ["token-mint", () => new QueueLandingTokenRejected()],
+      ["forbidden", () => new Error("GitHub stack merge read failed with HTTP 403")],
+      ["unknown-status", () => new Error("Invalid GitHub merge result")],
+    ] as const) {
+      const { github, merges, queue } = await pendingIntent(name);
+      applyStackMerge(github);
+      merges.results.push(() => {
+        throw failure();
+      });
+      const reconciled = await queue.reconcile();
+      assert.equal(reconciled.ready, true, name);
+      assert.equal(
+        (reconciled.outcomes[0] as { status?: unknown } | undefined)?.status,
+        "landed",
+        name,
+      );
+    }
+
+    // GitHub dropped the result (404 or 410) and the top was closed unmerged: not applied.
+    {
+      const { github, merges, queue } = await pendingIntent("closed-unmerged");
+      github.pull(13, layer3, { baseRef: "layer-2", stack: stackOf(3), open: false });
+      merges.results.push(null);
+      assert.deepEqual((await queue.reconcile()).outcomes, [
+        { status: "not_applied", intentId: stackIntentId("closed-unmerged") },
+      ]);
+    }
+
+    // GitHub still reports the request pending while the top is open: it may yet merge.
+    {
+      const { github, merges, queue } = await pendingIntent("still-pending");
+      clock.now += queueStackMergeReceiptGraceMs;
+      merges.results.push({ status: "pending", receiptRef: "merge-uuid-1" });
+      assert.equal((await queue.reconcile()).ready, false);
+      // A pending report on GitHub does not hide a top that already merged.
+      applyStackMerge(github);
+      merges.results.push({ status: "pending", receiptRef: "merge-uuid-1" });
+      const reconciled = await queue.reconcile();
+      assert.equal(reconciled.ready, true);
+      assert.equal((reconciled.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+    }
+
+    // Only unreadable poller evidence keeps the receipt pending.
+    {
+      const { github, merges, queue } = await pendingIntent("poller-unreadable");
+      applyStackMerge(github);
+      const top = github.pulls.get(13);
+      github.pulls.delete(13);
+      merges.results.push(() => {
+        throw new Error("GitHub stack merge read failed with HTTP 401");
+      });
+      assert.equal((await queue.reconcile()).ready, false);
+      if (top !== undefined) github.pulls.set(13, top);
+      merges.results.push(() => {
+        throw new Error("GitHub stack merge read failed with HTTP 401");
+      });
+      const reconciled = await queue.reconcile();
+      assert.equal(reconciled.ready, true);
+      assert.equal((reconciled.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+    }
+  });
+});
+
 test("an isolated workflow stack merges through a freshly minted workflow token", async () => {
   await withLedger(async (open) => {
     const ledger = await open();
@@ -2647,6 +2729,12 @@ test("GitHub's stack merge transport sends the exact guarded request and classif
   );
   reply = () => Response.json({ message: "Not Found" }, { status: 404 });
   assert.equal(await transport.readStackMerge(13, "u-2"), null);
+  reply = () => Response.json({ message: "Gone" }, { status: 410 });
+  assert.equal(await transport.readStackMerge(13, "u-2"), null);
+  reply = () => Response.json({ message: "Forbidden" }, { status: 403 });
+  await assert.rejects(transport.readStackMerge(13, "u-2"), /HTTP 403/u);
+  reply = () => Response.json({ status: "queued_somewhere", details: { message: "" } });
+  await assert.rejects(transport.readStackMerge(13, "u-2"), /Invalid GitHub merge result/u);
   reply = () => new Response("", { status: 500 });
   await assert.rejects(transport.readStackMerge(13, "u-2"), /HTTP 500/u);
   await assert.rejects(transport.readStackMerge(13, "../escape"), /Invalid/u);

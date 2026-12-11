@@ -482,7 +482,8 @@ export class GitHubQueueRefTransport implements QueueRefTransport, QueueStackMer
       `${this.#root}/pulls/${prNumber}/merge-async/${receiptRef}`,
       { method: "GET" },
     );
-    if (response.status === 404) return null;
+    // GitHub drops a request's result after 24 hours; 410 says the same thing as 404.
+    if (response.status === 404 || response.status === 410) return null;
     if (response.status !== 200) {
       throw new Error(`GitHub stack merge read failed with HTTP ${response.status}`);
     }
@@ -1544,24 +1545,29 @@ export class QueueLander {
     return carried ? { status: "confirmed" } : { status: "preempted", tip };
   }
 
-  // Classifies a stack merge intent from GitHub's stored result, or, without a readable one,
-  // from the live top pull request and target.
+  // Classifies a stack merge intent. GitHub's stored result for the receipt is the first, optional
+  // evidence: reading it needs the write-scoped landing token. A final `merged` or `failed` result
+  // decides. Anything else, including an unreadable or unclassifiable result or a token that can
+  // no longer be minted, falls back to the live top pull request and target. Those reads go
+  // through the read-only poller, so the intent stays resolvable after write access is revoked.
   async #settleStack(intent: QueueOutboxRecord): Promise<QueueLandingOutcome> {
     const { members } = queueStackIntentPayload(intent);
     const top = members.at(-1);
     if (top === undefined) return this.#receiptPending(intent);
     const transport = this.#stackTransport;
+    let stillPending = false;
     if (intent.receiptRef !== null && transport !== undefined) {
-      let result: QueueStackMergeResult | null;
+      let result: QueueStackMergeResult | null = null;
       try {
         result = await transport.readStackMerge(top.prNumber, intent.receiptRef);
       } catch {
-        return this.#receiptPending(intent);
+        result = null;
       }
-      // `enqueued` is final for GitHub's own merge queue; the live pull request decides then.
-      if (result !== null && result.status !== "enqueued") {
+      if (result?.status === "merged" || result?.status === "failed") {
         return this.#followStackMerge(intent, result, false);
       }
+      // `enqueued` is final for GitHub's own merge queue; the live pull request decides then.
+      stillPending = result?.status === "pending";
     }
     let live: QueueLandingMemberState;
     try {
@@ -1575,9 +1581,12 @@ export class QueueLander {
         ? this.#receiptPending(intent)
         : this.#confirmStackLanding(intent, landedSha);
     }
+    // An open top may still be merged by a request GitHub reports pending or that is within grace;
+    // a closed unmerged top was never merged by this landing.
     if (
       live.open &&
-      (intent.status === queueOutboxStatuses.pending ||
+      (stillPending ||
+        intent.status === queueOutboxStatuses.pending ||
         this.#now() - intent.updatedAtMs < queueStackMergeReceiptGraceMs)
     ) {
       return this.#receiptPending(intent);
