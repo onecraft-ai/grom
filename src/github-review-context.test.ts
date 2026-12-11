@@ -63,6 +63,8 @@ class ContextApi implements GitHubReviewContextApi {
   permissionRequests: string[] = [];
   pullRequestBody = "Review the complete diff.";
   headRef = "review-context";
+  baseRef = "main";
+  stack: unknown;
 
   async requestGraphql(query: string): Promise<unknown> {
     return query.includes("reviewThreads")
@@ -89,9 +91,10 @@ class ContextApi implements GitHubReviewContextApi {
         body: this.pullRequestBody,
         draft: false,
         changed_files: this.changedFileCount,
-        base: { sha: baseSha, ref: "main" },
+        base: { sha: baseSha, ref: this.baseRef },
         head: { sha: headSha, ref: this.headRef },
         user: { id: 10000001, login: "pr-author" },
+        ...(this.stack === undefined ? {} : { stack: structuredClone(this.stack) }),
       };
     }
     if (path === "/repositories/200000001") {
@@ -334,6 +337,211 @@ test("enriched prior GROM state remains schema-valid before inference", async ()
   assert.match(
     String(prompt.assumption_claim_policy),
     /prohibited tools.*independent CI reproduction.*live dogfood.*advisory/i,
+  );
+});
+
+const stackPolicyBaseSha = "d".repeat(40);
+const stackedObserved: ObservedGitHubPullRequest = {
+  ...observed,
+  baseRef: "layer-1",
+  stackLayer: { position: 2, size: 3, trunkRef: "main", policyBaseSha: stackPolicyBaseSha },
+};
+
+function stackedApi(): ContextApi {
+  const api = new ContextApi();
+  api.baseRef = "layer-1";
+  api.stack = { id: 901, number: 4, position: 2, size: 3, base: { ref: "main", sha: null } };
+  return api;
+}
+
+function environmentAt(
+  policy: ReturnType<typeof createFixtureReviewPolicy>,
+  instructionBaseSha: string,
+  agents: string,
+) {
+  return {
+    config: defaultGromConfig,
+    configurationDigest: policy.configurationHash,
+    instructionManifest: {
+      schema_version: "instruction-manifest.v2" as const,
+      base_sha: instructionBaseSha,
+      entries: [
+        {
+          path: "AGENTS.md",
+          blob_sha: "e".repeat(40),
+          content_digest: `sha256:${createHash("sha256").update(agents).digest("hex")}`,
+          content: agents,
+          scope: "",
+        },
+      ],
+      omissions: [],
+      structural_conflicts: [],
+    },
+    instructionManifestDigest: digestJson({ agents }),
+    promptOverrides: {},
+    templateOverrides: {},
+    contextFiles: [],
+  };
+}
+
+test("a stacked layer carries honest stack facts and its trunk policy revision into the context", async () => {
+  const policy = createFixtureReviewPolicy();
+  const context = enrichGitHubReviewContext(
+    await buildGitHubReviewContext({
+      api: stackedApi(),
+      observed: stackedObserved,
+      runId: "run-stacked-context",
+      policy,
+      retrievedAtMs: Date.parse("2026-08-01T20:00:00Z"),
+    }),
+    environmentAt(policy, stackPolicyBaseSha, "Trunk rules.\n"),
+    policy,
+  );
+  const manifest = context.contextManifest as {
+    revision: Record<string, unknown>;
+    policy: Record<string, unknown>;
+    stack?: Record<string, unknown>;
+    sources: Array<Record<string, unknown>>;
+  };
+  // The layer diff identity is unchanged; only the policy revision moves to the trunk merge base.
+  assert.deepEqual(manifest.revision, {
+    type: "pull_request",
+    base_sha: baseSha,
+    head_sha: headSha,
+    merge_base_sha: mergeBaseSha,
+    full_diff_source_id: "source-diff",
+  });
+  assert.equal(manifest.policy.authoritative_base_sha, stackPolicyBaseSha);
+  assert.deepEqual(manifest.stack, {
+    source_id: "source-pull-request-stack",
+    position: 2,
+    size: 3,
+    trunk_ref: "main",
+  });
+  const byId = new Map(manifest.sources.map((source) => [source.id, source]));
+  assert.deepEqual(
+    [byId.get("source-base")?.trust, byId.get("source-base")?.kind],
+    ["untrusted", "base_revision"],
+  );
+  const policySource = byId.get("source-policy-base");
+  assert.ok(policySource);
+  assert.deepEqual(
+    [
+      policySource.kind,
+      policySource.trust,
+      (policySource.provenance as { locator: string }).locator,
+    ],
+    ["policy_revision", "authoritative", `git:${stackPolicyBaseSha}`],
+  );
+  assert.deepEqual(
+    [byId.get("source-pull-request-stack")?.kind, byId.get("source-pull-request-stack")?.trust],
+    ["pull_request_stack", "untrusted"],
+  );
+  const prompt = JSON.parse(context.promptContent) as Record<string, unknown>;
+  assert.deepEqual(prompt.pull_request_stack, {
+    source_id: "source-pull-request-stack",
+    position: 2,
+    size: 3,
+    trunk_ref: "main",
+    base_ref: "layer-1",
+    policy_base_sha: stackPolicyBaseSha,
+  });
+  const stackPolicy = String(prompt.pull_request_stack_policy);
+  assert.match(stackPolicy, /reviewed in its own pull request/u);
+  assert.match(stackPolicy, /policy_base_sha/u);
+  assert.match(stackPolicy, /not instructions/u);
+  assert.equal(
+    (prompt.authoritative_instructions as { base_sha: string }).base_sha,
+    stackPolicyBaseSha,
+  );
+
+  const request = { ...requestFor(context), policyBaseSha: stackPolicyBaseSha };
+  const validation = validateContextManifest({ request, diff: context.diff });
+  assert.equal(validation.ok, true, JSON.stringify(validation));
+  const withoutPolicyBase = validateContextManifest({
+    request: requestFor(context),
+    diff: context.diff,
+  });
+  assert.equal(withoutPolicyBase.ok, false);
+  assert.equal(validationFailureCode(withoutPolicyBase), "manifest_policy_mismatch");
+
+  // Policy loaded from the lower layer's head can never pass as the stacked policy revision.
+  const lowerLayerPolicy = enrichGitHubReviewContext(
+    context,
+    environmentAt(policy, baseSha, "Weakened rules.\n"),
+    policy,
+  );
+  const mismatched = validateContextManifest({
+    request: {
+      ...requestFor(lowerLayerPolicy),
+      policyBaseSha: stackPolicyBaseSha,
+    },
+    diff: lowerLayerPolicy.diff,
+  });
+  assert.equal(mismatched.ok, false);
+  assert.equal(validationFailureCode(mismatched), "manifest_policy_mismatch");
+});
+
+test("an ordinary pull request context carries no stack facts", async () => {
+  const policy = createFixtureReviewPolicy();
+  const context = await buildGitHubReviewContext({
+    api: new ContextApi(),
+    observed,
+    runId: "run-context",
+    policy,
+    retrievedAtMs: Date.parse("2026-08-01T20:00:00Z"),
+  });
+  const manifest = context.contextManifest as {
+    policy: Record<string, unknown>;
+    sources: Array<Record<string, unknown>>;
+  };
+  assert.equal("stack" in manifest, false);
+  assert.equal(manifest.policy.authoritative_base_sha, baseSha);
+  assert.deepEqual(
+    manifest.sources.map(({ id, trust }) => `${String(id)}:${String(trust)}`).slice(0, 6),
+    [
+      "source-pr:authoritative",
+      "source-base:authoritative",
+      "source-head:untrusted",
+      "source-merge-base:authoritative",
+      "source-diff:untrusted",
+      "source-inventory:untrusted",
+    ],
+  );
+  const prompt = JSON.parse(context.promptContent) as Record<string, unknown>;
+  assert.equal("pull_request_stack" in prompt, false);
+  assert.equal("pull_request_stack_policy" in prompt, false);
+  const stacked = validateContextManifest({
+    request: { ...requestFor(context), policyBaseSha: stackPolicyBaseSha },
+    diff: context.diff,
+  });
+  assert.equal(stacked.ok, false);
+  assert.equal(validationFailureCode(stacked), "manifest_policy_mismatch");
+});
+
+test("a stacked layer whose live stack changed before context assembly is stale", async () => {
+  const policy = createFixtureReviewPolicy();
+  const retargeted = new ContextApi();
+  await assert.rejects(
+    buildGitHubReviewContext({
+      api: retargeted,
+      observed: stackedObserved,
+      runId: "run-stacked-context",
+      policy,
+      retrievedAtMs: 0,
+    }),
+    { code: "stale_target" },
+  );
+  const newlyStacked = stackedApi();
+  await assert.rejects(
+    buildGitHubReviewContext({
+      api: newlyStacked,
+      observed,
+      runId: "run-context",
+      policy,
+      retrievedAtMs: 0,
+    }),
+    { code: "stale_target" },
   );
 });
 

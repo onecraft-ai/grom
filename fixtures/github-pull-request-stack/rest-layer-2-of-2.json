@@ -1,0 +1,11 @@
+{
+  "number": 1108,
+  "base": { "ref": "feature/layer-1" },
+  "stack": {
+    "base": { "ref": "main", "sha": null },
+    "id": 4326283,
+    "number": 1109,
+    "position": 2,
+    "size": 2
+  }
+}

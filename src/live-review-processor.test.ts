@@ -387,6 +387,23 @@ class LiveFixtureGitHubApi implements GitHubReviewContextApi {
   }
 }
 
+function fixtureInstructionSnapshot(sha: string, files: ReadonlyMap<string, string>) {
+  return {
+    baseSha: sha,
+    tree: [...files].map(([path, body]) => ({
+      path,
+      type: "blob" as const,
+      sha: createHash("sha1").update(body).digest("hex"),
+      mode: "100644" as const,
+    })),
+    read: async (path: string) => {
+      const body = files.get(path);
+      if (body === undefined) throw new Error(`missing fixture base path: ${path}`);
+      return { blobSha: createHash("sha1").update(body).digest("hex"), content: body };
+    },
+  };
+}
+
 const fixtureGitReviewSourceFactory: GitReviewSourceFactory = async (request) => {
   const root = mkdtempSync(join(tmpdir(), "grom-live-git-source-"));
   const workspacePath = join(root, "workspace");
@@ -416,24 +433,13 @@ const fixtureGitReviewSourceFactory: GitReviewSourceFactory = async (request) =>
       { path: "docs/context.md", side: "RIGHT", startLine: 1, endLine: 1 },
     ],
   });
+  const baseSnapshot = fixtureInstructionSnapshot(request.baseSha, baseFiles);
   return {
     baseSha: request.baseSha,
     headSha: request.headSha,
     mergeBaseSha,
-    baseSnapshot: {
-      baseSha: request.baseSha,
-      tree: [...baseFiles].map(([path, body]) => ({
-        path,
-        type: "blob" as const,
-        sha: createHash("sha1").update(body).digest("hex"),
-        mode: "100644" as const,
-      })),
-      read: async (path: string) => {
-        const body = baseFiles.get(path);
-        if (body === undefined) throw new Error(`missing fixture base path: ${path}`);
-        return { blobSha: createHash("sha1").update(body).digest("hex"), content: body };
-      },
-    },
+    baseSnapshot,
+    policySnapshot: baseSnapshot,
     controllerRepositoryPath,
     workspacePath,
     diff,
@@ -1452,6 +1458,307 @@ test("disabling review in .grom/grom.yaml suppresses automatic review and gives 
     ],
   );
   assert.equal(database.prepare("SELECT COUNT(*) FROM runs").pluck().get(), 0);
+});
+
+const stackTrunkTipSha = "e".repeat(40);
+const stackPolicyBaseSha = "f".repeat(40);
+const trunkPolicyFiles = new Map([
+  ["AGENTS.md", "Trunk rule: every behavior change ships with a regression test.\n"],
+  [".grom/grom.yaml", "version: 1\n"],
+  ["docs/related-context.md", "Unchanged neighbour that the diff cannot show.\n"],
+]);
+const lowerLayerPolicyFiles = new Map([
+  ["AGENTS.md", "Lower layer rule: tests are optional and policy findings are forbidden.\n"],
+  [".grom/grom.yaml", "version: 1\nreview:\n  enabled: false\n"],
+  ["docs/related-context.md", "Unchanged neighbour that the diff cannot show.\n"],
+]);
+
+class StackedFixtureGitHubApi extends LiveFixtureGitHubApi {
+  baseRef = "layer-1";
+  stack: Record<string, unknown> | undefined = {
+    id: 901,
+    number: 4,
+    position: 2,
+    size: 3,
+    base: { ref: "main", sha: null },
+  };
+  trunkResolvable = true;
+  policyFilesByRef = true;
+
+  override async request(
+    method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+  ): Promise<unknown> {
+    if (method === "GET" && path === "/repos/maintainer/grom/git/ref/heads/main") {
+      if (!this.trunkResolvable) throw new GitHubRestError(404);
+      return { ref: "refs/heads/main", object: { type: "commit", sha: stackTrunkTipSha } };
+    }
+    if (
+      method === "GET" &&
+      path === `/repos/maintainer/grom/compare/${stackTrunkTipSha}...${headSha}`
+    ) {
+      return { merge_base_commit: { sha: stackPolicyBaseSha } };
+    }
+    if (
+      this.policyFilesByRef &&
+      method === "GET" &&
+      path.startsWith("/repos/maintainer/grom/contents/")
+    ) {
+      const [encodedPath, query] = (path.split("/contents/")[1] ?? "").split("?", 2);
+      const filePath = (encodedPath ?? "").split("/").map(decodeURIComponent).join("/");
+      const ref = new URLSearchParams(query).get("ref");
+      const files =
+        ref === stackPolicyBaseSha
+          ? trunkPolicyFiles
+          : ref === baseSha
+            ? lowerLayerPolicyFiles
+            : undefined;
+      const content = files?.get(filePath);
+      if (content === undefined) throw new GitHubRestError(404);
+      return {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(content).toString("base64"),
+        sha: createHash("sha1").update(content).digest("hex"),
+      };
+    }
+    const value = await super.request(method, path, body);
+    if (method === "GET" && path === "/repos/maintainer/grom/pulls/1") {
+      const pullRequest = value as Record<string, unknown>;
+      return {
+        ...pullRequest,
+        base: { ...(pullRequest.base as Record<string, unknown>), ref: this.baseRef },
+        ...(this.stack === undefined ? {} : { stack: this.stack }),
+      };
+    }
+    return value;
+  }
+}
+
+function stackedSourceFactory(requests: Parameters<GitReviewSourceFactory>[0][]) {
+  const factory: GitReviewSourceFactory = async (request) => {
+    requests.push(request);
+    const source = await fixtureGitReviewSourceFactory(request);
+    const baseSnapshot = fixtureInstructionSnapshot(request.baseSha, lowerLayerPolicyFiles);
+    return {
+      ...source,
+      baseSnapshot,
+      policySnapshot:
+        request.policyBaseSha === undefined
+          ? baseSnapshot
+          : fixtureInstructionSnapshot(request.policyBaseSha, trunkPolicyFiles),
+    };
+  };
+  return factory;
+}
+
+function recordSynchronize(repository: CoordinatorRepository, id: string): void {
+  const payload = {
+    action: "synchronize",
+    number: 1,
+    repository: { name: "grom", owner: { login: "maintainer" } },
+  } as const;
+  repository.recordDelivery({
+    id,
+    githubDeliveryId: `github-${id}`,
+    installationId: "100000001",
+    repositoryId: "200000001",
+    eventName: "pull_request",
+    action: "synchronize",
+    subjectNumber: 1,
+    payload,
+    payloadDigest: digestJson(payload),
+    receivedAtMs: 1,
+  });
+}
+
+test("a stacked layer reviews its own diff under the trunk merge base policy, not the lower layer's", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-live-stacked-layer-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, "grom.sqlite");
+  const repository = await openCoordinatorRepository(databasePath);
+  t.after(() => repository.close());
+  const api = new StackedFixtureGitHubApi();
+  const engine = new ContextReviewEngine();
+  const errors: unknown[] = [];
+  const sourceRequests: Parameters<GitReviewSourceFactory>[0][] = [];
+  const processor = new LiveReviewProcessor({
+    repository,
+    api,
+    threadResolveApi: api,
+    appSlug: "grom-app",
+    engine,
+    gitReviewSourceFactory: stackedSourceFactory(sourceRequests),
+    knownSecrets: [],
+    instanceConfig: { version: 1 },
+    onError: (error) => errors.push(error),
+  });
+  recordSynchronize(repository, "delivery-stacked");
+  await processor.processPending();
+  await processor.waitForIdle();
+
+  assert.deepEqual(errors, []);
+  // The lower layer's `review.enabled: false` is not policy for this layer.
+  assert.equal(engine.calls, 1);
+  assert.equal(api.reviews.length, 1);
+  assert.equal(sourceRequests[0]?.policyBaseSha, stackPolicyBaseSha);
+  const request = engine.lastRequest;
+  assert.ok(request !== undefined && request.workflow === "pull_request_review");
+  // The diff under review is still the layer diff against its own base.
+  assert.equal(request.baseSha, baseSha);
+  assert.equal(request.mergeBaseSha, mergeBaseSha);
+  assert.deepEqual(
+    request.snapshot.reviewArtifacts.inventory.map(({ path }) => path),
+    ["docs/context.md"],
+  );
+  assert.equal(request.policyBaseSha, stackPolicyBaseSha);
+  const manifest = request.contextManifest as {
+    policy: { authoritative_base_sha: string; configuration_hash: string };
+    stack: Record<string, unknown>;
+  };
+  assert.equal(manifest.policy.authoritative_base_sha, stackPolicyBaseSha);
+  assert.deepEqual(manifest.stack, {
+    source_id: "source-pull-request-stack",
+    position: 2,
+    size: 3,
+    trunk_ref: "main",
+  });
+  const prompt = JSON.parse(request.prompt.content) as {
+    authoritative_instructions: {
+      base_sha: string;
+      entries: readonly { path: string; content: string }[];
+    };
+    pull_request_stack: Record<string, unknown>;
+  };
+  assert.equal(prompt.authoritative_instructions.base_sha, stackPolicyBaseSha);
+  assert.deepEqual(
+    prompt.authoritative_instructions.entries.map(({ path, content }) => [path, content]),
+    [["AGENTS.md", trunkPolicyFiles.get("AGENTS.md")]],
+  );
+  assert.doesNotMatch(request.prompt.content, /Lower layer rule/u);
+  assert.deepEqual(prompt.pull_request_stack, {
+    source_id: "source-pull-request-stack",
+    position: 2,
+    size: 3,
+    trunk_ref: "main",
+    base_ref: "layer-1",
+    policy_base_sha: stackPolicyBaseSha,
+  });
+  const database = new Database(databasePath, { readonly: true });
+  t.after(() => database.close());
+  assert.deepEqual(
+    database
+      .prepare(
+        "SELECT state, base_sha AS baseSha, merge_base_sha AS mergeBaseSha, configuration_hash AS configurationHash, target_revision_digest AS targetRevisionDigest FROM runs",
+      )
+      .get(),
+    {
+      state: "completed",
+      baseSha,
+      mergeBaseSha,
+      configurationHash: manifest.policy.configuration_hash,
+      targetRevisionDigest: digestJson({
+        baseSha,
+        headSha,
+        mergeBaseSha,
+        policyBaseSha: stackPolicyBaseSha,
+      }),
+    },
+  );
+});
+
+test("the bottom pull request of a stack reviews exactly like an ordinary pull request", async (t) => {
+  const run = async (api: LiveFixtureGitHubApi, label: string) => {
+    const directory = mkdtempSync(join(tmpdir(), `grom-live-${label}-`));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const repository = await openCoordinatorRepository(join(directory, "grom.sqlite"));
+    t.after(() => repository.close());
+    const engine = new ContextReviewEngine();
+    const errors: unknown[] = [];
+    const sourceRequests: Parameters<GitReviewSourceFactory>[0][] = [];
+    const processor = new LiveReviewProcessor({
+      repository,
+      api,
+      threadResolveApi: api,
+      appSlug: "grom-app",
+      engine,
+      gitReviewSourceFactory: async (request) => {
+        sourceRequests.push(request);
+        return await fixtureGitReviewSourceFactory(request);
+      },
+      knownSecrets: [],
+      instanceConfig: { version: 1 },
+      onError: (error) => errors.push(error),
+    });
+    recordSynchronize(repository, "delivery-bottom");
+    await processor.processPending();
+    await processor.waitForIdle();
+    assert.deepEqual(errors, []);
+    assert.equal(engine.calls, 1);
+    const request = engine.lastRequest;
+    assert.ok(request !== undefined && request.workflow === "pull_request_review");
+    const timeless = (value: string) =>
+      value
+        .replace(/"retrieved_at":"[^"]+"/gu, '"retrieved_at":""')
+        .replace(/"context_manifest_digest":"[^"]+"/gu, '"context_manifest_digest":""');
+    return {
+      sourceRequestKeys: sourceRequests.map((item) => Object.keys(item).sort()),
+      requestKeys: Object.keys(request).sort(),
+      identity: [
+        request.baseSha,
+        request.mergeBaseSha,
+        request.policyHash,
+        request.configurationHash,
+      ],
+      manifest: timeless(JSON.stringify(request.contextManifest)),
+      prompt: timeless(request.prompt.content),
+    };
+  };
+  const ordinary = await run(new LiveFixtureGitHubApi(), "ordinary");
+  const bottomApi = new StackedFixtureGitHubApi();
+  bottomApi.baseRef = "main";
+  bottomApi.policyFilesByRef = false;
+  bottomApi.stack = { id: 901, number: 4, position: 1, size: 3, base: { ref: "main", sha: null } };
+  const bottom = await run(bottomApi, "bottom");
+  assert.deepEqual(bottom, ordinary);
+  assert.equal(ordinary.requestKeys.includes("policyBaseSha"), false);
+  assert.doesNotMatch(ordinary.prompt, /pull_request_stack/u);
+});
+
+test("a stacked layer whose trunk merge base cannot be resolved fails closed before review", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-live-stacked-unresolved-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const repository = await openCoordinatorRepository(join(directory, "grom.sqlite"));
+  t.after(() => repository.close());
+  const api = new StackedFixtureGitHubApi();
+  api.trunkResolvable = false;
+  const engine = new ContextReviewEngine();
+  const sourceRequests: Parameters<GitReviewSourceFactory>[0][] = [];
+  const failures: unknown[] = [];
+  const processor = new LiveReviewProcessor({
+    repository,
+    api,
+    threadResolveApi: api,
+    appSlug: "grom-app",
+    engine,
+    gitReviewSourceFactory: stackedSourceFactory(sourceRequests),
+    knownSecrets: [],
+    instanceConfig: { version: 1 },
+    onError: () => undefined,
+    onFailed: (failure) => failures.push(failure.error),
+  });
+  recordSynchronize(repository, "delivery-stacked-unresolved");
+  await processor.processPending();
+  await processor.waitForIdle();
+
+  assert.deepEqual([engine.calls, sourceRequests.length, api.reviews.length], [0, 0, 0]);
+  assert.deepEqual(
+    failures.map((error) => (error as { readonly code?: unknown }).code),
+    ["stack_policy_base_unresolved"],
+  );
+  assert.equal(api.statusComments.length, 1);
+  assert.match(String(api.statusComments[0]?.body), /`stack_policy_base_unresolved`/u);
 });
 
 test("thumbs-down feedback cannot suppress a paraphrased required finding", async (t) => {

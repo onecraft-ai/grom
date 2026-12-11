@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The one landing ref update uses a new `QueueWorkflowLandingTokenProvider`. Each landing mints a fresh repository-scoped token with exactly `metadata: read`, `contents: write`, and `workflows: write`, and the token is never cached. Any other grant ends the landing as `not_ready: workflow_permission_unavailable` before an intent is recorded. The regular landing token and the App manifest still carry no workflow grant.
   - `grom doctor` requires the installation's `workflows: write` permission only when the instance sets `queue.workflowChanges: isolated`. The outbox payload, the `queue.landing` log event (`landingPath`, `exactHead`, including landings resolved by reconciliation), and the landed `grom/queue` Check Run name the `workflow_isolated` path with the landed head.
 
+### Fixed
+- **Stacked PR layers read review policy from the stack trunk, not from the unmerged layer below:**
+  - For a GitHub native stacked PR whose live `stack.base.ref` differs from its base branch, `.grom/grom.yaml`, `AGENTS.md`/`CLAUDE.md` and other instruction roots, `.grom/sources.md`, and CODEOWNERS/dependency context now come from the merge base of the live trunk tip and the PR head (resolved through the GitHub refs and compare APIs, then verified as part of the fetched head history). Previously a lower layer could rewrite or disable review policy for every layer above it before anyone approved that change.
+  - The reviewed diff stays the layer's own merge-base diff, and repository tools still read the exact head. Ordinary PRs and the bottom PR of a stack are unchanged.
+  - The policy revision is bound into the run's configuration hash and the target revision digest, so canonical-review reuse, the pre-inference recheck, and publication fencing treat a moved trunk merge base like a moved base. The review context records it in `context-manifest.v4` (`stack`, `policy_revision` and `pull_request_stack` sources) and gives the model typed stack facts (`pull_request_stack`: position, size, trunk, base branch, policy revision).
+  - An unresolvable policy revision fails closed with `stack_policy_base_unresolved` instead of falling back to the lower layer's head.
+
 ## [0.27.1] - 2026-12-10
 
 ### Fixed

@@ -15,6 +15,12 @@ import type {
   ClaimedPublicationOutbox,
   PublicationAuthorityObservation,
 } from "./storage/repository.js";
+import {
+  gitObjectIdPattern,
+  type PullRequestStackLayer,
+  parsePullRequestStack,
+  stackLayerTrunk,
+} from "./pull-request-stack.js";
 import { GROM_VERSION } from "./version.js";
 
 export class GitHubRestError extends Error {
@@ -257,16 +263,88 @@ interface GitHubPublicationAuthorityOptions {
   readonly configurationHash?: string;
 }
 
+function stackPolicyUnresolved(cause?: unknown): Error & { readonly code: string } {
+  return Object.assign(
+    new Error("the policy revision of the stacked pull request could not be resolved"),
+    { code: "stack_policy_base_unresolved" },
+    cause === undefined ? {} : { cause },
+  );
+}
+
+function fieldsOf(value: unknown): Record<string, unknown> {
+  if (value === null || Array.isArray(value) || typeof value !== "object") {
+    throw stackPolicyUnresolved();
+  }
+  return value as Record<string, unknown>;
+}
+
+// Only GitHub's deterministic answers (the ref or a common history does not exist, or the
+// comparison is refused) prove the policy revision unresolvable. Transient and authority failures
+// (408, 429, 5xx, a 403 secondary rate limit, a network error) surface unchanged, exactly as they
+// would for an ordinary pull request.
+async function stackRequest(api: GitHubRestApi, path: string): Promise<Record<string, unknown>> {
+  try {
+    return fieldsOf(await api.request("GET", path));
+  } catch (error) {
+    if (error instanceof GitHubRestError && [404, 409, 422].includes(error.status)) {
+      throw stackPolicyUnresolved(error);
+    }
+    throw error;
+  }
+}
+
+// The branch below a stacked layer holds unmerged code, so the policy revision is the layer's fork
+// point on the trunk: the merge base of the live trunk tip and the head. The SHA inside the stack
+// object is a snapshot that may be null, so the trunk tip is read live instead. Stack fields:
+// docs.github.com/en/pull-requests/reference/stacked-pull-requests-apis-and-webhooks
+async function resolveStackPolicyBaseSha(
+  api: GitHubRestApi,
+  repositoryPath: string,
+  trunkRef: string,
+  headSha: string,
+): Promise<string> {
+  const ref = await stackRequest(
+    api,
+    `${repositoryPath}/git/ref/heads/${trunkRef.split("/").map(pathSegment).join("/")}`,
+  );
+  const target = fieldsOf(ref.object);
+  const trunkSha = target.sha;
+  if (
+    ref.ref !== `refs/heads/${trunkRef}` ||
+    target.type !== "commit" ||
+    typeof trunkSha !== "string" ||
+    !gitObjectIdPattern.test(trunkSha)
+  ) {
+    throw stackPolicyUnresolved();
+  }
+  const comparison = await stackRequest(
+    api,
+    `${repositoryPath}/compare/${pathSegment(trunkSha)}...${pathSegment(headSha)}`,
+  );
+  const policyBaseSha = fieldsOf(comparison.merge_base_commit).sha;
+  if (typeof policyBaseSha !== "string" || !gitObjectIdPattern.test(policyBaseSha)) {
+    throw stackPolicyUnresolved();
+  }
+  return policyBaseSha;
+}
+
 export interface ObservedGitHubPullRequest {
   readonly repository: { readonly id: string; readonly owner: string; readonly name: string };
   readonly baseRef: string;
   readonly headRef: string;
   readonly admissionEligible: boolean;
+  // Present only for a stacked layer whose base branch is not the stack trunk.
+  readonly stackLayer?: PullRequestStackLayer;
   readonly observation: PublicationAuthorityObservation & {
     readonly headSha: string;
     readonly mergeBaseSha: string;
     readonly targetRevisionDigest: string;
   };
+}
+
+// The revision whose configuration and instructions are authoritative for the review.
+export function policyBaseSha(observed: ObservedGitHubPullRequest): string {
+  return observed.stackLayer?.policyBaseSha ?? observed.observation.baseSha;
 }
 
 export async function observeGitHubPullRequest(
@@ -304,16 +382,31 @@ export async function observeGitHubPullRequest(
   );
   const base = object(pullRequest.base, "pull request base");
   const head = object(pullRequest.head, "pull request head");
-  const targetRevisionDigest = digestJson({
-    baseSha,
-    headSha,
-    mergeBaseSha,
-  });
+  const baseRef = string(base.ref, "base ref");
+  const stack = parsePullRequestStack(pullRequest);
+  const trunkRef = stackLayerTrunk(stack, baseRef);
+  const stackLayer: PullRequestStackLayer | undefined =
+    stack === null || trunkRef === null
+      ? undefined
+      : {
+          position: stack.position,
+          size: stack.size,
+          trunkRef,
+          policyBaseSha: await resolveStackPolicyBaseSha(api, repositoryPath, trunkRef, headSha),
+        };
+  // Every staleness fence binds to this digest, so a moved policy revision invalidates a stacked
+  // layer's work exactly like a moved base does; ordinary pull requests keep their digest.
+  const targetRevisionDigest = digestJson(
+    stackLayer === undefined
+      ? { baseSha, headSha, mergeBaseSha }
+      : { baseSha, headSha, mergeBaseSha, policyBaseSha: stackLayer.policyBaseSha },
+  );
   const targetOpen = pullRequest.state === "open";
   return {
     repository: { id: input.repositoryId, owner: coordinates.owner, name: coordinates.name },
-    baseRef: string(base.ref, "base ref"),
+    baseRef,
     headRef: string(head.ref, "head ref"),
+    ...(stackLayer === undefined ? {} : { stackLayer }),
     admissionEligible: coordinates.eligible && targetOpen && pullRequest.draft === false,
     observation: {
       installationId: input.installationId,

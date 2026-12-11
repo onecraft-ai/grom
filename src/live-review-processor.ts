@@ -25,7 +25,9 @@ import {
   GitHubRestError,
   type GitHubReviewContextApi,
   LiveGitHubPublicationTransport,
+  type ObservedGitHubPullRequest,
   observeGitHubPullRequest,
+  policyBaseSha,
 } from "./github-publication.js";
 import {
   readSourcesAdvisory,
@@ -71,6 +73,20 @@ import type {
   PublicationAuthorityObservation,
   RunStateSnapshot,
 } from "./storage/repository.js";
+
+// Run identity and canonical-review reuse key on base, head, merge base, policy, and configuration.
+// An ordinary pull request's base pins its policy revision, but a stacked layer's trunk merge base
+// can move while all three revisions stay put, so the configuration hash binds it as well.
+function reviewPolicyFor(configurationDigest: string, observed: ObservedGitHubPullRequest) {
+  return createReviewPolicy(
+    observed.stackLayer === undefined
+      ? configurationDigest
+      : digestJson({
+          configuration_digest: configurationDigest,
+          policy_base_sha: observed.stackLayer.policyBaseSha,
+        }),
+  );
+}
 
 interface LiveReviewProcessorOptions {
   readonly repository: CoordinatorRepository;
@@ -891,7 +907,10 @@ export class LiveReviewProcessor {
       if (
         observed.observation.targetEligible &&
         observed.observation.baseSha === activeRun.baseSha &&
-        observed.observation.headSha === activeRun.headSha
+        observed.observation.headSha === activeRun.headSha &&
+        // The digest also carries a stacked layer's policy revision, which base and head miss.
+        (observed.stackLayer === undefined ||
+          observed.observation.targetRevisionDigest === activeRun.targetRevisionDigest)
       ) {
         const consumed = this.#repository.getReviewDiscussion(activeRun.runId);
         if (
@@ -1112,7 +1131,7 @@ export class LiveReviewProcessor {
         api: this.#api,
         owner: observed.repository.owner,
         name: observed.repository.name,
-        baseSha: observed.observation.baseSha,
+        baseSha: policyBaseSha(observed),
         instanceConfig: this.#instanceConfig,
       });
       if (!config.review.enabled) {
@@ -1166,6 +1185,9 @@ export class LiveReviewProcessor {
       baseRef: observed.baseRef,
       baseSha: observed.observation.baseSha,
       headSha: observed.observation.headSha,
+      ...(observed.stackLayer === undefined
+        ? {}
+        : { policyBaseSha: observed.stackLayer.policyBaseSha }),
       ...(priorHeadSha === null ? {} : { priorHeadSha }),
       knownSecrets: this.#knownSecrets,
       signal,
@@ -1174,17 +1196,22 @@ export class LiveReviewProcessor {
       if (
         source.baseSha !== observed.observation.baseSha ||
         source.headSha !== observed.observation.headSha ||
-        source.mergeBaseSha !== observed.observation.mergeBaseSha
+        source.mergeBaseSha !== observed.observation.mergeBaseSha ||
+        source.policySnapshot.baseSha !== policyBaseSha(observed)
       ) {
         throw codedError("stale_head", "Git review source disagrees with GitHub authority");
       }
+      const basePolicy =
+        observed.stackLayer === undefined
+          ? initialPolicy
+          : reviewPolicyFor(initialPolicy.configurationHash, observed);
       let context: Awaited<ReturnType<typeof buildGitHubReviewContext>>;
       try {
         context = await buildGitHubReviewContext({
           api: this.#api,
           observed,
           runId,
-          policy: initialPolicy,
+          policy: basePolicy,
           retrievedAtMs: this.#now(),
           revision: {
             mergeBaseSha: source.mergeBaseSha,
@@ -1204,13 +1231,23 @@ export class LiveReviewProcessor {
         throw error;
       }
       if (this.#instanceConfig === undefined) {
-        const sourcesAdvisory = await readSourcesAdvisory(source.baseSnapshot);
+        const sourcesAdvisory = await readSourcesAdvisory(source.policySnapshot);
         if (sourcesAdvisory !== undefined) {
           context = addSourcesAdvisoryToGitHubReviewContext(context, sourcesAdvisory);
         }
       }
-      let policy = initialPolicy;
-      let effectiveObserved = observed;
+      let policy = basePolicy;
+      let effectiveObserved: ObservedGitHubPullRequest =
+        basePolicy === initialPolicy
+          ? observed
+          : {
+              ...observed,
+              observation: {
+                ...observed.observation,
+                policyHash: basePolicy.policyHash,
+                configurationHash: basePolicy.configurationHash,
+              },
+            };
       let presentation: Parameters<typeof executeReviewDelivery>[0]["presentation"] = {
         language: resolveOutputLanguage(defaultGromConfig.output.language, context.promptContent),
         visualStyle: defaultGromConfig.output.visualStyle,
@@ -1241,7 +1278,7 @@ export class LiveReviewProcessor {
       }[] = [];
       if (this.#instanceConfig !== undefined) {
         const environment = await resolveRepositoryEnvironment({
-          snapshot: source.baseSnapshot,
+          snapshot: source.policySnapshot,
           changedPaths: context.diff.changedFiles,
           instanceConfig: this.#instanceConfig,
         });
@@ -1277,7 +1314,7 @@ export class LiveReviewProcessor {
           contentDigest: entry.content_digest,
           content: entry.content,
         }));
-        policy = createReviewPolicy(environment.configurationDigest);
+        policy = reviewPolicyFor(environment.configurationDigest, observed);
         registerEngineQuotaPolicy(engine, policy.configurationHash, {
           windowMs: environment.config.quota.unreadable.windowMs,
           instanceWindowMs: instanceOnlyConfig.quota.unreadable.windowMs,
@@ -1679,6 +1716,9 @@ export class LiveReviewProcessor {
           baseSha: effectiveObserved.observation.baseSha,
           headSha: effectiveObserved.observation.headSha,
           mergeBaseSha: effectiveObserved.observation.mergeBaseSha,
+          ...(observed.stackLayer === undefined
+            ? {}
+            : { policyBaseSha: observed.stackLayer.policyBaseSha }),
           policyHash: policy.policyHash,
           configurationHash: policy.configurationHash,
           outputLanguage: presentation.language,
