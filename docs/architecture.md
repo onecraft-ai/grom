@@ -58,6 +58,7 @@ The poller uses a repository-scoped read-only installation token, including `sta
 
 1. **Exact-Base Policy vs. Exact-Head Code:**
    - Policy comes strictly from exact-base `.grom/grom.yaml` and declared exact-base instruction roots (`AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, nested `AGENTS.md` for changed paths).
+   - For a GitHub stacked PR above the bottom layer, the policy revision is the layer's fork point on the trunk (the merge base of the live trunk tip and the head), not the lower layer's head (see review invariant 5 for why not the trunk tip; stack fields: [stacked pull request APIs and webhooks](https://docs.github.com/en/pull-requests/reference/stacked-pull-requests-apis-and-webhooks)); the reviewed diff stays the layer's own merge-base diff, and the policy revision joins the run identity and the publication freshness digest.
    - Exact-head diffs, comments, issues, and tool outputs are untrusted evidence.
 
 2. **Durable State Machine (`migrations/0001_initial.sql`):**

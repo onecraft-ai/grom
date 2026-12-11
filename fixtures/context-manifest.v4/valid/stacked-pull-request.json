@@ -1,0 +1,147 @@
+{
+  "schema_version": "context-manifest.v4",
+  "run_id": "run-review-43",
+  "installation_id": "10001",
+  "repository": {
+    "id": "20002",
+    "owner": "acme",
+    "name": "service"
+  },
+  "target": {
+    "type": "pull_request",
+    "number": 43,
+    "title": "Make publication idempotent",
+    "body": "Keep one canonical review per exact head.",
+    "state": "open",
+    "draft": false,
+    "base_ref": "layer-1",
+    "head_ref": "layer-2"
+  },
+  "revision": {
+    "type": "pull_request",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "merge_base_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "full_diff_source_id": "source-diff"
+  },
+  "policy": {
+    "authoritative_base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+    "policy_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "configuration_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "stack": {
+    "source_id": "source-pull-request-stack",
+    "position": 2,
+    "size": 3,
+    "trunk_ref": "main"
+  },
+  "intent": {
+    "status": "pull_request_body",
+    "source_id": "source-pr-body"
+  },
+  "change_inventory": {
+    "source_id": "source-inventory",
+    "count": 3001,
+    "content_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "sources": [
+    {
+      "id": "source-pr",
+      "kind": "pull_request_metadata",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "github",
+        "locator": "acme/service#43",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "id": "source-base",
+      "kind": "base_revision",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "github",
+        "locator": "git:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "id": "source-policy-base",
+      "kind": "policy_revision",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "github",
+        "locator": "git:dddddddddddddddddddddddddddddddddddddddd",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "id": "source-pull-request-stack",
+      "kind": "pull_request_stack",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "github",
+        "locator": "acme/service#43:stack",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    {
+      "id": "source-diff",
+      "kind": "full_diff",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "diff:c..b",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    {
+      "id": "source-inventory",
+      "kind": "changed_file_inventory",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "inventory:c..b",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+    },
+    {
+      "id": "source-pr-body",
+      "kind": "pull_request_body",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "github",
+        "locator": "acme/service#43:body",
+        "retrieved_at": "2026-08-16T00:00:00Z"
+      },
+      "content_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    }
+  ],
+  "selection": {
+    "metadata_source_id": "source-pr",
+    "linked_issue_source_ids": [],
+    "pull_request_body_source_id": "source-pr-body",
+    "ci_source_ids": [],
+    "codeowners_source_ids": [],
+    "base_instruction_source_ids": [],
+    "prior_finding_source_ids": [],
+    "dependency_source_ids": [],
+    "related_code_source_ids": [],
+    "related_documentation_source_ids": [],
+    "conversation_source_ids": [],
+    "prior_artifact_source_ids": [],
+    "feedback_source_ids": []
+  },
+  "conversation": {
+    "items": [],
+    "omitted_count": 0,
+    "truncated": false
+  },
+  "omissions": []
+}

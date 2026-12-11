@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { digestJson } from "./engines/contract.js";
 import {
@@ -9,8 +11,10 @@ import {
 import {
   GitHubPublicationAuthority,
   type GitHubRestApi,
+  GitHubRestError,
   InstallationGitHubRestApi,
   LiveGitHubPublicationTransport,
+  observeGitHubPullRequest,
 } from "./github-publication.js";
 import { PublicationTransportError } from "./publication.js";
 import { repositoryPermissionDigest } from "./github-repository-permission.js";
@@ -29,6 +33,8 @@ const targetRevisionDigest = digestJson({
   headSha,
   mergeBaseSha,
 });
+const trunkTipShaFixture = "6".repeat(40);
+const stackPolicyBaseShaFixture = "7".repeat(40);
 
 test("discussion publication rechecks immutable actors and comment versions while allowing new replies", async () => {
   const original = {
@@ -148,6 +154,13 @@ class MemoryGitHubApi implements GitHubRestApi {
   nextCommentId = 701;
   state = "open";
   draft = false;
+  baseRef = "main";
+  stack: unknown;
+  trunkTipSha = trunkTipShaFixture;
+  stackPolicyBaseSha: string | undefined = stackPolicyBaseShaFixture;
+  trunkRefFailure: Error | undefined;
+  trunkRefBody: unknown;
+  stackCompareFailure: Error | undefined;
 
   async request(
     method: "GET" | "POST" | "PATCH" | "PUT",
@@ -183,12 +196,33 @@ class MemoryGitHubApi implements GitHubRestApi {
         number: 1,
         state: this.state,
         draft: this.draft,
-        base: { sha: baseSha, ref: "main" },
+        base: { sha: baseSha, ref: this.baseRef },
         head: { sha: headSha, ref: "review-v2" },
+        ...(this.stack === undefined ? {} : { stack: structuredClone(this.stack) }),
       };
     }
     if (method === "GET" && path === `/repos/maintainer/grom/compare/${baseSha}...${headSha}`) {
       return { merge_base_commit: { sha: mergeBaseSha } };
+    }
+    if (method === "GET" && path === "/repos/maintainer/grom/git/ref/heads/main") {
+      if (this.trunkRefFailure !== undefined) throw this.trunkRefFailure;
+      return (
+        this.trunkRefBody ?? {
+          ref: "refs/heads/main",
+          object: { type: "commit", sha: this.trunkTipSha },
+        }
+      );
+    }
+    if (
+      method === "GET" &&
+      path === `/repos/maintainer/grom/compare/${this.trunkTipSha}...${headSha}`
+    ) {
+      if (this.stackCompareFailure !== undefined) throw this.stackCompareFailure;
+      if (this.stackPolicyBaseSha === undefined) throw new GitHubRestError(404);
+      return { merge_base_commit: { sha: this.stackPolicyBaseSha } };
+    }
+    if (method === "GET" && path.startsWith("/repos/maintainer/grom/git/ref/heads/")) {
+      throw new GitHubRestError(404);
     }
     if (
       method === "GET" &&
@@ -569,6 +603,222 @@ test("target revision drift is represented as a durable stale-policy observation
   });
   assert.equal(result.targetRevisionDigest, targetRevisionDigest);
   assert.notEqual(result.policyHash, policyHash);
+});
+
+test("the bottom pull request of a stack observes exactly like an ordinary pull request", async () => {
+  const input = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    subjectNumber: 1,
+    policyHash,
+    configurationHash,
+  };
+  const ordinaryApi = new MemoryGitHubApi();
+  const ordinary = await observeGitHubPullRequest(ordinaryApi, input);
+  const bottomApi = new MemoryGitHubApi();
+  bottomApi.stack = { number: 4, position: 1, size: 3, base: { ref: "main", sha: null } };
+  const bottom = await observeGitHubPullRequest(bottomApi, input);
+  assert.deepEqual(bottom, ordinary);
+  assert.equal("stackLayer" in bottom, false);
+  assert.equal(bottom.observation.targetRevisionDigest, targetRevisionDigest);
+  assert.deepEqual(
+    bottomApi.calls.map(({ path }) => path),
+    ordinaryApi.calls.map(({ path }) => path),
+  );
+});
+
+test("a stacked layer takes its policy revision from the live trunk merge base", async () => {
+  const input = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    subjectNumber: 1,
+    policyHash,
+    configurationHash,
+  };
+  const api = new MemoryGitHubApi();
+  api.baseRef = "layer-1";
+  api.stack = { number: 4, position: 2, size: 3, base: { ref: "main", sha: "8".repeat(40) } };
+  const observed = await observeGitHubPullRequest(api, input);
+  assert.deepEqual(observed.stackLayer, {
+    position: 2,
+    size: 3,
+    trunkRef: "main",
+    policyBaseSha: stackPolicyBaseShaFixture,
+  });
+  // The diff identity stays the layer's own base, head, and merge base.
+  assert.equal(observed.observation.baseSha, baseSha);
+  assert.equal(observed.observation.mergeBaseSha, mergeBaseSha);
+  assert.equal(
+    observed.observation.targetRevisionDigest,
+    digestJson({ baseSha, headSha, mergeBaseSha, policyBaseSha: stackPolicyBaseShaFixture }),
+  );
+  // The SHA inside the stack object is never the policy source: the trunk tip is read live.
+  assert.deepEqual(
+    api.calls.map(({ path }) => path),
+    [
+      "/repositories/200000001",
+      "/repos/maintainer/grom/pulls/1",
+      `/repos/maintainer/grom/compare/${baseSha}...${headSha}`,
+      "/repos/maintainer/grom/git/ref/heads/main",
+      `/repos/maintainer/grom/compare/${trunkTipShaFixture}...${headSha}`,
+    ],
+  );
+
+  // A trunk advance that moves the policy merge base fences a publication planned before it.
+  const moved = new MemoryGitHubApi();
+  moved.baseRef = "layer-1";
+  moved.stack = api.stack;
+  moved.stackPolicyBaseSha = "9".repeat(40);
+  const authority = new GitHubPublicationAuthority({ api: moved, policyHash, configurationHash });
+  const fenced = await authority.observe({
+    ...claim("review"),
+    targetRevisionDigest: observed.observation.targetRevisionDigest,
+  });
+  assert.notEqual(fenced.policyHash, policyHash);
+  const unchanged = await new GitHubPublicationAuthority({
+    api,
+    policyHash,
+    configurationHash,
+  }).observe({
+    ...claim("review"),
+    targetRevisionDigest: observed.observation.targetRevisionDigest,
+  });
+  assert.equal(unchanged.policyHash, policyHash);
+});
+
+test("a stacked layer whose trunk merge base cannot be resolved fails closed", async () => {
+  const input = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    subjectNumber: 1,
+    policyHash,
+    configurationHash,
+  };
+  const withoutMergeBase = new MemoryGitHubApi();
+  withoutMergeBase.baseRef = "layer-1";
+  withoutMergeBase.stack = { number: 4, position: 2, size: 3, base: { ref: "main", sha: null } };
+  withoutMergeBase.stackPolicyBaseSha = undefined;
+  await assert.rejects(observeGitHubPullRequest(withoutMergeBase, input), {
+    code: "stack_policy_base_unresolved",
+  });
+  const missingTrunk = new MemoryGitHubApi();
+  missingTrunk.baseRef = "layer-1";
+  missingTrunk.stack = { number: 4, position: 2, size: 3, base: { ref: "gone", sha: null } };
+  await assert.rejects(observeGitHubPullRequest(missingTrunk, input), {
+    code: "stack_policy_base_unresolved",
+  });
+});
+
+function stackedLayerApi(): MemoryGitHubApi {
+  const api = new MemoryGitHubApi();
+  api.baseRef = "layer-1";
+  api.stack = { number: 4, position: 2, size: 3, base: { ref: "main", sha: null } };
+  return api;
+}
+
+test("deterministic GitHub answers prove a stacked policy revision unresolvable", async () => {
+  const input = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    subjectNumber: 1,
+    policyHash,
+    configurationHash,
+  };
+  for (const status of [404, 409, 422]) {
+    const compare = stackedLayerApi();
+    compare.stackCompareFailure = new GitHubRestError(status);
+    await assert.rejects(observeGitHubPullRequest(compare, input), (error: unknown) => {
+      assert.equal((error as { code?: unknown }).code, "stack_policy_base_unresolved");
+      assert.equal(((error as { cause?: unknown }).cause as GitHubRestError).status, status);
+      return true;
+    });
+  }
+  for (const body of [
+    { ref: "refs/heads/main-old", object: { type: "commit", sha: trunkTipShaFixture } },
+    { ref: "refs/heads/main", object: { type: "tag", sha: trunkTipShaFixture } },
+    { ref: "refs/heads/main", object: { type: "commit", sha: "not-a-sha" } },
+    { ref: "refs/heads/main" },
+    [],
+  ]) {
+    const malformed = stackedLayerApi();
+    malformed.trunkRefBody = body;
+    await assert.rejects(observeGitHubPullRequest(malformed, input), {
+      code: "stack_policy_base_unresolved",
+    });
+  }
+  const noMergeBase = stackedLayerApi();
+  noMergeBase.stackPolicyBaseSha = "not-a-sha";
+  await assert.rejects(observeGitHubPullRequest(noMergeBase, input), {
+    code: "stack_policy_base_unresolved",
+  });
+});
+
+test("transient GitHub failures while resolving a stacked policy revision keep their status", async () => {
+  const input = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    subjectNumber: 1,
+    policyHash,
+    configurationHash,
+  };
+  // 403 is how a secondary rate limit arrives; it is not proof that the revision is missing.
+  for (const status of [408, 429, 500, 502, 503, 403]) {
+    for (const stage of ["trunk_ref", "compare"] as const) {
+      const api = stackedLayerApi();
+      const failure = new GitHubRestError(status);
+      if (stage === "trunk_ref") api.trunkRefFailure = failure;
+      else api.stackCompareFailure = failure;
+      await assert.rejects(observeGitHubPullRequest(api, input), (error: unknown) => {
+        assert.equal(error, failure);
+        return true;
+      });
+    }
+  }
+  const network = stackedLayerApi();
+  const offline = new TypeError("fetch failed");
+  network.trunkRefFailure = offline;
+  await assert.rejects(observeGitHubPullRequest(network, input), (error: unknown) => {
+    assert.equal(error, offline);
+    return true;
+  });
+});
+
+test("recorded GitHub stack responses drive the observation", async () => {
+  const input = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    subjectNumber: 1,
+    policyHash,
+    configurationHash,
+  };
+  // Live REST bodies from 2026-12-11; see fixtures/github-pull-request-stack.
+  const recorded = (name: string) =>
+    JSON.parse(
+      readFileSync(join("fixtures", "github-pull-request-stack", `${name}.json`), "utf8"),
+    ) as { base: { ref: string }; stack: unknown };
+  for (const [name, expected] of [
+    ["rest-layer-2-of-2", { position: 2, size: 2 }],
+    ["rest-open-layer-2-of-3", { position: 2, size: 3 }],
+  ] as const) {
+    const pullRequest = recorded(name);
+    const api = new MemoryGitHubApi();
+    api.baseRef = pullRequest.base.ref;
+    api.stack = pullRequest.stack;
+    const observed = await observeGitHubPullRequest(api, input);
+    assert.deepEqual(observed.stackLayer, {
+      ...expected,
+      trunkRef: "main",
+      policyBaseSha: stackPolicyBaseShaFixture,
+    });
+  }
+  const bottom = recorded("rest-bottom-1-of-2");
+  const bottomApi = new MemoryGitHubApi();
+  bottomApi.baseRef = bottom.base.ref;
+  bottomApi.stack = bottom.stack;
+  assert.deepEqual(
+    await observeGitHubPullRequest(bottomApi, input),
+    await observeGitHubPullRequest(new MemoryGitHubApi(), input),
+  );
 });
 
 test("same-head result creates a new submitted COMMENT Review instead of updating the old body", async () => {
