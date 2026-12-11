@@ -113,7 +113,7 @@ const reasonHints: ReadonlyMap<string, string> = new Map([
   ],
   [
     "workflow_barrier",
-    "A pull request that changes `.github/workflows/` is waiting for its own required checks on the current base. Until it lands, fails, moves, falls behind, or the hold expires, the merge queue lands no merge batch and starts none.",
+    "A pull request that changes `.github/workflows/` is waiting for its own required checks or landing on the current base. Until it lands, fails, falls behind, is refused, or its bounded window closes, the merge queue lands no merge batch and starts none.",
   ],
   [
     queueWorkflowIsolatedPath,

@@ -131,6 +131,7 @@ test("advance isolates conflicting member and immediately builds clean prefix on
       attemptRead: async (_label, fn) => fn(),
       requestWake: () => {},
       verifySpeculation: async () => true,
+      holdWorkflowBarrier: () => {},
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,
@@ -332,6 +333,7 @@ test("speculation assembles, bisects, and replays batches larger than 16 members
     attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
     requestWake: () => {},
     verifySpeculation: async () => true,
+    holdWorkflowBarrier: () => {},
     mirrorTransport: async () => ({ remote }),
     prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
@@ -509,6 +511,7 @@ test("speculation respects custom missingCheckWaitMs and speculativeAttempts", a
     attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
     requestWake: () => {},
     verifySpeculation: async () => true,
+    holdWorkflowBarrier: () => {},
     mirrorTransport: async () => ({ remote }),
     prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
@@ -652,6 +655,7 @@ test("speculation persists bypassCount, pins bypassed PRs after maxBypass, and p
       attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
       requestWake: () => {},
       verifySpeculation: async () => true,
+      holdWorkflowBarrier: () => {},
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,
@@ -911,6 +915,7 @@ test("active mode fills 2-deep pipeline, blocks dependent on receipt_pending, an
       attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
       requestWake: () => {},
       verifySpeculation: async () => true,
+      holdWorkflowBarrier: () => {},
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,
@@ -1065,6 +1070,7 @@ test("speculation retries after mergeability_pending, approvals_unreadable, and 
     attemptRead: async (_label: string, fn: () => Promise<unknown>) => fn(),
     requestWake: () => {},
     verifySpeculation: async () => true,
+    holdWorkflowBarrier: () => {},
     mirrorTransport: async () => ({ remote }),
     prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
@@ -1353,6 +1359,7 @@ test("detectRunnerShutdown retries pure runner shutdowns once, refuses mixed fai
     attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
     requestWake() {},
     verifySpeculation: async () => true,
+    holdWorkflowBarrier: () => {},
   };
 
   // 1. First batch created in testing.

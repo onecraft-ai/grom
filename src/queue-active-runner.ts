@@ -6,6 +6,7 @@ import type {
   QueueModeCycle,
   QueueModeRunner,
   QueueWorkflowBarrier,
+  QueueWorkflowBarrierRelease,
 } from "./queue-runner.js";
 import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
 import type { QueueReason } from "./queue-state-machine.js";
@@ -29,6 +30,13 @@ interface FastPathAttempt {
 }
 
 const workflowBarrierReason: QueueReason = "workflow_barrier";
+
+function barrierKey(
+  baseSha: string,
+  { prNumber, headSha }: Pick<QueueWorkflowBarrier, "prNumber" | "headSha">,
+): string {
+  return `${baseSha}:${String(prNumber)}:${headSha}`;
+}
 
 // Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
 // skipped until the base or the head moves.
@@ -88,8 +96,38 @@ function landingCancelReason(outcome: QueueLandingOutcome): QueueReason {
   return "landing_refused";
 }
 
+/**
+ * Whether a fast-path result for a barrier member means it cannot land at this head on this tip,
+ * so it must stop holding the target. A pending receipt, a concurrent landing, an external merge,
+ * an unreadable target policy, and a refusal that still counts toward the attempt limit do not.
+ */
+function releasesBarrier(outcome: QueueLandingOutcome): string | null {
+  switch (outcome.status) {
+    case "landed":
+    case "receipt_pending":
+    case "in_flight":
+    case "reconciliation_required":
+    case "preempted_by_external_merge":
+    case "rejected":
+    case "not_applied":
+      return null;
+    case "not_ready":
+      return outcome.reason === "merge_policy_unreadable" ||
+        outcome.reason === "landing_authority_unavailable"
+        ? null
+        : `not_ready:${outcome.reason}`;
+    case "checks_unsatisfied":
+      return `checks_unsatisfied:${outcome.gate.status}`;
+    default:
+      return `${outcome.status}:${outcome.reason}`;
+  }
+}
+
 export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdict {
   readonly mode = "active";
+  // Barrier members whose own fast path was refused at this head on this tip, keyed by
+  // `base:pull:head`; they never hold again until the tip or the head moves.
+  readonly #releasedBarriers = new Map<string, string>();
 
   constructor(
     private readonly options: {
@@ -112,7 +150,51 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
   // Prepared candidates are shared by the whole cycle, so this reads them at most once.
   async #workflowBarrier(cycle: QueueModeCycle): Promise<readonly QueueWorkflowBarrier[]> {
     if (cycle.policy.workflowChanges !== "isolated") return [];
-    return (await cycle.prepareCandidates())?.barrier ?? [];
+    const candidates = (await cycle.prepareCandidates())?.barrier ?? [];
+    for (const key of this.#releasedBarriers.keys()) {
+      if (!key.startsWith(`${cycle.baseSha}:`)) this.#releasedBarriers.delete(key);
+    }
+    const held: QueueWorkflowBarrier[] = [];
+    const released: QueueWorkflowBarrierRelease[] = [];
+    for (const candidate of candidates) {
+      const reason =
+        this.#releasedBarriers.get(barrierKey(cycle.baseSha, candidate)) ??
+        // Exhausted attempts are read from the ledger, so they release even after a restart.
+        (this.#fastPathBatchId(cycle.baseSha, candidate, cycle.policy.landing.fastPathAttempts) ===
+        null
+          ? "attempts_exhausted"
+          : undefined);
+      if (reason === undefined) held.push(candidate);
+      else released.push({ prNumber: candidate.prNumber, headSha: candidate.headSha, reason });
+    }
+    cycle.holdWorkflowBarrier(held, released);
+    return held;
+  }
+
+  // A barrier member's own fast path was refused: it stops holding the target at once.
+  async #releaseRefusedBarriers(
+    cycle: QueueModeCycle,
+    barrier: readonly QueueWorkflowBarrier[],
+    attempt: FastPathAttempt,
+  ): Promise<readonly QueueWorkflowBarrier[]> {
+    const refusals = attempt.skipped
+      .filter(({ reason }) => reason !== "base_moved")
+      .map(({ prNumber, reason }) => ({ prNumber, reason }));
+    const outcomeRefusal = attempt.outcome === undefined ? null : releasesBarrier(attempt.outcome);
+    if (attempt.prNumber !== undefined && outcomeRefusal !== null) {
+      refusals.push({ prNumber: attempt.prNumber, reason: outcomeRefusal });
+    }
+    let released = false;
+    for (const { prNumber, reason } of refusals) {
+      const member = barrier.find((entry) => entry.prNumber === prNumber);
+      if (member === undefined) continue;
+      this.#releasedBarriers.set(barrierKey(cycle.baseSha, member), reason);
+      released = true;
+    }
+    if (!released) return barrier;
+    // The released target may move again without waiting for the next poll.
+    cycle.requestWake(cycle.startedAtMs);
+    return this.#workflowBarrier(cycle);
   }
 
   async advance(cycle: QueueModeCycle): Promise<void> {
@@ -121,7 +203,8 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     // Isolated workflow changes compete for the fast path with every other candidate, but only
     // there: speculation reads `prepared.paths`, which never contains them. While a workflow
     // barrier holds, only its own members may land: any other landing would put it behind.
-    const holding = new Set(prepared.barrier.map(({ prNumber }) => prNumber));
+    const barrier = await this.#workflowBarrier(cycle);
+    const holding = new Set(barrier.map(({ prNumber }) => prNumber));
     const fastPathCandidates =
       holding.size > 0
         ? prepared.isolated.filter(({ prNumber }) => holding.has(prNumber))
@@ -136,6 +219,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     );
     if (landed === null) return;
     cycle.detail.landing = landed;
+    if (holding.size > 0) await this.#releaseRefusedBarriers(cycle, barrier, landed);
     // An outcome about the target ends the cycle, including a moved base or unknown receipt.
     if (
       landed.outcome !== undefined ||
@@ -215,7 +299,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
    */
   #fastPathBatchId(
     baseSha: string,
-    member: QueueCandidateInLane,
+    member: Pick<QueueCandidateInLane, "prNumber" | "headSha">,
     fastPathAttempts: number,
   ): string | null {
     const { repository, repositoryId, targetRef } = this.options;

@@ -17,6 +17,7 @@ import {
   observeApprovals,
   observeBranchPolicy,
   observeCi,
+  observeWriteApprovalOnHead,
   parsePull,
   pullNumbers,
   read,
@@ -89,20 +90,28 @@ export interface PreparedCandidates {
   // Workflow changes under `queue.workflowChanges: isolated` in active mode. They may land only
   // alone on the fast path, so they are never part of `candidates` or `paths` for speculation.
   readonly isolated: readonly QueueCandidateInLane[];
-  // Isolated workflow changes that hold the target as a barrier this cycle; see `workflowBarrier`.
+  // Isolated workflow changes that may hold the target as a barrier this cycle. The active runner
+  // releases any whose own fast path was refused; see `QueueModeCycle.holdWorkflowBarrier`.
   readonly barrier: readonly QueueWorkflowBarrier[];
 }
 
 /**
- * An isolated workflow change that contains the current target tip, is opted in and approved,
- * and is waiting only for its required checks or for its own fast path. While it holds, active
- * mode lands no speculative batch and starts none for the target, so batch landings cannot keep
- * pushing it behind the base. The hold belongs to the exact head and ends at `untilMs`.
+ * An isolated workflow change that contains the current target tip and meets every other landing
+ * precondition, plus a write holder's approval of its exact head, while it waits for its required
+ * checks or its own fast path. While it holds, active mode lands no speculative batch, starts
+ * none, and lands no other fast-path candidate, so batch landings cannot keep pushing it behind
+ * the base. One window per pull request and target tip ends at `untilMs`.
  */
 export interface QueueWorkflowBarrier {
   readonly prNumber: number;
   readonly headSha: string;
   readonly untilMs: number;
+}
+
+export interface QueueWorkflowBarrierRelease {
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly reason: string;
 }
 
 export interface QueueModeCycle {
@@ -123,6 +132,11 @@ export interface QueueModeCycle {
     members: readonly BatchMember[],
     mode: SpeculativeMode,
   ) => Promise<boolean>;
+  /** Records which workflow barriers hold the target in this cycle and which were released. */
+  readonly holdWorkflowBarrier: (
+    held: readonly QueueWorkflowBarrier[],
+    released: readonly QueueWorkflowBarrierRelease[],
+  ) => void;
 }
 
 export interface QueueModeRunner {
@@ -1240,10 +1254,18 @@ export class QueueRunner {
             detail,
             coverageGaps,
             attemptRead,
-          ).then((result) => {
-            barrierMembers = new Set(result?.barrier.map(({ prNumber }) => prNumber));
-            return result;
-          })),
+            startedAtMs,
+          )),
+        holdWorkflowBarrier: (held, released) => {
+          barrierMembers = new Set(held.map(({ prNumber }) => prNumber));
+          const recorded = detail.workflowBarrier;
+          if (recorded === undefined) return;
+          detail.workflowBarrier = {
+            ...(recorded as Record<string, unknown>),
+            held,
+            ...(released.length > 0 ? { released } : {}),
+          };
+        },
         mirrorTransport: this.options.mirrorTransport,
         localHeads,
         observedMembers,
@@ -1350,8 +1372,9 @@ export class QueueRunner {
     detail: Record<string, unknown>,
     coverageGaps: Set<string>,
     attemptRead: AttemptRead,
+    startedAtMs: number,
   ): Promise<PreparedCandidates | null> {
-    const { repository, mirror, targetRef, signal } = this.options;
+    const { api, repository, mirror, targetRef, signal } = this.options;
     const eligible = new Set(
       [...observations]
         .filter(([, readiness]) => readiness.status === "eligible")
@@ -1460,43 +1483,67 @@ export class QueueRunner {
       })),
     );
     if (isolated.length > 0) detail.workflowIsolated = isolated.map(({ prNumber }) => prNumber);
-    const holding: { readonly prNumber: number; readonly headSha: string }[] = [...isolated];
+    // A barrier must be able to land once its checks pass: GitHub already reports it mergeable,
+    // and a write holder approved its exact head, so a label alone never holds the target.
+    const holding: ObservedPull[] = [];
+    for (const { prNumber } of isolated.filter(({ fastPathAllowed }) => fastPathAllowed)) {
+      const pull = pulls.get(prNumber);
+      if (pull !== undefined) holding.push(pull);
+    }
     for (const pull of awaitingChecks) {
       const changedPaths = await mirror.changedPaths(base, pull.headSha, signal);
       if (changedPaths === null || !touchesQueueWorkflows(changedPaths)) continue;
       const current = await mirror.contains(pull.headSha, base, signal);
       // Telling the author now saves a CI run that could never land at this head.
       if (current === false) await block(pull.prNumber, workflowBehindBase);
-      else if (current === true) holding.push(pull);
+      else if (current === true && pull.mergeable === true) holding.push(pull);
     }
-    const barrier = this.#workflowBarrier(holding, policy, detail);
+    const approved: ObservedPull[] = [];
+    for (const pull of holding) {
+      const approval = await attemptRead("approvals", () =>
+        observeWriteApprovalOnHead(api, this.#root, pull),
+      );
+      if (approval === true) approved.push(pull);
+    }
+    const barrier = this.#workflowBarrier(approved, policy, base, startedAtMs, detail);
     return { candidates, paths, isolated, barrier };
   }
 
   /**
-   * Bounds each hold by `queue.speculation.maxWaitMs`, the longest the queue waits for a
-   * candidate's required checks, counted from the first sighting of the exact head in the ledger.
-   * A restart therefore never extends a hold, and a new head starts its own.
+   * Bounds the hold of each pull request on the current target tip by
+   * `queue.speculation.maxWaitMs`, the longest the queue waits for required checks. The window
+   * opens at the first poll cycle in which the pull request held the barrier on this tip, as the
+   * ledger records it, so neither a restart nor a new head of the same pull request extends it. A
+   * new window opens once the tip moves, or after the pull request held nothing on this tip for
+   * twice the bound.
    */
   #workflowBarrier(
-    holding: readonly { readonly prNumber: number; readonly headSha: string }[],
+    holding: readonly ObservedPull[],
     policy: QueuePolicy,
+    baseSha: string,
+    startedAtMs: number,
     detail: Record<string, unknown>,
   ): readonly QueueWorkflowBarrier[] {
     const nowMs = this.#now();
+    const windowMs = policy.speculation.maxWaitMs;
     const barrier: QueueWorkflowBarrier[] = [];
     const expired: { readonly prNumber: number; readonly headSha: string }[] = [];
     for (const { prNumber, headSha } of holding) {
-      const sightings = this.options.repository
-        .listPrHeadObservations(this.#repositoryId, prNumber)
-        .filter((observation) => observation.headSha === headSha)
-        .map(({ atMs }) => atMs);
-      const untilMs = Math.min(nowMs, ...sightings) + policy.speculation.maxWaitMs;
+      const openedAtMs =
+        this.options.repository.firstWorkflowBarrierHoldMs({
+          repositoryId: this.#repositoryId,
+          targetRef: this.options.targetRef,
+          baseSha,
+          prNumber,
+          sinceMs: startedAtMs - 2 * windowMs,
+        }) ?? startedAtMs;
+      const untilMs = openedAtMs + windowMs;
       if (nowMs < untilMs) barrier.push({ prNumber, headSha, untilMs });
       else expired.push({ prNumber, headSha });
     }
     if (barrier.length > 0 || expired.length > 0) {
       detail.workflowBarrier = {
+        baseSha,
         held: barrier,
         ...(expired.length > 0 ? { expired } : {}),
       };

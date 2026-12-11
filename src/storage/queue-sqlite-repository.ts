@@ -983,6 +983,27 @@ export class SqliteQueueRepository implements QueueRepository {
       .run(atMs, repositoryId, id, atMs);
   }
 
+  firstWorkflowBarrierHoldMs(input: {
+    readonly repositoryId: string;
+    readonly targetRef: string;
+    readonly baseSha: string;
+    readonly prNumber: number;
+    readonly sinceMs: number;
+  }): number | null {
+    const row = this.#database
+      .prepare(
+        `SELECT min(cycle.started_at_ms) AS startedAtMs
+         FROM poll_cycles AS cycle, json_each(cycle.detail_json, '$.workflowBarrier.held') AS held
+         WHERE cycle.repository_id = ? AND cycle.target_ref = ? AND cycle.started_at_ms >= ?
+           AND json_extract(cycle.detail_json, '$.workflowBarrier.baseSha') = ?
+           AND json_extract(held.value, '$.prNumber') = ?`,
+      )
+      .get(input.repositoryId, input.targetRef, input.sinceMs, input.baseSha, input.prNumber) as {
+      startedAtMs: number | null;
+    };
+    return row.startedAtMs;
+  }
+
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {
     const row = this.#database
       .prepare(
