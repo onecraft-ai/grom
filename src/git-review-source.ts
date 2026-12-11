@@ -175,6 +175,9 @@ interface GitReviewSource {
   readonly headSha: string;
   readonly mergeBaseSha: string;
   readonly baseSnapshot: InstructionSnapshot;
+  // Authoritative configuration and instructions: the base itself unless the request named a
+  // separate policy revision (the trunk merge base of a stacked layer).
+  readonly policySnapshot: InstructionSnapshot;
   readonly controllerRepositoryPath: string;
   readonly workspacePath: string;
   readonly diff: GitDiffStore;
@@ -259,6 +262,7 @@ interface GitReviewSourceRequest {
   readonly baseRef: string;
   readonly baseSha: string;
   readonly headSha: string;
+  readonly policyBaseSha?: string;
   readonly priorHeadSha?: string;
   readonly knownSecrets: readonly string[];
   readonly signal: AbortSignal;
@@ -786,9 +790,50 @@ async function pathsChangedSincePriorHead(input: {
   return names === null ? null : names.split("\0").filter((value) => value.length > 0);
 }
 
+async function policySnapshotFor(input: {
+  readonly repositoryPath: string;
+  readonly baseSnapshot: LocalGitInstructionSnapshot;
+  readonly policyBaseSha: string | undefined;
+  readonly headSha: string;
+  readonly signal: AbortSignal;
+}): Promise<InstructionSnapshot> {
+  if (input.policyBaseSha === undefined || input.policyBaseSha === input.baseSnapshot.baseSha) {
+    return input.baseSnapshot;
+  }
+  // The policy revision must be the fetched commit and part of the reviewed head's history;
+  // otherwise the run fails rather than reading policy from the lower layer.
+  const resolved = await git(
+    input.repositoryPath,
+    ["rev-parse", "--verify", "--quiet", "refs/grom/policy-base^{commit}"],
+    { signal: input.signal },
+  ).catch(() => "");
+  const ancestor =
+    resolved.trim() === input.policyBaseSha &&
+    (await git(
+      input.repositoryPath,
+      ["merge-base", "--is-ancestor", input.policyBaseSha, input.headSha],
+      { signal: input.signal },
+    ).then(
+      () => true,
+      () => false,
+    ));
+  if (!ancestor) {
+    throw Object.assign(
+      new Error("the stacked pull request policy revision is not in the head history"),
+      { code: "stack_policy_base_unresolved" },
+    );
+  }
+  return await LocalGitInstructionSnapshot.create(
+    input.repositoryPath,
+    input.policyBaseSha,
+    input.signal,
+  );
+}
+
 async function materializeSource(input: {
   readonly baseSha: string;
   readonly headSha: string;
+  readonly policyBaseSha?: string;
   readonly priorHeadSha?: string;
   readonly knownSecrets: readonly string[];
   readonly localOwnerPid?: number;
@@ -801,6 +846,7 @@ async function materializeSource(input: {
 }): Promise<GitReviewSource> {
   assertObjectId(input.baseSha, "base SHA");
   assertObjectId(input.headSha, "head SHA");
+  if (input.policyBaseSha !== undefined) assertObjectId(input.policyBaseSha, "policy base SHA");
   if (input.priorHeadSha !== undefined) assertObjectId(input.priorHeadSha, "prior head SHA");
   const root = createAnalysisSnapshotDirectory("grom-git-review-");
   chmodSync(root, 0o700);
@@ -839,6 +885,13 @@ async function materializeSource(input: {
       input.baseSha,
       input.signal,
     );
+    const policySnapshot = await policySnapshotFor({
+      repositoryPath,
+      baseSnapshot,
+      policyBaseSha: input.policyBaseSha,
+      headSha: input.headSha,
+      signal: input.signal,
+    });
     const inventoryValue = await inventory(
       repositoryPath,
       mergeBaseSha,
@@ -899,6 +952,7 @@ async function materializeSource(input: {
       headSha: input.headSha,
       mergeBaseSha,
       baseSnapshot,
+      policySnapshot,
       controllerRepositoryPath: repositoryPath,
       workspacePath,
       diff: store,
@@ -1483,9 +1537,14 @@ export function createGitHubGitReviewSourceFactory(input: {
     ) {
       throw new Error("GitHub base ref is invalid");
     }
+    const policyBaseSha =
+      request.policyBaseSha === undefined || request.policyBaseSha === request.baseSha
+        ? undefined
+        : request.policyBaseSha;
     return await materializeSource({
       baseSha: request.baseSha,
       headSha: request.headSha,
+      ...(policyBaseSha === undefined ? {} : { policyBaseSha }),
       ...(request.priorHeadSha === undefined ? {} : { priorHeadSha: request.priorHeadSha }),
       knownSecrets: request.knownSecrets,
       signal: request.signal,
@@ -1516,6 +1575,7 @@ export function createGitHubGitReviewSourceFactory(input: {
               url,
               `+${request.baseSha}:refs/grom/base`,
               `+refs/pull/${String(request.pullRequestNumber)}/head:refs/grom/head`,
+              ...(policyBaseSha === undefined ? [] : [`+${policyBaseSha}:refs/grom/policy-base`]),
             ],
             { env: gitEnvironment(root) },
           );

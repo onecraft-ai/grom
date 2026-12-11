@@ -206,6 +206,8 @@ export interface ReviewEngineRequest {
   readonly baseSha: string;
   readonly headSha: string;
   readonly mergeBaseSha: string;
+  // Present only for a stacked layer: the trunk merge base whose policy governs the review.
+  readonly policyBaseSha?: string;
   readonly policyHash: string;
   readonly configurationHash: string;
   readonly outputLanguage?: "en" | "ru";
@@ -717,6 +719,9 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
       "idempotencyKey",
       ...(value.workflow === "plan_review" ? [] : ["installationId", "repository"]),
       ...workflowKeys,
+      ...(value.workflow === "pull_request_review" && value.policyBaseSha !== undefined
+        ? ["policyBaseSha"]
+        : []),
       "policyHash",
       "configurationHash",
       ...(value.outputLanguage === undefined ? [] : ["outputLanguage"]),
@@ -883,6 +888,9 @@ function assertRequestShape(value: unknown): asserts value is EngineRequest {
         value.headSha.length === 0 ||
         typeof value.mergeBaseSha !== "string" ||
         value.mergeBaseSha.length === 0 ||
+        (value.policyBaseSha !== undefined &&
+          (typeof value.policyBaseSha !== "string" ||
+            !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(value.policyBaseSha))) ||
         !isGitDiffStoreDescriptor(value.snapshot.reviewArtifacts))) ||
     (value.outputLanguage !== undefined &&
       value.outputLanguage !== "en" &&

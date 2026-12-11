@@ -246,6 +246,12 @@ type ContextManifestV4 = Omit<ReviewContextManifestBase, "changed_files"> & {
     readonly count: number;
     readonly content_digest: string;
   };
+  readonly stack?: {
+    readonly source_id: string;
+    readonly position: number;
+    readonly size: number;
+    readonly trunk_ref: string;
+  };
 };
 
 function rawContentDigest(value: string): string {
@@ -1026,8 +1032,12 @@ function validateContextManifestSnapshot(
   ) {
     return fail("structural", "manifest_target_mismatch");
   }
+  // A stacked layer's policy revision is the trunk merge base the coordinator resolved; every other
+  // pull request keeps its exact base as the policy revision.
   if (
-    manifest.policy.authoritative_base_sha !== input.request.baseSha ||
+    (manifest.stack === undefined) !== (input.request.policyBaseSha === undefined) ||
+    manifest.policy.authoritative_base_sha !==
+      (input.request.policyBaseSha ?? input.request.baseSha) ||
     manifest.policy.policy_hash !== input.request.policyHash ||
     manifest.policy.configuration_hash !== input.request.configurationHash
   ) {
@@ -1090,7 +1100,10 @@ function validateContextManifestSnapshot(
     ) ||
     manifest.selection.linked_issue_source_ids.some((id) =>
       (manifest.selection.mentioned_issue_source_ids ?? []).includes(id),
-    )
+    ) ||
+    (manifest.stack !== undefined &&
+      (sources.get(manifest.stack.source_id)?.kind !== "pull_request_stack" ||
+        sources.get(manifest.stack.source_id)?.trust !== "untrusted"))
   ) {
     return fail("structural", "manifest_selection_reference_invalid");
   }

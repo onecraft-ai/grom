@@ -343,6 +343,8 @@ const reasonExplanations: Readonly<Record<string, string>> = {
     "Reviews are disabled in this repository via `review.enabled` in `.grom/grom.yaml` or instance configuration.",
   shutdown:
     "The run was interrupted by a GROM restart: this is unrelated to the PR or issue content.",
+  stack_policy_base_unresolved:
+    "This PR is a layer of a GitHub stack, and GROM could not resolve the merge base of the stack trunk and the PR head, which supplies its review policy. GROM does not fall back to the unmerged policy of the layer below.",
   specification_not_repeated:
     "Analysis for this revision is published, but specification did not complete; GROM does not repeat specification on the same revision. Edit the issue description and GROM will analyze the new revision.",
   stale_discussion:

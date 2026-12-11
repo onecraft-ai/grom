@@ -295,6 +295,7 @@ const volatileRequestKeys = [
   "baseSha",
   "headSha",
   "mergeBaseSha",
+  "policyBaseSha",
   "contextManifestDigest",
   "contextManifest",
   "invocationId",

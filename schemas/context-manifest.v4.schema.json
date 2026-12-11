@@ -49,6 +49,17 @@
         "configuration_hash": { "$ref": "#/$defs/digest" }
       }
     },
+    "stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "position", "size", "trunk_ref"],
+      "properties": {
+        "source_id": { "$ref": "#/$defs/id" },
+        "position": { "type": "integer", "minimum": 1 },
+        "size": { "type": "integer", "minimum": 1 },
+        "trunk_ref": { "type": "string", "minLength": 1 }
+      }
+    },
     "intent": {
       "oneOf": [
         {
@@ -293,7 +304,9 @@
             "related_documentation",
             "operator_task",
             "operator_author_notes",
-            "operator_prior_review"
+            "operator_prior_review",
+            "policy_revision",
+            "pull_request_stack"
           ]
         },
         "trust": { "enum": ["authoritative", "untrusted"] },
