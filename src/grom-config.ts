@@ -150,6 +150,11 @@ export interface GromConfig {
     readonly landing: {
       readonly fastPathAttempts: number;
     };
+    /**
+     * `block` refuses pull requests that change `.github/workflows/` in canary and active mode.
+     * `isolated` lets active mode land each alone on the fast path with a workflow-capable token.
+     */
+    readonly workflowChanges: "block" | "isolated";
     readonly poller: {
       readonly maxPages: number;
     };
@@ -310,6 +315,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
       speculativeAttempts: 3,
     }),
     landing: Object.freeze({ fastPathAttempts: 3 }),
+    workflowChanges: "block",
     poller: Object.freeze({ maxPages: 100 }),
     advisor: Object.freeze({
       enabled: false,
@@ -442,7 +448,8 @@ function queueModeOrShadow(value: unknown): QueueMode {
 
 /**
  * Either side can disable the queue, cap the mode at the safer level, or disable check-run
- * publication and the extra CI run that confirms a failed singleton. The instance pays for the work and the repository owns its branch.
+ * publication, the extra CI run that confirms a failed singleton, and isolated workflow landings.
+ * The instance pays for the work and grants the App permissions; the repository owns its branch.
  */
 function resolveQueue(
   instanceRecord: Record<string, unknown>,
@@ -566,6 +573,10 @@ function resolveQueue(
         Number(repositoryLanding.fastPathAttempts ?? Number.MAX_SAFE_INTEGER),
       ),
     },
+    workflowChanges:
+      instanceQueue.workflowChanges === "isolated" && repositoryQueue.workflowChanges === "isolated"
+        ? "isolated"
+        : "block",
     poller: {
       maxPages: Number(
         repositoryPoller.maxPages ?? instancePoller.maxPages ?? defaults.poller.maxPages,

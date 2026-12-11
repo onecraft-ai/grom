@@ -26,7 +26,7 @@ import {
 } from "./queue-delivery-consumer.js";
 import type { QueueGitHubResponse } from "./queue-github-poller.js";
 import type { evaluateQueueEligibility } from "./queue-policy.js";
-import type { QueueItemRecord } from "./queue-state-machine.js";
+import type { QueueItemRecord, QueueReason } from "./queue-state-machine.js";
 import {
   type QueueDeliveryRecord,
   type QueuePrHeadObservation,
@@ -424,6 +424,8 @@ export function formatQueueCommandRejectionComment(
   }
 }
 
+const workflowBarrierReason: QueueReason = "workflow_barrier";
+
 export function queueCheckRunStateFor(
   readiness: QueueReadiness,
 ): { readonly state: QueueCheckRunState; readonly reasonCode?: string } | null {
@@ -524,6 +526,8 @@ export class QueueCheckRunSync {
     readonly startedAt?: string;
     readonly conflictContext?: QueueCheckRunConflictContext;
     readonly advisorDiagnosis?: QueueDiagnosisStructuredOutput;
+    /** A workflow barrier holds this queued or tested pull request's landing and batching. */
+    readonly held?: boolean;
     /**
      * Re-reads live GitHub state immediately before a write and confirms it still matches the
      * decision. Internal state never overrides fresher GitHub state.
@@ -537,7 +541,7 @@ export class QueueCheckRunSync {
     // A pull request outside the queue must not keep showing an earlier queue state, including
     // one published before a restart, so its existing check run is withdrawn. Without one, none
     // is created.
-    const view = optedIn
+    const observed = optedIn
       ? input.testing
         ? {
             state: "testing" as const,
@@ -545,7 +549,13 @@ export class QueueCheckRunSync {
           }
         : queueCheckRunStateFor(input.readiness)
       : { state: "evicted" as const, reasonCode: "not_opted_in" };
-    if (view === null) return null;
+    if (observed === null) return null;
+    const view =
+      input.held === true &&
+      (observed.state === "queued" || observed.state === "testing") &&
+      observed.reasonCode === undefined
+        ? { state: observed.state, reasonCode: workflowBarrierReason }
+        : observed;
     const hasRequeueAction =
       view.state === "evicted" &&
       view.reasonCode === "singleton_failure_confirmed" &&

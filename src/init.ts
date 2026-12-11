@@ -101,6 +101,7 @@ triage:
 #     enabled: false
 #   speculation:
 #     confirmFailedSingleton: false
+#   workflowChanges: block # isolated needs the App's optional workflows: write
 `;
 
 function environmentExample(hostStatePath: string): string {

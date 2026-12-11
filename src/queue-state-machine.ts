@@ -119,6 +119,8 @@ export const queueLifecycleReasons = [
   "queue_reordered",
   "predecessor_invalidated",
   "shutdown",
+  // An isolated workflow change holds speculative landings and new batches of its target.
+  "workflow_barrier",
 ] as const;
 
 // Why a recorded event produced no transition. The event stays in the ledger as an observed fact.

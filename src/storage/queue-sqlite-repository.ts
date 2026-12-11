@@ -45,6 +45,7 @@ import {
   type QueuePrSnapshotRecord,
   type QueueRepository,
   type QueueStorageMaintenanceResult,
+  type QueueWorkflowBarrierHold,
   queueDeliveryDispositions,
   queueOutboxKinds,
   queueOutboxStatuses,
@@ -981,6 +982,49 @@ export class SqliteQueueRepository implements QueueRepository {
          WHERE repository_id = ? AND id = ? AND COALESCE(last_seen_at_ms, observed_at_ms) < ?`,
       )
       .run(atMs, repositoryId, id, atMs);
+  }
+
+  listWorkflowBarrierHolds(input: {
+    readonly repositoryId: string;
+    readonly targetRef: string;
+    readonly baseSha: string;
+    readonly sinceMs: number;
+  }): {
+    readonly lastEvaluatedAtMs: number | null;
+    readonly holds: readonly QueueWorkflowBarrierHold[];
+  } {
+    const evaluated = this.#database
+      .prepare(
+        `SELECT max(started_at_ms) AS startedAtMs FROM poll_cycles
+         WHERE repository_id = ? AND target_ref = ? AND started_at_ms >= ?
+           AND json_extract(detail_json, '$.workflowBarrier.baseSha') = ?`,
+      )
+      .get(input.repositoryId, input.targetRef, input.sinceMs, input.baseSha) as {
+      startedAtMs: number | null;
+    };
+    const rows = this.#database
+      .prepare(
+        `SELECT json_extract(held.value, '$.prNumber') AS prNumber,
+           json_extract(held.value, '$.headSha') AS headSha,
+           min(cycle.started_at_ms) AS firstHeldAtMs, max(cycle.started_at_ms) AS lastHeldAtMs
+         FROM poll_cycles AS cycle, json_each(cycle.detail_json, '$.workflowBarrier.held') AS held
+         WHERE cycle.repository_id = ? AND cycle.target_ref = ? AND cycle.started_at_ms >= ?
+           AND json_extract(cycle.detail_json, '$.workflowBarrier.baseSha') = ?
+         GROUP BY 1, 2`,
+      )
+      .all(input.repositoryId, input.targetRef, input.sinceMs, input.baseSha) as {
+      prNumber: unknown;
+      headSha: unknown;
+      firstHeldAtMs: number;
+      lastHeldAtMs: number;
+    }[];
+    // The coordinator wrote these details itself; anything malformed simply held nothing.
+    const holds = rows.flatMap(({ prNumber, headSha, firstHeldAtMs, lastHeldAtMs }) =>
+      Number.isSafeInteger(prNumber) && typeof headSha === "string"
+        ? [{ prNumber: prNumber as number, headSha, firstHeldAtMs, lastHeldAtMs }]
+        : [],
+    );
+    return { lastEvaluatedAtMs: evaluated.startedAtMs, holds };
   }
 
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {

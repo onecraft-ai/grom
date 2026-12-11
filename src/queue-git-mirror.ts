@@ -465,6 +465,20 @@ export class QueueGitMirror {
     });
   }
 
+  // Whether `ancestor` is reachable from `descendant`; null when the mirror cannot tell.
+  contains(descendant: string, ancestor: string, signal?: AbortSignal): Promise<boolean | null> {
+    return this.#serialize(async () => {
+      try {
+        requireOid(descendant);
+        requireOid(ancestor);
+        await this.#git(["merge-base", "--is-ancestor", ancestor, descendant], signal);
+        return true;
+      } catch (error) {
+        return !signal?.aborted && (error as { code?: unknown }).code === 1 ? false : null;
+      }
+    });
+  }
+
   static async sweepCredentials(directory: string): Promise<void> {
     await mkdir(directory, { mode: 0o700, recursive: true });
     if (!(await lstat(directory)).isDirectory())

@@ -130,6 +130,40 @@ speculativeQueueScenario("fast_land");
 speculativeQueueScenario("fast_opt_out");
 speculativeQueueScenario("speculative_opt_out");
 speculativeQueueScenario("workflow");
+speculativeQueueScenario("workflow_isolated");
+speculativeQueueScenario("workflow_isolated_behind");
+speculativeQueueScenario("workflow_isolated_canary");
+speculativeQueueScenario("workflow_isolated_mixed");
+speculativeQueueScenario("workflow_barrier");
+speculativeQueueScenario("workflow_barrier_batch");
+speculativeQueueScenario("workflow_barrier_bound");
+speculativeQueueScenario("workflow_barrier_behind");
+speculativeQueueScenario("workflow_barrier_failed");
+speculativeQueueScenario("workflow_barrier_moved");
+speculativeQueueScenario("workflow_barrier_block");
+speculativeQueueScenario("workflow_barrier_unapproved");
+speculativeQueueScenario("workflow_barrier_refused_approval");
+speculativeQueueScenario("workflow_barrier_refused_mergeability");
+speculativeQueueScenario("workflow_barrier_exhausted");
+speculativeQueueScenario("workflow_barrier_refused_behind");
+speculativeQueueScenario("workflow_barrier_refused_checks");
+speculativeQueueScenario("workflow_barrier_transient_approvals");
+speculativeQueueScenario("workflow_barrier_transient_ancestry");
+speculativeQueueScenario("workflow_barrier_transient_token");
+speculativeQueueScenario("workflow_barrier_transient_mergeability");
+speculativeQueueScenario("workflow_barrier_sticky_reviews");
+speculativeQueueScenario("workflow_barrier_sticky_permission");
+speculativeQueueScenario("workflow_barrier_sticky_ci");
+speculativeQueueScenario("workflow_barrier_unreadable_first");
+speculativeQueueScenario("workflow_barrier_no_revival");
+speculativeQueueScenario("workflow_barrier_matrix_closed");
+speculativeQueueScenario("workflow_barrier_matrix_retargeted");
+speculativeQueueScenario("workflow_barrier_matrix_unlabeled");
+speculativeQueueScenario("workflow_barrier_matrix_tip_moved");
+speculativeQueueScenario("workflow_barrier_matrix_mirror_unavailable");
+speculativeQueueScenario("workflow_barrier_matrix_pull_unreadable");
+speculativeQueueScenario("workflow_barrier_matrix_targeted_wake");
+speculativeQueueScenario("workflow_barrier_matrix_restart");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
 speculativeQueueScenario("hung");
@@ -472,6 +506,8 @@ test("fast-path skips merge_conflict and github_merge_blocked candidates, and sp
         attemptRead: async (_gap, op) => op(),
         requestWake: () => {},
         verifySpeculation: async () => true,
+        holdWorkflowBarrier: () => {},
+        ledgerWorkflowBarrier: () => [],
       });
       const finished = repo.getBatch(repoKey, batchId)?.batch;
       assert.equal(finished?.state, "cancelled");
@@ -669,8 +705,15 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
       attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
       requestWake: () => {},
       verifySpeculation: async (checkBase: string) => checkBase === targetTip,
+      holdWorkflowBarrier: () => {},
+      ledgerWorkflowBarrier: () => [],
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items }),
+      prepareCandidates: async () => ({
+        paths: items,
+        candidates: items,
+        isolated: [],
+        barrier: [],
+      }),
     };
   };
 

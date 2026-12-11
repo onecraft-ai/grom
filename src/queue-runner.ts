@@ -17,6 +17,7 @@ import {
   observeApprovals,
   observeBranchPolicy,
   observeCi,
+  observeWriteApprovalOnHead,
   parsePull,
   pullNumbers,
   read,
@@ -55,6 +56,11 @@ import {
   terminalQueueItemStates,
 } from "./queue-state-machine.js";
 import {
+  queueLandingWriteAuthority,
+  queueWorkflowIsolatedPath,
+  touchesQueueWorkflows,
+} from "./queue-workflow-landing.js";
+import {
   type QueueBatchComposition,
   queueDeliveryDispositions,
   queueLandingIntentId,
@@ -81,6 +87,33 @@ export interface PreparedCandidates {
   readonly paths: readonly (QueueItemRecord & {
     readonly changedPaths: readonly string[] | null;
   })[];
+  // Workflow changes under `queue.workflowChanges: isolated` in active mode. They may land only
+  // alone on the fast path, so they are never part of `candidates` or `paths` for speculation.
+  readonly isolated: readonly QueueCandidateInLane[];
+  // Isolated workflow changes that may hold the target as a barrier this cycle. The active runner
+  // releases any whose own fast path was refused; see `QueueModeCycle.holdWorkflowBarrier`.
+  readonly barrier: readonly QueueWorkflowBarrier[];
+}
+
+/**
+ * An isolated workflow change that contains the current target tip and meets every other landing
+ * precondition, plus a write holder's approval of its exact head, while it waits for its required
+ * checks or its own fast path. While it holds, active mode lands no speculative batch, starts
+ * none, and lands no other fast-path candidate, so batch landings cannot keep pushing it behind
+ * the base. One window per pull request and target tip ends at `untilMs`.
+ */
+export interface QueueWorkflowBarrier {
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly untilMs: number;
+  // Kept from an earlier cycle on this tip because this cycle could not read its admission facts.
+  readonly unreadable?: true;
+}
+
+export interface QueueWorkflowBarrierRelease {
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly reason: string;
 }
 
 export interface QueueModeCycle {
@@ -101,6 +134,16 @@ export interface QueueModeCycle {
     members: readonly BatchMember[],
     mode: SpeculativeMode,
   ) => Promise<boolean>;
+  /** Records which workflow barriers hold the target in this cycle and which were released. */
+  readonly holdWorkflowBarrier: (
+    held: readonly QueueWorkflowBarrier[],
+    released: readonly QueueWorkflowBarrierRelease[],
+  ) => void;
+  /**
+   * The workflow barrier from the ledger alone, for a cycle whose candidates are unavailable: an
+   * unbroken hold on this tip continues unless this cycle's observations release it.
+   */
+  readonly ledgerWorkflowBarrier: () => readonly QueueWorkflowBarrier[];
 }
 
 export interface QueueModeRunner {
@@ -118,12 +161,7 @@ type QueueModes = { readonly [K in QueueModeName]?: QueueModeRunner & { readonly
 };
 
 const workflowBlocked = { status: "blocked", reason: "workflow_permission_required" } as const;
-
-function touchesWorkflow(paths: readonly string[]): boolean {
-  return paths.some(
-    (path) => path === ".github/workflows" || path.startsWith(".github/workflows/"),
-  );
-}
+const workflowBehindBase = { status: "blocked", reason: "behind_base" } as const;
 
 const confirmedFailure = { status: "blocked", reason: "singleton_failure_confirmed" } as const;
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
@@ -456,16 +494,29 @@ export class QueueRunner {
     const { mirror, repository, signal, targetRef } = this.options;
     if (request.targetBranch !== targetRef) return "landing_authority_unavailable";
 
+    let touchesWorkflows = false;
     for (const head of new Set([
       request.candidateSha,
       ...request.members.map(({ headSha }) => headSha),
     ])) {
       const paths = await mirror.changedPaths(request.baseSha, head, signal);
       if (paths === null) return "changed_paths_unreadable";
-      if (touchesWorkflow(paths)) return "workflow_permission_required";
+      if (touchesQueueWorkflows(paths)) {
+        if (request.path !== queueWorkflowIsolatedPath) return "workflow_permission_required";
+        touchesWorkflows = true;
+        break;
+      }
     }
 
     const policy = await this.#livePolicy(request.baseSha);
+    const write = queueLandingWriteAuthority({
+      workflowChanges: policy?.workflowChanges ?? "block",
+      touchesWorkflows,
+      request,
+    });
+    if (write === "refused") {
+      return touchesWorkflows ? "workflow_permission_required" : "landing_authority_unavailable";
+    }
     if (!policy?.enabled || policy.mode !== "active") return "landing_authority_unavailable";
     for (const member of request.members) {
       if (!(await this.#verifyMember(member, policy, true, request.mode))) {
@@ -486,7 +537,7 @@ export class QueueRunner {
     ) {
       return "landing_authority_unavailable";
     }
-    return "verified";
+    return write === "workflow" ? "verified_workflow_isolated" : "verified";
   }
 
   async #verifySpeculation(
@@ -620,6 +671,7 @@ export class QueueRunner {
         const landedBatch = snapshot.batches.get(receipt.batchId);
         const flake =
           landedBatch !== undefined && this.#confirmedBatchId(landedBatch, snapshot) !== null;
+        const isolated = object(payload).path === queueWorkflowIsolatedPath;
         let published = true;
         for (const value of members) {
           const member = object(value);
@@ -628,7 +680,11 @@ export class QueueRunner {
             repositoryId: this.#repositoryId,
             prNumber: id(member.prNumber),
             headSha: sha(member.headSha),
-            ...(flake ? { reasonCode: "flake_confirmed" } : {}),
+            ...(flake
+              ? { reasonCode: "flake_confirmed" }
+              : isolated
+                ? { reasonCode: queueWorkflowIsolatedPath }
+                : {}),
             verify: async () => {
               const live = await this.#livePolicy();
               return live !== null && queueCheckRunsAllowed(live);
@@ -682,6 +738,8 @@ export class QueueRunner {
     let closedPrsComplete = false;
     let enabled = false;
     let syncCheckRuns: (() => Promise<void>) | undefined;
+    // Pull requests of the workflow barrier held in this cycle, once candidates are prepared.
+    let barrierMembers: ReadonlySet<number> = new Set();
     let outcome = "ok";
     const attemptRead = async <T>(gap: string, operation: () => Promise<T>): Promise<T | null> => {
       try {
@@ -834,6 +892,8 @@ export class QueueRunner {
 
       const ci = new Map<string, Ci | null>();
       const observations = new Map<ObservedPull, Readiness>();
+      // Pull requests read this cycle with another base branch: they left the target.
+      const offTarget = new Set<number>();
       const localHeads = new Set<string>();
       const observedMembers = new Set<number>();
       const optIns = new Map<ObservedPull, ReturnType<typeof gateQueueReadiness>["optIn"]>();
@@ -864,6 +924,7 @@ export class QueueRunner {
         observedMembers.add(number);
         if (details.localHead) localHeads.add(pull.headSha);
         if (pull.baseRef !== targetRef) {
+          offTarget.add(number);
           await this.#snapshot(
             pull,
             pull.open ? partialReadiness : { status: "blocked", reason: "closed" },
@@ -1149,6 +1210,10 @@ export class QueueRunner {
                 );
               }
             }
+            const held =
+              barrierMembers.size > 0 &&
+              !barrierMembers.has(pull.prNumber) &&
+              (testedInfo !== undefined || effectiveReadiness.status === "eligible");
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1156,6 +1221,7 @@ export class QueueRunner {
                 prNumber: pull.prNumber,
                 headSha: pull.headSha,
                 optIn,
+                ...(held ? { held } : {}),
                 // An eviction recorded in this cycle is shown now, not one poll later.
                 readiness: effectiveReadiness,
                 testing: testedInfo !== undefined,
@@ -1198,7 +1264,30 @@ export class QueueRunner {
             detail,
             coverageGaps,
             attemptRead,
+            startedAtMs,
+            offTarget,
           )),
+        ledgerWorkflowBarrier: () =>
+          policy.mode === "active" && policy.workflowChanges === "isolated"
+            ? this.#workflowBarrier(
+                [],
+                this.#barrierFactsUnreadable(observations, offTarget, new Set()),
+                policy,
+                base,
+                startedAtMs,
+                detail,
+              )
+            : [],
+        holdWorkflowBarrier: (held, released) => {
+          barrierMembers = new Set(held.map(({ prNumber }) => prNumber));
+          const recorded = detail.workflowBarrier;
+          if (recorded === undefined) return;
+          detail.workflowBarrier = {
+            ...(recorded as Record<string, unknown>),
+            held,
+            ...(released.length > 0 ? { released } : {}),
+          };
+        },
         mirrorTransport: this.options.mirrorTransport,
         localHeads,
         observedMembers,
@@ -1305,8 +1394,10 @@ export class QueueRunner {
     detail: Record<string, unknown>,
     coverageGaps: Set<string>,
     attemptRead: AttemptRead,
+    startedAtMs: number,
+    offTarget: ReadonlySet<number>,
   ): Promise<PreparedCandidates | null> {
-    const { repository, mirror, targetRef, signal } = this.options;
+    const { api, repository, mirror, targetRef, signal } = this.options;
     const eligible = new Set(
       [...observations]
         .filter(([, readiness]) => readiness.status === "eligible")
@@ -1319,12 +1410,29 @@ export class QueueRunner {
         item.baseRef === targetRef &&
         eligible.has(item.prNumber),
     );
+    const isolating = policy.mode === "active" && policy.workflowChanges === "isolated";
+    // An opted-in, approved pull request whose required checks are still running may be an
+    // isolated workflow change that should already hold the target.
+    const awaitingChecks = isolating
+      ? [...observations]
+          .filter(
+            ([pull, readiness]) =>
+              pull.open &&
+              pull.baseRef === targetRef &&
+              readiness.status === "blocked" &&
+              readiness.reason === "required_check_pending",
+          )
+          .map(([pull]) => pull)
+      : [];
     const transport = await attemptRead("mirror", this.options.mirrorTransport);
     if (transport === null) return null;
     const fetched = await mirror.fetch({
       ...transport,
       base: { ref: targetRef, sha: base },
-      pulls: queued.map(({ prNumber, headSha }) => ({ prNumber, sha: headSha })),
+      pulls: [...queued, ...awaitingChecks].map(({ prNumber, headSha }) => ({
+        prNumber,
+        sha: headSha,
+      })),
       ...(signal && { signal }),
     });
     detail.mirror = fetched.status;
@@ -1333,18 +1441,44 @@ export class QueueRunner {
       return null;
     }
     const paths = [];
+    const isolated: QueueCandidateInLane[] = [];
     const pulls = new Map([...observations.keys()].map((pull) => [pull.prNumber, pull]));
+    const block = async (prNumber: number, readiness: Readiness) => {
+      const pull = pulls.get(prNumber);
+      if (pull !== undefined) {
+        observations.set(pull, readiness);
+        await this.#snapshot(pull, readiness, detail);
+      }
+    };
     for (const item of queued) {
       const changedPaths = await mirror.changedPaths(base, item.headSha, signal);
       if (policy.mode !== "shadow" && changedPaths === null) {
         coverageGaps.add("changed_paths");
         continue;
       }
-      if (policy.mode !== "shadow" && changedPaths !== null && touchesWorkflow(changedPaths)) {
-        const pull = pulls.get(item.prNumber);
-        if (pull !== undefined) {
-          observations.set(pull, workflowBlocked);
-          await this.#snapshot(pull, workflowBlocked, detail);
+      if (
+        policy.mode !== "shadow" &&
+        changedPaths !== null &&
+        touchesQueueWorkflows(changedPaths)
+      ) {
+        if (policy.mode !== "active" || policy.workflowChanges !== "isolated") {
+          await block(item.prNumber, workflowBlocked);
+          continue;
+        }
+        // An isolated workflow change lands only at its own exact head, so the queue never
+        // rebuilds it on a newer base: the author updates the branch instead.
+        const current = await mirror.contains(item.headSha, base, signal);
+        if (current === null) {
+          coverageGaps.add("changed_paths");
+        } else if (!current) {
+          await block(item.prNumber, workflowBehindBase);
+        } else {
+          isolated.push({
+            ...item,
+            barrier: true,
+            cohortLane: queueWorkflowIsolatedPath,
+            fastPathAllowed: pulls.get(item.prNumber)?.mergeable === true,
+          });
         }
         continue;
       }
@@ -1371,6 +1505,141 @@ export class QueueRunner {
         fastPathAllowed: pulls.get(item.prNumber)?.mergeable === true,
       })),
     );
-    return { candidates, paths };
+    if (isolated.length > 0) detail.workflowIsolated = isolated.map(({ prNumber }) => prNumber);
+    // A barrier must be able to land once its checks pass: GitHub already reports it mergeable,
+    // and a write holder approved its exact head, so a label alone never holds the target.
+    const holding: ObservedPull[] = [];
+    // Pull requests this cycle read as definitely unable to hold, as opposed to unreadable.
+    const refused = new Set<number>();
+    for (const { prNumber } of isolated.filter(({ fastPathAllowed }) => fastPathAllowed)) {
+      const pull = pulls.get(prNumber);
+      if (pull !== undefined) holding.push(pull);
+    }
+    for (const pull of awaitingChecks) {
+      const changedPaths = await mirror.changedPaths(base, pull.headSha, signal);
+      if (changedPaths === null) continue;
+      if (!touchesQueueWorkflows(changedPaths)) {
+        refused.add(pull.prNumber);
+        continue;
+      }
+      const current = await mirror.contains(pull.headSha, base, signal);
+      // Telling the author now saves a CI run that could never land at this head.
+      if (current === false) await block(pull.prNumber, workflowBehindBase);
+      else if (current === true && pull.mergeable === true) holding.push(pull);
+    }
+    const approved: ObservedPull[] = [];
+    for (const pull of holding) {
+      const approval = await attemptRead("approvals", () =>
+        observeWriteApprovalOnHead(api, this.#root, pull),
+      );
+      if (approval === true) approved.push(pull);
+      else if (approval === false) refused.add(pull.prNumber);
+    }
+    const barrier = isolating
+      ? this.#workflowBarrier(
+          approved,
+          this.#barrierFactsUnreadable(observations, offTarget, refused),
+          policy,
+          base,
+          startedAtMs,
+          detail,
+        )
+      : [];
+    return { candidates, paths, isolated, barrier };
+  }
+
+  /**
+   * Whether this cycle cannot tell if a pull request that held with this head may still hold, as
+   * opposed to a definite no: a read admission refusal, a base branch other than the target, a
+   * closed pull request, a finished queue item, a new head, or blocked readiness other than
+   * pending checks. A pull request missing only because its read failed stays unreadable.
+   */
+  #barrierFactsUnreadable(
+    observations: ReadonlyMap<ObservedPull, Readiness>,
+    offTarget: ReadonlySet<number>,
+    refused: ReadonlySet<number>,
+  ): (prNumber: number, heldHeadSha: string) => boolean {
+    const pulls = new Map([...observations.keys()].map((pull) => [pull.prNumber, pull]));
+    const items = [...this.options.repository.loadSnapshot(this.#repositoryId).items.values()];
+    return (prNumber, heldHeadSha) => {
+      if (refused.has(prNumber) || offTarget.has(prNumber)) return false;
+      const pull = pulls.get(prNumber);
+      if (pull === undefined) {
+        const held = items.filter(
+          (item) => item.prNumber === prNumber && item.headSha === heldHeadSha,
+        );
+        return held.length === 0 || held.some(({ state }) => !terminalQueueItemStates.has(state));
+      }
+      if (!pull.open || pull.baseRef !== this.options.targetRef || pull.headSha !== heldHeadSha) {
+        return false;
+      }
+      const readiness = observations.get(pull);
+      return readiness?.status !== "blocked" || readiness.reason === "required_check_pending";
+    };
+  }
+
+  /**
+   * Bounds the hold of each pull request on the current target tip by
+   * `queue.speculation.maxWaitMs`, the longest the queue waits for required checks. The window
+   * opens at the first poll cycle in which the pull request held the barrier on this tip, as the
+   * ledger records it, so neither a restart nor a new head of the same pull request extends it. A
+   * new window opens once the tip moves, or after the pull request held nothing on this tip for
+   * twice the bound.
+   */
+  #workflowBarrier(
+    admitted: readonly ObservedPull[],
+    unreadable: (prNumber: number, heldHeadSha: string) => boolean,
+    policy: QueuePolicy,
+    baseSha: string,
+    startedAtMs: number,
+    detail: Record<string, unknown>,
+  ): readonly QueueWorkflowBarrier[] {
+    const nowMs = this.#now();
+    const windowMs = policy.speculation.maxWaitMs;
+    // Per pull request: when its window on this tip opened, and the head it last held with.
+    const windows = new Map<number, { openedAtMs: number; headSha: string; lastAtMs: number }>();
+    const { lastEvaluatedAtMs, holds } = this.options.repository.listWorkflowBarrierHolds({
+      repositoryId: this.#repositoryId,
+      targetRef: this.options.targetRef,
+      baseSha,
+      sinceMs: startedAtMs - 2 * windowMs,
+    });
+    for (const hold of holds) {
+      const known = windows.get(hold.prNumber);
+      const latest = known === undefined || hold.lastHeldAtMs > known.lastAtMs;
+      windows.set(hold.prNumber, {
+        openedAtMs: Math.min(known?.openedAtMs ?? hold.firstHeldAtMs, hold.firstHeldAtMs),
+        headSha: latest ? hold.headSha : known.headSha,
+        lastAtMs: latest ? hold.lastHeldAtMs : known.lastAtMs,
+      });
+    }
+    const holding: { prNumber: number; headSha: string; unreadable?: true }[] = admitted.map(
+      ({ prNumber, headSha }) => ({ prNumber, headSha }),
+    );
+    // Only an unbroken hold continues: one that held in the latest cycle that evaluated the
+    // barrier on this tip. Once released, a pull request must be admitted on readable facts again.
+    for (const [prNumber, { headSha, lastAtMs }] of windows) {
+      if (holding.some((entry) => entry.prNumber === prNumber)) continue;
+      if (lastAtMs === lastEvaluatedAtMs && unreadable(prNumber, headSha)) {
+        holding.push({ prNumber, headSha, unreadable: true });
+      }
+    }
+    const barrier: QueueWorkflowBarrier[] = [];
+    const expired: { readonly prNumber: number; readonly headSha: string }[] = [];
+    for (const { prNumber, headSha, unreadable: kept } of holding) {
+      const untilMs = (windows.get(prNumber)?.openedAtMs ?? startedAtMs) + windowMs;
+      if (nowMs >= untilMs) expired.push({ prNumber, headSha });
+      else barrier.push({ prNumber, headSha, untilMs, ...(kept ? { unreadable: kept } : {}) });
+    }
+    // Recorded even when empty: an evaluation that held nothing ends every unbroken hold.
+    detail.workflowBarrier = {
+      baseSha,
+      held: barrier,
+      ...(expired.length > 0 ? { expired } : {}),
+    };
+    // The bound releases the hold even when GitHub stays silent.
+    for (const { untilMs } of barrier)
+      this.#wakeAtMs = Math.min(this.#wakeAtMs ?? untilMs, untilMs);
+    return barrier;
   }
 }
