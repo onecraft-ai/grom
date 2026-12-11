@@ -1457,20 +1457,34 @@ interface ShutdownScenarioCheckRun {
   readonly id: number;
   readonly name: string;
   readonly suite: number;
-  readonly conclusion: "success" | "failure" | "cancelled" | "skipped";
+  readonly conclusion: "success" | "failure" | "cancelled" | "skipped" | null;
+  readonly status?: "completed" | "in_progress";
+  /** Lane jobs run 10:00–10:05 unless set; `null` omits the timestamp. */
+  readonly startedAt?: string | null;
+  readonly completedAt?: string | null;
 }
 
-const shutdownLog =
-  "2026-12-08T10:03:00.0000000Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.";
+// A job that ran after its lanes finished, as a `needs:` aggregator does.
+const afterLanes = { startedAt: "2026-12-08T10:06:00Z", completedAt: "2026-12-08T10:06:10Z" };
+const shutdownLog = [
+  "2026-12-08T10:03:00.0000000Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+  "2026-12-08T10:03:00.1000000Z ##[error]The operation was canceled.",
+].join("\n");
 const aggregatorLog = [
-  "2026-12-08T10:04:00.0000000Z ##[group]Run test success = failure",
-  "2026-12-08T10:04:00.1000000Z ##[endgroup]",
-  "2026-12-08T10:04:00.2000000Z ##[error]Process completed with exit code 1.",
+  "2026-12-08T10:06:00.0000000Z ##[group]Run test success = failure",
+  "2026-12-08T10:06:00.1000000Z ##[endgroup]",
+  "2026-12-08T10:06:00.2000000Z ##[error]Process completed with exit code 1.",
+].join("\n");
+// A real test failure prints no annotation, so its log looks like an aggregator's.
+const testFailureLog = [
+  "2026-12-08T10:04:00.0000000Z not ok 3 - rejects an expired session",
+  "2026-12-08T10:04:00.1000000Z ##[error]Process completed with exit code 1.",
 ].join("\n");
 
 async function runShutdownScenario(
   t: { after(fn: () => unknown): void },
   input: {
+    readonly required?: readonly string[];
     readonly checkRuns: readonly ShutdownScenarioCheckRun[];
     readonly logs: Readonly<
       Record<number, string | "timeout" | "forbidden" | { readonly advanceMs: number }>
@@ -1478,6 +1492,7 @@ async function runShutdownScenario(
     readonly budgetMs?: number;
   },
 ) {
+  const required = input.required ?? ["ci"];
   const root = await mkdtemp(join(tmpdir(), "queue-runner-shutdown-sibling-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const work = join(root, "work");
@@ -1544,7 +1559,12 @@ async function runShutdownScenario(
           body: [
             {
               type: "required_status_checks",
-              parameters: { required_status_checks: [{ context: "ci", integration_id: 15368 }] },
+              parameters: {
+                required_status_checks: required.map((context) => ({
+                  context,
+                  integration_id: 15368,
+                })),
+              },
             },
           ],
         };
@@ -1567,10 +1587,11 @@ async function runShutdownScenario(
               app: { id: 15368 },
               check_suite: { id: run.suite },
               head_sha: sha,
-              status: "completed",
+              status: run.status ?? "completed",
               conclusion: run.conclusion,
-              started_at: "2026-12-08T10:00:00Z",
-              completed_at: "2026-12-08T10:05:00Z",
+              started_at: run.startedAt === undefined ? "2026-12-08T10:00:00Z" : run.startedAt,
+              completed_at:
+                run.completedAt === undefined ? "2026-12-08T10:05:00Z" : run.completedAt,
             })),
           },
         };
@@ -1622,7 +1643,7 @@ async function runShutdownScenario(
   const cycle = {
     baseSha,
     policy,
-    requiredChecks: [{ name: "ci", appId: 15368 }],
+    requiredChecks: required.map((name) => ({ name, appId: 15368 })),
     startedAtMs: 1_700_000_000_000,
     prepareCandidates: async () => ({ candidates: items, paths: items, isolated: [], barrier: [] }),
     mirrorTransport: async () => ({ remote }),
@@ -1663,10 +1684,10 @@ function assertNoRunnerShutdownRetry(result: ShutdownScenarioResult, skip: strin
 }
 
 test("detectRunnerShutdown explains an aggregator required check through failed jobs of its suite", async (t) => {
-  await t.test("a preempted lane behind a generic aggregator failure is retried", async (t) => {
+  await t.test("an aggregator that started after its preempted lane is retried", async (t) => {
     const result = await runShutdownScenario(t, {
       checkRuns: [
-        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
         { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
         { id: 7003, name: "lane-b", suite: 10, conclusion: "success" },
         { id: 7004, name: "lane-c", suite: 10, conclusion: "skipped" },
@@ -1677,18 +1698,89 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
     assert.deepEqual(result.fetched, [7001, 7002]);
   });
 
+  await t.test("a real test failure alongside a preempted job is not retried", async (t) => {
+    const result = await runShutdownScenario(t, {
+      required: ["test"],
+      checkRuns: [
+        { id: 7001, name: "test", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+      ],
+      logs: { 7001: testFailureLog, 7002: shutdownLog },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+    assert.deepEqual(result.fetched, [7001]);
+  });
+
+  await t.test(
+    "a real required failure alongside a preempted required job is not retried",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        required: ["test", "lint"],
+        checkRuns: [
+          { id: 7001, name: "test", suite: 10, conclusion: "failure" },
+          { id: 7002, name: "lint", suite: 10, conclusion: "failure" },
+        ],
+        logs: { 7001: testFailureLog, 7002: shutdownLog },
+      });
+      assertNoRunnerShutdownRetry(result, "not_matched");
+      assert.deepEqual(result.fetched, [7001, 7002]);
+    },
+  );
+
+  await t.test("a preempted required job can explain a later aggregator", async (t) => {
+    const result = await runShutdownScenario(t, {
+      required: ["lint", "ci"],
+      checkRuns: [
+        { id: 7001, name: "lint", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
+        { id: 7003, name: "lane-a", suite: 10, conclusion: "failure" },
+      ],
+      logs: { 7001: shutdownLog, 7002: aggregatorLog, 7003: shutdownLog },
+    });
+    assertRunnerShutdownRetry(result);
+    assert.deepEqual(result.fetched, [7001, 7002, 7003]);
+  });
+
+  await t.test("an aggregator without a start time is not retried", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", startedAt: null },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+      ],
+      logs: { 7001: aggregatorLog, 7002: shutdownLog },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+    assert.deepEqual(result.fetched, [7001]);
+  });
+
+  await t.test("a sibling job still running is reported as incomplete", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+        {
+          id: 7003,
+          name: "deploy-preview",
+          suite: 10,
+          conclusion: null,
+          status: "in_progress",
+          completedAt: null,
+        },
+      ],
+      logs: { 7001: aggregatorLog, 7002: shutdownLog },
+    });
+    assertNoRunnerShutdownRetry(result, "sibling_incomplete");
+    assert.deepEqual(result.fetched, [7001]);
+  });
+
   await t.test("a second lane with a real error keeps the batch failed", async (t) => {
     const result = await runShutdownScenario(t, {
       checkRuns: [
-        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
         { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
         { id: 7003, name: "lane-b", suite: 10, conclusion: "failure" },
       ],
-      logs: {
-        7001: aggregatorLog,
-        7002: shutdownLog,
-        7003: "##[error]FAIL src/app.test.ts\n##[error]Process completed with exit code 1.",
-      },
+      logs: { 7001: aggregatorLog, 7002: shutdownLog, 7003: testFailureLog },
     });
     assertNoRunnerShutdownRetry(result, "not_matched");
     assert.deepEqual(result.fetched, [7001, 7002, 7003]);
@@ -1697,14 +1789,14 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
   await t.test("a lane cancelled without a shutdown line keeps the batch failed", async (t) => {
     const result = await runShutdownScenario(t, {
       checkRuns: [
-        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
         { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
         { id: 7003, name: "lane-b", suite: 10, conclusion: "cancelled" },
       ],
       logs: {
         7001: aggregatorLog,
         7002: shutdownLog,
-        7003: "##[error]The operation was canceled.",
+        7003: "2026-12-08T10:02:00.0000000Z ##[error]The operation was canceled.",
       },
     });
     assertNoRunnerShutdownRetry(result, "not_matched");
@@ -1713,7 +1805,7 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
   await t.test("an aggregator with its own error line keeps the batch failed", async (t) => {
     const result = await runShutdownScenario(t, {
       checkRuns: [
-        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
         { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
       ],
       logs: {
@@ -1730,7 +1822,7 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
     async (t) => {
       const result = await runShutdownScenario(t, {
         checkRuns: [
-          { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+          { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
           { id: 7002, name: "lane-a", suite: 11, conclusion: "failure" },
         ],
         logs: { 7001: aggregatorLog, 7002: shutdownLog },
@@ -1744,7 +1836,7 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
     await t.test(`a ${status} sibling log fetch keeps the batch failed`, async (t) => {
       const result = await runShutdownScenario(t, {
         checkRuns: [
-          { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+          { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
           { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
         ],
         logs: { 7001: aggregatorLog, 7002: status },
@@ -1757,7 +1849,7 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
   await t.test("one budget covers every inspected log in a fixed order", async (t) => {
     const result = await runShutdownScenario(t, {
       checkRuns: [
-        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
         { id: 7003, name: "lane-b", suite: 10, conclusion: "failure" },
         { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
       ],
@@ -1788,7 +1880,10 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
           { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
           { id: 7002, name: "lint", suite: 10, conclusion: "failure" },
         ],
-        logs: { 7001: shutdownLog, 7002: "##[error]src/index.ts: lint failed" },
+        logs: {
+          7001: shutdownLog,
+          7002: "src/index.ts:1:1 lint/style/useConst\n##[error]Process completed with exit code 1.",
+        },
       });
       assertRunnerShutdownRetry(result);
       assert.deepEqual(result.fetched, [7001]);
@@ -1798,7 +1893,7 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
   await t.test("a generic aggregator failure without failed siblings is not retried", async (t) => {
     const result = await runShutdownScenario(t, {
       checkRuns: [
-        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
         { id: 7002, name: "lane-a", suite: 10, conclusion: "success" },
       ],
       logs: { 7001: aggregatorLog },
