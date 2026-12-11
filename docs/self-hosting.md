@@ -161,10 +161,10 @@ The Claude provider has two runtimes, and `GROM_CLAUDE_IMAGE` must point to the 
 cd /srv/grom
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.27.1
+docker image inspect --format '{{.Id}}' grom-claude:0.28.0
 ```
 
-The build tags `grom-claude:0.27.1`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
+The build tags `grom-claude:0.28.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
 
 ### Building from Source (or Pre-Release Checkout)
 
@@ -181,7 +181,7 @@ docker build -t grom:local .
 docker build -f docker/codex.Dockerfile -t grom-codex:local .
 
 # 3. Claude provider image (if using Claude with the default agent_sdk runtime)
-docker build -f docker/claude.Dockerfile -t grom-claude:0.27.1 .
+docker build -f docker/claude.Dockerfile -t grom-claude:0.28.0 .
 
 # 3b. Claude Messages provider image (if using Claude with runtime: messages_api)
 docker build -f docker/claude-messages.Dockerfile -t grom-claude-messages:local .
@@ -214,7 +214,7 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 - `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
-- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.27.1` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
+- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.28.0` for the default `agent_sdk` runtime, or `ghcr.io/onecraft-ai/grom-claude-messages@sha256:...` from the Release notes for `runtime: messages_api` (optional; leave commented if running Codex-only)
 - `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider explicitly set to `credential: subscription` (not available with `runtime: messages_api`), or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN` (optionally supplemented by `ANTHROPIC_CUSTOM_HEADERS`, which does not replace the token) for Claude `credential: gateway`; with `runtime: messages_api`, an `x-api-key` or `authorization` header in `ANTHROPIC_CUSTOM_HEADERS` can take the place of the token, and `CLAUDE_CODE_OAUTH_TOKEN` does not authenticate that runtime
 
 `config/repositories.json` lists the repositories GROM serves: at least 1 repository of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
