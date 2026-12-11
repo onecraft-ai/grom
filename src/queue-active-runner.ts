@@ -97,29 +97,38 @@ function landingCancelReason(outcome: QueueLandingOutcome): QueueReason {
 }
 
 /**
- * Whether a fast-path result for a barrier member means it cannot land at this head on this tip,
- * so it must stop holding the target. A pending receipt, a concurrent landing, an external merge,
- * an unreadable target policy, and a refusal that still counts toward the attempt limit do not.
+ * Fast-path refusals that prove a barrier member cannot land at this head on this tip, so it stops
+ * holding the target. Unreadable or transient ones (approvals or ancestry unreadable, the workflow
+ * token unavailable, mergeability pending) keep the hold, which its window still bounds.
  */
-function releasesBarrier(outcome: QueueLandingOutcome): string | null {
+const barrierReleasingRefusals: ReadonlySet<string> = new Set([
+  "attempts_exhausted",
+  "member_head_changed",
+  "merge_conflict",
+  "behind_base",
+  "required_check_failed",
+  "checks_unsatisfied:failed",
+  "blocked:missing_approval",
+  "blocked:merge_conflict",
+  "blocked:linear_history",
+  "blocked:merge_method",
+  "blocked:unsupported_ruleset_rule",
+  "blocked:workflow_permission_required",
+  "superseded:member_head_changed",
+  "superseded:member_withdrawn",
+  "superseded:base_retargeted",
+  "superseded:not_opted_in",
+]);
+
+function refusalOf(outcome: QueueLandingOutcome): string {
   switch (outcome.status) {
-    case "landed":
-    case "receipt_pending":
-    case "in_flight":
-    case "reconciliation_required":
-    case "preempted_by_external_merge":
-    case "rejected":
-    case "not_applied":
-      return null;
-    case "not_ready":
-      return outcome.reason === "merge_policy_unreadable" ||
-        outcome.reason === "landing_authority_unavailable"
-        ? null
-        : `not_ready:${outcome.reason}`;
+    case "blocked":
+    case "superseded":
+      return `${outcome.status}:${outcome.reason}`;
     case "checks_unsatisfied":
       return `checks_unsatisfied:${outcome.gate.status}`;
     default:
-      return `${outcome.status}:${outcome.reason}`;
+      return outcome.status;
   }
 }
 
@@ -177,17 +186,14 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     barrier: readonly QueueWorkflowBarrier[],
     attempt: FastPathAttempt,
   ): Promise<readonly QueueWorkflowBarrier[]> {
-    const refusals = attempt.skipped
-      .filter(({ reason }) => reason !== "base_moved")
-      .map(({ prNumber, reason }) => ({ prNumber, reason }));
-    const outcomeRefusal = attempt.outcome === undefined ? null : releasesBarrier(attempt.outcome);
-    if (attempt.prNumber !== undefined && outcomeRefusal !== null) {
-      refusals.push({ prNumber: attempt.prNumber, reason: outcomeRefusal });
+    const refusals = [...attempt.skipped];
+    if (attempt.prNumber !== undefined && attempt.outcome !== undefined) {
+      refusals.push({ prNumber: attempt.prNumber, reason: refusalOf(attempt.outcome) });
     }
     let released = false;
     for (const { prNumber, reason } of refusals) {
       const member = barrier.find((entry) => entry.prNumber === prNumber);
-      if (member === undefined) continue;
+      if (member === undefined || !barrierReleasingRefusals.has(reason)) continue;
       this.#releasedBarriers.set(barrierKey(cycle.baseSha, member), reason);
       released = true;
     }

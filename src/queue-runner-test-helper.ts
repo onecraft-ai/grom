@@ -92,6 +92,12 @@ const speculativeScenarios = [
   "workflow_barrier_refused_approval",
   "workflow_barrier_refused_mergeability",
   "workflow_barrier_exhausted",
+  "workflow_barrier_refused_behind",
+  "workflow_barrier_refused_checks",
+  "workflow_barrier_transient_approvals",
+  "workflow_barrier_transient_ancestry",
+  "workflow_barrier_transient_token",
+  "workflow_barrier_transient_mergeability",
   "unsupported_rule",
   "conflicting_suite",
   "hung",
@@ -253,6 +259,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       if (
         scenario === "workflow_barrier_batch" ||
         scenario.startsWith("workflow_barrier_refused") ||
+        scenario.startsWith("workflow_barrier_transient") ||
         scenario === "workflow_barrier_exhausted"
       ) {
         optedIn.delete(1);
@@ -268,6 +275,12 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     }
     if (scenario === "workflow_barrier_refused_mergeability") {
       landingMember.set(1, { mergeable: false, mergeableState: "dirty" });
+    }
+    if (scenario === "workflow_barrier_transient_approvals") {
+      landingMember.set(1, { approvalsSatisfied: null });
+    }
+    if (scenario === "workflow_barrier_transient_mergeability") {
+      landingMember.set(1, { mergeable: null, mergeableState: "unknown" });
     }
     let merged = false;
     const closedPulls = new Set<number>();
@@ -431,7 +444,18 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         observer: {
           ...observer,
           async checks(oid) {
-            const result = await observer.checks(oid);
+            const observed = await observer.checks(oid);
+            // The landing gate sees a required check of the workflow change fail.
+            const result =
+              scenario === "workflow_barrier_refused_checks" && oid === heads.get(1)
+                ? {
+                    ...observed,
+                    checks: observed.checks.map((check) => ({
+                      ...check,
+                      conclusion: "failure" as const,
+                    })),
+                  }
+                : observed;
             landingChecks++;
             if (scenario === "fast_opt_out" && landingChecks === 2) optedIn.delete(1);
             if (
@@ -458,11 +482,18 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               ...landingMember.get(prNumber),
             };
           },
-          contains: (descendant, ancestor) =>
-            runGit(remote, "merge-base", "--is-ancestor", ancestor, descendant).then(
+          contains: async (descendant, ancestor) => {
+            if (descendant === heads.get(1)) {
+              if (scenario === "workflow_barrier_transient_ancestry") {
+                throw new Error("GitHub compare is unavailable");
+              }
+              if (scenario === "workflow_barrier_refused_behind") return false;
+            }
+            return runGit(remote, "merge-base", "--is-ancestor", ancestor, descendant).then(
               () => true,
               () => false,
-            ),
+            );
+          },
           linearHistory: (baseSha, headSha) =>
             runGit(remote, "rev-list", "--merges", `${baseSha}..${headSha}`).then(
               (mergeCommits) => mergeCommits === "",
@@ -471,12 +502,17 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         },
         now: () => now,
         verifyAuthority: (request) => runner.verifyLandingAuthority(request),
-        openWorkflowLanding: async () => ({
-          updateRef: (update) => {
-            workflowWrites.push(update);
-            return transport.updateRef(update);
-          },
-        }),
+        openWorkflowLanding: async () => {
+          if (scenario === "workflow_barrier_transient_token") {
+            throw new Error("GitHub token endpoint answered 502");
+          }
+          return {
+            updateRef: (update) => {
+              workflowWrites.push(update);
+              return transport.updateRef(update);
+            },
+          };
+        },
       });
     const checkWrites: string[] = [];
     const landedHeads: string[] = [];
@@ -919,6 +955,38 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           released(advancedBase);
           assert.deepEqual(writesFor(1), ["1:queued:required_check_pending"]);
           return;
+        case "workflow_barrier_transient_approvals":
+        case "workflow_barrier_transient_ancestry":
+        case "workflow_barrier_transient_token":
+        case "workflow_barrier_transient_mergeability": {
+          const testing = await greenWhileBatchTests();
+          // The window opened in the cycle that first held the target.
+          const heldUntil = now + maxWaitMs;
+          const skipped = {
+            workflow_barrier_transient_approvals: "not_ready:approvals_unreadable",
+            workflow_barrier_transient_ancestry: "ancestry_unreadable",
+            workflow_barrier_transient_token: "not_ready:workflow_permission_unavailable",
+            workflow_barrier_transient_mergeability: "mergeability_pending",
+          }[scenario];
+          // An unreadable or transient refusal keeps the hold; only its window bounds it.
+          for (let round = 0; round < 2; round++) {
+            assert.deepEqual(
+              (cycleDetail().landing as { skipped?: unknown } | undefined)?.skipped,
+              [{ prNumber: 1, reason: skipped }],
+            );
+            assert.equal(batchFor(testing.afterOid)?.state, "passed");
+            assert.equal(await readRef(target), advancedBase);
+            assert.deepEqual(cycleDetail().workflowBarrier, {
+              baseSha: advancedBase,
+              held: [{ prNumber: 1, headSha: head1, untilMs: heldUntil }],
+            });
+            now += 1_000;
+            await cycle();
+          }
+          return;
+        }
+        case "workflow_barrier_refused_behind":
+        case "workflow_barrier_refused_checks":
         case "workflow_barrier_refused_approval":
         case "workflow_barrier_refused_mergeability": {
           const testing = await greenWhileBatchTests();
@@ -930,9 +998,12 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           await cycle();
           await releasedOnRefusal(
             testing.afterOid,
-            scenario === "workflow_barrier_refused_approval"
-              ? "blocked:missing_approval"
-              : "merge_conflict",
+            {
+              workflow_barrier_refused_behind: "behind_base",
+              workflow_barrier_refused_checks: "required_check_failed",
+              workflow_barrier_refused_approval: "blocked:missing_approval",
+              workflow_barrier_refused_mergeability: "merge_conflict",
+            }[scenario],
           );
           return;
         }

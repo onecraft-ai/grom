@@ -712,6 +712,7 @@ export type QueueFastPathSelection =
         | "base_moved"
         | "member_head_changed"
         | "behind_base"
+        | "ancestry_unreadable"
         | "merge_conflict"
         | "mergeability_pending"
         | Exclude<QueueCiGateResult, { status: "passed" }>["reason"];
@@ -866,8 +867,9 @@ export class QueueLander {
             : "mergeability_pending",
       };
     }
-    if ((await this.#contains(member.headSha, input.baseSha)) !== true) {
-      return { eligible: false, reason: "behind_base" };
+    const current = await this.#contains(member.headSha, input.baseSha);
+    if (current !== true) {
+      return { eligible: false, reason: current === false ? "behind_base" : "ancestry_unreadable" };
     }
     const gate = await this.#gate(member.headSha, target.requiredChecks);
     if (gate.status !== "passed") return { eligible: false, reason: gate.reason };

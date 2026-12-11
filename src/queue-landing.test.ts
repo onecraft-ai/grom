@@ -1542,6 +1542,23 @@ test("an isolated workflow landing writes once through a freshly opened workflow
   });
 });
 
+test("the fast path tells a head behind the base from unreadable ancestry", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    github.pull(7, head);
+    github.green(head);
+    const members = [{ prNumber: 7, headSha: head }];
+    const select = () =>
+      lander(ledger, github).selectFastPath({ targetBranch: "main", baseSha: base, members });
+    assert.deepEqual(await select(), { eligible: false, reason: "behind_base" });
+    github.contains = async () => {
+      throw new Error("GitHub compare is unavailable");
+    };
+    assert.deepEqual(await select(), { eligible: false, reason: "ancestry_unreadable" });
+  });
+});
+
 test("a lost isolated workflow landing reconciles with its path and landed head", async () => {
   await withLedger(async (open) => {
     const ledger = await open();
