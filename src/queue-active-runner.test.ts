@@ -137,6 +137,7 @@ speculativeQueueScenario("workflow_isolated_behind");
 speculativeQueueScenario("workflow_isolated_canary");
 speculativeQueueScenario("workflow_isolated_mixed");
 speculativeQueueScenario("workflow_barrier");
+speculativeQueueScenario("workflow_barrier_no_required_reviews");
 speculativeQueueScenario("workflow_barrier_batch");
 speculativeQueueScenario("workflow_barrier_bound");
 speculativeQueueScenario("workflow_barrier_behind");
