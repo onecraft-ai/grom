@@ -69,6 +69,32 @@ test("a non-eligible middle member blocks the whole prefix with its own named re
   assert.equal(isLandableQueueStack(plan), false);
 });
 
+test("an explicit remove on a lower member blocks the prefix until it is re-queued", () => {
+  const optedOut = { status: "blocked", reason: "opted_out" } as const;
+  const [removed] = planQueueStacks(
+    [member(1, 1), member(2, 2, { optedOut: true }), member(3, 3, { optedIn: true })],
+    { targetRef: "main", active: true },
+  );
+  assert.deepEqual(removed?.blocking, { prNumber: 2, readiness: optedOut });
+  assert.deepEqual([...(removed?.readiness.values() ?? [])], [optedOut, optedOut, optedOut]);
+  assert.equal(removed === undefined ? true : isLandableQueueStack(removed), false);
+
+  // A removed member above the opted-in top is outside the prefix and blocks nothing.
+  const [above] = planQueueStacks(
+    [member(1, 1), member(2, 2, { optedIn: true }), member(3, 3, { optedOut: true })],
+    { targetRef: "main", active: true },
+  );
+  assert.equal(above?.blocking, null);
+  assert.equal(above === undefined ? false : isLandableQueueStack(above), true);
+
+  // Re-queueing that member ends the removal.
+  const [requeued] = planQueueStacks(
+    [member(1, 1), member(2, 2, { optedIn: true }), member(3, 3, { optedIn: true })],
+    { targetRef: "main", active: true },
+  );
+  assert.equal(requeued === undefined ? false : isLandableQueueStack(requeued), true);
+});
+
 test("a position gap or a bottom not based on the target leaves the stack incomplete", () => {
   const incomplete = { status: "blocked", reason: "stack_incomplete" } as const;
   const [gap] = planQueueStacks([member(1, 1), member(3, 3, { optedIn: true })], {

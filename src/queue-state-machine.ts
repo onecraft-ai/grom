@@ -92,6 +92,8 @@ export const queueBlockedReasons = [
   "stack_incomplete",
   // Native stacks land only through GitHub's atomic stack merge, which needs `active` mode.
   "stack_requires_active",
+  // A member of a native stack's landing prefix was explicitly removed from the queue.
+  "opted_out",
 ] as const;
 
 export const queueUnknownReasons = [

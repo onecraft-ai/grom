@@ -1101,6 +1101,63 @@ test("an opted-in stack top lands the whole native stack as one active unit", as
   }
 });
 
+test("an explicit remove on a lower stack member blocks the stack until it is re-queued", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-removed-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active" });
+  const command = (deliveryId: string, kind: "remove" | "enqueue", afterMs: number) => ({
+    source: "comment" as const,
+    deliveryId,
+    repositoryId: String(stack.repositoryId),
+    prNumber: 2,
+    command: kind,
+    commentId: deliveryId,
+    actorId: "30003",
+    actorLogin: "maintainer",
+    actorType: "User",
+    commentCreatedAtMs: stack.now + afterMs,
+    headBeforeCommand: null,
+    headChangedAfterCommand: false,
+  });
+  const request: QueueLandingRequest = {
+    batchId: "stack-authority",
+    targetBranch: "main",
+    baseSha: stack.base,
+    candidateSha: stack.heads.get(3) ?? "",
+    mode: "stack",
+    stack: { number: 4 },
+    members: [1, 2, 3].map((prNumber) => ({ prNumber, headSha: stack.heads.get(prNumber) ?? "" })),
+  };
+  try {
+    // The ready stack lands, and the live landing authority accepts unlabeled lower members.
+    await stack.cycle();
+    assert.equal(stack.landings.length, 1);
+    assert.equal(await stack.runner.verifyLandingAuthority(request), "verified");
+
+    // A maintainer withdraws a lower member: the live re-check refuses it.
+    await stack.runner.applyCommands([command("remove-2", "remove", 60_000)]);
+    assert.equal(await stack.runner.verifyLandingAuthority(request), "not_opted_in");
+    // The planner blocks the whole prefix on that member.
+    stack.landings.length = 0;
+    stack.published.length = 0;
+    await stack.cycle();
+    const blocked = "blocked:opted_out";
+    assert.deepEqual(stack.readiness(), { 1: blocked, 2: blocked, 3: blocked });
+    assert.equal(stack.landings.length, 0);
+    const top = stack.published.find(({ prNumber }) => prNumber === 3);
+    assert.deepEqual(top?.stack?.blocking, { prNumber: 2, reasonCode: "opted_out" });
+
+    // Re-queueing that member unblocks the stack.
+    await stack.runner.applyCommands([command("enqueue-2", "enqueue", 120_000)]);
+    await stack.cycle();
+    assert.deepEqual(stack.readiness(), { 1: "eligible", 2: "eligible", 3: "eligible" });
+    assert.equal(stack.landings.length, 1);
+    assert.equal(await stack.runner.verifyLandingAuthority(request), "verified");
+  } finally {
+    await stack.close();
+  }
+});
+
 test("a stack waits as one unit on its blocking member and never enters speculation", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "queue-active-stack-blocked-"));
   t.after(() => rm(root, { force: true, recursive: true }));

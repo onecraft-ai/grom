@@ -534,8 +534,8 @@ export class QueueRunner {
     return baseSha === undefined || tip === baseSha ? queuePolicy.resolve(tip) : null;
   }
 
-  // `optedIn` null skips the opt-in comparison: a lower native-stack member lands through the
-  // opt-in of the member above it.
+  // `optedIn` null is a lower native-stack member, which lands through the opt-in of the member
+  // above it: it needs no opt-in of its own, but an explicit remove or cancel refuses it.
   async #verifyMember(
     member: Pick<BatchMember, "prNumber" | "headSha">,
     policy: QueuePolicy,
@@ -562,13 +562,13 @@ export class QueueRunner {
     ) {
       return false;
     }
-    if (optedIn === null) return true;
     const decision = evaluateQueueOptIn({
       config: { queue: policy },
       prHeadSha: live.pull.headSha,
       labels: live.labels,
       commands: commands?.facts(member.prNumber) ?? [],
     });
+    if (optedIn === null) return decision.eligible || decision.reason !== "opted_out";
     return decision.eligible === optedIn;
   }
 
@@ -1188,6 +1188,10 @@ export class QueueRunner {
                   baseRef: pull.baseRef,
                   stack: pull.stack,
                   optedIn: optIns.get(pull)?.eligible === true,
+                  optedOut: (() => {
+                    const decision = optIns.get(pull);
+                    return decision?.eligible === false && decision.reason === "opted_out";
+                  })(),
                   readiness: ownReadiness.get(pull) ?? observations.get(pull) ?? partialReadiness,
                 },
               ]

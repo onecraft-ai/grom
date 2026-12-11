@@ -56,6 +56,8 @@ export interface QueueStackMemberInput {
   readonly stack: QueuePullStack;
   // The member's own opt-in decision for its current head.
   readonly optedIn: boolean;
+  // Its latest membership command is an explicit `/grom queue remove` or `cancel`.
+  readonly optedOut?: boolean;
   // The member's own readiness before the opt-in gate.
   readonly readiness: Readiness;
 }
@@ -124,12 +126,16 @@ export function planQueueStacks(
         blocking = { prNumber: prefix[gap]?.prNumber ?? 0, readiness: value };
         assign(value);
       } else {
-        const blocker = prefix.find((member) => member.readiness.status !== "eligible");
+        // A lower member needs no opt-in of its own, but an explicit removal withdraws it, and
+        // the prefix cannot land without it.
+        const own = (member: QueueStackMemberInput): Readiness =>
+          member.optedOut === true ? { status: "blocked", reason: "opted_out" } : member.readiness;
+        const blocker = prefix.find((member) => own(member).status !== "eligible");
         if (blocker === undefined) {
           assign({ status: "eligible" });
         } else {
-          blocking = { prNumber: blocker.prNumber, readiness: blocker.readiness };
-          assign(blocker.readiness);
+          blocking = { prNumber: blocker.prNumber, readiness: own(blocker) };
+          assign(own(blocker));
         }
       }
       const view = ({ prNumber, headSha, stack }: QueueStackMemberInput) => ({
