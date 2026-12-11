@@ -106,6 +106,8 @@ export interface QueueWorkflowBarrier {
   readonly prNumber: number;
   readonly headSha: string;
   readonly untilMs: number;
+  // Kept from an earlier cycle on this tip because this cycle could not read its admission facts.
+  readonly unreadable?: true;
 }
 
 export interface QueueWorkflowBarrierRelease {
@@ -1486,13 +1488,19 @@ export class QueueRunner {
     // A barrier must be able to land once its checks pass: GitHub already reports it mergeable,
     // and a write holder approved its exact head, so a label alone never holds the target.
     const holding: ObservedPull[] = [];
+    // Pull requests this cycle read as definitely unable to hold, as opposed to unreadable.
+    const refused = new Set<number>();
     for (const { prNumber } of isolated.filter(({ fastPathAllowed }) => fastPathAllowed)) {
       const pull = pulls.get(prNumber);
       if (pull !== undefined) holding.push(pull);
     }
     for (const pull of awaitingChecks) {
       const changedPaths = await mirror.changedPaths(base, pull.headSha, signal);
-      if (changedPaths === null || !touchesQueueWorkflows(changedPaths)) continue;
+      if (changedPaths === null) continue;
+      if (!touchesQueueWorkflows(changedPaths)) {
+        refused.add(pull.prNumber);
+        continue;
+      }
       const current = await mirror.contains(pull.headSha, base, signal);
       // Telling the author now saves a CI run that could never land at this head.
       if (current === false) await block(pull.prNumber, workflowBehindBase);
@@ -1504,8 +1512,19 @@ export class QueueRunner {
         observeWriteApprovalOnHead(api, this.#root, pull),
       );
       if (approval === true) approved.push(pull);
+      else if (approval === false) refused.add(pull.prNumber);
     }
-    const barrier = this.#workflowBarrier(approved, policy, base, startedAtMs, detail);
+    // A pull request that already held on this tip keeps holding through a cycle that cannot read
+    // whether it still may; only a definite answer releases it. Its window never grows.
+    const unreadable = (prNumber: number, heldHeadSha: string): boolean => {
+      if (refused.has(prNumber)) return false;
+      const pull = pulls.get(prNumber);
+      if (pull === undefined) return true;
+      if (!pull.open || pull.baseRef !== targetRef || pull.headSha !== heldHeadSha) return false;
+      const readiness = observations.get(pull);
+      return readiness?.status !== "blocked" || readiness.reason === "required_check_pending";
+    };
+    const barrier = this.#workflowBarrier(approved, unreadable, policy, base, startedAtMs, detail);
     return { candidates, paths, isolated, barrier };
   }
 
@@ -1518,7 +1537,8 @@ export class QueueRunner {
    * twice the bound.
    */
   #workflowBarrier(
-    holding: readonly ObservedPull[],
+    admitted: readonly ObservedPull[],
+    unreadable: (prNumber: number, heldHeadSha: string) => boolean,
     policy: QueuePolicy,
     baseSha: string,
     startedAtMs: number,
@@ -1526,20 +1546,35 @@ export class QueueRunner {
   ): readonly QueueWorkflowBarrier[] {
     const nowMs = this.#now();
     const windowMs = policy.speculation.maxWaitMs;
+    // Per pull request: when its window on this tip opened, and the head it last held with.
+    const windows = new Map<number, { openedAtMs: number; headSha: string; lastAtMs: number }>();
+    for (const hold of this.options.repository.listWorkflowBarrierHolds({
+      repositoryId: this.#repositoryId,
+      targetRef: this.options.targetRef,
+      baseSha,
+      sinceMs: startedAtMs - 2 * windowMs,
+    })) {
+      const known = windows.get(hold.prNumber);
+      const latest = known === undefined || hold.lastHeldAtMs > known.lastAtMs;
+      windows.set(hold.prNumber, {
+        openedAtMs: Math.min(known?.openedAtMs ?? hold.firstHeldAtMs, hold.firstHeldAtMs),
+        headSha: latest ? hold.headSha : known.headSha,
+        lastAtMs: latest ? hold.lastHeldAtMs : known.lastAtMs,
+      });
+    }
+    const holding: { prNumber: number; headSha: string; unreadable?: true }[] = admitted.map(
+      ({ prNumber, headSha }) => ({ prNumber, headSha }),
+    );
+    for (const [prNumber, { headSha }] of windows) {
+      if (holding.some((entry) => entry.prNumber === prNumber)) continue;
+      if (unreadable(prNumber, headSha)) holding.push({ prNumber, headSha, unreadable: true });
+    }
     const barrier: QueueWorkflowBarrier[] = [];
     const expired: { readonly prNumber: number; readonly headSha: string }[] = [];
-    for (const { prNumber, headSha } of holding) {
-      const openedAtMs =
-        this.options.repository.firstWorkflowBarrierHoldMs({
-          repositoryId: this.#repositoryId,
-          targetRef: this.options.targetRef,
-          baseSha,
-          prNumber,
-          sinceMs: startedAtMs - 2 * windowMs,
-        }) ?? startedAtMs;
-      const untilMs = openedAtMs + windowMs;
-      if (nowMs < untilMs) barrier.push({ prNumber, headSha, untilMs });
-      else expired.push({ prNumber, headSha });
+    for (const { prNumber, headSha, unreadable: kept } of holding) {
+      const untilMs = (windows.get(prNumber)?.openedAtMs ?? startedAtMs) + windowMs;
+      if (nowMs >= untilMs) expired.push({ prNumber, headSha });
+      else barrier.push({ prNumber, headSha, untilMs, ...(kept ? { unreadable: kept } : {}) });
     }
     if (barrier.length > 0 || expired.length > 0) {
       detail.workflowBarrier = {

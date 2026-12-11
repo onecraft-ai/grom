@@ -56,6 +56,13 @@ export interface QueueDeliveryRecordResult {
   readonly disposition: QueueDeliveryDisposition;
 }
 
+export interface QueueWorkflowBarrierHold {
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly firstHeldAtMs: number;
+  readonly lastHeldAtMs: number;
+}
+
 export interface QueuePrHeadObservation {
   readonly headSha: string;
   readonly atMs: number;
@@ -262,15 +269,14 @@ export interface QueueRepository {
   recordCiObservation(observation: QueueCiObservationRecord): boolean;
   // The start of the latest reconcile cycle that covered closed pull requests completely.
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null;
-  // The start of the earliest poll cycle since `sinceMs` in which this pull request held the
-  // workflow barrier on this target tip, as recorded in the cycle detail.
-  firstWorkflowBarrierHoldMs(input: {
+  // Each pull request head that held the workflow barrier on this target tip in a poll cycle
+  // started since `sinceMs`, with its first and last such cycle, as recorded in the cycle detail.
+  listWorkflowBarrierHolds(input: {
     readonly repositoryId: string;
     readonly targetRef: string;
     readonly baseSha: string;
-    readonly prNumber: number;
     readonly sinceMs: number;
-  }): number | null;
+  }): QueueWorkflowBarrierHold[];
   // GitHub rate-limit pauses survive restarts so a new process does not resume polling early.
   loadGitHubPause(installationId: string): number;
   recordGitHubPause(installationId: string, untilMs: number): void;

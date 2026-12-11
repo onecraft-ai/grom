@@ -45,6 +45,7 @@ import {
   type QueuePrSnapshotRecord,
   type QueueRepository,
   type QueueStorageMaintenanceResult,
+  type QueueWorkflowBarrierHold,
   queueDeliveryDispositions,
   queueOutboxKinds,
   queueOutboxStatuses,
@@ -983,25 +984,34 @@ export class SqliteQueueRepository implements QueueRepository {
       .run(atMs, repositoryId, id, atMs);
   }
 
-  firstWorkflowBarrierHoldMs(input: {
+  listWorkflowBarrierHolds(input: {
     readonly repositoryId: string;
     readonly targetRef: string;
     readonly baseSha: string;
-    readonly prNumber: number;
     readonly sinceMs: number;
-  }): number | null {
-    const row = this.#database
+  }): QueueWorkflowBarrierHold[] {
+    const rows = this.#database
       .prepare(
-        `SELECT min(cycle.started_at_ms) AS startedAtMs
+        `SELECT json_extract(held.value, '$.prNumber') AS prNumber,
+           json_extract(held.value, '$.headSha') AS headSha,
+           min(cycle.started_at_ms) AS firstHeldAtMs, max(cycle.started_at_ms) AS lastHeldAtMs
          FROM poll_cycles AS cycle, json_each(cycle.detail_json, '$.workflowBarrier.held') AS held
          WHERE cycle.repository_id = ? AND cycle.target_ref = ? AND cycle.started_at_ms >= ?
            AND json_extract(cycle.detail_json, '$.workflowBarrier.baseSha') = ?
-           AND json_extract(held.value, '$.prNumber') = ?`,
+         GROUP BY 1, 2`,
       )
-      .get(input.repositoryId, input.targetRef, input.sinceMs, input.baseSha, input.prNumber) as {
-      startedAtMs: number | null;
-    };
-    return row.startedAtMs;
+      .all(input.repositoryId, input.targetRef, input.sinceMs, input.baseSha) as {
+      prNumber: unknown;
+      headSha: unknown;
+      firstHeldAtMs: number;
+      lastHeldAtMs: number;
+    }[];
+    // The coordinator wrote these details itself; anything malformed simply held nothing.
+    return rows.flatMap(({ prNumber, headSha, firstHeldAtMs, lastHeldAtMs }) =>
+      Number.isSafeInteger(prNumber) && typeof headSha === "string"
+        ? [{ prNumber: prNumber as number, headSha, firstHeldAtMs, lastHeldAtMs }]
+        : [],
+    );
   }
 
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {

@@ -98,6 +98,10 @@ const speculativeScenarios = [
   "workflow_barrier_transient_ancestry",
   "workflow_barrier_transient_token",
   "workflow_barrier_transient_mergeability",
+  "workflow_barrier_sticky_reviews",
+  "workflow_barrier_sticky_permission",
+  "workflow_barrier_sticky_ci",
+  "workflow_barrier_unreadable_first",
   "unsupported_rule",
   "conflicting_suite",
   "hung",
@@ -260,6 +264,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         scenario === "workflow_barrier_batch" ||
         scenario.startsWith("workflow_barrier_refused") ||
         scenario.startsWith("workflow_barrier_transient") ||
+        scenario.startsWith("workflow_barrier_sticky") ||
         scenario === "workflow_barrier_exhausted"
       ) {
         optedIn.delete(1);
@@ -268,6 +273,10 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     // Pull requests whose exact head a human write holder approved.
     const writeApproved = new Set(heads.keys());
     if (scenario === "workflow_barrier_unapproved") writeApproved.delete(1);
+    // GitHub reads that fail for a while: reviews, the reviewer's permission, the head's checks.
+    let failReviews = scenario === "workflow_barrier_unreadable_first";
+    let failPermission = false;
+    let failHeadChecks = false;
     // Live landing reads that differ from what the poller observed.
     const landingMember = new Map<number, Partial<QueueLandingMemberState>>();
     if (scenario === "workflow_barrier_refused_approval") {
@@ -346,6 +355,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           });
         }
         const reviews = /^\/pulls\/(\d+)\/reviews$/u.exec(path);
+        if (reviews !== null && failReviews) return Response.json({}, { status: 502 });
         if (reviews !== null) {
           const number = Number(reviews[1]);
           return Response.json(
@@ -361,10 +371,16 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               : [],
           );
         }
+        if (path === "/collaborators/writer/permission" && failPermission) {
+          return Response.json({}, { status: 502 });
+        }
         if (path === "/collaborators/writer/permission") {
           return Response.json({ permission: "write", user: { id: 501, login: "writer" } });
         }
         const check = /^\/commits\/([0-9a-f]{40})\/check-runs$/u.exec(path);
+        if (failHeadChecks && check?.[1] === heads.get(1)) {
+          return Response.json({}, { status: 502 });
+        }
         if (check?.[1] !== undefined) {
           const conclusion = checks.get(check[1]);
           const run = (id: number, suite: number, result: string) => ({
@@ -955,6 +971,56 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           released(advancedBase);
           assert.deepEqual(writesFor(1), ["1:queued:required_check_pending"]);
           return;
+        case "workflow_barrier_unreadable_first":
+          // The first hold on a tip needs readable, positive facts: unreadable reviews admit none.
+          released(advancedBase);
+          return;
+        case "workflow_barrier_sticky_reviews":
+        case "workflow_barrier_sticky_permission":
+        case "workflow_barrier_sticky_ci": {
+          const [testing] = publications;
+          assert.ok(testing);
+          optedIn.add(1);
+          checks.set(testing.afterOid, "success");
+          now += 1_000;
+          await cycle();
+          // The workflow change, still running CI, holds the green batch in `passed`.
+          const heldUntil = now + maxWaitMs;
+          const held = (unreadable: boolean) => ({
+            baseSha: advancedBase,
+            held: [
+              {
+                prNumber: 1,
+                headSha: head1,
+                untilMs: heldUntil,
+                ...(unreadable ? { unreadable: true } : {}),
+              },
+            ],
+          });
+          assert.deepEqual(cycleDetail().workflowBarrier, held(false));
+          assert.equal(batchFor(testing.afterOid)?.state, "passed");
+          if (scenario === "workflow_barrier_sticky_reviews") failReviews = true;
+          if (scenario === "workflow_barrier_sticky_permission") failPermission = true;
+          if (scenario === "workflow_barrier_sticky_ci") failHeadChecks = true;
+          // Unreadable admission facts keep the hold in the same window, and nothing lands.
+          for (let round = 0; round < 2; round++) {
+            now += 1_000;
+            await cycle();
+            assert.deepEqual(cycleDetail().workflowBarrier, held(true));
+            assert.equal(batchFor(testing.afterOid)?.state, "passed");
+            assert.equal(await readRef(target), advancedBase);
+          }
+          // A definite negative releases it: the approval is gone, or the check failed.
+          failReviews = false;
+          failPermission = false;
+          failHeadChecks = false;
+          if (scenario === "workflow_barrier_sticky_ci") checks.set(head1, "failure");
+          else writeApproved.delete(1);
+          now += 1_000;
+          await cycle();
+          assert.equal(await readRef(target), testing.afterOid);
+          return;
+        }
         case "workflow_barrier_transient_approvals":
         case "workflow_barrier_transient_ancestry":
         case "workflow_barrier_transient_token":
