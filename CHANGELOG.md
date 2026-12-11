@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Runner-shutdown detection works behind an aggregator required check (#225):** With `queue.speculation.detectRunnerShutdown`, a batch whose only required check is an aggregator job (such as `CI passed`, which depends on lane jobs) was bisected after a lane runner was preempted, because the aggregator's log never shows the shutdown. A failed required check that shows the shutdown itself still counts as before, whatever else failed. A failed required check that is an aggregator whose only error lines are `Process completed with exit code N.` now counts when the other failed jobs of its check suite, found among the check runs the classifier already lists, include at least one and all show the runner shutdown. The batch is retried as `infra_failure` (`runner_shutdown`) only when every failed required check counts. One 5 s budget covers every inspected log, fetched in a fixed order (required checks first, then the aggregators' sibling jobs) and stopping at the first log that is unreadable or does not match. `docs/configuration.md` now also explains that a speculative batch stacked on the preempted one is superseded with `predecessor_invalidated`, so one preemption appears as two batches.
+
 ## [0.28.0] - 2026-12-11
 
 ### Upgrade Notes

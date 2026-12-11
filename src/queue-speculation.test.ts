@@ -1452,3 +1452,357 @@ test("detectRunnerShutdown retries pure runner shutdowns once, refuses mixed fai
     "singleton_failure_confirmed",
   );
 });
+
+interface ShutdownScenarioCheckRun {
+  readonly id: number;
+  readonly name: string;
+  readonly suite: number;
+  readonly conclusion: "success" | "failure" | "cancelled" | "skipped";
+}
+
+const shutdownLog =
+  "2026-12-08T10:03:00.0000000Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.";
+const aggregatorLog = [
+  "2026-12-08T10:04:00.0000000Z ##[group]Run test success = failure",
+  "2026-12-08T10:04:00.1000000Z ##[endgroup]",
+  "2026-12-08T10:04:00.2000000Z ##[error]Process completed with exit code 1.",
+].join("\n");
+
+async function runShutdownScenario(
+  t: { after(fn: () => unknown): void },
+  input: {
+    readonly checkRuns: readonly ShutdownScenarioCheckRun[];
+    readonly logs: Readonly<
+      Record<number, string | "timeout" | "forbidden" | { readonly advanceMs: number }>
+    >;
+    readonly budgetMs?: number;
+  },
+) {
+  const root = await mkdtemp(join(tmpdir(), "queue-runner-shutdown-sibling-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "commit.gpgsign",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const runGit = async (directory: string, ...args: string[]) =>
+    (await execFileAsync("git", ["-C", directory, ...args], { env })).stdout.trim();
+  await execFileAsync("git", ["init", "--bare", "--initial-branch=main", remote], { env });
+  await execFileAsync("git", ["clone", remote, work], { env });
+  await writeFile(join(work, "a.txt"), "base\n", "utf8");
+  await runGit(work, "add", "a.txt");
+  await runGit(work, "commit", "-m", "base");
+  const baseSha = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "main");
+  await runGit(work, "checkout", "-b", "pr-1", baseSha);
+  await writeFile(join(work, "a.txt"), "pr-1\n", "utf8");
+  await runGit(work, "add", "a.txt");
+  await runGit(work, "commit", "-m", "pr-1");
+  const head1 = await runGit(work, "rev-parse", "HEAD");
+  await runGit(work, "push", "origin", "pr-1");
+
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+  const mirror = await QueueGitMirror.open(root, 100, join(root, "mirrors"));
+  await mirror.fetch({
+    remote,
+    base: { ref: "main", sha: baseSha },
+    pulls: [{ prNumber: 1, sha: head1 }],
+  });
+  const flight = { record() {}, async close() {} } as unknown as QueueFlightRecorder;
+  let now = 1_700_000_000_000;
+  const resources = { repositoryId: 100, repository, flight, now: () => (now += 100) };
+  const recorder = new QueueEventRecorder(resources, false);
+  recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: baseSha } });
+  recorder.record({
+    kind: "pr_observed",
+    payload: {
+      prNumber: 1,
+      headSha: head1,
+      baseRef: "main",
+      draft: false,
+      readiness: "eligible",
+      readinessReason: null,
+      laneKey: "fifo",
+      priority: 0,
+    },
+  });
+
+  const api = {
+    async get(path: string) {
+      if (path.includes("/rules/branches/")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: [
+            {
+              type: "required_status_checks",
+              parameters: { required_status_checks: [{ context: "ci", integration_id: 15368 }] },
+            },
+          ],
+        };
+      }
+      if (path.includes("/branches/main/protection"))
+        return { status: 404, headers: new Headers(), body: {} };
+      if (path.endsWith("/branches/main")) {
+        return { status: 200, headers: new Headers(), body: { protection: { enabled: false } } };
+      }
+      if (path.includes("/check-runs")) {
+        const sha = /commits\/([0-9a-f]{40})\//u.exec(path)?.[1] ?? baseSha;
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            total_count: input.checkRuns.length,
+            check_runs: input.checkRuns.map((run) => ({
+              id: run.id,
+              name: run.name,
+              app: { id: 15368 },
+              check_suite: { id: run.suite },
+              head_sha: sha,
+              status: "completed",
+              conclusion: run.conclusion,
+              started_at: "2026-12-08T10:00:00Z",
+              completed_at: "2026-12-08T10:05:00Z",
+            })),
+          },
+        };
+      }
+      if (path.includes("/statuses")) return { status: 200, headers: new Headers(), body: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    },
+    async pages(path: string, parse: (b: unknown) => unknown[]) {
+      const res = await api.get(path);
+      return { items: res.status === 200 ? parse(res.body) : [], complete: true };
+    },
+  } as unknown as QueueGitHubPoller;
+
+  const fetched: number[] = [];
+  const speculation = new QueueSpeculation({
+    ...resources,
+    owner: "fixture",
+    name: "sample",
+    targetRef: "main",
+    api,
+    mirror,
+    refPublisher: { async create() {}, async delete() {} },
+    ...(input.budgetMs === undefined ? {} : { runnerShutdownTimeoutMs: input.budgetMs }),
+    jobLogFetcher: async (jobId) => {
+      fetched.push(jobId);
+      const log = input.logs[jobId];
+      if (log === undefined) throw new Error(`Unexpected job log ${jobId}`);
+      if (log === "timeout" || log === "forbidden") return { status: log };
+      if (typeof log === "object") {
+        now += log.advanceMs;
+        return { status: "ok", text: shutdownLog };
+      }
+      return { status: "ok", text: log };
+    },
+  });
+  const policy = {
+    ...defaultGromConfig.queue,
+    enabled: true,
+    mode: "active" as const,
+    speculation: { ...defaultGromConfig.queue.speculation, detectRunnerShutdown: true },
+  };
+  const detail: Record<string, unknown> = {};
+  const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
+    ...item,
+    changedPaths: ["a.txt"],
+    barrier: false,
+    cohortLane: "/",
+  }));
+  const cycle = {
+    baseSha,
+    policy,
+    requiredChecks: [{ name: "ci", appId: 15368 }],
+    startedAtMs: 1_700_000_000_000,
+    prepareCandidates: async () => ({ candidates: items, paths: items, isolated: [], barrier: [] }),
+    mirrorTransport: async () => ({ remote }),
+    localHeads: new Set([head1]),
+    observedMembers: new Set([1]),
+    detail,
+    attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
+    requestWake() {},
+    verifySpeculation: async () => true,
+    holdWorkflowBarrier: () => {},
+    ledgerWorkflowBarrier: () => [],
+  };
+  await speculation.advance(cycle as never, "active");
+  await speculation.settle(cycle as never, { mode: "active", passed: async () => "continue" });
+  return { detail, fetched, batches: [...repository.loadSnapshot("100").batches.values()] };
+}
+
+type ShutdownScenarioResult = Awaited<ReturnType<typeof runShutdownScenario>>;
+
+function assertRunnerShutdownRetry(result: ShutdownScenarioResult) {
+  assert.equal(result.detail.infraFailureDetail, "runner_shutdown");
+  assert.equal(result.detail.runnerShutdownSkip, undefined);
+  assert.equal(result.batches.length, 2);
+  assert.equal(
+    result.batches.find((batch) => batch.attemptKind === "speculative_retry")?.state,
+    "testing",
+  );
+}
+
+function assertNoRunnerShutdownRetry(result: ShutdownScenarioResult, skip: string) {
+  assert.equal(result.detail.infraFailureDetail, undefined);
+  assert.equal(result.detail.runnerShutdownSkip, skip);
+  assert.equal(
+    result.batches.some((batch) => batch.attemptKind === "speculative_retry"),
+    false,
+  );
+  assert.equal((result.detail.speculation as { status: string }).status, "failed");
+}
+
+test("detectRunnerShutdown explains an aggregator required check through failed jobs of its suite", async (t) => {
+  await t.test("a preempted lane behind a generic aggregator failure is retried", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+        { id: 7003, name: "lane-b", suite: 10, conclusion: "success" },
+        { id: 7004, name: "lane-c", suite: 10, conclusion: "skipped" },
+      ],
+      logs: { 7001: aggregatorLog, 7002: shutdownLog },
+    });
+    assertRunnerShutdownRetry(result);
+    assert.deepEqual(result.fetched, [7001, 7002]);
+  });
+
+  await t.test("a second lane with a real error keeps the batch failed", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+        { id: 7003, name: "lane-b", suite: 10, conclusion: "failure" },
+      ],
+      logs: {
+        7001: aggregatorLog,
+        7002: shutdownLog,
+        7003: "##[error]FAIL src/app.test.ts\n##[error]Process completed with exit code 1.",
+      },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+    assert.deepEqual(result.fetched, [7001, 7002, 7003]);
+  });
+
+  await t.test("a lane cancelled without a shutdown line keeps the batch failed", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+        { id: 7003, name: "lane-b", suite: 10, conclusion: "cancelled" },
+      ],
+      logs: {
+        7001: aggregatorLog,
+        7002: shutdownLog,
+        7003: "##[error]The operation was canceled.",
+      },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+  });
+
+  await t.test("an aggregator with its own error line keeps the batch failed", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+      ],
+      logs: {
+        7001: `##[error]coverage dropped below 80%\n${aggregatorLog}`,
+        7002: shutdownLog,
+      },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+    assert.deepEqual(result.fetched, [7001]);
+  });
+
+  await t.test(
+    "a preempted job in another check suite does not explain the aggregator",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        checkRuns: [
+          { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+          { id: 7002, name: "lane-a", suite: 11, conclusion: "failure" },
+        ],
+        logs: { 7001: aggregatorLog, 7002: shutdownLog },
+      });
+      assertNoRunnerShutdownRetry(result, "not_matched");
+      assert.deepEqual(result.fetched, [7001]);
+    },
+  );
+
+  for (const status of ["timeout", "forbidden"] as const) {
+    await t.test(`a ${status} sibling log fetch keeps the batch failed`, async (t) => {
+      const result = await runShutdownScenario(t, {
+        checkRuns: [
+          { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+          { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+        ],
+        logs: { 7001: aggregatorLog, 7002: status },
+      });
+      assertNoRunnerShutdownRetry(result, status);
+      assert.deepEqual(result.fetched, [7001, 7002]);
+    });
+  }
+
+  await t.test("one budget covers every inspected log in a fixed order", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7003, name: "lane-b", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+      ],
+      logs: { 7001: aggregatorLog, 7002: { advanceMs: 5_000 }, 7003: shutdownLog },
+      budgetMs: 5_000,
+    });
+    assertNoRunnerShutdownRetry(result, "timeout");
+    assert.deepEqual(result.fetched, [7001, 7002]);
+  });
+
+  await t.test("a required check that shows the shutdown itself is still retried", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "success" },
+      ],
+      logs: { 7001: shutdownLog },
+    });
+    assertRunnerShutdownRetry(result);
+    assert.deepEqual(result.fetched, [7001]);
+  });
+
+  await t.test(
+    "a required check that shows the shutdown itself ignores an unrelated failed job",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        checkRuns: [
+          { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+          { id: 7002, name: "lint", suite: 10, conclusion: "failure" },
+        ],
+        logs: { 7001: shutdownLog, 7002: "##[error]src/index.ts: lint failed" },
+      });
+      assertRunnerShutdownRetry(result);
+      assert.deepEqual(result.fetched, [7001]);
+    },
+  );
+
+  await t.test("a generic aggregator failure without failed siblings is not retried", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [
+        { id: 7001, name: "ci", suite: 10, conclusion: "failure" },
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "success" },
+      ],
+      logs: { 7001: aggregatorLog },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+  });
+});

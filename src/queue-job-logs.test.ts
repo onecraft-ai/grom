@@ -5,6 +5,7 @@ import {
   createQueueJobLogFetcher,
   detectRunnerShutdownInLog,
   fetchQueueJobLog,
+  hasOnlyGenericStepFailureErrors,
   isAllowedGitHubLogHost,
 } from "./queue-job-logs.js";
 
@@ -213,4 +214,45 @@ test("detectRunnerShutdownInLog requires ##[error] prefix and matches full GitHu
   assert.equal(isAllowedGitHubLogHost("productionresultssa12.blob.core.windows.net"), true);
   assert.equal(isAllowedGitHubLogHost("attacker.blob.core.windows.net"), false);
   assert.equal(isAllowedGitHubLogHost("api.github.com"), false);
+});
+
+test("hasOnlyGenericStepFailureErrors accepts only the runner's generic step failure error lines", () => {
+  assert.equal(
+    hasOnlyGenericStepFailureErrors(
+      [
+        '2026-12-08T10:00:00.1000000Z ##[group]Run test "$LANE_RESULT" = success',
+        "2026-12-08T10:00:00.2000000Z ##[endgroup]",
+        "2026-12-08T10:00:00.3000000Z \u001b[31m##[error]Process completed with exit code 1.\u001b[0m",
+      ].join("\r\n"),
+    ),
+    true,
+  );
+  assert.equal(
+    hasOnlyGenericStepFailureErrors(
+      "##[error]Process completed with exit code 1.\n##[error]Process completed with exit code 2.",
+    ),
+    true,
+  );
+  assert.equal(
+    hasOnlyGenericStepFailureErrors(
+      "##[error]lane-a failed\n##[error]Process completed with exit code 1.",
+    ),
+    false,
+  );
+  assert.equal(
+    hasOnlyGenericStepFailureErrors(
+      "##[error]Process completed with exit code 1.\n##[error]The runner has received a shutdown signal.",
+    ),
+    false,
+  );
+  assert.equal(
+    hasOnlyGenericStepFailureErrors("##[error]Process completed with exit code one."),
+    false,
+  );
+  assert.equal(hasOnlyGenericStepFailureErrors("Process completed with exit code 1."), false);
+  assert.equal(
+    hasOnlyGenericStepFailureErrors("##[warning]Node 16 is deprecated\nall good"),
+    false,
+  );
+  assert.equal(hasOnlyGenericStepFailureErrors(""), false);
 });
