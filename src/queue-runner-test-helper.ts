@@ -82,6 +82,7 @@ const speculativeScenarios = [
   "workflow_isolated_canary",
   "workflow_isolated_mixed",
   "workflow_barrier",
+  "workflow_barrier_no_required_reviews",
   "workflow_barrier_batch",
   "workflow_barrier_bound",
   "workflow_barrier_behind",
@@ -280,10 +281,21 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         optedIn.delete(1);
       }
     }
-    // Pull requests whose exact head a human write holder approved.
-    const writeApproved = new Set(heads.keys());
-    if (scenario === "workflow_barrier_unapproved") writeApproved.delete(1);
-    // GitHub reads that fail for a while: reviews, the reviewer's permission, the head's checks.
+    // The target branch requires one approving review in the barrier scenarios, so the approval
+    // rule that the landing enforces also decides whether the workflow change may hold the target.
+    const requiredReviews = barrier && scenario !== "workflow_barrier_no_required_reviews";
+    // Pull requests whose exact head a write holder approved.
+    const approved = new Set(heads.keys());
+    // Without a required review, the workflow change holds even though no write holder approved
+    // it, as when only a GitHub App code owner reviews.
+    if (
+      scenario === "workflow_barrier_unapproved" ||
+      scenario === "workflow_barrier_no_required_reviews"
+    ) {
+      approved.delete(1);
+    }
+    // GitHub reads that fail for a while: the workflow change's reviews, the reviewer's
+    // permission, the workflow change's head checks.
     let failReviews = scenario === "workflow_barrier_unreadable_first";
     let failPermission = false;
     let failHeadChecks = false;
@@ -340,6 +352,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               parameters: { required_status_checks: [{ context: "build", integration_id: 7 }] },
             },
             ...(ruleType === null ? [] : [{ type: ruleType }]),
+            ...(requiredReviews
+              ? [{ type: "pull_request", parameters: { required_approving_review_count: 1 } }]
+              : []),
           ]);
         }
         if (path === "/pulls") {
@@ -375,11 +390,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           });
         }
         const reviews = /^\/pulls\/(\d+)\/reviews$/u.exec(path);
-        if (reviews !== null && failReviews) return Response.json({}, { status: 502 });
+        if (reviews?.[1] === "1" && failReviews) return Response.json({}, { status: 502 });
         if (reviews !== null) {
           const number = Number(reviews[1]);
           return Response.json(
-            writeApproved.has(number)
+            approved.has(number)
               ? [
                   {
                     id: number,
@@ -989,9 +1004,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           assert.deepEqual(writesFor(1), ["1:blocked:behind_base"]);
           return;
         case "workflow_barrier_unapproved":
-          // A label alone never holds the target: a write holder must approve the exact head.
+          // A label alone never holds the target: the branch's approval rule must be satisfied.
           released(advancedBase);
-          assert.deepEqual(writesFor(1), ["1:queued:required_check_pending"]);
+          assert.deepEqual(writesFor(1), ["1:blocked:missing_approval"]);
           return;
         case "workflow_barrier_unreadable_first":
           // The first hold on a tip needs readable, positive facts: unreadable reviews admit none.
@@ -1116,7 +1131,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           failPermission = false;
           failHeadChecks = false;
           if (scenario === "workflow_barrier_sticky_ci") checks.set(head1, "failure");
-          else writeApproved.delete(1);
+          else approved.delete(1);
           now += 1_000;
           await cycle();
           assert.equal(await readRef(target), testing.afterOid);
@@ -1252,7 +1267,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       }
       await holding(head1);
       switch (scenario) {
-        case "workflow_barrier": {
+        case "workflow_barrier":
+        case "workflow_barrier_no_required_reviews": {
           checks.set(head1, "success");
           now += 1_000;
           await cycle();
@@ -1271,13 +1287,13 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         }
         case "workflow_barrier_no_revival": {
           // A definite negative (the approval is gone) releases the hold and a batch starts.
-          writeApproved.delete(1);
+          approved.delete(1);
           now += 1_000;
           await cycle();
           assert.deepEqual((cycleDetail().workflowBarrier as { held: unknown[] }).held, []);
           assert.equal(publications.length, 1);
           // Unreadable reviews later never bring the released hold back on the same tip.
-          writeApproved.add(1);
+          approved.add(1);
           failReviews = true;
           now += 1_000;
           await cycle();

@@ -18,7 +18,6 @@ import {
   observeApprovals,
   observeBranchPolicy,
   observeCi,
-  observeWriteApprovalOnHead,
   openPullListing,
   parsePull,
   pullNumbers,
@@ -129,10 +128,10 @@ export interface PreparedCandidates {
 
 /**
  * An isolated workflow change that contains the current target tip and meets every other landing
- * precondition, plus a write holder's approval of its exact head, while it waits for its required
- * checks or its own fast path. While it holds, active mode lands no speculative batch, starts
- * none, and lands no other fast-path candidate, so batch landings cannot keep pushing it behind
- * the base. One window per pull request and target tip ends at `untilMs`.
+ * precondition, including the target branch's approval rule at its exact head, while it waits for
+ * its required checks or its own fast path. While it holds, active mode lands no speculative
+ * batch, starts none, and lands no other fast-path candidate, so batch landings cannot keep
+ * pushing it behind the base. One window per pull request and target tip ends at `untilMs`.
  */
 export interface QueueWorkflowBarrier {
   readonly prNumber: number;
@@ -1793,7 +1792,7 @@ export class QueueRunner {
     );
     if (isolated.length > 0) detail.workflowIsolated = isolated.map(({ prNumber }) => prNumber);
     // A barrier must be able to land once its checks pass: GitHub already reports it mergeable,
-    // and a write holder approved its exact head, so a label alone never holds the target.
+    // and the target branch's approval rule that the landing enforces is satisfied at its head.
     const holding: ObservedPull[] = [];
     // Pull requests this cycle read as definitely unable to hold, as opposed to unreadable.
     const refused = new Set<number>();
@@ -1815,11 +1814,12 @@ export class QueueRunner {
     }
     const approved: ObservedPull[] = [];
     for (const pull of holding) {
-      const approval = await attemptRead("approvals", () =>
-        observeWriteApprovalOnHead(api, this.#root, pull),
+      const approvals = await attemptRead("approvals", () =>
+        observeApprovals(api, this.#root, pull, this.#policy),
       );
-      if (approval === true) approved.push(pull);
-      else if (approval === false) refused.add(pull.prNumber);
+      if (approvals?.complete !== true) continue;
+      if (approvals.satisfied === true) approved.push(pull);
+      else if (approvals.satisfied === false) refused.add(pull.prNumber);
     }
     const barrier = isolating
       ? this.#workflowBarrier(
