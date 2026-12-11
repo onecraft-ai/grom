@@ -48,6 +48,21 @@ export interface QueueCheckRunConflictContext {
   readonly prefixMembers?: readonly { readonly prNumber: number; readonly headSha: string }[];
 }
 
+// Where a pull request sits in its native GitHub stack and how the stack would land.
+export interface QueueCheckRunStackContext {
+  readonly number: number;
+  readonly position: number;
+  readonly size: number;
+  // The landing prefix from bottom to top; empty while nothing at or above it is opted in.
+  readonly prefix: readonly number[];
+  // The lowest prefix member that keeps the prefix from landing.
+  readonly blocking?: { readonly prNumber: number; readonly reasonCode: string };
+  // Why the last landing attempt of this exact prefix did not land.
+  readonly lastAttemptReasonCode?: string;
+  // GitHub's own untrusted text about the last refused stack merge, shown verbatim.
+  readonly githubMessage?: string;
+}
+
 export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly state: QueueCheckRunState;
   /** A machine reason code such as a barrier or eviction reason. */
@@ -58,6 +73,10 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly rejectionNote?: string;
   readonly conflictContext?: QueueCheckRunConflictContext;
   readonly advisorDiagnosis?: QueueDiagnosisStructuredOutput;
+  readonly stack?: QueueCheckRunStackContext;
+  // A landed native stack's isolated workflow path, shown beside its reason code so a moved base
+  // never hides the path.
+  readonly landingPath?: typeof queueWorkflowIsolatedPath;
 }
 
 const presentation: Readonly<
@@ -123,7 +142,46 @@ const reasonHints: ReadonlyMap<string, string> = new Map([
     "singleton_failure_confirmed",
     "A required check failed on two independently assembled merge candidates. The pull request re-enters the queue on a new commit or, where command opt-in is enabled, on a new `/grom queue` comment.",
   ],
+  [
+    "stack_requires_active",
+    "A native stack lands only through GitHub's atomic stack merge, which the queue performs only in `active` mode.",
+  ],
+  [
+    "stack_incomplete",
+    "The landing prefix must start with an open pull request based on the target branch and continue without gaps in stack positions.",
+  ],
+  [
+    "stack_merge_rejected",
+    "GitHub refused the last atomic stack merge. The stack stays in the queue and is verified again before the next attempt.",
+  ],
+  [
+    "landed_on_moved_base",
+    "GitHub merged the stack onto a target commit newer than the one the queue verified, because its stack merge cannot compare-and-swap the target.",
+  ],
+  [
+    "landing_base_unverified",
+    "The merge method rewrote the stack, so the target commit GitHub merged it onto cannot be proved.",
+  ],
 ]);
+
+function renderStackContext(stack: QueueCheckRunStackContext): string {
+  const lines = [
+    `Native stack ${String(stack.number)}: position ${String(stack.position)} of ${String(stack.size)}.`,
+    stack.prefix.length === 0
+      ? "No pull request at or above this one is opted in, so the stack is not queued."
+      : `Landing prefix: ${stack.prefix.map((number) => `#${String(number)}`).join(", ")}, landed together through GitHub's atomic stack merge.`,
+  ];
+  if (stack.blocking !== undefined) {
+    lines.push(`Blocked by #${String(stack.blocking.prNumber)}: \`${stack.blocking.reasonCode}\`.`);
+  }
+  if (stack.lastAttemptReasonCode !== undefined) {
+    lines.push(`Last landing attempt: \`${stack.lastAttemptReasonCode}\`.`);
+  }
+  if (stack.githubMessage !== undefined && stack.githubMessage.length > 0) {
+    lines.push(`GitHub's answer: ${escapeInlineCode(stack.githubMessage)}`);
+  }
+  return lines.join("\n\n");
+}
 
 function assertTarget(target: QueueCheckRunTarget): void {
   if (!/^[1-9][0-9]*$/u.test(target.repositoryId)) {
@@ -267,6 +325,20 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
   ) {
     throw new Error("queue check run startedAt is invalid");
   }
+  const { stack } = input;
+  if (
+    stack !== undefined &&
+    (![stack.number, stack.position, stack.size, ...stack.prefix].every(
+      (value) => Number.isSafeInteger(value) && value > 0,
+    ) ||
+      (stack.blocking !== undefined &&
+        (!Number.isSafeInteger(stack.blocking.prNumber) ||
+          !/^[a-z0-9_]{1,64}$/u.test(stack.blocking.reasonCode))) ||
+      (stack.lastAttemptReasonCode !== undefined &&
+        !/^[a-z0-9_]{1,64}$/u.test(stack.lastAttemptReasonCode)))
+  ) {
+    throw new Error("queue check run stack context is invalid");
+  }
   const hint = input.reasonCode === undefined ? undefined : reasonHints.get(input.reasonCode);
   const baseParts = [
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
@@ -275,6 +347,12 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
       : []),
     ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
     ...(hint === undefined ? [] : [hint]),
+    ...(stack === undefined ? [] : [renderStackContext(stack)]),
+    ...(input.landingPath === undefined
+      ? []
+      : [
+          `Landing path: \`${input.landingPath}\`. The stack changes \`.github/workflows/\` and landed through GitHub's atomic stack merge with the workflow landing token, outside speculative batches.`,
+        ]),
     ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
       ? []
       : [input.rejectionNote]),

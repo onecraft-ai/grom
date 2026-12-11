@@ -13,6 +13,7 @@ import {
   findOwnedQueueCheckRun,
   type PublishQueueCheckRunResult,
   type QueueCheckRunConflictContext,
+  type QueueCheckRunStackContext,
   type QueueCheckRunContent,
   type QueueCheckRunState,
   queueCheckRunExternalId,
@@ -496,7 +497,10 @@ export class QueueCheckRunSync {
   }
 
   async landed(
-    input: Pick<QueueCheckRunContent, "repositoryId" | "prNumber" | "headSha" | "reasonCode"> & {
+    input: Pick<
+      QueueCheckRunContent,
+      "repositoryId" | "prNumber" | "headSha" | "reasonCode" | "landingPath"
+    > & {
       readonly policy: QueuePolicy;
       readonly verify: () => Promise<boolean>;
     },
@@ -526,6 +530,9 @@ export class QueueCheckRunSync {
     readonly startedAt?: string;
     readonly conflictContext?: QueueCheckRunConflictContext;
     readonly advisorDiagnosis?: QueueDiagnosisStructuredOutput;
+    readonly stack?: QueueCheckRunStackContext;
+    /** A lower native-stack member queued through the opt-in of a member above it. */
+    readonly inStackPrefix?: boolean;
     /** A workflow barrier holds this queued or tested pull request's landing and batching. */
     readonly held?: boolean;
     /**
@@ -537,7 +544,7 @@ export class QueueCheckRunSync {
     if (!queueCheckRunsAllowed(input.policy)) return null;
     const key = `${String(input.prNumber)}:${input.headSha}`;
     if (this.#published.get(key) === "landed:") return null;
-    const optedIn = input.optIn?.eligible === true;
+    const optedIn = input.optIn?.eligible === true || input.inStackPrefix === true;
     // A pull request outside the queue must not keep showing an earlier queue state, including
     // one published before a restart, so its existing check run is withdrawn. Without one, none
     // is created.
@@ -576,7 +583,11 @@ export class QueueCheckRunSync {
             .update(JSON.stringify(input.advisorDiagnosis))
             .digest("hex")
             .slice(0, 16);
-    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}:${conflictDigest}:${advisorDigest}`;
+    const stackDigest =
+      input.stack === undefined
+        ? ""
+        : createHash("sha256").update(JSON.stringify(input.stack)).digest("hex").slice(0, 16);
+    const fingerprint = `${view.state}:${view.reasonCode ?? ""}:${hasRequeueAction ? "requeue" : ""}:${batchTag}:${rejectionNote ?? ""}:${conflictDigest}:${advisorDigest}:${stackDigest}`;
     if (this.#published.get(key) === fingerprint) return null;
     if (!(await input.verify())) return null;
     const result = await this.#publish({
@@ -596,6 +607,7 @@ export class QueueCheckRunSync {
       ...(rejectionNote === undefined ? {} : { rejectionNote }),
       ...(input.conflictContext === undefined ? {} : { conflictContext: input.conflictContext }),
       ...(input.advisorDiagnosis === undefined ? {} : { advisorDiagnosis: input.advisorDiagnosis }),
+      ...(input.stack === undefined ? {} : { stack: input.stack }),
       createIfMissing: optedIn,
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {

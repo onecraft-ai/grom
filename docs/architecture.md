@@ -52,7 +52,7 @@ With instance `queue.enabled: true`, the coordinator runs a queue runner for eac
 
 Runners share one SQLite WAL ledger at `queue/grom-queue.sqlite` under the state directory, separate from the review database. Queue deliveries, batch state, and landing intents are scoped by repository ID. GitHub remains the authority for live state. The [queue CLI](../README.md#queue-cli-commands) reads reports and verifies replay from read-only snapshots of that ledger.
 
-The poller uses a repository-scoped read-only installation token, including `statuses: read` and `actions: read`, to observe CI. Queue branch writes use a separate installation token restricted to that repository with `contents: write`. Landing requires `active` mode from both the instance and the repository's exact-base policy. The coordinator records the intent, rechecks live GitHub state, and advances the target only if its tip still matches the expected SHA.
+The poller uses a repository-scoped read-only installation token, including `statuses: read` and `actions: read`, to observe CI. Queue branch writes use a separate installation token restricted to that repository with `contents: write`. Landing requires `active` mode from both the instance and the repository's exact-base policy. The coordinator records the intent, rechecks live GitHub state, and advances the target only if its tip still matches the expected SHA. A native GitHub stack lands only through GitHub's atomic stack merge, guarded by the exact top head, with the same token. That API cannot guard the target tip, so a stack landed on a moved tip is recorded as such.
 
 ## Key Architectural Guarantees
 

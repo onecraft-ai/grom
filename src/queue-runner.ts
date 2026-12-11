@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GromConfig } from "./grom-config.js";
 import type { QueueAdvisor } from "./queue-advisor.js";
+import type { QueueCheckRunStackContext } from "./queue-check-run.js";
 import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 import { evaluateQueueOptIn } from "./queue-authority.js";
 import {
@@ -18,8 +19,10 @@ import {
   observeBranchPolicy,
   observeCi,
   observeWriteApprovalOnHead,
+  openPullListing,
   parsePull,
   pullNumbers,
+  queueBaseRef,
   read,
   sha,
 } from "./queue-github-observations.js";
@@ -44,6 +47,13 @@ import {
 } from "./queue-runtime-policy.js";
 import type { QueueSpeculation, SpeculativeMode } from "./queue-speculation.js";
 import {
+  isLandableQueueStack,
+  planQueueStacks,
+  type QueueStackPlan,
+  queueLandedOnMovedBase,
+  queueStackIntentPayload,
+} from "./queue-stack.js";
+import {
   confirmedQueueBatchId,
   isSpeculativeQueueBatch,
   landingBatchStates,
@@ -51,6 +61,7 @@ import {
   type QueueBatchRecord,
   type QueueEvent,
   type QueueItemRecord,
+  type QueueReason,
   type QueueSnapshot,
   shadowQueueAttemptKind,
   terminalQueueItemStates,
@@ -64,6 +75,7 @@ import {
   type QueueBatchComposition,
   queueDeliveryDispositions,
   queueLandingIntentId,
+  queueOutboxKinds,
   queueOutboxStatuses,
   queuePollScopes,
 } from "./storage/queue-repository.js";
@@ -82,11 +94,31 @@ export type QueueCandidateInLane = QueueItemRecord & {
   readonly fastPathAllowed?: boolean;
 };
 
+// A native stack whose whole landing prefix is eligible. It never enters speculation; active
+// mode lands it as one unit, ranked among fast-path candidates by its top member.
+export interface QueueStackCandidate {
+  readonly top: QueueCandidateInLane;
+  readonly stackNumber: number;
+  // The landing prefix from bottom to top.
+  readonly members: readonly { readonly prNumber: number; readonly headSha: string }[];
+  // Set when the prefix changes `.github/workflows/` under `queue.workflowChanges: isolated`.
+  readonly path?: typeof queueWorkflowIsolatedPath;
+}
+
+// What the last stack landing attempt said about a stack, shown on its members' check runs while
+// the prefix heads are unchanged.
+export interface QueueStackLandingNote {
+  readonly members: readonly { readonly prNumber: number; readonly headSha: string }[];
+  readonly reasonCode: QueueReason;
+  readonly githubMessage?: string;
+}
+
 export interface PreparedCandidates {
   readonly candidates: readonly QueueCandidateInLane[];
   readonly paths: readonly (QueueItemRecord & {
     readonly changedPaths: readonly string[] | null;
   })[];
+  readonly stacks?: readonly QueueStackCandidate[];
   // Workflow changes under `queue.workflowChanges: isolated` in active mode. They may land only
   // alone on the fast path, so they are never part of `candidates` or `paths` for speculation.
   readonly isolated: readonly QueueCandidateInLane[];
@@ -134,6 +166,8 @@ export interface QueueModeCycle {
     members: readonly BatchMember[],
     mode: SpeculativeMode,
   ) => Promise<boolean>;
+  /** Records why a stack landing attempt did not land, for its members' check runs. */
+  readonly noteStackLanding?: (stackNumber: number, note: QueueStackLandingNote | null) => void;
   /** Records which workflow barriers hold the target in this cycle and which were released. */
   readonly holdWorkflowBarrier: (
     held: readonly QueueWorkflowBarrier[],
@@ -183,6 +217,8 @@ interface CachedPullObservation {
   readonly labels: readonly string[];
   readonly localHead: boolean;
   readonly readiness: Readiness;
+  // Readiness before the opt-in gate, which a lower native-stack member lands with.
+  readonly ownReadiness: Readiness;
   readonly optIn: ReturnType<typeof gateQueueReadiness>["optIn"];
 }
 
@@ -203,6 +239,7 @@ export class QueueRunner {
   readonly #landingCheckRunSinceMs: number;
   #policy: BranchPolicy = null;
   #cachedObservations: CachedCycleObservations | null = null;
+  readonly #stackNotes = new Map<number, QueueStackLandingNote>();
   #reconcileFromMs: number | null;
   #needsReconcile = false;
   #wakeAtMs: number | null = null;
@@ -286,7 +323,9 @@ export class QueueRunner {
     cleanupDetail: Record<string, unknown> | undefined,
   ): Promise<void> {
     const { repository } = this.options;
-    const { prNumber, headSha, baseRef, draft, mergeableState, mergedAtMs } = pull;
+    const { prNumber, headSha, draft, mergeableState, mergedAtMs } = pull;
+    // A native stack member is tracked against its stack's trunk, like any other pull request.
+    const baseRef = queueBaseRef(pull);
     const mergeCommitSha = mergedAtMs === null ? null : pull.mergeCommitSha;
     const readinessReason = "reason" in readiness ? readiness.reason : null;
     const id = observationDigest({ ...pull, repositoryId: this.#repositoryId, readiness });
@@ -370,7 +409,10 @@ export class QueueRunner {
       (selected === "active" || landing.length > 0 || hasUnresolvedLanding)
     ) {
       const result = await attemptRead("landing", () => landingReconciler.reconcile());
-      if (result !== null) this.options.onLandingReconciled?.(result.outcomes);
+      if (result !== null) {
+        this.options.onLandingReconciled?.(result.outcomes);
+        this.#recordResolvedStackLandings(result.outcomes);
+      }
       detail.landingReady = result?.ready === true;
       if (result?.ready !== true) return false;
     }
@@ -432,6 +474,45 @@ export class QueueRunner {
     return true;
   }
 
+  // Stack merges have no batch event, so a resolution found by reconciliation goes to the flight
+  // log with its stack and members.
+  #recordResolvedStackLandings(outcomes: readonly unknown[]): void {
+    const { repository, flight, targetRef } = this.options;
+    for (const outcome of outcomes) {
+      if (outcome === null || typeof outcome !== "object") continue;
+      const intentId: unknown = Reflect.get(outcome, "intentId");
+      if (typeof intentId !== "string") continue;
+      const intent = repository.getOutboxIntent(this.#repositoryId, intentId);
+      if (intent?.kind !== queueOutboxKinds.mergeStack || intent.resolvedAtMs === null) continue;
+      const { stackNumber, members } = queueStackIntentPayload(intent);
+      // The members stay queued; their check runs name why the stack did not land.
+      if (
+        intent.status === queueOutboxStatuses.rejected ||
+        intent.status === queueOutboxStatuses.contradicted
+      ) {
+        this.#stackNotes.set(stackNumber, {
+          members,
+          reasonCode:
+            intent.status === queueOutboxStatuses.rejected
+              ? "stack_merge_rejected"
+              : "stack_merge_contradicted",
+        });
+      }
+      flight.stackLanding({
+        repositoryId: this.#repositoryId,
+        targetRef,
+        stackNumber,
+        members,
+        baseSha: intent.expectedOldSha,
+        status: intent.status,
+        intentId,
+        ...(intent.status === queueOutboxStatuses.landed && intent.observedSha !== null
+          ? { landedSha: intent.observedSha, landedOnMovedBase: queueLandedOnMovedBase(intent) }
+          : {}),
+      });
+    }
+  }
+
   /**
    * Re-reads the base tip, the exact-base policy, and the pull request immediately before a check
    * run write. The write proceeds only when GitHub still shows the observed head on the observed
@@ -453,10 +534,12 @@ export class QueueRunner {
     return baseSha === undefined || tip === baseSha ? queuePolicy.resolve(tip) : null;
   }
 
+  // `optedIn` null is a lower native-stack member, which lands through the opt-in of the member
+  // above it: it needs no opt-in of its own, but an explicit remove or cancel refuses it.
   async #verifyMember(
     member: Pick<BatchMember, "prNumber" | "headSha">,
     policy: QueuePolicy,
-    optedIn: boolean,
+    optedIn: boolean | null,
     landingMode?: QueueLandingRequest["mode"],
   ): Promise<boolean> {
     const { api, targetRef, commands } = this.options;
@@ -470,7 +553,7 @@ export class QueueRunner {
       (landingMode !== undefined && live.pull.draft) ||
       live.pull.prNumber !== member.prNumber ||
       live.pull.headSha !== member.headSha ||
-      live.pull.baseRef !== targetRef ||
+      queueBaseRef(live.pull) !== targetRef ||
       live.pull.baseRepositoryId !== this.options.repositoryId ||
       (landingMode === "speculative" &&
         (live.headRepository === null ||
@@ -485,6 +568,7 @@ export class QueueRunner {
       labels: live.labels,
       commands: commands?.facts(member.prNumber) ?? [],
     });
+    if (optedIn === null) return decision.eligible || decision.reason !== "opted_out";
     return decision.eligible === optedIn;
   }
 
@@ -518,8 +602,11 @@ export class QueueRunner {
       return touchesWorkflows ? "workflow_permission_required" : "landing_authority_unavailable";
     }
     if (!policy?.enabled || policy.mode !== "active") return "landing_authority_unavailable";
+    const top = request.members.at(-1)?.prNumber;
     for (const member of request.members) {
-      if (!(await this.#verifyMember(member, policy, true, request.mode))) {
+      // A stack prefix needs the opt-in of its top member only.
+      const optedIn = request.mode === "stack" && member.prNumber !== top ? null : true;
+      if (!(await this.#verifyMember(member, policy, optedIn, request.mode))) {
         return "not_opted_in";
       }
     }
@@ -620,7 +707,7 @@ export class QueueRunner {
       const pull = parsePull(response.body);
       if (
         pull.open &&
-        pull.baseRef === this.options.targetRef &&
+        queueBaseRef(pull) === this.options.targetRef &&
         pull.baseRepositoryId === this.options.repositoryId
       ) {
         currentHeadSha = pull.headSha;
@@ -672,6 +759,26 @@ export class QueueRunner {
         const flake =
           landedBatch !== undefined && this.#confirmedBatchId(landedBatch, snapshot) !== null;
         const isolated = object(payload).path === queueWorkflowIsolatedPath;
+        const stack = receipt.kind === queueOutboxKinds.mergeStack;
+        // GitHub's stack merge cannot compare-and-swap the target, so the reason states what is
+        // known about its base, and an isolated stack names its path on a line of its own.
+        const movedBase = queueLandedOnMovedBase(receipt);
+        const reasonCode:
+          | QueueReason
+          | "flake_confirmed"
+          | typeof queueWorkflowIsolatedPath
+          | undefined = !stack
+          ? flake
+            ? "flake_confirmed"
+            : isolated
+              ? queueWorkflowIsolatedPath
+              : undefined
+          : movedBase === true
+            ? "landed_on_moved_base"
+            : movedBase === null
+              ? "landing_base_unverified"
+              : undefined;
+        const landingPath = stack && isolated ? queueWorkflowIsolatedPath : undefined;
         let published = true;
         for (const value of members) {
           const member = object(value);
@@ -680,11 +787,8 @@ export class QueueRunner {
             repositoryId: this.#repositoryId,
             prNumber: id(member.prNumber),
             headSha: sha(member.headSha),
-            ...(flake
-              ? { reasonCode: "flake_confirmed" }
-              : isolated
-                ? { reasonCode: queueWorkflowIsolatedPath }
-                : {}),
+            ...(reasonCode === undefined ? {} : { reasonCode }),
+            ...(landingPath === undefined ? {} : { landingPath }),
             verify: async () => {
               const live = await this.#livePolicy();
               return live !== null && queueCheckRunsAllowed(live);
@@ -695,6 +799,46 @@ export class QueueRunner {
         if (published) this.#publishedLandings.add(receipt.id);
       });
     }
+  }
+
+  // Each open stack member's position, its stack's landing prefix, and what blocks the prefix.
+  #stackCheckRunViews(
+    plans: readonly QueueStackPlan[],
+  ): Map<number, { readonly context: QueueCheckRunStackContext; readonly inPrefix: boolean }> {
+    const views = new Map<
+      number,
+      { readonly context: QueueCheckRunStackContext; readonly inPrefix: boolean }
+    >();
+    for (const plan of plans) {
+      const prefix = plan.prefix.map(({ prNumber }) => prNumber);
+      const heads = JSON.stringify(plan.prefix.map(({ prNumber, headSha }) => [prNumber, headSha]));
+      const stored = this.#stackNotes.get(plan.number);
+      const note =
+        stored !== undefined &&
+        JSON.stringify(stored.members.map(({ prNumber, headSha }) => [prNumber, headSha])) === heads
+          ? stored
+          : undefined;
+      if (stored !== undefined && note === undefined) this.#stackNotes.delete(plan.number);
+      const blocking =
+        plan.blocking !== null && "reason" in plan.blocking.readiness
+          ? { prNumber: plan.blocking.prNumber, reasonCode: plan.blocking.readiness.reason }
+          : undefined;
+      for (const member of plan.members) {
+        views.set(member.prNumber, {
+          inPrefix: prefix.includes(member.prNumber),
+          context: {
+            number: plan.number,
+            position: member.position,
+            size: plan.size,
+            prefix,
+            ...(blocking === undefined ? {} : { blocking }),
+            ...(note === undefined ? {} : { lastAttemptReasonCode: note.reasonCode }),
+            ...(note?.githubMessage === undefined ? {} : { githubMessage: note.githubMessage }),
+          },
+        });
+      }
+    }
+    return views;
   }
 
   #confirmedBatchId(batch: QueueBatchRecord, snapshot: QueueSnapshot): string | null {
@@ -831,7 +975,7 @@ export class QueueRunner {
           items,
           prNumber: pull.prNumber,
           headSha: pull.headSha,
-          baseRef: pull.baseRef,
+          baseRef: queueBaseRef(pull),
           requeuedAtMs: policy.optIn.commands
             ? (this.options.commands?.latestEnqueueAtMs(pull.prNumber, pull.headSha) ?? null)
             : null,
@@ -858,9 +1002,14 @@ export class QueueRunner {
         }
       } else {
         const filters = `base=${encodeURIComponent(targetRef)}&direction=desc`;
+        // Upper native-stack members are based on their parent's branch, so open pull requests
+        // are listed without a base filter and kept when they land on the target.
         const open = await api.pages(
-          `${this.#root}/pulls?state=open&${filters}&sort=created`,
-          pullNumbers,
+          `${this.#root}/pulls?state=open&direction=desc&sort=created`,
+          (body) =>
+            openPullListing(body).filter(
+              (pull) => pull.queueBaseRef === null || pull.queueBaseRef === targetRef,
+            ),
           { number: (pull) => pull.number },
         );
         if (!open.complete) coverageGaps.add("open_prs");
@@ -892,6 +1041,7 @@ export class QueueRunner {
 
       const ci = new Map<string, Ci | null>();
       const observations = new Map<ObservedPull, Readiness>();
+      const ownReadiness = new Map<ObservedPull, Readiness>();
       // Pull requests read this cycle with another base branch: they left the target.
       const offTarget = new Set<number>();
       const localHeads = new Set<string>();
@@ -923,7 +1073,7 @@ export class QueueRunner {
         const { pull, labels } = details;
         observedMembers.add(number);
         if (details.localHead) localHeads.add(pull.headSha);
-        if (pull.baseRef !== targetRef) {
+        if (queueBaseRef(pull) !== targetRef) {
           offTarget.add(number);
           await this.#snapshot(
             pull,
@@ -979,6 +1129,8 @@ export class QueueRunner {
         if (readiness.status === "eligible" && pull.mergeableState === "blocked") {
           readiness = { status: "unknown", reason: "mergeability_pending" };
         }
+        const own = readiness;
+        ownReadiness.set(pull, own);
         const gated = gateQueueReadiness({
           policy,
           open: pull.open,
@@ -999,6 +1151,7 @@ export class QueueRunner {
             labels,
             localHead: details.localHead,
             readiness,
+            ownReadiness: own,
             optIn: gated.optIn,
           });
         } else {
@@ -1016,11 +1169,63 @@ export class QueueRunner {
               : entry.readiness;
           optIns.set(entry.pull, entry.optIn);
           observations.set(entry.pull, readiness);
+          ownReadiness.set(entry.pull, entry.ownReadiness);
           if (readiness !== entry.readiness) {
             nextEntries.set(number, { ...entry, readiness });
           }
         }
       }
+
+      // A native stack lands or waits as one unit, so every member of its landing prefix is
+      // recorded with the prefix's readiness. Members keep their own readiness in the cache.
+      const stackPlans = planQueueStacks(
+        [...observations.keys()].flatMap((pull) =>
+          pull.open && pull.stack !== null
+            ? [
+                {
+                  prNumber: pull.prNumber,
+                  headSha: pull.headSha,
+                  baseRef: pull.baseRef,
+                  stack: pull.stack,
+                  optedIn: optIns.get(pull)?.eligible === true,
+                  optedOut: (() => {
+                    const decision = optIns.get(pull);
+                    return decision?.eligible === false && decision.reason === "opted_out";
+                  })(),
+                  readiness: ownReadiness.get(pull) ?? observations.get(pull) ?? partialReadiness,
+                },
+              ]
+            : [],
+        ),
+        { targetRef, active: mode === "active" },
+      );
+      const stackPrefixed = new Set<number>();
+      const openPulls = new Map(
+        [...observations.keys()].filter(({ open }) => open).map((pull) => [pull.prNumber, pull]),
+      );
+      for (const plan of stackPlans) {
+        for (const [prNumber, readiness] of plan.readiness) {
+          const pull = openPulls.get(prNumber);
+          if (pull === undefined) continue;
+          observations.set(pull, readiness);
+          stackPrefixed.add(prNumber);
+        }
+      }
+      if (stackPlans.length > 0)
+        detail.stacks = stackPlans.map((plan) => ({
+          number: plan.number,
+          members: plan.members.map(({ prNumber }) => prNumber),
+          prefix: plan.prefix.map(({ prNumber }) => prNumber),
+          ...(plan.blocking === null
+            ? {}
+            : {
+                blocking: {
+                  prNumber: plan.blocking.prNumber,
+                  reason:
+                    "reason" in plan.blocking.readiness ? plan.blocking.readiness.reason : null,
+                },
+              }),
+        }));
 
       for (const [oid, observed] of ci) {
         if (observed === null) continue;
@@ -1086,9 +1291,11 @@ export class QueueRunner {
           }
           const items = [...snapshot.items.values()];
           const published: Record<string, number> = {};
+          const stackViews = this.#stackCheckRunViews(stackPlans);
           for (const [pull, readiness] of observations) {
-            if (!pull.open || pull.baseRef !== targetRef) continue;
+            if (!pull.open || queueBaseRef(pull) !== targetRef) continue;
             const optIn = optIns.get(pull) ?? null;
+            const stackView = stackViews.get(pull.prNumber);
             const tested = items.find(
               (item) =>
                 item.prNumber === pull.prNumber &&
@@ -1236,6 +1443,9 @@ export class QueueRunner {
                     }),
                 ...(conflictContext === undefined ? {} : { conflictContext }),
                 ...(advisorDiagnosis === undefined ? {} : { advisorDiagnosis }),
+                ...(stackView === undefined
+                  ? {}
+                  : { stack: stackView.context, inStackPrefix: stackView.inPrefix }),
                 verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
               }),
             );
@@ -1266,6 +1476,7 @@ export class QueueRunner {
             attemptRead,
             startedAtMs,
             offTarget,
+            stackPlans,
           )),
         ledgerWorkflowBarrier: () =>
           policy.mode === "active" && policy.workflowChanges === "isolated"
@@ -1298,6 +1509,10 @@ export class QueueRunner {
         },
         verifySpeculation: (baseSha, members, speculativeMode) =>
           this.#verifySpeculation(baseSha, members, speculativeMode),
+        noteStackLanding: (stackNumber, note) => {
+          if (note === null) this.#stackNotes.delete(stackNumber);
+          else this.#stackNotes.set(stackNumber, note);
+        },
       };
       if (await runner.settle(cycle)) await runner.advance(cycle);
       const observationsComplete =
@@ -1308,6 +1523,8 @@ export class QueueRunner {
         !coverageGaps.has("branch_policy");
       if (observationsComplete) {
         for (const [pull, readiness] of observations) {
+          // A stack prefix's shared readiness is derived anew each cycle, never cached.
+          if (stackPrefixed.has(pull.prNumber)) continue;
           const existing = nextEntries.get(pull.prNumber);
           if (
             existing !== undefined &&
@@ -1396,6 +1613,7 @@ export class QueueRunner {
     attemptRead: AttemptRead,
     startedAtMs: number,
     offTarget: ReadonlySet<number>,
+    stackPlans: readonly QueueStackPlan[] = [],
   ): Promise<PreparedCandidates | null> {
     const { api, repository, mirror, targetRef, signal } = this.options;
     const eligible = new Set(
@@ -1403,22 +1621,41 @@ export class QueueRunner {
         .filter(([, readiness]) => readiness.status === "eligible")
         .map(([pull]) => pull.prNumber),
     );
-    const queued = [...repository.loadSnapshot(this.#repositoryId).items.values()].filter(
+    // Native stack members never enter speculation or the single-PR fast path.
+    const stacked = new Set(
+      stackPlans.flatMap(({ members }) => members.map(({ prNumber }) => prNumber)),
+    );
+    const items = [...repository.loadSnapshot(this.#repositoryId).items.values()];
+    const queued = items.filter(
       (item) =>
         item.simulated &&
         (item.state === "queued" || (policy.mode === "canary" && item.state === "batched")) &&
         item.baseRef === targetRef &&
-        eligible.has(item.prNumber),
+        eligible.has(item.prNumber) &&
+        !stacked.has(item.prNumber),
     );
+    const landable = stackPlans.flatMap((plan) => {
+      const topMember = plan.prefix.at(-1);
+      const top = items.find(
+        (item) =>
+          item.simulated &&
+          item.state === "queued" &&
+          item.baseRef === targetRef &&
+          item.prNumber === topMember?.prNumber &&
+          item.headSha === topMember.headSha,
+      );
+      return isLandableQueueStack(plan) && top !== undefined ? [{ plan, top }] : [];
+    });
     const isolating = policy.mode === "active" && policy.workflowChanges === "isolated";
     // An opted-in, approved pull request whose required checks are still running may be an
-    // isolated workflow change that should already hold the target.
+    // isolated workflow change that should already hold the target. Stack members never hold one.
     const awaitingChecks = isolating
       ? [...observations]
           .filter(
             ([pull, readiness]) =>
               pull.open &&
-              pull.baseRef === targetRef &&
+              queueBaseRef(pull) === targetRef &&
+              !stacked.has(pull.prNumber) &&
               readiness.status === "blocked" &&
               readiness.reason === "required_check_pending",
           )
@@ -1429,10 +1666,15 @@ export class QueueRunner {
     const fetched = await mirror.fetch({
       ...transport,
       base: { ref: targetRef, sha: base },
-      pulls: [...queued, ...awaitingChecks].map(({ prNumber, headSha }) => ({
-        prNumber,
-        sha: headSha,
-      })),
+      pulls: [
+        ...[...queued, ...awaitingChecks].map(({ prNumber, headSha }) => ({
+          prNumber,
+          sha: headSha,
+        })),
+        ...landable.flatMap(({ plan }) =>
+          plan.prefix.map(({ prNumber, headSha }) => ({ prNumber, sha: headSha })),
+        ),
+      ],
       ...(signal && { signal }),
     });
     detail.mirror = fetched.status;
@@ -1483,6 +1725,50 @@ export class QueueRunner {
         continue;
       }
       paths.push({ ...item, changedPaths });
+    }
+    const stacks: QueueStackCandidate[] = [];
+    for (const { plan, top } of landable) {
+      let touchesWorkflows = false;
+      let unreadable = false;
+      for (const member of plan.prefix) {
+        const changedPaths = await mirror.changedPaths(base, member.headSha, signal);
+        if (changedPaths === null) unreadable = true;
+        else touchesWorkflows ||= touchesQueueWorkflows(changedPaths);
+      }
+      if (unreadable) {
+        coverageGaps.add("changed_paths");
+        continue;
+      }
+      const members = plan.prefix.map(({ prNumber, headSha }) => ({ prNumber, headSha }));
+      const path = touchesWorkflows ? queueWorkflowIsolatedPath : undefined;
+      // The whole prefix lands atomically, so a workflow change anywhere decides for every member,
+      // through the same write authority as the landing itself.
+      const write = queueLandingWriteAuthority({
+        workflowChanges: policy.workflowChanges,
+        touchesWorkflows,
+        request: {
+          mode: "stack",
+          members,
+          candidateSha: top.headSha,
+          ...(path === undefined ? {} : { path }),
+        },
+      });
+      if (write === "refused") {
+        for (const { prNumber } of members) await block(prNumber, workflowBlocked);
+        continue;
+      }
+      stacks.push({
+        top: { ...top, barrier: false, cohortLane: `stack:${String(plan.number)}` },
+        stackNumber: plan.number,
+        members,
+        ...(path === undefined ? {} : { path }),
+      });
+    }
+    if (stacks.length > 0) {
+      detail.landableStacks = stacks.map(({ stackNumber, members }) => ({
+        number: stackNumber,
+        prefix: members.map(({ prNumber }) => prNumber),
+      }));
     }
     const lanes = partitionQueueLanes(paths, policy.lanes);
     detail.lanes = lanes.map(({ key, barrier, items, barrierReasons }) => ({
@@ -1545,7 +1831,7 @@ export class QueueRunner {
           detail,
         )
       : [];
-    return { candidates, paths, isolated, barrier };
+    return { candidates, paths, stacks, isolated, barrier };
   }
 
   /**
@@ -1570,7 +1856,11 @@ export class QueueRunner {
         );
         return held.length === 0 || held.some(({ state }) => !terminalQueueItemStates.has(state));
       }
-      if (!pull.open || pull.baseRef !== this.options.targetRef || pull.headSha !== heldHeadSha) {
+      if (
+        !pull.open ||
+        queueBaseRef(pull) !== this.options.targetRef ||
+        pull.headSha !== heldHeadSha
+      ) {
         return false;
       }
       const readiness = observations.get(pull);

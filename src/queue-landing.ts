@@ -1,6 +1,7 @@
 import type { KeyLike } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   execFileAsync,
   gitArguments,
@@ -24,6 +25,8 @@ import {
   observeQueueCommitChecks,
   observeWriteApprovalOnHead,
   parsePull,
+  type QueuePullStack,
+  queueBaseRef,
   queueLandingChecks,
   read,
   sha,
@@ -31,6 +34,11 @@ import {
 } from "./queue-github-observations.js";
 import type { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
+import {
+  type QueueStackMergeMethod,
+  queueLandedOnMovedBase,
+  queueStackIntentPayload,
+} from "./queue-stack.js";
 import { type QueueBatchState, shadowQueueAttemptKind } from "./queue-state-machine.js";
 import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import {
@@ -167,6 +175,66 @@ export interface QueueRefTransport extends QueueRefReader {
   updateRef(update: QueueRefUpdate): Promise<QueueRefUpdateResult>;
 }
 
+// GitHub's state of one asynchronous stack merge request. `failed` carries GitHub's own message
+// for display only; it never becomes a reason code.
+export type QueueStackMergeResult =
+  | { readonly status: "pending"; readonly receiptRef: string }
+  | { readonly status: "merged"; readonly sha: string }
+  | { readonly status: "failed"; readonly message: string }
+  | { readonly status: "enqueued" };
+
+// `refused` means GitHub answered that it accepted nothing. A thrown error leaves the outcome
+// unknown, and the caller must reconcile against live GitHub state.
+export type QueueStackMergeSubmission =
+  | QueueStackMergeResult
+  | { readonly status: "refused"; readonly message: string | null };
+
+// GitHub's atomic stack merge: the top pull request of a native stack merges together with every
+// open pull request below it, all or nothing, while its head is still the given SHA.
+export interface QueueStackMergeTransport {
+  submitStackMerge(input: {
+    readonly prNumber: number;
+    readonly headSha: string;
+    readonly mergeMethod: QueueStackMergeMethod;
+  }): Promise<QueueStackMergeSubmission>;
+  // Null once GitHub no longer retains the request.
+  readStackMerge(prNumber: number, receiptRef: string): Promise<QueueStackMergeResult | null>;
+}
+
+const receiptRefPattern = /^[A-Za-z0-9-]{1,128}$/u;
+
+function stackMergeResult(body: unknown): QueueStackMergeResult {
+  const row = object(body);
+  const details = object(row.details);
+  switch (row.status) {
+    case "pending": {
+      const receiptRef = string(details.uuid);
+      if (!receiptRefPattern.test(receiptRef)) throw new Error("Invalid GitHub merge receipt");
+      return { status: "pending", receiptRef };
+    }
+    case "merged":
+      return { status: "merged", sha: sha(details.sha) };
+    case "failed":
+      return {
+        status: "failed",
+        message: typeof details.message === "string" ? details.message : "",
+      };
+    case "enqueued":
+      return { status: "enqueued" };
+    default:
+      throw new Error("Invalid GitHub merge result");
+  }
+}
+
+async function responseMessage(response: Response): Promise<string | null> {
+  try {
+    const message: unknown = Reflect.get(object(await response.json()), "message");
+    return typeof message === "string" ? message : null;
+  } catch {
+    return null;
+  }
+}
+
 // Live ref reads go through the read-only Queue poller, never the landing token, so evidence for
 // reconciliation stays readable even after the write permission is revoked.
 export function createGitHubQueueRefReader(
@@ -257,11 +325,12 @@ function assertRepositoryIdentity(owner: string, name: string): void {
 
 // GraphQL `updateRefs` can only point refs at objects GitHub already has. It suits landings of
 // commits that already reached GitHub; locally built commits need `createGitQueueRefPush`.
-export class GitHubQueueRefTransport implements QueueRefTransport {
+export class GitHubQueueRefTransport implements QueueRefTransport, QueueStackMergeTransport {
   readonly #tokens: Pick<QueueLandingTokenProvider, "token">;
   readonly #reader: QueueRefReader;
   readonly #fetch: typeof globalThis.fetch;
   readonly #repositoryNodeId: string;
+  readonly #root: string;
 
   constructor(options: {
     readonly tokens: Pick<QueueLandingTokenProvider, "token">;
@@ -281,6 +350,7 @@ export class GitHubQueueRefTransport implements QueueRefTransport {
     this.#reader = options.reader;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#repositoryNodeId = options.repositoryNodeId;
+    this.#root = `/repos/${options.owner}/${options.name}`;
   }
 
   async #request(path: string, init: { method: string; body?: string }): Promise<Response> {
@@ -355,6 +425,69 @@ export class GitHubQueueRefTransport implements QueueRefTransport {
 
   readRef(ref: string): Promise<string | null> {
     return this.#reader.readRef(ref);
+  }
+
+  async submitStackMerge(input: {
+    readonly prNumber: number;
+    readonly headSha: string;
+    readonly mergeMethod: QueueStackMergeMethod;
+  }): Promise<QueueStackMergeSubmission> {
+    if (!Number.isSafeInteger(input.prNumber) || input.prNumber < 1) {
+      throw new Error("Invalid queue stack merge pull request");
+    }
+    if (!isQueueGitOid(input.headSha)) throw new Error("Invalid queue stack merge head");
+    const response = await this.#request(`${this.#root}/pulls/${input.prNumber}/merge-async`, {
+      method: "PUT",
+      body: JSON.stringify({
+        sha: input.headSha,
+        merge_action: "direct_merge",
+        merge_method: input.mergeMethod,
+      }),
+    });
+    // A timeout or server error may follow a processed request.
+    if (response.status === 408 || response.status >= 500) {
+      throw new Error(`GitHub stack merge outcome is unknown after HTTP ${response.status}`);
+    }
+    if (response.status !== 200 && response.status !== 202 && response.status !== 409) {
+      return { status: "refused", message: await responseMessage(response) };
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch (error) {
+      throw new Error("GitHub stack merge outcome is unknown", { cause: error });
+    }
+    const result = stackMergeResult(body);
+    if (result.status !== "pending") return result;
+    // A conflicting request already pending for another head or method is not this landing.
+    const details = object(object(body).details);
+    if (details.expected_head_sha !== input.headSha) {
+      if (response.status === 409) return { status: "refused", message: null };
+      throw new Error("GitHub accepted a stack merge for another head");
+    }
+    if (response.status === 409 && details.merge_method !== input.mergeMethod) {
+      return { status: "refused", message: null };
+    }
+    return result;
+  }
+
+  async readStackMerge(
+    prNumber: number,
+    receiptRef: string,
+  ): Promise<QueueStackMergeResult | null> {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !receiptRefPattern.test(receiptRef)) {
+      throw new Error("Invalid queue stack merge receipt");
+    }
+    const response = await this.#request(
+      `${this.#root}/pulls/${prNumber}/merge-async/${receiptRef}`,
+      { method: "GET" },
+    );
+    // GitHub drops a request's result after 24 hours; 410 says the same thing as 404.
+    if (response.status === 404 || response.status === 410) return null;
+    if (response.status !== 200) {
+      throw new Error(`GitHub stack merge read failed with HTTP ${response.status}`);
+    }
+    return stackMergeResult(await response.json());
   }
 }
 
@@ -509,9 +642,27 @@ export interface QueueLandingTargetState {
   readonly unsupportedRule: string | null;
   // Null when the branch's history policy is unreadable.
   readonly linearHistoryRequired: boolean | null;
-  readonly mergeMethods: { readonly merge: boolean; readonly rebase: boolean };
+  // A method the repository or its rules do not visibly allow, or omit, is not allowed.
+  readonly mergeMethods: {
+    readonly merge: boolean;
+    readonly rebase: boolean;
+    readonly squash?: boolean;
+  };
   readonly requiredChecks: QueueReadinessInput["requiredChecks"];
   readonly strictMergeability?: boolean;
+}
+
+/**
+ * The one merge method a native stack lands with: rebase, else squash, under required linear
+ * history; merge, else rebase, else squash, otherwise. Null when nothing allowed fits.
+ */
+export function queueStackMergeMethod(
+  target: Pick<QueueLandingTargetState, "linearHistoryRequired" | "mergeMethods">,
+): QueueStackMergeMethod | null {
+  const { merge, rebase, squash = false } = target.mergeMethods;
+  if (target.linearHistoryRequired === null) return null;
+  if (target.linearHistoryRequired) return rebase ? "rebase" : squash ? "squash" : null;
+  return merge ? "merge" : rebase ? "rebase" : squash ? "squash" : null;
 }
 
 export interface QueueLandingMemberState {
@@ -527,6 +678,10 @@ export interface QueueLandingMemberState {
   // head in their latest non-dismissed review, whatever the branch's required review count;
   // null when unreadable. A label-only opt-in therefore never lands on its own.
   readonly writeApprovalOnHead: boolean | null;
+  // GitHub's native stack membership; absent or null outside a stack.
+  readonly stack?: QueuePullStack | null;
+  readonly merged?: boolean;
+  readonly mergeCommitSha?: string | null;
 }
 
 // Live GitHub reads used for re-verification immediately before a landing mutation.
@@ -538,6 +693,8 @@ export interface QueueLandingObserver {
   contains(descendant: string, ancestor: string): Promise<boolean | null>;
   // Whether base..head is a verified linear chain; null when the evidence is incomplete.
   linearHistory(base: string, head: string): Promise<boolean | null>;
+  // The parents of a commit, first parent first.
+  commitParents(oid: string): Promise<readonly string[]>;
 }
 
 export function createGitHubQueueLandingObserver(
@@ -556,15 +713,20 @@ export function createGitHubQueueLandingObserver(
       );
       const policy = await policyOf(branch);
       const repositoryMethods = await read(api, root, (body) => {
-        const { allow_merge_commit: merge, allow_rebase_merge: rebase } = object(body);
+        const {
+          allow_merge_commit: merge,
+          allow_rebase_merge: rebase,
+          allow_squash_merge: squash,
+        } = object(body);
         // GitHub may omit repository merge settings without administration access.
         if (
           (merge !== undefined && typeof merge !== "boolean") ||
-          (rebase !== undefined && typeof rebase !== "boolean")
+          (rebase !== undefined && typeof rebase !== "boolean") ||
+          (squash !== undefined && typeof squash !== "boolean")
         ) {
           throw new Error("Invalid Queue GitHub merge methods");
         }
-        return { merge: merge !== false, rebase: rebase !== false };
+        return { merge: merge !== false, rebase: rebase !== false, squash: squash !== false };
       });
       return {
         tipSha,
@@ -575,6 +737,7 @@ export function createGitHubQueueLandingObserver(
         mergeMethods: {
           merge: repositoryMethods.merge && policy?.mergeMethods.merge === true,
           rebase: repositoryMethods.rebase && policy?.mergeMethods.rebase === true,
+          squash: repositoryMethods.squash && policy?.mergeMethods.squash === true,
         },
         requiredChecks: policy?.requiredChecks ?? null,
         strictMergeability:
@@ -586,7 +749,10 @@ export function createGitHubQueueLandingObserver(
     },
     async member(prNumber) {
       const pull = await read(api, `${root}/pulls/${prNumber}`, parsePull);
-      const approvals = await observeApprovals(api, root, pull, await policyOf(pull.baseRef));
+      // GitHub evaluates every stack member's reviews against the stack's trunk, never against
+      // the unprotected parent branch it is based on.
+      const policy = await policyOf(queueBaseRef(pull));
+      const approvals = await observeApprovals(api, root, pull, policy);
       return {
         open: pull.open,
         draft: pull.draft,
@@ -596,6 +762,9 @@ export function createGitHubQueueLandingObserver(
         mergeableState: pull.mergeableState,
         approvalsSatisfied: approvals.complete ? approvals.satisfied : null,
         writeApprovalOnHead: pull.open ? await observeWriteApprovalOnHead(api, root, pull) : false,
+        stack: pull.stack,
+        merged: pull.mergedAtMs !== null,
+        mergeCommitSha: pull.mergeCommitSha,
       };
     },
     async checks(oid) {
@@ -615,10 +784,27 @@ export function createGitHubQueueLandingObserver(
       return null;
     },
     linearHistory: (base, head) => observeLinearHistory(api, root, base, head),
+    commitParents: (oid) =>
+      read(api, `${root}/commits/${oid}`, (body) => {
+        const parents: unknown = object(body).parents;
+        if (!Array.isArray(parents)) throw new Error("Invalid Queue GitHub commit");
+        return parents.map((parent) => sha(object(parent).sha));
+      }),
   };
 }
 
-export const queueLandingModes = { fastPath: "fast_path", speculative: "speculative" } as const;
+export const queueLandingModes = {
+  fastPath: "fast_path",
+  speculative: "speculative",
+  stack: "stack",
+} as const;
+
+// How long a landing waits, holding the target, for GitHub to execute an accepted stack merge.
+export const queueStackMergeWaitMs = 120_000;
+export const queueStackMergePollMs = 3_000;
+// Without a readable receipt, a stack merge whose top is still open counts as not applied only
+// after GitHub has had far longer than an asynchronous merge takes to execute it.
+export const queueStackMergeReceiptGraceMs = 600_000;
 
 export type QueueLandingMode = (typeof queueLandingModes)[keyof typeof queueLandingModes];
 
@@ -632,11 +818,15 @@ export interface QueueLandingRequest {
   readonly targetBranch: string;
   // The target tip the candidate was built on and tested against.
   readonly baseSha: string;
-  // The tested batch commit, or the single member's head on the fast path.
+  // The tested batch commit, the single member's head on the fast path, or a stack's top head.
   readonly candidateSha: string;
   readonly mode: QueueLandingMode;
+  // In batch order; for a stack, its landing prefix from bottom to top.
   readonly members: readonly QueueLandingMember[];
-  // Set by the planner for a fast-path landing of a workflow change kept out of speculation.
+  // GitHub's native stack identity; present exactly in stack mode.
+  readonly stack?: { readonly number: number };
+  // Set by the planner for a workflow change kept out of speculation: a single pull request on
+  // the fast path, or a native stack whose prefix changes `.github/workflows/`.
   readonly path?: typeof queueWorkflowIsolatedPath;
 }
 
@@ -645,6 +835,11 @@ export type QueueLandingOutcome =
       readonly status: "landed";
       readonly intentId: string;
       readonly landedSha: string;
+      // For a stack merge: whether GitHub built it on another tip than the verified one, or
+      // null when the merge method leaves that unprovable.
+      readonly landedOnMovedBase?: boolean | null;
+      // For a stack merge: the exact top head that guarded it; `landedSha` is GitHub's commit.
+      readonly guardedHead?: string;
       // Read back from the outbox payload, so a reconciled landing names its path too.
       readonly path?: typeof queueWorkflowIsolatedPath;
     }
@@ -655,8 +850,16 @@ export type QueueLandingOutcome =
       readonly intentId: string | null;
       readonly observedSha: string | null;
     }
-  | { readonly status: "rejected"; readonly intentId: string }
+  // `message` is GitHub's own untrusted text about a refused stack merge, for display only.
+  | { readonly status: "rejected"; readonly intentId: string; readonly message?: string }
   | { readonly status: "not_applied"; readonly intentId: string }
+  // GitHub reported a stack merge merged, but live state contradicts it: a member is closed
+  // unmerged, or the landed commit lacks the verified top head. The target is released.
+  | {
+      readonly status: "contradicted";
+      readonly intentId: string;
+      readonly observedSha: string | null;
+    }
   | {
       readonly status: "blocked";
       readonly reason:
@@ -678,7 +881,8 @@ export type QueueLandingOutcome =
         | "member_head_changed"
         | "member_withdrawn"
         | "base_retargeted"
-        | "not_opted_in";
+        | "not_opted_in"
+        | "stack_changed";
     }
   | {
       readonly status: "not_ready";
@@ -690,6 +894,7 @@ export type QueueLandingOutcome =
         | "candidate_not_fast_forward"
         | "ancestry_unreadable"
         | "mergeability_pending"
+        | "stack_not_linear"
         // The workflow landing token could not be minted with exactly its grants.
         | "workflow_permission_unavailable";
     }
@@ -724,6 +929,7 @@ type QueueLandingLedger = Pick<
   | "getOutboxIntent"
   | "listUnresolvedOutbox"
   | "markOutboxReceiptPending"
+  | "recordOutboxReceiptRef"
   | "resolveOutbox"
   | "getBatch"
 >;
@@ -782,9 +988,17 @@ export interface QueueLanderOptions {
     | "workflow_permission_required"
     | "changed_paths_unreadable"
   >;
+  // GitHub's atomic stack merge; without it no native stack is landed.
+  readonly stackTransport?: QueueStackMergeTransport;
   // Mints a fresh workflow landing token and returns a writer for exactly one ref update.
   readonly openWorkflowLanding?: () => Promise<Pick<QueueRefTransport, "updateRef">>;
+  // Mints a fresh workflow landing token and returns GitHub's stack merge for exactly one
+  // isolated stack landing; its submission and bounded wait use that token.
+  readonly openWorkflowStackLanding?: () => Promise<QueueStackMergeTransport>;
   readonly now?: () => number;
+  // Waits between reads of an accepted stack merge; a rejection ends the wait.
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 function targetRefOf(branch: string): string {
@@ -808,9 +1022,20 @@ function assertLandingRequest(request: QueueLandingRequest): string {
     ) ||
     !Object.values<string>(queueLandingModes).includes(request.mode) ||
     (request.path !== undefined &&
-      (request.path !== queueWorkflowIsolatedPath || request.mode !== queueLandingModes.fastPath))
+      (request.path !== queueWorkflowIsolatedPath ||
+        (request.mode !== queueLandingModes.fastPath && request.mode !== queueLandingModes.stack)))
   ) {
     throw new Error("Invalid queue landing request");
+  }
+  const stack = request.mode === queueLandingModes.stack;
+  if (
+    stack !== (request.stack !== undefined) ||
+    (request.stack !== undefined &&
+      (!Number.isSafeInteger(request.stack.number) ||
+        request.stack.number < 1 ||
+        request.members.at(-1)?.headSha !== request.candidateSha))
+  ) {
+    throw new Error("A queue stack landing names its stack and lands at its top head");
   }
   if (
     request.mode === queueLandingModes.fastPath &&
@@ -829,8 +1054,11 @@ export class QueueLander {
   readonly #transport: QueueRefTransport;
   readonly #observer: QueueLandingObserver;
   readonly #verifyAuthority: QueueLanderOptions["verifyAuthority"];
+  readonly #stackTransport: QueueStackMergeTransport | undefined;
   readonly #openWorkflowLanding: QueueLanderOptions["openWorkflowLanding"];
+  readonly #openWorkflowStackLanding: QueueLanderOptions["openWorkflowStackLanding"];
   readonly #now: () => number;
+  readonly #sleep: (ms: number) => Promise<void>;
 
   constructor(options: QueueLanderOptions) {
     this.#repositoryId = options.repositoryId;
@@ -838,8 +1066,14 @@ export class QueueLander {
     this.#transport = options.transport;
     this.#observer = options.observer;
     this.#verifyAuthority = options.verifyAuthority;
+    this.#stackTransport = options.stackTransport;
     this.#openWorkflowLanding = options.openWorkflowLanding;
+    this.#openWorkflowStackLanding = options.openWorkflowStackLanding;
     this.#now = options.now ?? Date.now;
+    const { signal } = options;
+    this.#sleep =
+      options.sleep ??
+      ((ms) => delay(ms, undefined, signal === undefined ? {} : { signal }).then(() => undefined));
   }
 
   // A single eligible pull request already green on the current base lands at its own head,
@@ -878,7 +1112,11 @@ export class QueueLander {
 
   async land(request: QueueLandingRequest): Promise<QueueLandingOutcome> {
     const targetRef = assertLandingRequest(request);
-    const outcome = await this.#exclusive(targetRef, () => this.#land(request, targetRef));
+    const outcome = await this.#exclusive(targetRef, () =>
+      request.mode === queueLandingModes.stack
+        ? this.#landStack(request, targetRef)
+        : this.#land(request, targetRef),
+    );
     return outcome ?? { status: "in_flight", targetRef };
   }
 
@@ -982,6 +1220,384 @@ export class QueueLander {
       return this.#resolve(intent, queueOutboxStatuses.landed, request.candidateSha);
     }
     return this.#settle(intent, "refused");
+  }
+
+  // A native stack lands only through GitHub's atomic stack merge, which cannot compare-and-swap
+  // the target tip. The same live re-verification and durable intent precede the submission,
+  // the exact top head guards it, and the target stays exclusive until GitHub reports a result
+  // or the bounded wait ends.
+  async #landStack(request: QueueLandingRequest, targetRef: string): Promise<QueueLandingOutcome> {
+    const stack = request.stack;
+    if (stack === undefined) throw new Error("Invalid queue stack landing request");
+    const members = request.members.map(({ prNumber, headSha }) => ({ prNumber, headSha }));
+    const plan = {
+      id: queueLandingIntentId(this.#repositoryId, request.batchId),
+      repositoryId: this.#repositoryId,
+      batchId: request.batchId,
+      kind: queueOutboxKinds.mergeStack,
+      targetRef,
+      expectedOldSha: request.baseSha,
+      newSha: request.candidateSha,
+    };
+    const existing = this.#ledger.getOutboxIntent(this.#repositoryId, plan.id);
+    if (existing !== undefined) {
+      const recorded = queueStackIntentPayload(existing);
+      if (
+        existing.repositoryId !== plan.repositoryId ||
+        existing.batchId !== plan.batchId ||
+        existing.kind !== plan.kind ||
+        existing.targetRef !== plan.targetRef ||
+        existing.expectedOldSha !== plan.expectedOldSha ||
+        existing.newSha !== plan.newSha ||
+        recorded.stackNumber !== stack.number ||
+        JSON.stringify(recorded.members) !== JSON.stringify(members)
+      ) {
+        throw new Error(`queue outbox intent ${plan.id} was recorded with a different plan`);
+      }
+      return existing.resolvedAtMs === null ? this.#settleStack(existing) : outcomeOf(existing);
+    }
+    const unresolved = this.#ledger
+      .listUnresolvedOutbox(this.#repositoryId)
+      .filter((intent) => intent.targetRef === targetRef);
+    if (unresolved.length > 0) {
+      return { status: "reconciliation_required", intentIds: unresolved.map(({ id }) => id) };
+    }
+    const transport = this.#stackTransport;
+    if (transport === undefined) {
+      return { status: "not_ready", reason: "landing_authority_unavailable" };
+    }
+    const verified = await this.#verifyStack(request, stack.number);
+    if (!("mergeMethod" in verified)) return verified;
+    const authority = await this.#verifyAuthority(request);
+    if (authority === "not_opted_in") return { status: "superseded", reason: authority };
+    const isolated = request.path === queueWorkflowIsolatedPath;
+    // A workflow change that was not planned as an isolated landing never gets the workflow write.
+    if (
+      authority === "workflow_permission_required" ||
+      (authority === "verified_workflow_isolated" && !isolated)
+    ) {
+      return { status: "blocked", reason: "workflow_permission_required" };
+    }
+    if (authority === "verified" && isolated) {
+      return { status: "not_ready", reason: "landing_authority_unavailable" };
+    }
+    if (authority !== "verified" && authority !== "verified_workflow_isolated") {
+      return { status: "not_ready", reason: authority };
+    }
+    let writer = transport;
+    if (authority === "verified_workflow_isolated") {
+      // The token is minted before the intent, so a refused or narrower grant records nothing.
+      try {
+        if (this.#openWorkflowStackLanding === undefined) {
+          throw new QueueWorkflowLandingTokenRejected();
+        }
+        writer = await this.#openWorkflowStackLanding();
+      } catch {
+        return { status: "not_ready", reason: "workflow_permission_unavailable" };
+      }
+    }
+
+    const recorded = this.#ledger.recordOutboxIntent({
+      ...plan,
+      payloadJson: JSON.stringify({
+        mode: queueLandingModes.stack,
+        ...(isolated ? { path: queueWorkflowIsolatedPath } : {}),
+        stackNumber: stack.number,
+        members,
+        mergeMethod: verified.mergeMethod,
+      }),
+      createdAtMs: this.#now(),
+    });
+    const intent = recorded.record;
+    if (recorded.status === "duplicate") {
+      return intent.resolvedAtMs === null ? this.#settleStack(intent) : outcomeOf(intent);
+    }
+    const top = members.at(-1);
+    if (top === undefined) throw new Error("Invalid queue stack landing request");
+    let submission: QueueStackMergeSubmission;
+    try {
+      submission = await writer.submitStackMerge({
+        prNumber: top.prNumber,
+        headSha: top.headSha,
+        mergeMethod: verified.mergeMethod,
+      });
+    } catch {
+      return this.#receiptPending(intent);
+    }
+    return this.#followStackMerge(intent, submission, writer);
+  }
+
+  async #verifyStack(
+    request: QueueLandingRequest,
+    stackNumber: number,
+  ): Promise<QueueLandingOutcome | { readonly mergeMethod: QueueStackMergeMethod }> {
+    const target = await this.#observer.target(request.targetBranch);
+    if (target.unsupportedRule !== null) {
+      return {
+        status: "blocked",
+        reason: "unsupported_ruleset_rule",
+        ruleType: target.unsupportedRule,
+      };
+    }
+    if (target.linearHistoryRequired === null) {
+      return { status: "not_ready", reason: "merge_policy_unreadable" };
+    }
+    const mergeMethod = queueStackMergeMethod(target);
+    if (mergeMethod === null) return { status: "blocked", reason: "merge_method" };
+    if (target.tipSha !== request.baseSha) {
+      return { status: "preempted_by_external_merge", intentId: null, observedSha: target.tipSha };
+    }
+    let position = 0;
+    for (const [index, member] of request.members.entries()) {
+      const live = await this.#observer.member(member.prNumber);
+      if (!live.open || live.draft) return { status: "superseded", reason: "member_withdrawn" };
+      const stack = live.stack ?? null;
+      // The prefix is one contiguous run of the same stack, and its bottom sits on the target.
+      if (
+        stack === null ||
+        stack.number !== stackNumber ||
+        stack.baseRef !== request.targetBranch ||
+        (index === 0 ? live.baseRef !== request.targetBranch : stack.position !== position + 1)
+      ) {
+        return { status: "superseded", reason: "stack_changed" };
+      }
+      position = stack.position;
+      if (live.headSha !== member.headSha) {
+        return { status: "superseded", reason: "member_head_changed" };
+      }
+      if (live.mergeable === false || live.mergeableState === "dirty") {
+        return { status: "blocked", reason: "merge_conflict" };
+      }
+      if (live.mergeableState === "blocked") {
+        return { status: "blocked", reason: "github_merge_blocked" };
+      }
+      if (
+        target.strictMergeability &&
+        (live.mergeable !== true || live.mergeableState !== "clean")
+      ) {
+        return { status: "not_ready", reason: "mergeability_pending" };
+      }
+      if (live.approvalsSatisfied === null) {
+        return { status: "not_ready", reason: "approvals_unreadable" };
+      }
+      if (!live.approvalsSatisfied) return { status: "blocked", reason: "missing_approval" };
+    }
+    // The top head carries every verified lower head and the verified target tip, so the merged
+    // content is exactly what was checked.
+    const heads = request.members.map(({ headSha }) => headSha);
+    for (let index = 1; index < heads.length; index++) {
+      const lower = heads[index - 1];
+      const upper = heads[index];
+      if (lower === undefined || upper === undefined) continue;
+      const contained = await this.#contains(upper, lower);
+      if (contained === null) return { status: "not_ready", reason: "ancestry_unreadable" };
+      if (!contained) return { status: "not_ready", reason: "stack_not_linear" };
+    }
+    const current = await this.#contains(request.candidateSha, request.baseSha);
+    if (current === null) return { status: "not_ready", reason: "ancestry_unreadable" };
+    if (!current) return { status: "not_ready", reason: "candidate_not_fast_forward" };
+    for (const head of heads) {
+      const gate = await this.#gate(head, target.requiredChecks);
+      if (gate.status !== "passed") return { status: "checks_unsatisfied", gate };
+    }
+    return { mergeMethod };
+  }
+
+  // Follows GitHub's answer for a recorded stack merge. Only the structured status decides;
+  // GitHub's message travels verbatim for display and never becomes a reason code. With a
+  // transport, a pending merge is waited for through it, holding the target.
+  async #followStackMerge(
+    intent: QueueOutboxRecord,
+    result: QueueStackMergeSubmission,
+    wait: QueueStackMergeTransport | false,
+  ): Promise<QueueLandingOutcome> {
+    switch (result.status) {
+      case "refused":
+      case "failed": {
+        this.#resolve(intent, queueOutboxStatuses.rejected, null);
+        const message = result.message ?? "";
+        return message.length === 0
+          ? { status: "rejected", intentId: intent.id }
+          : { status: "rejected", intentId: intent.id, message };
+      }
+      case "merged":
+        return this.#confirmStackLanding(intent, result.sha);
+      case "enqueued":
+        // GitHub's own merge queue took the request; the live pull request decides later.
+        return this.#receiptPending(intent);
+      case "pending":
+        break;
+    }
+    let current = intent;
+    if (current.receiptRef === null) {
+      this.#ledger.recordOutboxReceiptRef(
+        this.#repositoryId,
+        intent.id,
+        result.receiptRef,
+        this.#now(),
+      );
+      current = { ...current, receiptRef: result.receiptRef };
+    }
+    const transport = wait;
+    if (transport === false || current.receiptRef !== result.receiptRef) {
+      return this.#receiptPending(current);
+    }
+    const { members } = queueStackIntentPayload(current);
+    const top = members.at(-1);
+    if (top === undefined) return this.#receiptPending(current);
+    const deadline = this.#now() + queueStackMergeWaitMs;
+    while (this.#now() < deadline) {
+      try {
+        await this.#sleep(queueStackMergePollMs);
+      } catch {
+        // Shutdown ends the wait; the stored receipt resolves the intent on a later cycle.
+        return this.#receiptPending(current);
+      }
+      let next: QueueStackMergeResult | null;
+      try {
+        next = await transport.readStackMerge(top.prNumber, result.receiptRef);
+      } catch {
+        continue;
+      }
+      if (next === null) return this.#settleStack(current);
+      if (next.status !== "pending") return this.#followStackMerge(current, next, false);
+    }
+    return this.#receiptPending(current);
+  }
+
+  // A stack merge counts as landed only when live GitHub shows every member merged and the
+  // target carrying the landed commit. Unreadable evidence keeps the receipt pending; definite
+  // contrary evidence resolves the intent, so the target never stays frozen on it.
+  async #confirmStackLanding(
+    intent: QueueOutboxRecord,
+    landedSha: string,
+  ): Promise<QueueLandingOutcome> {
+    const { members, mergeMethod } = queueStackIntentPayload(intent);
+    let evidence:
+      | { readonly status: "unreadable" }
+      | { readonly status: "contradicted" | "preempted"; readonly tip: string | null }
+      | { readonly status: "confirmed" };
+    try {
+      evidence = await this.#stackLandingEvidence(intent, landedSha, members, mergeMethod);
+    } catch {
+      evidence = { status: "unreadable" };
+    }
+    switch (evidence.status) {
+      case "unreadable":
+        return this.#receiptPending(intent);
+      case "contradicted":
+        return this.#resolve(intent, queueOutboxStatuses.contradicted, evidence.tip);
+      case "preempted":
+        return this.#resolve(intent, queueOutboxStatuses.preemptedByExternalMerge, evidence.tip);
+      case "confirmed":
+        break;
+    }
+    // A merge commit's first parent is the tip GitHub merged onto. Rebase and squash rewrite the
+    // stack, so the tip they landed on stays unproved and is recorded as such.
+    let landedBaseSha: string | null = null;
+    if (mergeMethod === "merge") {
+      try {
+        landedBaseSha = (await this.#observer.commitParents(landedSha))[0] ?? null;
+      } catch {
+        landedBaseSha = null;
+      }
+    }
+    return this.#resolve(intent, queueOutboxStatuses.landed, landedSha, landedBaseSha);
+  }
+
+  // Live evidence for a stack merge GitHub reported merged. A read failure throws, which the
+  // caller treats as unreadable.
+  async #stackLandingEvidence(
+    intent: QueueOutboxRecord,
+    landedSha: string,
+    members: readonly QueueLandingMember[],
+    mergeMethod: QueueStackMergeMethod,
+  ): Promise<
+    | { readonly status: "unreadable" }
+    | { readonly status: "contradicted" | "preempted"; readonly tip: string | null }
+    | { readonly status: "confirmed" }
+  > {
+    const contradicted = async () => ({
+      status: "contradicted" as const,
+      tip: await this.#transport.readRef(intent.targetRef),
+    });
+    for (const member of members) {
+      const live = await this.#observer.member(member.prNumber);
+      if (live.merged === true) continue;
+      // GitHub may still be marking an open member merged. A closed unmerged member, or one still
+      // open long after the reported merge, contradicts the atomic stack merge.
+      if (live.open && this.#now() - intent.updatedAtMs < queueStackMergeReceiptGraceMs) {
+        return { status: "unreadable" };
+      }
+      return contradicted();
+    }
+    if (mergeMethod === "merge") {
+      const carriesTop = await this.#contains(landedSha, intent.newSha);
+      if (carriesTop === null) return { status: "unreadable" };
+      // GitHub merged something other than the verified top head.
+      if (!carriesTop) return contradicted();
+    }
+    const tip = await this.#transport.readRef(intent.targetRef);
+    if (tip === null) return { status: "unreadable" };
+    const carried = await this.#contains(tip, landedSha);
+    if (carried === null) return { status: "unreadable" };
+    // The target was rewritten past the landed commit, as `land_ref` reconciliation treats it.
+    return carried ? { status: "confirmed" } : { status: "preempted", tip };
+  }
+
+  // Classifies a stack merge intent. GitHub's stored result for the receipt is the first, optional
+  // evidence: reading it needs the write-scoped landing token. A final `merged` or `failed` result
+  // decides. Anything else, including an unreadable or unclassifiable result or a token that can
+  // no longer be minted, falls back to the live top pull request and target. Those reads go
+  // through the read-only poller, so the intent stays resolvable after write access is revoked.
+  async #settleStack(intent: QueueOutboxRecord): Promise<QueueLandingOutcome> {
+    const { members } = queueStackIntentPayload(intent);
+    const top = members.at(-1);
+    if (top === undefined) return this.#receiptPending(intent);
+    const transport = this.#stackTransport;
+    let stillPending = false;
+    if (intent.receiptRef !== null && transport !== undefined) {
+      let result: QueueStackMergeResult | null = null;
+      try {
+        result = await transport.readStackMerge(top.prNumber, intent.receiptRef);
+      } catch {
+        result = null;
+      }
+      if (result?.status === "merged" || result?.status === "failed") {
+        return this.#followStackMerge(intent, result, false);
+      }
+      // `enqueued` is final for GitHub's own merge queue; the live pull request decides then.
+      stillPending = result?.status === "pending";
+    }
+    let live: QueueLandingMemberState;
+    try {
+      live = await this.#observer.member(top.prNumber);
+    } catch {
+      return this.#receiptPending(intent);
+    }
+    if (live.merged === true) {
+      const landedSha = live.mergeCommitSha ?? null;
+      return landedSha === null
+        ? this.#receiptPending(intent)
+        : this.#confirmStackLanding(intent, landedSha);
+    }
+    // An open top may still be merged by a request GitHub reports pending or that is within grace;
+    // a closed unmerged top was never merged by this landing.
+    if (
+      live.open &&
+      (stillPending ||
+        intent.status === queueOutboxStatuses.pending ||
+        this.#now() - intent.updatedAtMs < queueStackMergeReceiptGraceMs)
+    ) {
+      return this.#receiptPending(intent);
+    }
+    let tip: string | null;
+    try {
+      tip = await this.#transport.readRef(intent.targetRef);
+    } catch {
+      return this.#receiptPending(intent);
+    }
+    return this.#resolve(intent, queueOutboxStatuses.notApplied, tip);
   }
 
   // Resolves intents left by a crash or a lost response. New batches may be assembled only when
@@ -1116,6 +1732,7 @@ export class QueueLander {
     intent: QueueOutboxRecord,
     basis: "refused" | "unknown" = "unknown",
   ): Promise<QueueLandingOutcome> {
+    if (intent.kind === queueOutboxKinds.mergeStack) return this.#settleStack(intent);
     let tip: string | null;
     try {
       tip = await this.#transport.readRef(intent.targetRef);
@@ -1154,13 +1771,30 @@ export class QueueLander {
   #resolve(
     intent: QueueOutboxRecord,
     status: QueueOutboxResolution,
-    observedSha: string,
+    observedSha: string | null,
+    landedBaseSha: string | null = null,
   ): QueueLandingOutcome {
     const atMs = this.#now();
-    if (!this.#ledger.resolveOutbox(this.#repositoryId, intent.id, status, atMs, observedSha)) {
+    if (
+      !this.#ledger.resolveOutbox(
+        this.#repositoryId,
+        intent.id,
+        status,
+        atMs,
+        observedSha,
+        landedBaseSha,
+      )
+    ) {
       throw new Error(`queue outbox intent ${intent.id} is no longer unresolved`);
     }
-    return outcomeOf({ ...intent, status, observedSha, updatedAtMs: atMs, resolvedAtMs: atMs });
+    return outcomeOf({
+      ...intent,
+      status,
+      observedSha,
+      landedBaseSha,
+      updatedAtMs: atMs,
+      resolvedAtMs: atMs,
+    });
   }
 }
 
@@ -1186,7 +1820,12 @@ function landingPathOf(intent: QueueOutboxRecord): { path?: typeof queueWorkflow
 export function queueLandingLogFields(
   outcome: unknown,
   path?: typeof queueWorkflowIsolatedPath,
-): { readonly status: string; readonly landingPath?: string; readonly exactHead?: string } | null {
+): {
+  readonly status: string;
+  readonly landingPath?: string;
+  readonly exactHead?: string;
+  readonly landedSha?: string;
+} | null {
   if (typeof outcome !== "object" || outcome === null) return null;
   const status: unknown = Reflect.get(outcome, "status");
   if (typeof status !== "string") return null;
@@ -1195,8 +1834,19 @@ export function queueLandingLogFields(
     (Reflect.get(outcome, "path") === queueWorkflowIsolatedPath
       ? queueWorkflowIsolatedPath
       : undefined);
-  if (landingPath === undefined) return { status };
   const landedSha: unknown = Reflect.get(outcome, "landedSha");
+  // A stack merge lands GitHub's own commit: the exact head is the guarded top head, and the
+  // landed commit is reported beside it.
+  const guardedHead: unknown = Reflect.get(outcome, "guardedHead");
+  if (status === "landed" && typeof guardedHead === "string" && typeof landedSha === "string") {
+    return {
+      status,
+      ...(landingPath === undefined ? {} : { landingPath }),
+      exactHead: guardedHead,
+      landedSha,
+    };
+  }
+  if (landingPath === undefined) return { status };
   return {
     status,
     landingPath,
@@ -1207,12 +1857,22 @@ export function queueLandingLogFields(
 function outcomeOf(intent: QueueOutboxRecord): QueueLandingOutcome {
   switch (intent.status) {
     case queueOutboxStatuses.landed:
-      return {
-        status: "landed",
-        intentId: intent.id,
-        landedSha: intent.newSha,
-        ...landingPathOf(intent),
-      };
+      // A stack merge lands GitHub's own commit, recorded as the observed SHA.
+      return intent.kind === queueOutboxKinds.mergeStack
+        ? {
+            status: "landed",
+            intentId: intent.id,
+            landedSha: intent.observedSha ?? intent.newSha,
+            landedOnMovedBase: queueLandedOnMovedBase(intent),
+            guardedHead: intent.newSha,
+            ...landingPathOf(intent),
+          }
+        : {
+            status: "landed",
+            intentId: intent.id,
+            landedSha: intent.newSha,
+            ...landingPathOf(intent),
+          };
     case queueOutboxStatuses.preemptedByExternalMerge:
       return {
         status: "preempted_by_external_merge",
@@ -1223,6 +1883,8 @@ function outcomeOf(intent: QueueOutboxRecord): QueueLandingOutcome {
       return { status: "rejected", intentId: intent.id };
     case queueOutboxStatuses.notApplied:
       return { status: "not_applied", intentId: intent.id };
+    case queueOutboxStatuses.contradicted:
+      return { status: "contradicted", intentId: intent.id, observedSha: intent.observedSha };
     case queueOutboxStatuses.pending:
     case queueOutboxStatuses.receiptPending:
       return { status: "receipt_pending", intentId: intent.id };

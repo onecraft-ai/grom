@@ -1,3 +1,4 @@
+import { parsePullRequestStack } from "./pull-request-stack.js";
 import type { QueueCiObservation } from "./queue-ci-gate.js";
 import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
@@ -55,6 +56,43 @@ export async function read<T>(
   return parse(response.body);
 }
 
+/**
+ * GitHub's native stack membership of a pull request. `number` identifies the stack within the
+ * repository and `baseRef` is its trunk; GitHub's `stack.base.sha` may be null and is never used.
+ * Positions are 1-based from bottom to top.
+ */
+export interface QueuePullStack {
+  readonly number: number;
+  readonly position: number;
+  readonly size: number;
+  readonly baseRef: string;
+}
+
+// Parsing belongs to the shared `parsePullRequestStack`; a malformed stack is an invalid
+// observation like any other malformed pull request field.
+function parseStack(pull: Record<string, unknown>): QueuePullStack | null {
+  let stack: ReturnType<typeof parsePullRequestStack>;
+  try {
+    stack = parsePullRequestStack(pull);
+  } catch {
+    invalid();
+  }
+  if (stack === null) return null;
+  const { number, position, size, base } = stack;
+  return { number, position, size, baseRef: base.ref };
+}
+
+/**
+ * The branch a pull request lands on: the trunk of its native stack, or its own base otherwise.
+ * Every queue gate that compares a pull request with the target branch uses this one value.
+ */
+export function queueBaseRef(pull: {
+  readonly baseRef: string;
+  readonly stack: QueuePullStack | null;
+}): string {
+  return pull.stack?.baseRef ?? pull.baseRef;
+}
+
 export function parsePull(body: unknown) {
   const pull = object(body);
   const open = pull.state === "open";
@@ -70,6 +108,7 @@ export function parsePull(body: unknown) {
     baseRef: string(object(pull.base).ref),
     baseSha: sha(object(pull.base).sha),
     baseRepositoryId: id(object(object(pull.base).repo).id),
+    stack: parseStack(pull),
     draft: pull.draft,
     open,
     mergeableState,
@@ -88,6 +127,23 @@ export function pullNumbers(body: unknown) {
   });
 }
 
+/**
+ * Open pull requests with the branch each lands on, when the listing carries it. Discovery only:
+ * the pull request read decides membership, so an entry without base facts is read in full.
+ */
+export function openPullListing(body: unknown) {
+  return array(body).map((entry) => {
+    const pull = object(entry);
+    const base = pull.base === undefined ? null : object(pull.base);
+    return {
+      number: id(pull.number),
+      updatedAtMs: timestamp(pull.updated_at) ?? invalid(),
+      queueBaseRef:
+        base === null ? null : queueBaseRef({ baseRef: string(base.ref), stack: parseStack(pull) }),
+    };
+  });
+}
+
 interface BranchPolicy {
   readonly requiredChecks: QueueReadinessInput["requiredChecks"];
   readonly reviewCount: number;
@@ -95,7 +151,11 @@ interface BranchPolicy {
   readonly legacyProtection: boolean;
   readonly strictRequiredChecks: boolean;
   readonly linearHistoryRequired: boolean;
-  readonly mergeMethods: { readonly merge: boolean; readonly rebase: boolean };
+  readonly mergeMethods: {
+    readonly merge: boolean;
+    readonly rebase: boolean;
+    readonly squash: boolean;
+  };
   readonly unsupportedRule: string | null;
 }
 
@@ -145,6 +205,7 @@ export async function observeBranchPolicy(
   let strictRequiredChecks = legacy.strict;
   let merge = true;
   let rebase = true;
+  let squash = true;
   let unsupportedRule: string | null = null;
   for (const { type, parameters } of rules.items) {
     if (type === "required_status_checks") {
@@ -177,6 +238,7 @@ export async function observeBranchPolicy(
         }
         merge &&= methods.includes("merge");
         rebase &&= methods.includes("rebase");
+        squash &&= methods.includes("squash");
       }
       const count = rule.required_approving_review_count;
       reviewCount = Math.max(reviewCount, count === 0 ? 0 : id(count));
@@ -204,7 +266,7 @@ export async function observeBranchPolicy(
       legacyProtection: legacy.enabled,
       strictRequiredChecks,
       linearHistoryRequired: rules.items.some(({ type }) => type === "required_linear_history"),
-      mergeMethods: { merge, rebase },
+      mergeMethods: { merge, rebase, squash },
       unsupportedRule,
     },
     complete: true,

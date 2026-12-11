@@ -7,12 +7,14 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { defaultGromConfig } from "./grom-config.js";
+import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
-import type { QueueLander } from "./queue-landing.js";
+import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
-import { QueueCommandLedger } from "./queue-runtime-policy.js";
+import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
+import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import { openQueueRepository, verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
 test("a fast-path candidate that is refused or out of attempts never stalls the next one", async (t) => {
@@ -753,4 +755,591 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
     flight.close();
     await repository.close();
   }
+});
+
+// A native GitHub stack `main <- 1 <- 2 <- 3`: only pull request 1 is based on the target; the
+// others are based on the branch below them. Only the top carries the queue label.
+async function setupStackRepo(
+  root: string,
+  options: {
+    readonly mode: QueuePolicy["mode"];
+    readonly workflowLayer?: number;
+    readonly workflowChanges?: QueuePolicy["workflowChanges"];
+  },
+) {
+  const work = join(root, "work");
+  const remote = join(root, "remote.git");
+  const env = {
+    ...gitEnvironment(root),
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const gitWork = async (...args: string[]) =>
+    (await execFileAsync("git", ["-C", work, ...args], { env, encoding: "utf8" })).stdout.trim();
+  await mkdir(work, { recursive: true });
+  await gitWork("init", "--initial-branch=main");
+  await gitWork("commit", "--allow-empty", "-m", "base");
+  const base = await gitWork("rev-parse", "HEAD");
+  const heads = new Map<number, string>();
+  for (const number of [1, 2, 3]) {
+    await gitWork("switch", "-c", `layer-${number}`);
+    const directory = options.workflowLayer === number ? ".github/workflows" : "src";
+    await mkdir(join(work, directory), { recursive: true });
+    await writeFile(join(work, directory, `layer-${number}.yml`), `layer ${number}\n`);
+    await gitWork("add", ".");
+    await gitWork("commit", "-m", `layer ${number}`);
+    heads.set(number, await gitWork("rev-parse", "HEAD"));
+  }
+  await gitWork("switch", "main");
+  await gitWork("clone", "--bare", ".", remote);
+
+  const repositoryId = 57;
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const repoPath = "/repos/fixture/sample";
+  const requests: string[] = [];
+  const failing = new Set<string>();
+  const stackOf = (position: number) => ({
+    id: 900,
+    number: 4,
+    position,
+    size: 3,
+    base: { ref: "main", sha: null },
+  });
+  const pullBody = (number: number) => ({
+    number,
+    state: "open",
+    draft: false,
+    mergeable: true,
+    mergeable_state: "clean",
+    labels: number === 3 ? [{ name: "queue" }] : [],
+    head: { sha: heads.get(number), ref: `layer-${number}`, repo: { id: repositoryId } },
+    base: {
+      ref: number === 1 ? "main" : `layer-${number - 1}`,
+      sha: number === 1 ? base : heads.get(number - 1),
+      repo: { id: repositoryId },
+    },
+    stack: stackOf(number),
+    merged_at: null,
+    merge_commit_sha: null,
+  });
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const api = new QueueGitHubPoller({
+    appId: "90",
+    installationId: "96",
+    privateKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "fixture-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === `/repositories/${String(repositoryId)}`) {
+        return Response.json({ id: repositoryId, owner: { login: "fixture" }, name: "sample" });
+      }
+      const path = url.pathname.slice(repoPath.length);
+      requests.push(`${path}${url.search}`);
+      if (path === "/collaborators/maintainer/permission") {
+        return Response.json({ permission: "write", user: { id: 30003, login: "maintainer" } });
+      }
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          {
+            type: "required_status_checks",
+            parameters: { required_status_checks: [{ context: "build", integration_id: 7 }] },
+          },
+        ]);
+      }
+      if (path === "/branches/main") {
+        return Response.json({ commit: { sha: base }, protection: { enabled: false } });
+      }
+      if (path === "/pulls") {
+        const updated_at = new Date(now).toISOString();
+        if (url.searchParams.get("state") !== "open") return Response.json([]);
+        return Response.json([
+          ...[1, 2, 3].map((number) => {
+            const { base: pullBase, stack } = pullBody(number);
+            return { number, updated_at, base: { ref: pullBase.ref }, stack };
+          }),
+          // A pull request that lands on another branch is never read in full.
+          { number: 9, updated_at, base: { ref: "release" } },
+        ]);
+      }
+      const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
+      if (pullNumber !== undefined && heads.has(Number(pullNumber))) {
+        return Response.json(pullBody(Number(pullNumber)));
+      }
+      const check = /^\/commits\/([0-9a-f]{40})\/check-runs$/u.exec(path)?.[1];
+      if (check !== undefined) {
+        return Response.json({
+          check_runs: [
+            {
+              id: 1,
+              check_suite: { id: 11 },
+              head_sha: check,
+              name: "build",
+              app: { id: 7 },
+              status: "completed",
+              conclusion: failing.has(check) ? "failure" : "success",
+              started_at: null,
+              completed_at: null,
+            },
+          ],
+        });
+      }
+      if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
+      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  const flight = createQueueFlightRecorder({
+    directory: join(root, "logs"),
+    maxFileBytes: 1024 ** 2,
+    maxFiles: 3,
+    maxTotalBytes: 3 * 1024 ** 2,
+  });
+  const landings: QueueLandingRequest[] = [];
+  const selections: number[] = [];
+  const lander: Pick<QueueLander, "reconcile" | "selectFastPath" | "land"> = {
+    async reconcile() {
+      return { ready: true, outcomes: [] };
+    },
+    async selectFastPath(input) {
+      selections.push(...input.members.map(({ prNumber }) => prNumber));
+      return { eligible: false, reason: "behind_base" };
+    },
+    async land(request) {
+      landings.push(request);
+      return { status: "landed", intentId: "stack-intent", landedSha: request.candidateSha };
+    },
+  };
+  const published: Parameters<ConstructorParameters<typeof QueueCheckRunSync>[0]>[0][] = [];
+  const checkRuns = new QueueCheckRunSync(async (content) => {
+    published.push(content);
+    return { status: "created", checkRunId: String(content.prNumber) };
+  });
+  const runner = makeTestQueueRunner({
+    owner: "fixture",
+    name: "sample",
+    repositoryId,
+    targetRef: "main",
+    api,
+    repository,
+    mirror: await QueueGitMirror.open(root, repositoryId),
+    flight,
+    mirrorTransport: async () => ({ remote }),
+    recentClosedMs: 600_000,
+    now: () => now,
+    queuePolicy: {
+      resolve: async () => ({
+        ...defaultGromConfig.queue,
+        enabled: true,
+        mode: options.mode,
+        checkRun: { enabled: true },
+        workflowChanges: options.workflowChanges ?? "block",
+      }),
+    },
+    commands: new QueueCommandLedger(),
+    commandActors: [],
+    appId: 90,
+    checkRuns,
+    lander,
+  });
+  const readiness = () => {
+    const latest = new Map<number, string>();
+    for (const { event } of repository.listEvents(String(repositoryId))) {
+      if (event.kind !== "pr_observed") continue;
+      const { prNumber, readiness: status, readinessReason } = event.payload;
+      latest.set(prNumber, readinessReason === null ? status : `${status}:${readinessReason}`);
+    }
+    return Object.fromEntries(latest);
+  };
+  const cycle = () => runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 });
+  const close = async () => {
+    flight.close();
+    await repository.close();
+  };
+  return {
+    base,
+    heads,
+    now,
+    repositoryId,
+    repository,
+    requests,
+    failing,
+    landings,
+    selections,
+    published,
+    runner,
+    readiness,
+    cycle,
+    close,
+  };
+}
+
+test("an opted-in stack top lands the whole native stack as one active unit", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active" });
+  try {
+    await stack.cycle();
+    // Members based on their parent's branch are observed against the stack trunk.
+    assert.deepEqual(stack.readiness(), { 1: "eligible", 2: "eligible", 3: "eligible" });
+    const items = [...stack.repository.loadSnapshot(String(stack.repositoryId)).items.values()];
+    assert.deepEqual(
+      items.map(({ prNumber, baseRef, state }) => [prNumber, baseRef, state]),
+      [
+        [1, "main", "queued"],
+        [2, "main", "queued"],
+        [3, "main", "queued"],
+      ],
+    );
+    assert.equal(
+      stack.requests.some((request) => request.startsWith("/pulls/9")),
+      false,
+    );
+    // One stack landing for the whole prefix; no member is tried alone.
+    assert.deepEqual(stack.selections, []);
+    assert.equal(stack.landings.length, 1);
+    const [landing] = stack.landings;
+    assert.equal(landing?.mode, "stack");
+    assert.deepEqual(landing?.stack, { number: 4 });
+    assert.equal(landing?.baseSha, stack.base);
+    assert.equal(landing?.candidateSha, stack.heads.get(3));
+    assert.deepEqual(
+      landing?.members,
+      [1, 2, 3].map((prNumber) => ({ prNumber, headSha: stack.heads.get(prNumber) })),
+    );
+    // Each member's check run shows its stack position and the landing prefix.
+    const views = new Map(stack.published.map((content) => [content.prNumber, content]));
+    assert.deepEqual(
+      [1, 2, 3].map((prNumber) => [views.get(prNumber)?.state, views.get(prNumber)?.stack]),
+      [1, 2, 3].map((position) => ["queued", { number: 4, position, size: 3, prefix: [1, 2, 3] }]),
+    );
+
+    // A command on a stacked child binds to its exact head even though its base is not `main`.
+    const applied = await stack.runner.applyCommands([
+      {
+        source: "comment",
+        deliveryId: "stacked-command",
+        repositoryId: String(stack.repositoryId),
+        prNumber: 2,
+        command: "enqueue",
+        commentId: "601",
+        actorId: "30003",
+        actorLogin: "maintainer",
+        actorType: "User",
+        commentCreatedAtMs: stack.now + 60_000,
+        headBeforeCommand: null,
+        headChangedAfterCommand: false,
+      },
+    ]);
+    assert.deepEqual(Object.fromEntries(applied.settlements), {
+      "stacked-command": {
+        disposition: "processed",
+        reasonCode: "command_authorized",
+        headSha: stack.heads.get(2),
+      },
+    });
+
+    // A recorded stack merge that GitHub built on a newer tip is published honestly on every
+    // member's check run.
+    const repositoryKey = String(stack.repositoryId);
+    const members = [1, 2, 3].map((prNumber) => ({
+      prNumber,
+      headSha: stack.heads.get(prNumber) ?? "",
+    }));
+    stack.repository.recordOutboxIntent({
+      id: "land:57:stack-recorded",
+      repositoryId: repositoryKey,
+      batchId: "stack-recorded",
+      kind: "merge_stack",
+      targetRef: "refs/heads/main",
+      expectedOldSha: stack.base,
+      newSha: stack.heads.get(3) ?? "",
+      payloadJson: JSON.stringify({
+        mode: "stack",
+        path: "workflow_isolated",
+        stackNumber: 4,
+        members,
+        mergeMethod: "merge",
+      }),
+      createdAtMs: stack.now,
+    });
+    stack.repository.resolveOutbox(
+      repositoryKey,
+      "land:57:stack-recorded",
+      "landed",
+      stack.now,
+      "5".repeat(40),
+      "6".repeat(40),
+    );
+    stack.published.length = 0;
+    await stack.cycle();
+    assert.deepEqual(
+      stack.published
+        .filter(({ state }) => state === "landed")
+        .map(({ prNumber, reasonCode, landingPath }) => [prNumber, reasonCode, landingPath]),
+      // An isolated stack on a moved base shows both facts: the reason and the path.
+      [
+        [1, "landed_on_moved_base", "workflow_isolated"],
+        [2, "landed_on_moved_base", "workflow_isolated"],
+        [3, "landed_on_moved_base", "workflow_isolated"],
+      ],
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("an explicit remove on a lower stack member blocks the stack until it is re-queued", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-removed-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active" });
+  const command = (deliveryId: string, kind: "remove" | "enqueue", afterMs: number) => ({
+    source: "comment" as const,
+    deliveryId,
+    repositoryId: String(stack.repositoryId),
+    prNumber: 2,
+    command: kind,
+    commentId: deliveryId,
+    actorId: "30003",
+    actorLogin: "maintainer",
+    actorType: "User",
+    commentCreatedAtMs: stack.now + afterMs,
+    headBeforeCommand: null,
+    headChangedAfterCommand: false,
+  });
+  const request: QueueLandingRequest = {
+    batchId: "stack-authority",
+    targetBranch: "main",
+    baseSha: stack.base,
+    candidateSha: stack.heads.get(3) ?? "",
+    mode: "stack",
+    stack: { number: 4 },
+    members: [1, 2, 3].map((prNumber) => ({ prNumber, headSha: stack.heads.get(prNumber) ?? "" })),
+  };
+  try {
+    // The ready stack lands, and the live landing authority accepts unlabeled lower members.
+    await stack.cycle();
+    assert.equal(stack.landings.length, 1);
+    assert.equal(await stack.runner.verifyLandingAuthority(request), "verified");
+
+    // A maintainer withdraws a lower member: the live re-check refuses it.
+    await stack.runner.applyCommands([command("remove-2", "remove", 60_000)]);
+    assert.equal(await stack.runner.verifyLandingAuthority(request), "not_opted_in");
+    // The planner blocks the whole prefix on that member.
+    stack.landings.length = 0;
+    stack.published.length = 0;
+    await stack.cycle();
+    const blocked = "blocked:opted_out";
+    assert.deepEqual(stack.readiness(), { 1: blocked, 2: blocked, 3: blocked });
+    assert.equal(stack.landings.length, 0);
+    const top = stack.published.find(({ prNumber }) => prNumber === 3);
+    assert.deepEqual(top?.stack?.blocking, { prNumber: 2, reasonCode: "opted_out" });
+
+    // Re-queueing that member unblocks the stack.
+    await stack.runner.applyCommands([command("enqueue-2", "enqueue", 120_000)]);
+    await stack.cycle();
+    assert.deepEqual(stack.readiness(), { 1: "eligible", 2: "eligible", 3: "eligible" });
+    assert.equal(stack.landings.length, 1);
+    assert.equal(await stack.runner.verifyLandingAuthority(request), "verified");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a stack waits as one unit on its blocking member and never enters speculation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-blocked-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active" });
+  try {
+    stack.failing.add(stack.heads.get(2) ?? "");
+    await stack.cycle();
+    const blocked = "blocked:required_check_failed";
+    assert.deepEqual(stack.readiness(), { 1: blocked, 2: blocked, 3: blocked });
+    assert.deepEqual(stack.landings, []);
+    const top = stack.published.find(({ prNumber }) => prNumber === 3);
+    assert.equal(top?.state, "blocked");
+    assert.deepEqual(top?.stack?.blocking, { prNumber: 2, reasonCode: "required_check_failed" });
+  } finally {
+    await stack.close();
+  }
+});
+
+test("stacks are reported but never assembled or published outside active mode", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-canary-stack-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  // The helper's ref publisher fails the test on any publication.
+  const stack = await setupStackRepo(root, { mode: "canary" });
+  try {
+    await stack.cycle();
+    const reason = "blocked:stack_requires_active";
+    assert.deepEqual(stack.readiness(), { 1: reason, 2: reason, 3: reason });
+    assert.deepEqual(stack.landings, []);
+    const snapshot = stack.repository.loadSnapshot(String(stack.repositoryId));
+    assert.equal(snapshot.batches.size, 0);
+    assert.deepEqual(
+      stack.published.map(({ prNumber, state, reasonCode }) => [prNumber, state, reasonCode]),
+      [
+        [1, "blocked", "stack_requires_active"],
+        [2, "blocked", "stack_requires_active"],
+        [3, "blocked", "stack_requires_active"],
+      ],
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a stack whose prefix touches workflows is refused under `block`", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-workflow-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active", workflowLayer: 2 });
+  try {
+    await stack.cycle();
+    const reason = "blocked:workflow_permission_required";
+    assert.deepEqual(stack.readiness(), { 1: reason, 2: reason, 3: reason });
+    assert.deepEqual(stack.landings, []);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a stack whose prefix touches workflows lands on the isolated path under `isolated`", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-isolated-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, {
+    mode: "active",
+    workflowLayer: 2,
+    workflowChanges: "isolated",
+  });
+  try {
+    await stack.cycle();
+    assert.deepEqual(stack.readiness(), { 1: "eligible", 2: "eligible", 3: "eligible" });
+    assert.equal(stack.landings.length, 1);
+    const [landing] = stack.landings;
+    assert.equal(landing?.mode, "stack");
+    assert.equal(landing?.path, queueWorkflowIsolatedPath);
+    assert.equal(landing?.candidateSha, stack.heads.get(3));
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a held workflow barrier keeps a ready stack from landing until it is released", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-stack-barrier-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+  const base = "a".repeat(40);
+  const workflowHead = "d".repeat(40);
+  const candidate = (prNumber: number, headSha: string, cohortLane: string) => ({
+    id: `item-${String(prNumber)}`,
+    repositoryId: "61",
+    prNumber,
+    generation: 1,
+    headSha,
+    baseRef: "main",
+    state: "queued" as const,
+    laneKey: "fifo",
+    priority: 0,
+    eligibleAtMs: 1_000,
+    enqueuedAtMs: 1_000,
+    bypassCount: 0,
+    stateVersion: 1,
+    terminalReason: null,
+    terminalAtMs: null,
+    simulated: true,
+    barrier: false,
+    cohortLane,
+    fastPathAllowed: true,
+  });
+  // An isolated workflow pull request waiting on its own mergeability holds the barrier.
+  const workflowMember = {
+    ...candidate(5, workflowHead, queueWorkflowIsolatedPath),
+    barrier: true,
+  };
+  const members = [
+    { prNumber: 11, headSha: "1".repeat(40) },
+    { prNumber: 12, headSha: "2".repeat(40) },
+  ];
+  const stackCandidate = {
+    top: candidate(12, "2".repeat(40), "stack:4"),
+    stackNumber: 4,
+    members,
+  };
+  const landings: QueueLandingRequest[] = [];
+  const selections: number[] = [];
+  const active = new ActiveQueueRunner({
+    repositoryId: 61,
+    repository,
+    targetRef: "main",
+    lander: {
+      async selectFastPath(input) {
+        selections.push(...input.members.map(({ prNumber }) => prNumber));
+        return { eligible: false, reason: "mergeability_pending" };
+      },
+      async land(request) {
+        landings.push(request);
+        return { status: "landed", intentId: "stack-intent", landedSha: request.candidateSha };
+      },
+    },
+    speculation: {
+      advance: async () => assert.fail("a held or landed cycle starts no speculation"),
+    } as never,
+  });
+  const cycle = (held: boolean) => {
+    const detail: Record<string, unknown> = {};
+    return {
+      detail,
+      value: {
+        baseSha: base,
+        policy: {
+          ...defaultGromConfig.queue,
+          enabled: true,
+          mode: "active" as const,
+          workflowChanges: "isolated" as const,
+        },
+        startedAtMs: 1_000,
+        detail,
+        attemptRead: async <T>(_gap: string, operation: () => Promise<T>) => operation(),
+        requestWake: () => {},
+        prepareCandidates: async () => ({
+          candidates: [],
+          paths: [],
+          isolated: held ? [workflowMember] : [],
+          barrier: held ? [{ prNumber: 5, headSha: workflowHead, untilMs: 60_000 }] : [],
+          stacks: [stackCandidate],
+        }),
+        ledgerWorkflowBarrier: () => [],
+        holdWorkflowBarrier: () => {},
+        noteStackLanding: () => {},
+      },
+    };
+  };
+
+  // While the barrier holds, only its member is offered the fast path: the stack waits.
+  const heldCycle = cycle(true);
+  await active.advance(heldCycle.value as never);
+  assert.deepEqual(selections, [5]);
+  assert.equal(landings.length, 0);
+  assert.deepEqual(heldCycle.detail.stacksHeld, { reason: "workflow_barrier", stacks: [4] });
+
+  // Once the barrier ends, the stack lands as one unit.
+  const released = cycle(false);
+  await active.advance(released.value as never);
+  assert.equal(landings.length, 1);
+  assert.equal(landings[0]?.mode, "stack");
+  assert.deepEqual(landings[0]?.members, members);
+  assert.equal(released.detail.stacksHeld, undefined);
 });

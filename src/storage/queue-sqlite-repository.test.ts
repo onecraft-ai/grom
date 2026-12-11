@@ -124,7 +124,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 7);
+      assert.equal(database.pragma("user_version", { simple: true }), 8);
       const tables = (
         database
           .prepare(
@@ -183,7 +183,7 @@ test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", 
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 7);
+        assert.equal(database.pragma("user_version", { simple: true }), 8);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
@@ -1168,7 +1168,7 @@ test("migration 0007 compacts a populated v0.19.0 ledger and preserves delivery 
       await repository.close();
     }
     withRawDatabase(path, (database) => {
-      assert.equal(database.pragma("user_version", { simple: true }), 7);
+      assert.equal(database.pragma("user_version", { simple: true }), 8);
       assert.deepEqual(migrationHistory(database).slice(0, 6), history);
       assert.deepEqual(deliveryMetadata(database).slice(0, metadata.length), metadata);
       assert.equal(
@@ -1242,7 +1242,7 @@ test("migration 0005 adds a strict outbox with structural checks on a v4 ledger"
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 7);
+        assert.equal(database.pragma("user_version", { simple: true }), 8);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_outbox'")
@@ -1328,6 +1328,9 @@ test("migration 0006 seeds cleanup for older batches that reached testing", asyn
     withRawDatabase(path, (database) => {
       database.exec("DROP TABLE queue_pending_refs");
       database.exec("ALTER TABLE queue_deliveries DROP COLUMN digest_is_raw");
+      database.exec("DROP TRIGGER queue_outbox_receipt_once");
+      database.exec("ALTER TABLE queue_outbox DROP COLUMN receipt_ref");
+      database.exec("ALTER TABLE queue_outbox DROP COLUMN landed_base_sha");
       database.prepare("DELETE FROM schema_migrations WHERE version > 5").run();
       database.pragma("user_version = 5");
     });
@@ -1431,6 +1434,8 @@ test("outbox intents are durable, idempotent, and serialize landings per target"
         payloadDigest: pending?.payloadDigest,
         status: queueOutboxStatuses.landed,
         observedSha: sha("b"),
+        receiptRef: null,
+        landedBaseSha: null,
         updatedAtMs: 2_000,
         resolvedAtMs: 2_000,
       });
@@ -1443,6 +1448,137 @@ test("outbox intents are durable, idempotent, and serialize landings per target"
     } finally {
       await repository.close();
     }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("migration 0008 stores one stack merge receipt and the landed base, with replay parity", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    // A v7 ledger with history and an unresolved landing intent upgrades in place.
+    const migrations = loadMigrationStream(migrationStreamDirectory("queue"));
+    withRawDatabase(path, (database) =>
+      applyMigrations(
+        database,
+        migrations.filter(({ version }) => version <= 7),
+      ),
+    );
+    let repository = await openQueueRepository(path);
+    try {
+      commit(repository, prObserved(1_000, 1, "b"));
+      commit(repository, prObserved(1_001, 2, "c"));
+    } finally {
+      await repository.close();
+    }
+    withRawDatabase(path, (database) => {
+      database.exec("DROP TRIGGER queue_outbox_receipt_once");
+      database.exec("ALTER TABLE queue_outbox DROP COLUMN receipt_ref");
+      database.exec("ALTER TABLE queue_outbox DROP COLUMN landed_base_sha");
+      database.prepare("DELETE FROM schema_migrations WHERE version > 7").run();
+      database.pragma("user_version = 7");
+      database.exec(`INSERT INTO queue_outbox (
+        id, repository_id, batch_id, kind, target_ref, expected_old_sha, new_sha,
+        payload_json, payload_digest, status, created_at_ms, updated_at_ms
+      ) VALUES (
+        'legacy', '${repositoryId}', 'legacy-batch', 'land_ref', 'refs/heads/main',
+        '${sha("a")}', '${sha("b")}', '{"members":[7]}',
+        'sha256:3810dd937128495542c6f6e105bdc4f06f5bd8ff7bad2d17126740a0f3a4fce3',
+        'receipt_pending', 900, 900
+      )`);
+    });
+    repository = await openQueueRepository(path);
+    try {
+      withRawDatabase(path, (database) => {
+        assert.equal(database.pragma("user_version", { simple: true }), 8);
+      });
+      const legacy = repository.getOutboxIntent(repositoryId, "legacy");
+      assert.equal(legacy?.receiptRef, null);
+      assert.equal(legacy?.landedBaseSha, null);
+      assert.ok(
+        repository.resolveOutbox(repositoryId, "legacy", queueOutboxStatuses.landed, 950, sha("b")),
+      );
+
+      const stack = intent("stack-1", {
+        kind: queueOutboxKinds.mergeStack,
+        newSha: sha("d"),
+        payloadJson: JSON.stringify({
+          mode: "stack",
+          stackNumber: 3,
+          members: [
+            { prNumber: 1, headSha: sha("b") },
+            { prNumber: 2, headSha: sha("d") },
+          ],
+          mergeMethod: "merge",
+        }),
+      });
+      assert.equal(repository.recordOutboxIntent(stack).status, "recorded");
+      assert.equal(
+        repository.recordOutboxReceiptRef(repositoryId, "stack-1", "uuid-1", 1_100),
+        true,
+      );
+      // The receipt is recorded once; a second or different receipt changes nothing.
+      assert.equal(
+        repository.recordOutboxReceiptRef(repositoryId, "stack-1", "uuid-2", 1_200),
+        false,
+      );
+      const recorded = repository.getOutboxIntent(repositoryId, "stack-1");
+      assert.equal(recorded?.kind, queueOutboxKinds.mergeStack);
+      assert.equal(recorded?.receiptRef, "uuid-1");
+      assert.equal(recorded?.updatedAtMs, 1_100);
+      for (const invalid of ["bad/receipt", "", "x".repeat(129)]) {
+        withRawDatabase(path, (database) => {
+          assert.throws(
+            () =>
+              database
+                .prepare("UPDATE queue_outbox SET receipt_ref = ? WHERE id = 'legacy'")
+                .run(invalid),
+            /queue_outbox|CHECK/u,
+          );
+        });
+      }
+      withRawDatabase(path, (database) => {
+        assert.throws(
+          () => database.exec("UPDATE queue_outbox SET receipt_ref = 'other' WHERE id = 'stack-1'"),
+          /queue_outbox receipts are recorded once/u,
+        );
+      });
+      assert.equal(
+        repository.resolveOutbox(
+          repositoryId,
+          "stack-1",
+          queueOutboxStatuses.landed,
+          1_300,
+          sha("e"),
+          sha("f"),
+        ),
+        true,
+      );
+      const landed = repository.getOutboxIntent(repositoryId, "stack-1");
+      assert.equal(landed?.observedSha, sha("e"));
+      assert.equal(landed?.landedBaseSha, sha("f"));
+      assert.deepEqual(
+        repository.listLandedOutbox(repositoryId, "refs/heads/main").map(({ id }) => id),
+        ["legacy", "stack-1"],
+      );
+      withRawDatabase(path, (database) => {
+        assert.throws(
+          () =>
+            database.exec(
+              `UPDATE queue_outbox SET landed_base_sha = '${sha("a")}' WHERE id = 'stack-1'`,
+            ),
+          /queue_outbox resolutions are final/u,
+        );
+      });
+    } finally {
+      await repository.close();
+    }
+    // Outbox receipts are not replay inputs: event replay still matches the projections.
+    assert.deepEqual(verifyStoredQueueReplay(path, repositoryId), {
+      eventCount: 2,
+      transitionCount: 4,
+      mismatches: [],
+    });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -1487,12 +1623,18 @@ test("outbox intents and resolutions are immutable in the database itself", asyn
 });
 
 test("the queue schema checks structure, never a closed copy of a runtime vocabulary", () => {
-  for (const file of ["0001_initial.sql", "0005_queue_outbox.sql"]) {
+  for (const file of [
+    "0001_initial.sql",
+    "0005_queue_outbox.sql",
+    "0008_queue_outbox_receipts.sql",
+  ]) {
     const sql = readFileSync(`migrations/queue/${file}`, "utf8");
     for (const value of Object.values<string>(queueOutboxStatuses)) {
       assert.equal(sql.includes(`'${value}'`), false, value);
     }
-    assert.equal(sql.includes(`'${queueOutboxKinds.landRef}'`), false);
+    for (const kind of Object.values<string>(queueOutboxKinds)) {
+      assert.equal(sql.includes(`'${kind}'`), false, kind);
+    }
     const tables = [...sql.matchAll(/^CREATE TABLE /gmu)].length;
     assert.equal([...sql.matchAll(/^\) STRICT;$/gmu)].length, tables);
   }

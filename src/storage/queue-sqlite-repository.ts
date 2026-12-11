@@ -26,6 +26,7 @@ import {
 } from "../queue-state-machine.js";
 import { applyMigrations, loadMigrationStream, migrationStreamDirectory } from "./migrations.js";
 import {
+  isQueueOutboxKind,
   isQueueOutboxResolution,
   isQueueOutboxStatus,
   type QueueAppendResult,
@@ -188,6 +189,8 @@ interface OutboxRow {
   readonly payloadDigest: string;
   readonly status: string;
   readonly observedSha: string | null;
+  readonly receiptRef: string | null;
+  readonly landedBaseSha: string | null;
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
   readonly resolvedAtMs: number | null;
@@ -196,11 +199,11 @@ interface OutboxRow {
 const outboxColumns = `id, repository_id AS repositoryId, batch_id AS batchId, kind,
   target_ref AS targetRef, expected_old_sha AS expectedOldSha, new_sha AS newSha,
   payload_json AS payloadJson, payload_digest AS payloadDigest, status,
-  observed_sha AS observedSha, created_at_ms AS createdAtMs, updated_at_ms AS updatedAtMs,
-  resolved_at_ms AS resolvedAtMs`;
+  observed_sha AS observedSha, receipt_ref AS receiptRef, landed_base_sha AS landedBaseSha,
+  created_at_ms AS createdAtMs, updated_at_ms AS updatedAtMs, resolved_at_ms AS resolvedAtMs`;
 
 function outboxFromRow(row: OutboxRow): QueueOutboxRecord {
-  if (row.kind !== queueOutboxKinds.landRef) {
+  if (!isQueueOutboxKind(row.kind)) {
     throw new Error(`queue outbox ${row.id} has unregistered kind ${row.kind}`);
   }
   if (!isQueueOutboxStatus(row.status)) {
@@ -1135,6 +1138,8 @@ export class SqliteQueueRepository implements QueueRepository {
             payloadDigest: digest,
             status: queueOutboxStatuses.pending,
             observedSha: null,
+            receiptRef: null,
+            landedBaseSha: null,
             updatedAtMs: input.createdAtMs,
             resolvedAtMs: null,
           },
@@ -1362,13 +1367,14 @@ export class SqliteQueueRepository implements QueueRepository {
     const rows = this.#database
       .prepare(
         `SELECT ${outboxColumns} FROM queue_outbox
-        WHERE repository_id = ? AND target_ref = ? AND kind = ? AND status = ?
+        WHERE repository_id = ? AND target_ref = ? AND kind IN (?, ?) AND status = ?
         ORDER BY resolved_at_ms ASC, rowid ASC`,
       )
       .all(
         repositoryId,
         targetRef,
         queueOutboxKinds.landRef,
+        queueOutboxKinds.mergeStack,
         queueOutboxStatuses.landed,
       ) as OutboxRow[];
     return rows.map(outboxFromRow);
@@ -1386,12 +1392,29 @@ export class SqliteQueueRepository implements QueueRepository {
     return result.changes === 1;
   }
 
+  recordOutboxReceiptRef(
+    repositoryId: string,
+    id: string,
+    receiptRef: string,
+    atMs: number,
+  ): boolean {
+    this.#assertWritable();
+    const result = this.#database
+      .prepare(
+        `UPDATE queue_outbox SET receipt_ref = ?, updated_at_ms = max(updated_at_ms, ?)
+        WHERE repository_id = ? AND id = ? AND resolved_at_ms IS NULL AND receipt_ref IS NULL`,
+      )
+      .run(receiptRef, atMs, repositoryId, id);
+    return result.changes === 1;
+  }
+
   resolveOutbox(
     repositoryId: string,
     id: string,
     status: QueueOutboxResolution,
     atMs: number,
     observedSha: string | null,
+    landedBaseSha: string | null = null,
   ): boolean {
     this.#assertWritable();
     if (!isQueueOutboxResolution(status)) {
@@ -1403,11 +1426,12 @@ export class SqliteQueueRepository implements QueueRepository {
         `UPDATE queue_outbox SET
           status = ?,
           observed_sha = ?,
+          landed_base_sha = ?,
           updated_at_ms = max(updated_at_ms, ?),
           resolved_at_ms = max(updated_at_ms, ?)
         WHERE repository_id = ? AND id = ? AND resolved_at_ms IS NULL`,
       )
-      .run(status, observedSha, atMs, atMs, repositoryId, id);
+      .run(status, observedSha, landedBaseSha, atMs, atMs, repositoryId, id);
     return result.changes === 1;
   }
 

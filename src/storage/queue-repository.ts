@@ -74,9 +74,15 @@ export interface QueuePrHeadObservation {
   readonly senderId?: string | null;
 }
 
-export const queueOutboxKinds = { landRef: "land_ref" } as const;
+// `land_ref` advances the target through a compare-and-swap ref update. `merge_stack` submits
+// GitHub's atomic stack merge for the top of a native stack, guarded by its exact head.
+export const queueOutboxKinds = { landRef: "land_ref", mergeStack: "merge_stack" } as const;
 
 export type QueueOutboxKind = (typeof queueOutboxKinds)[keyof typeof queueOutboxKinds];
+
+export function isQueueOutboxKind(value: unknown): value is QueueOutboxKind {
+  return Object.values<unknown>(queueOutboxKinds).includes(value);
+}
 
 // `pending` and `receipt_pending` are unresolved: the intent may or may not have reached GitHub
 // and must be reconciled against the live ref before another landing starts. Every other status
@@ -88,6 +94,8 @@ export const queueOutboxStatuses = {
   preemptedByExternalMerge: "preempted_by_external_merge",
   rejected: "rejected",
   notApplied: "not_applied",
+  // GitHub reported a stack merge merged, but live pull requests or commits contradict the plan.
+  contradicted: "contradicted",
 } as const;
 
 export function queueLandingIntentId(repositoryId: string, batchId: string): string {
@@ -122,6 +130,10 @@ export interface QueueOutboxRecord {
   readonly payloadDigest: string;
   readonly status: QueueOutboxStatus;
   readonly observedSha: string | null;
+  // GitHub's identifier for an accepted asynchronous mutation, set once after submission.
+  readonly receiptRef: string | null;
+  // The target tip GitHub actually built a landed stack merge on, when it can be proved.
+  readonly landedBaseSha: string | null;
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
   readonly resolvedAtMs: number | null;
@@ -312,6 +324,13 @@ export interface QueueRepository {
   listLandedOutbox(repositoryId: string, targetRef: string): QueueOutboxRecord[];
   // The mutation was attempted but its outcome is unknown. The intent stays unresolved.
   markOutboxReceiptPending(repositoryId: string, id: string, atMs: number): boolean;
+  // Stores GitHub's receipt for an accepted asynchronous mutation once, while unresolved.
+  recordOutboxReceiptRef(
+    repositoryId: string,
+    id: string,
+    receiptRef: string,
+    atMs: number,
+  ): boolean;
   // Records the final, evidence-backed outcome once. Returns false if already resolved or absent.
   resolveOutbox(
     repositoryId: string,
@@ -319,6 +338,7 @@ export interface QueueRepository {
     status: QueueOutboxResolution,
     atMs: number,
     observedSha: string | null,
+    landedBaseSha?: string | null,
   ): boolean;
   close(): Promise<void>;
 }

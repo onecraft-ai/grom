@@ -7,7 +7,13 @@ import test from "node:test";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { evaluateQueueCiGate, type QueueCiObservation } from "./queue-ci-gate.js";
 import { queueEphemeralRef } from "./queue-ephemeral-ref.js";
-import { observeBranchPolicy, parsePull, queueLandingChecks } from "./queue-github-observations.js";
+import {
+  observeBranchPolicy,
+  openPullListing,
+  parsePull,
+  queueBaseRef,
+  queueLandingChecks,
+} from "./queue-github-observations.js";
 import { QueueGitHubPoller, type QueueGitHubResponse } from "./queue-github-poller.js";
 import {
   createGitHubQueueLandingObserver,
@@ -16,22 +22,28 @@ import {
   GitHubQueueRefTransport,
   QueueEphemeralRefPublisher,
   QueueLander,
+  type QueueLanderOptions,
   type QueueLandingMember,
   type QueueLandingMemberState,
   type QueueLandingObserver,
   type QueueLandingRequest,
-  type QueueLanderOptions,
   type QueueLandingTargetState,
   QueueLandingTokenProvider,
   QueueLandingTokenRejected,
   type QueueRefTransport,
   type QueueRefUpdate,
   type QueueRefUpdateResult,
+  type QueueStackMergeResult,
+  type QueueStackMergeSubmission,
+  type QueueStackMergeTransport,
   QueueWorkflowLandingTokenProvider,
   QueueWorkflowLandingTokenRejected,
   queueLandingLogFields,
   queueLandingReceiptGraceMs,
   queueRefPushOutcome,
+  queueStackMergeMethod,
+  queueStackMergeReceiptGraceMs,
+  queueStackMergeWaitMs,
 } from "./queue-landing.js";
 import type { QueueEventBody } from "./queue-state-machine.js";
 import {
@@ -146,6 +158,14 @@ class FakeGitHub implements QueueRefTransport, QueueLandingObserver {
 
   async linearHistory(baseSha: string, headSha: string): Promise<boolean | null> {
     return this.contains(headSha, baseSha);
+  }
+
+  readonly parents = new Map<string, readonly string[]>();
+
+  async commitParents(oid: string): Promise<readonly string[]> {
+    const parents = this.parents.get(oid);
+    if (parents === undefined) throw new Error("unknown commit");
+    return parents;
   }
 }
 
@@ -1404,6 +1424,23 @@ test("only an isolated single-member fast-path landing of a workflow change gets
   assert.equal(decide("isolated", false, fastPath), "standard");
   assert.equal(decide("block", false, fastPath), "standard");
   assert.equal(decide("isolated", false, isolatedRequest), "refused");
+  // A native stack's prefix may carry a workflow change only on the planned isolated path, at its
+  // top head, under `isolated`.
+  const stackRequest = {
+    mode: "stack",
+    members: [
+      { prNumber: 7, headSha: head },
+      { prNumber: 8, headSha: otherHead },
+    ],
+    candidateSha: otherHead,
+  } as const;
+  const isolatedStack = { ...stackRequest, path: queueWorkflowIsolatedPath };
+  assert.equal(decide("isolated", true, isolatedStack), "workflow");
+  assert.equal(decide("block", true, isolatedStack), "refused");
+  assert.equal(decide("isolated", true, stackRequest), "refused");
+  assert.equal(decide("isolated", true, { ...isolatedStack, candidateSha: head }), "refused");
+  assert.equal(decide("isolated", false, stackRequest), "standard");
+  assert.equal(decide("isolated", false, isolatedStack), "refused");
   assert.equal(touchesQueueWorkflows([".github/workflows/ci.yml"]), true);
   assert.equal(touchesQueueWorkflows(["src/a.ts", ".github/workflows"]), true);
   assert.equal(touchesQueueWorkflows([".github/actions/setup/action.yml"]), false);
@@ -1870,4 +1907,951 @@ test("QueueLander vetoes merge_conflict, github_merge_blocked, and strict mergea
   github.strictMergeability = false;
   assert.equal((await lander.land(speculative("batch-strict-null"))).status, "landed");
   assert.equal(github.updates.length, 1);
+});
+
+// A native stack `main <- 11 <- 12 <- 13` on `base`: every layer green, approved against the
+// trunk, and each head containing the one below it.
+const layer1 = "1".repeat(40);
+const layer2 = "2".repeat(40);
+const layer3 = "3".repeat(40);
+const stackMerge = "4".repeat(40);
+const stackLayers = [
+  { prNumber: 11, headSha: layer1 },
+  { prNumber: 12, headSha: layer2 },
+  { prNumber: 13, headSha: layer3 },
+] as const;
+const stackOf = (position: number) => ({
+  number: 4,
+  position,
+  size: 3,
+  baseRef: "main",
+});
+
+function stackedGitHub(): FakeGitHub {
+  const github = new FakeGitHub();
+  for (const [index, { prNumber, headSha }] of stackLayers.entries()) {
+    github.pull(prNumber, headSha, {
+      baseRef: index === 0 ? "main" : `layer-${index}`,
+      stack: stackOf(index + 1),
+    });
+    github.green(headSha);
+  }
+  for (const [descendant, ancestors] of [
+    [layer1, [base]],
+    [layer2, [layer1, base]],
+    [layer3, [layer2, layer1, base]],
+  ] as const) {
+    for (const ancestor of ancestors) github.descends(descendant, ancestor);
+  }
+  return github;
+}
+
+function stackRequest(
+  batchId = "stack-1",
+  overrides: Partial<QueueLandingRequest> = {},
+): QueueLandingRequest {
+  return {
+    batchId,
+    targetBranch: "main",
+    baseSha: base,
+    candidateSha: layer3,
+    mode: "stack",
+    stack: { number: 4 },
+    members: stackLayers,
+    ...overrides,
+  };
+}
+
+// What GitHub shows once it executed the stack merge on `onto`: one merge commit whose parents
+// are the target tip at execution and the top head, with every layer merged.
+function applyStackMerge(github: FakeGitHub, onto = base): void {
+  github.refs.set(main, stackMerge);
+  github.parents.set(stackMerge, [onto, layer3]);
+  for (const ancestor of [onto, base, layer3, layer2, layer1]) {
+    github.descends(stackMerge, ancestor);
+  }
+  for (const { prNumber } of stackLayers) {
+    const pull = github.pulls.get(prNumber);
+    if (pull !== undefined) {
+      github.pulls.set(prNumber, {
+        ...pull,
+        open: false,
+        merged: true,
+        mergeCommitSha: stackMerge,
+      });
+    }
+  }
+}
+
+class FakeStackMerge implements QueueStackMergeTransport {
+  readonly submissions: { prNumber: number; headSha: string; mergeMethod: string }[] = [];
+  readonly reads: string[] = [];
+  onSubmit: () => QueueStackMergeSubmission = () => ({
+    status: "pending",
+    receiptRef: "merge-uuid-1",
+  });
+  readonly results: (QueueStackMergeResult | null | (() => QueueStackMergeResult | null))[] = [];
+
+  async submitStackMerge(input: {
+    readonly prNumber: number;
+    readonly headSha: string;
+    readonly mergeMethod: "merge" | "rebase" | "squash";
+  }): Promise<QueueStackMergeSubmission> {
+    this.submissions.push({ ...input });
+    return this.onSubmit();
+  }
+
+  async readStackMerge(prNumber: number, receiptRef: string) {
+    this.reads.push(`${String(prNumber)}:${receiptRef}`);
+    const next =
+      this.results.length === 0 ? { status: "pending" as const, receiptRef } : this.results.shift();
+    if (next === undefined) throw new Error("unreachable");
+    return typeof next === "function" ? next() : next;
+  }
+}
+
+function stackLander(
+  ledger: SqliteQueueRepository,
+  github: FakeGitHub,
+  merges: FakeStackMerge | undefined,
+  clock: { now: number },
+  verifyAuthority: QueueLanderOptions["verifyAuthority"] = async () => "verified",
+) {
+  return new QueueLander({
+    repositoryId,
+    ledger,
+    transport: github,
+    observer: github,
+    ...(merges === undefined ? {} : { stackTransport: merges }),
+    now: () => clock.now,
+    sleep: async (ms) => {
+      clock.now += ms;
+    },
+    verifyAuthority,
+  });
+}
+
+const stackIntentId = (batchId = "stack-1") => `land:${repositoryId}:${batchId}`;
+
+test("a native stack lands atomically through GitHub's stack merge after live verification", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = stackedGitHub();
+    const merges = new FakeStackMerge();
+    const clock = { now: 5_000 };
+    merges.onSubmit = () => {
+      // The durable intent exists before GitHub is touched.
+      const recorded = ledger.getOutboxIntent(repositoryId, stackIntentId());
+      assert.equal(recorded?.status, queueOutboxStatuses.pending);
+      assert.equal(recorded?.kind, "merge_stack");
+      assert.equal(recorded?.expectedOldSha, base);
+      assert.equal(recorded?.newSha, layer3);
+      return { status: "pending", receiptRef: "merge-uuid-1" };
+    };
+    merges.results.push({ status: "pending", receiptRef: "merge-uuid-1" }, () => {
+      applyStackMerge(github);
+      return { status: "merged", sha: stackMerge };
+    });
+    const outcome = await stackLander(ledger, github, merges, clock).land(stackRequest());
+    assert.deepEqual(outcome, {
+      status: "landed",
+      intentId: stackIntentId(),
+      landedSha: stackMerge,
+      landedOnMovedBase: false,
+      guardedHead: layer3,
+    });
+    // Exactly one submission for the top, guarded by its exact head; no compare-and-swap.
+    assert.deepEqual(merges.submissions, [{ prNumber: 13, headSha: layer3, mergeMethod: "merge" }]);
+    assert.deepEqual(merges.reads, ["13:merge-uuid-1", "13:merge-uuid-1"]);
+    assert.deepEqual(github.updates, []);
+    const intent = ledger.getOutboxIntent(repositoryId, stackIntentId());
+    assert.equal(intent?.status, queueOutboxStatuses.landed);
+    assert.equal(intent?.receiptRef, "merge-uuid-1");
+    assert.equal(intent?.observedSha, stackMerge);
+    assert.equal(intent?.landedBaseSha, base);
+    assert.deepEqual(JSON.parse(intent?.payloadJson ?? "{}"), {
+      mode: "stack",
+      stackNumber: 4,
+      members: stackLayers,
+      mergeMethod: "merge",
+    });
+    // A retry of the same landing reports it instead of submitting again.
+    const retry = await stackLander(ledger, github, merges, clock).land(stackRequest());
+    assert.equal(retry.status, "landed");
+    assert.equal(merges.submissions.length, 1);
+  });
+});
+
+test("a stack merge on a target that moved during GitHub's execution is recorded as such", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = stackedGitHub();
+    const merges = new FakeStackMerge();
+    merges.onSubmit = () => {
+      applyStackMerge(github, external);
+      return { status: "merged", sha: stackMerge };
+    };
+    const outcome = await stackLander(ledger, github, merges, { now: 5_000 }).land(stackRequest());
+    assert.deepEqual(outcome, {
+      status: "landed",
+      intentId: stackIntentId(),
+      landedSha: stackMerge,
+      landedOnMovedBase: true,
+      guardedHead: layer3,
+    });
+    assert.equal(ledger.getOutboxIntent(repositoryId, stackIntentId())?.landedBaseSha, external);
+  });
+});
+
+test("stack verification refuses before any intent or submission", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    const refusals: [string, (github: FakeGitHub) => void, unknown][] = [
+      [
+        "moved-head",
+        (github) => github.pull(12, otherHead, { baseRef: "layer-1", stack: stackOf(2) }),
+        { status: "superseded", reason: "member_head_changed" },
+      ],
+      [
+        "moved-target",
+        (github) => github.refs.set(main, external),
+        { status: "preempted_by_external_merge", intentId: null, observedSha: external },
+      ],
+      [
+        "unapproved-middle",
+        (github) =>
+          github.pull(12, layer2, {
+            baseRef: "layer-1",
+            stack: stackOf(2),
+            approvalsSatisfied: false,
+          }),
+        { status: "blocked", reason: "missing_approval" },
+      ],
+      [
+        "left-stack",
+        (github) => github.pull(12, layer2, { baseRef: "layer-1", stack: null }),
+        { status: "superseded", reason: "stack_changed" },
+      ],
+      [
+        "bottom-elsewhere",
+        (github) => github.pull(11, layer1, { baseRef: "feature", stack: stackOf(1) }),
+        { status: "superseded", reason: "stack_changed" },
+      ],
+      [
+        "not-linear",
+        (github) => github.ancestry.delete(`${layer3}>${layer2}`),
+        { status: "not_ready", reason: "stack_not_linear" },
+      ],
+      [
+        "behind-target",
+        (github) => github.ancestry.delete(`${layer3}>${base}`),
+        { status: "not_ready", reason: "candidate_not_fast_forward" },
+      ],
+      [
+        "no-method",
+        (github) => {
+          github.linearHistoryRequired = true;
+          github.mergeMethods = { merge: true, rebase: false };
+        },
+        { status: "blocked", reason: "merge_method" },
+      ],
+    ];
+    for (const [name, change, expected] of refusals) {
+      const github = stackedGitHub();
+      change(github);
+      const merges = new FakeStackMerge();
+      const batchId = `refuse-${name}`;
+      assert.deepEqual(
+        await stackLander(ledger, github, merges, clock).land(stackRequest(batchId)),
+        expected,
+        name,
+      );
+      assert.deepEqual(merges.submissions, [], name);
+      assert.equal(ledger.getOutboxIntent(repositoryId, stackIntentId(batchId)), undefined, name);
+    }
+
+    // A failing required check on any member blocks the whole stack.
+    const github = stackedGitHub();
+    github.checkRuns.set(layer2, [{ ...build, conclusion: "failure" }]);
+    const failing = await stackLander(ledger, github, new FakeStackMerge(), clock).land(
+      stackRequest("refuse-checks"),
+    );
+    assert.equal(failing.status, "checks_unsatisfied");
+
+    // The landing authority refuses a workflow change anywhere in the prefix.
+    const workflow = await stackLander(
+      ledger,
+      stackedGitHub(),
+      new FakeStackMerge(),
+      clock,
+      async () => "workflow_permission_required",
+    ).land(stackRequest("refuse-workflow"));
+    assert.deepEqual(workflow, { status: "blocked", reason: "workflow_permission_required" });
+
+    // Without GitHub's stack merge transport, no stack is landed.
+    const unavailable = await stackLander(ledger, stackedGitHub(), undefined, clock).land(
+      stackRequest("no-transport"),
+    );
+    assert.deepEqual(unavailable, { status: "not_ready", reason: "landing_authority_unavailable" });
+    assert.deepEqual(ledger.listUnresolvedOutbox(repositoryId), []);
+  });
+});
+
+test("the stack merge method follows linear history and the allowed methods", async () => {
+  const method = (
+    linearHistoryRequired: boolean | null,
+    mergeMethods: { merge: boolean; rebase: boolean; squash?: boolean },
+  ) => queueStackMergeMethod({ linearHistoryRequired, mergeMethods });
+  assert.equal(method(false, { merge: true, rebase: true, squash: true }), "merge");
+  assert.equal(method(false, { merge: false, rebase: true, squash: true }), "rebase");
+  assert.equal(method(false, { merge: false, rebase: false, squash: true }), "squash");
+  assert.equal(method(true, { merge: true, rebase: true, squash: true }), "rebase");
+  assert.equal(method(true, { merge: true, rebase: false, squash: true }), "squash");
+  // A squash setting that was not read is not an allowed method.
+  assert.equal(method(true, { merge: true, rebase: false }), null);
+  assert.equal(method(null, { merge: true, rebase: true }), null);
+
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = stackedGitHub();
+    github.linearHistoryRequired = true;
+    const merges = new FakeStackMerge();
+    merges.onSubmit = () => ({ status: "failed", message: "" });
+    await stackLander(ledger, github, merges, { now: 5_000 }).land(stackRequest());
+    assert.equal(merges.submissions[0]?.mergeMethod, "rebase");
+  });
+});
+
+test("a failed or refused stack merge is rejected and the stack may be tried again", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = stackedGitHub();
+    const merges = new FakeStackMerge();
+    const clock = { now: 5_000 };
+    merges.results.push({ status: "failed", message: "Pull request head branch was modified" });
+    assert.deepEqual(await stackLander(ledger, github, merges, clock).land(stackRequest()), {
+      status: "rejected",
+      intentId: stackIntentId(),
+      message: "Pull request head branch was modified",
+    });
+    assert.equal(
+      ledger.getOutboxIntent(repositoryId, stackIntentId())?.status,
+      queueOutboxStatuses.rejected,
+    );
+
+    // GitHub refuses the request outright: nothing was applied, and no intent stays open.
+    merges.onSubmit = () => ({ status: "refused", message: null });
+    assert.deepEqual(
+      await stackLander(ledger, github, merges, clock).land(stackRequest("stack-2")),
+      { status: "rejected", intentId: stackIntentId("stack-2") },
+    );
+    assert.deepEqual(ledger.listUnresolvedOutbox(repositoryId), []);
+    assert.equal(merges.submissions.length, 2);
+  });
+});
+
+test("a stack merge still pending after the bounded wait is reconciled through its receipt", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = stackedGitHub();
+    const merges = new FakeStackMerge();
+    const clock = { now: 5_000 };
+    const queue = stackLander(ledger, github, merges, clock);
+    assert.deepEqual(await queue.land(stackRequest()), {
+      status: "receipt_pending",
+      intentId: stackIntentId(),
+    });
+    // The target stayed exclusive for the whole bounded wait.
+    assert.ok(clock.now - 5_000 >= queueStackMergeWaitMs);
+    const pending = ledger.getOutboxIntent(repositoryId, stackIntentId());
+    assert.equal(pending?.status, queueOutboxStatuses.receiptPending);
+    assert.equal(pending?.receiptRef, "merge-uuid-1");
+    // New landings wait for the unresolved intent.
+    assert.deepEqual(await queue.land(stackRequest("stack-2")), {
+      status: "reconciliation_required",
+      intentIds: [stackIntentId()],
+    });
+
+    // A later cycle reads GitHub's stored result for the receipt.
+    merges.results.push(() => {
+      applyStackMerge(github);
+      return { status: "merged", sha: stackMerge };
+    });
+    const reconciled = await queue.reconcile();
+    assert.equal(reconciled.ready, true);
+    assert.deepEqual(reconciled.outcomes, [
+      {
+        status: "landed",
+        intentId: stackIntentId(),
+        landedSha: stackMerge,
+        landedOnMovedBase: false,
+        guardedHead: layer3,
+      },
+    ]);
+    assert.equal(merges.submissions.length, 1);
+  });
+});
+
+test("an expired or missing stack merge receipt is reconciled from the live pull request", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+
+    // The receipt expired, but the top pull request merged: the stack landed.
+    let github = stackedGitHub();
+    let merges = new FakeStackMerge();
+    await stackLander(ledger, github, merges, clock).land(stackRequest("expired-merged"));
+    applyStackMerge(github);
+    merges.results.push(null);
+    assert.deepEqual((await stackLander(ledger, github, merges, clock).reconcile()).outcomes, [
+      {
+        status: "landed",
+        intentId: stackIntentId("expired-merged"),
+        landedSha: stackMerge,
+        landedOnMovedBase: false,
+        guardedHead: layer3,
+      },
+    ]);
+
+    // `enqueued` is final for GitHub's own merge queue, so the live top pull request decides.
+    github = stackedGitHub();
+    merges = new FakeStackMerge();
+    await stackLander(ledger, github, merges, clock).land(stackRequest("enqueued"));
+    applyStackMerge(github);
+    merges.results.push({ status: "enqueued" });
+    assert.equal(
+      (await stackLander(ledger, github, merges, clock).reconcile()).outcomes[0]?.status,
+      "landed",
+    );
+
+    // The response was lost before any receipt: the top stays open, so after the grace the
+    // merge counts as not applied.
+    github = stackedGitHub();
+    merges = new FakeStackMerge();
+    merges.onSubmit = () => {
+      throw new Error("connection reset");
+    };
+    const queue = stackLander(ledger, github, merges, clock);
+    assert.equal((await queue.land(stackRequest("lost"))).status, "receipt_pending");
+    assert.equal(ledger.getOutboxIntent(repositoryId, stackIntentId("lost"))?.receiptRef, null);
+    assert.equal((await queue.reconcile()).ready, false);
+    clock.now += queueStackMergeReceiptGraceMs;
+    assert.deepEqual((await queue.reconcile()).outcomes, [
+      { status: "not_applied", intentId: stackIntentId("lost") },
+    ]);
+    assert.equal(merges.reads.length, 0);
+  });
+});
+
+test("live evidence contradicting a reported stack merge resolves it and releases the target", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    const reportMerged = (github: FakeGitHub, after: (github: FakeGitHub) => void) => {
+      const merges = new FakeStackMerge();
+      merges.onSubmit = () => {
+        applyStackMerge(github);
+        after(github);
+        return { status: "merged", sha: stackMerge };
+      };
+      return merges;
+    };
+    const closedUnmerged = (github: FakeGitHub) =>
+      github.pull(12, layer2, {
+        baseRef: "layer-1",
+        stack: stackOf(2),
+        open: false,
+        merged: false,
+      });
+    const cases: [string, (github: FakeGitHub) => void, unknown][] = [
+      [
+        "member-closed-unmerged",
+        closedUnmerged,
+        {
+          status: "contradicted",
+          intentId: stackIntentId("member-closed-unmerged"),
+          observedSha: stackMerge,
+        },
+      ],
+      [
+        "landed-without-top",
+        (github) => github.ancestry.delete(`${stackMerge}>${layer3}`),
+        {
+          status: "contradicted",
+          intentId: stackIntentId("landed-without-top"),
+          observedSha: stackMerge,
+        },
+      ],
+      [
+        "target-rewritten",
+        (github) => github.refs.set(main, external),
+        {
+          status: "preempted_by_external_merge",
+          intentId: stackIntentId("target-rewritten"),
+          observedSha: external,
+        },
+      ],
+    ];
+    for (const [name, contradict, expected] of cases) {
+      const github = stackedGitHub();
+      const queue = stackLander(ledger, github, reportMerged(github, contradict), clock);
+      const outcome = await queue.land(stackRequest(name));
+      assert.deepEqual(outcome, expected, name);
+      const intent = ledger.getOutboxIntent(repositoryId, stackIntentId(name));
+      assert.notEqual(intent?.resolvedAtMs, null, name);
+      // Nothing stays unresolved, so the next landing of the target may proceed.
+      assert.deepEqual(await queue.reconcile(), { ready: true, outcomes: [] }, name);
+    }
+
+    // An open member GitHub has not marked merged yet is waited for, then is a contradiction.
+    const github = stackedGitHub();
+    const queue = stackLander(
+      ledger,
+      github,
+      reportMerged(github, (stack) =>
+        stack.pull(12, layer2, { baseRef: "layer-1", stack: stackOf(2) }),
+      ),
+      clock,
+    );
+    assert.equal((await queue.land(stackRequest("member-still-open"))).status, "receipt_pending");
+    assert.equal((await queue.reconcile()).ready, false);
+    clock.now += queueStackMergeReceiptGraceMs;
+    const reconciled = await queue.reconcile();
+    assert.equal(reconciled.ready, true);
+    assert.equal(
+      (reconciled.outcomes[0] as { status?: unknown } | undefined)?.status,
+      "contradicted",
+    );
+    assert.equal(
+      ledger.getOutboxIntent(repositoryId, stackIntentId("member-still-open"))?.status,
+      queueOutboxStatuses.contradicted,
+    );
+
+    // Unreadable evidence keeps the receipt pending until it can be read.
+    const unreadable = stackedGitHub();
+    const pendingQueue = stackLander(
+      ledger,
+      unreadable,
+      reportMerged(unreadable, (stack) => {
+        stack.readFailure = true;
+      }),
+      clock,
+    );
+    assert.equal((await pendingQueue.land(stackRequest("unreadable"))).status, "receipt_pending");
+    assert.equal((await pendingQueue.reconcile()).ready, false);
+    unreadable.readFailure = false;
+    const landed = await pendingQueue.reconcile();
+    assert.equal(landed.ready, true);
+    assert.equal((landed.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+  });
+});
+
+test("an unreadable stack merge receipt falls back to the live top pull request", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    // Leaves an intent with a stored receipt that GitHub still reported pending.
+    const pendingIntent = async (batchId: string) => {
+      const github = stackedGitHub();
+      const merges = new FakeStackMerge();
+      const queue = stackLander(ledger, github, merges, clock);
+      assert.equal((await queue.land(stackRequest(batchId))).status, "receipt_pending");
+      assert.equal(
+        ledger.getOutboxIntent(repositoryId, stackIntentId(batchId))?.receiptRef,
+        "merge-uuid-1",
+      );
+      return { github, merges, queue };
+    };
+
+    // The receipt read fails in every way a write-path read can, yet the top shows merged.
+    for (const [name, failure] of [
+      ["token-mint", () => new QueueLandingTokenRejected()],
+      ["forbidden", () => new Error("GitHub stack merge read failed with HTTP 403")],
+      ["unknown-status", () => new Error("Invalid GitHub merge result")],
+    ] as const) {
+      const { github, merges, queue } = await pendingIntent(name);
+      applyStackMerge(github);
+      merges.results.push(() => {
+        throw failure();
+      });
+      const reconciled = await queue.reconcile();
+      assert.equal(reconciled.ready, true, name);
+      assert.equal(
+        (reconciled.outcomes[0] as { status?: unknown } | undefined)?.status,
+        "landed",
+        name,
+      );
+    }
+
+    // GitHub dropped the result (404 or 410) and the top was closed unmerged: not applied.
+    {
+      const { github, merges, queue } = await pendingIntent("closed-unmerged");
+      github.pull(13, layer3, { baseRef: "layer-2", stack: stackOf(3), open: false });
+      merges.results.push(null);
+      assert.deepEqual((await queue.reconcile()).outcomes, [
+        { status: "not_applied", intentId: stackIntentId("closed-unmerged") },
+      ]);
+    }
+
+    // GitHub still reports the request pending while the top is open: it may yet merge.
+    {
+      const { github, merges, queue } = await pendingIntent("still-pending");
+      clock.now += queueStackMergeReceiptGraceMs;
+      merges.results.push({ status: "pending", receiptRef: "merge-uuid-1" });
+      assert.equal((await queue.reconcile()).ready, false);
+      // A pending report on GitHub does not hide a top that already merged.
+      applyStackMerge(github);
+      merges.results.push({ status: "pending", receiptRef: "merge-uuid-1" });
+      const reconciled = await queue.reconcile();
+      assert.equal(reconciled.ready, true);
+      assert.equal((reconciled.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+    }
+
+    // Only unreadable poller evidence keeps the receipt pending.
+    {
+      const { github, merges, queue } = await pendingIntent("poller-unreadable");
+      applyStackMerge(github);
+      const top = github.pulls.get(13);
+      github.pulls.delete(13);
+      merges.results.push(() => {
+        throw new Error("GitHub stack merge read failed with HTTP 401");
+      });
+      assert.equal((await queue.reconcile()).ready, false);
+      if (top !== undefined) github.pulls.set(13, top);
+      merges.results.push(() => {
+        throw new Error("GitHub stack merge read failed with HTTP 401");
+      });
+      const reconciled = await queue.reconcile();
+      assert.equal(reconciled.ready, true);
+      assert.equal((reconciled.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+    }
+  });
+});
+
+test("an isolated workflow stack merges through a freshly minted workflow token", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    const exact = { metadata: "read", contents: "write", workflows: "write" };
+    const github = stackedGitHub();
+    const tokenRequests: unknown[] = [];
+    let granted: Record<string, string> = exact;
+    const requests: { method: string; url: string; body: unknown; auth: string | null }[] = [];
+    const openWorkflowStackLanding = async () => {
+      const token = await new QueueWorkflowLandingTokenProvider({
+        appId: "3",
+        installationId: "17",
+        privateKey,
+        repositoryId,
+        fetch: tokenFetch(granted, tokenRequests),
+      }).token();
+      return new GitHubQueueRefTransport({
+        tokens: { token: async () => `workflow:${token}` },
+        reader: github,
+        owner: "octo",
+        name: "repo",
+        repositoryNodeId: "R_kgDOAbc",
+        fetch: async (target, init = {}) => {
+          requests.push({
+            method: String(init.method),
+            url: String(target),
+            body: init.body === undefined ? null : JSON.parse(String(init.body)),
+            auth: new Headers(init.headers).get("authorization"),
+          });
+          applyStackMerge(github);
+          return Response.json({ status: "merged", details: { message: "", sha: stackMerge } });
+        },
+      });
+    };
+    // The regular stack transport must never carry a workflow change.
+    const standard = new FakeStackMerge();
+    const isolatedLander = (verifyAuthority: QueueLanderOptions["verifyAuthority"]) =>
+      new QueueLander({
+        repositoryId,
+        ledger,
+        transport: github,
+        observer: github,
+        stackTransport: standard,
+        openWorkflowStackLanding,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms;
+        },
+        verifyAuthority,
+      });
+    const isolatedRequest = (batchId: string) =>
+      stackRequest(batchId, { path: queueWorkflowIsolatedPath });
+
+    // A narrower grant ends the attempt before any intent or submission.
+    granted = { metadata: "read", contents: "write" };
+    assert.deepEqual(
+      await isolatedLander(async () => "verified_workflow_isolated").land(
+        isolatedRequest("narrow-grant"),
+      ),
+      { status: "not_ready", reason: "workflow_permission_unavailable" },
+    );
+    assert.equal(ledger.getOutboxIntent(repositoryId, stackIntentId("narrow-grant")), undefined);
+    assert.deepEqual(requests, []);
+
+    // A workflow change not planned as isolated never gets the workflow write; under `block` the
+    // authority refuses it outright.
+    assert.deepEqual(
+      await isolatedLander(async () => "verified_workflow_isolated").land(
+        stackRequest("unplanned"),
+      ),
+      { status: "blocked", reason: "workflow_permission_required" },
+    );
+    assert.deepEqual(
+      await isolatedLander(async () => "workflow_permission_required").land(
+        isolatedRequest("blocked"),
+      ),
+      { status: "blocked", reason: "workflow_permission_required" },
+    );
+
+    granted = exact;
+    tokenRequests.length = 0;
+    const outcome = await isolatedLander(async () => "verified_workflow_isolated").land(
+      isolatedRequest("isolated"),
+    );
+    assert.deepEqual(outcome, {
+      status: "landed",
+      intentId: stackIntentId("isolated"),
+      landedSha: stackMerge,
+      landedOnMovedBase: false,
+      guardedHead: layer3,
+      path: queueWorkflowIsolatedPath,
+    });
+    // One token with exactly the workflow grants, used for the one guarded stack merge.
+    assert.deepEqual(tokenRequests, [{ repository_ids: [20002], permissions: exact }]);
+    assert.deepEqual(requests, [
+      {
+        method: "PUT",
+        url: "https://api.github.com/repos/octo/repo/pulls/13/merge-async",
+        body: { sha: layer3, merge_action: "direct_merge", merge_method: "merge" },
+        auth: "Bearer workflow:landing-token",
+      },
+    ]);
+    assert.deepEqual(standard.submissions, []);
+    const intent = ledger.getOutboxIntent(repositoryId, stackIntentId("isolated"));
+    assert.equal(JSON.parse(intent?.payloadJson ?? "{}").path, queueWorkflowIsolatedPath);
+    // The log names the guarded top head as the exact head and GitHub's commit beside it.
+    assert.deepEqual(queueLandingLogFields(outcome), {
+      status: "landed",
+      landingPath: queueWorkflowIsolatedPath,
+      exactHead: layer3,
+      landedSha: stackMerge,
+    });
+    // A single pull request keeps its exact head as the landed head.
+    assert.deepEqual(
+      queueLandingLogFields(
+        { status: "landed", intentId: "x", landedSha: head },
+        queueWorkflowIsolatedPath,
+      ),
+      { status: "landed", landingPath: queueWorkflowIsolatedPath, exactHead: head },
+    );
+  });
+});
+
+test("GitHub's stack merge transport sends the exact guarded request and classifies answers", async () => {
+  const requests: { method: string; url: string; body: unknown }[] = [];
+  const pendingFor =
+    (expectedHead: string, method: string, status: number, uuid = "u-2") =>
+    () =>
+      Response.json(
+        {
+          status: "pending",
+          details: {
+            message: "",
+            uuid,
+            merge_method: method,
+            merge_action: "direct_merge",
+            expected_head_sha: expectedHead,
+          },
+        },
+        { status },
+      );
+  let reply = pendingFor(layer3, "merge", 202, "6f1c2c1e-0000-4000-8000-000000000001");
+  const transport = new GitHubQueueRefTransport({
+    tokens: { token: async () => "landing-token" },
+    reader: { readRef: async () => base },
+    owner: "octo",
+    name: "repo",
+    repositoryNodeId: "R_kgDOAbc",
+    fetch: async (target, init = {}) => {
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer landing-token");
+      requests.push({
+        method: String(init.method),
+        url: String(target),
+        body: init.body === undefined ? null : JSON.parse(String(init.body)),
+      });
+      return reply();
+    },
+  });
+  const submit = () =>
+    transport.submitStackMerge({ prNumber: 13, headSha: layer3, mergeMethod: "merge" });
+  assert.deepEqual(await submit(), {
+    status: "pending",
+    receiptRef: "6f1c2c1e-0000-4000-8000-000000000001",
+  });
+  assert.deepEqual(requests[0], {
+    method: "PUT",
+    url: "https://api.github.com/repos/octo/repo/pulls/13/merge-async",
+    body: { sha: layer3, merge_action: "direct_merge", merge_method: "merge" },
+  });
+
+  // A request already pending for this exact head and method is adopted; another one is not.
+  reply = pendingFor(layer3, "merge", 409);
+  assert.deepEqual(await submit(), { status: "pending", receiptRef: "u-2" });
+  reply = pendingFor(otherHead, "merge", 409);
+  assert.deepEqual(await submit(), { status: "refused", message: null });
+  reply = pendingFor(layer3, "squash", 409);
+  assert.deepEqual(await submit(), { status: "refused", message: null });
+  reply = () => Response.json({ status: "merged", details: { message: "", sha: stackMerge } });
+  assert.deepEqual(await submit(), { status: "merged", sha: stackMerge });
+  reply = () => Response.json({ message: "Pull Request is still a draft" }, { status: 400 });
+  assert.deepEqual(await submit(), { status: "refused", message: "Pull Request is still a draft" });
+  reply = () => new Response("bad gateway", { status: 502 });
+  await assert.rejects(submit(), /unknown/u);
+  reply = () => new Response("not json", { status: 202 });
+  await assert.rejects(submit(), /unknown/u);
+
+  reply = () =>
+    Response.json({ status: "failed", details: { message: "Could not create merge commit" } });
+  assert.deepEqual(await transport.readStackMerge(13, "u-2"), {
+    status: "failed",
+    message: "Could not create merge commit",
+  });
+  assert.equal(requests.at(-1)?.method, "GET");
+  assert.equal(
+    requests.at(-1)?.url,
+    "https://api.github.com/repos/octo/repo/pulls/13/merge-async/u-2",
+  );
+  reply = () => Response.json({ message: "Not Found" }, { status: 404 });
+  assert.equal(await transport.readStackMerge(13, "u-2"), null);
+  reply = () => Response.json({ message: "Gone" }, { status: 410 });
+  assert.equal(await transport.readStackMerge(13, "u-2"), null);
+  reply = () => Response.json({ message: "Forbidden" }, { status: 403 });
+  await assert.rejects(transport.readStackMerge(13, "u-2"), /HTTP 403/u);
+  reply = () => Response.json({ status: "queued_somewhere", details: { message: "" } });
+  await assert.rejects(transport.readStackMerge(13, "u-2"), /Invalid GitHub merge result/u);
+  reply = () => new Response("", { status: 500 });
+  await assert.rejects(transport.readStackMerge(13, "u-2"), /HTTP 500/u);
+  await assert.rejects(transport.readStackMerge(13, "../escape"), /Invalid/u);
+});
+
+test("parsePull reads native stack membership from REST and webhook payloads", () => {
+  const pull = {
+    number: 13,
+    state: "open",
+    draft: false,
+    mergeable: true,
+    mergeable_state: "clean",
+    head: { sha: layer3, ref: "layer-3" },
+    base: { ref: "layer-2", sha: layer2, repo: { id: Number(repositoryId) } },
+    merged_at: null,
+    merge_commit_sha: null,
+  };
+  // GitHub's stack base SHA can be null and is never used.
+  const stack = { id: 900, number: 4, position: 3, size: 3, base: { ref: "main", sha: null } };
+  const rest = parsePull({ ...pull, stack });
+  assert.deepEqual(rest.stack, stackOf(3));
+  assert.equal(rest.baseRef, "layer-2");
+  assert.equal(queueBaseRef(rest), "main");
+  // The `pull_request` webhook carries the same object.
+  const webhook = { action: "synchronize", pull_request: { ...pull, stack } };
+  assert.deepEqual(parsePull(webhook.pull_request).stack, rest.stack);
+  // Outside a stack the pull request lands on its own base.
+  const plain = parsePull({ ...pull, base: { ...pull.base, ref: "main" } });
+  assert.equal(plain.stack, null);
+  assert.equal(queueBaseRef(plain), "main");
+  assert.equal(parsePull({ ...pull, stack: null }).stack, null);
+  for (const broken of [
+    { ...stack, number: 0 },
+    { ...stack, position: 4 },
+    { ...stack, base: { sha: null } },
+    { ...stack, base: { ref: "main", sha: "not-a-sha" } },
+    { ...stack, number: undefined },
+  ]) {
+    assert.throws(() => parsePull({ ...pull, stack: broken }), /Invalid Queue GitHub observation/u);
+  }
+  // The open-PR listing keeps the branch each entry lands on, for discovery.
+  const updated = "2026-03-01T10:00:00Z";
+  assert.deepEqual(
+    openPullListing([
+      { number: 13, updated_at: updated, base: { ref: "layer-2" }, stack },
+      { number: 20, updated_at: updated, base: { ref: "release" } },
+      { number: 21, updated_at: updated },
+    ]).map((entry) => [entry.number, entry.queueBaseRef]),
+    [
+      [13, "main"],
+      [20, "release"],
+      [21, null],
+    ],
+  );
+});
+
+test("the live observer checks a stacked member's approvals against the trunk policy", async () => {
+  const now = Date.parse("2026-03-01T10:00:00Z");
+  const root = "/repos/octo/repo";
+  const paths: string[] = [];
+  const { privateKey: readKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const api = new QueueGitHubPoller({
+    appId: "3",
+    installationId: "18",
+    privateKey: readKey,
+    now: () => now,
+    fetch: async (target) => {
+      const url = new URL(String(target));
+      if (url.pathname.endsWith("/access_tokens")) {
+        return Response.json(
+          {
+            token: "read-token",
+            permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+            expires_at: new Date(now + 3_600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      const path = url.pathname.slice(root.length);
+      paths.push(path);
+      // The trunk requires one approving review; the parent branch requires none.
+      if (path === "/rules/branches/main") {
+        return Response.json([
+          { type: "pull_request", parameters: { required_approving_review_count: 1 } },
+        ]);
+      }
+      if (path === "/rules/branches/layer-2") return Response.json([]);
+      if (path === "/branches/main" || path === "/branches/layer-2") {
+        return Response.json({ commit: { sha: base }, protection: { enabled: false } });
+      }
+      if (path === "/pulls/13") {
+        return Response.json({
+          number: 13,
+          state: "open",
+          draft: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          head: { sha: layer3 },
+          base: { ref: "layer-2", sha: layer2, repo: { id: Number(repositoryId) } },
+          stack: { id: 900, number: 4, position: 3, size: 3, base: { ref: "main", sha: null } },
+          merged_at: null,
+          merge_commit_sha: null,
+        });
+      }
+      if (path === "/pulls/13/reviews") return Response.json([]);
+      if (path === `/commits/${stackMerge}`) {
+        return Response.json({ sha: stackMerge, parents: [{ sha: base }, { sha: layer3 }] });
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const observer = createGitHubQueueLandingObserver(api, root);
+  const member = await observer.member(13);
+  assert.equal(member.approvalsSatisfied, false);
+  assert.deepEqual(member.stack, stackOf(3));
+  assert.equal(member.merged, false);
+  assert.ok(paths.includes("/rules/branches/main"));
+  assert.equal(paths.includes("/rules/branches/layer-2"), false);
+  assert.deepEqual(await observer.commitParents(stackMerge), [base, layer3]);
 });

@@ -624,23 +624,27 @@ async function startRepositoryQueue(
       privateKey,
       repositoryId,
     });
+    // Each isolated workflow landing mints its own token for its one ref update or stack merge.
+    const openWorkflowTransport = async () => {
+      const token = await workflowTokens.token();
+      return new GitHubQueueRefTransport({
+        tokens: { token: async () => token },
+        reader,
+        owner: config.owner,
+        name: config.name,
+        repositoryNodeId,
+      });
+    };
     lander = new QueueLander({
       repositoryId,
       ledger: repository,
       transport,
+      stackTransport: transport,
+      signal,
       observer: createGitHubQueueLandingObserver(api, root),
       verifyAuthority: (request) => runner.verifyLandingAuthority(request),
-      // Each isolated workflow landing mints its own token for its one ref update.
-      openWorkflowLanding: async () => {
-        const token = await workflowTokens.token();
-        return new GitHubQueueRefTransport({
-          tokens: { token: async () => token },
-          reader,
-          owner: config.owner,
-          name: config.name,
-          repositoryNodeId,
-        });
-      },
+      openWorkflowLanding: openWorkflowTransport,
+      openWorkflowStackLanding: openWorkflowTransport,
     });
     const refPublisher = new QueueEphemeralRefPublisher(transport, {
       push: createGitQueueRefPush({
