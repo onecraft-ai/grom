@@ -2043,6 +2043,109 @@ test("an expired or missing stack merge receipt is reconciled from the live pull
   });
 });
 
+test("live evidence contradicting a reported stack merge resolves it and releases the target", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const clock = { now: 5_000 };
+    const reportMerged = (github: FakeGitHub, after: (github: FakeGitHub) => void) => {
+      const merges = new FakeStackMerge();
+      merges.onSubmit = () => {
+        applyStackMerge(github);
+        after(github);
+        return { status: "merged", sha: stackMerge };
+      };
+      return merges;
+    };
+    const closedUnmerged = (github: FakeGitHub) =>
+      github.pull(12, layer2, {
+        baseRef: "layer-1",
+        stack: stackOf(2),
+        open: false,
+        merged: false,
+      });
+    const cases: [string, (github: FakeGitHub) => void, unknown][] = [
+      [
+        "member-closed-unmerged",
+        closedUnmerged,
+        {
+          status: "contradicted",
+          intentId: stackIntentId("member-closed-unmerged"),
+          observedSha: stackMerge,
+        },
+      ],
+      [
+        "landed-without-top",
+        (github) => github.ancestry.delete(`${stackMerge}>${layer3}`),
+        {
+          status: "contradicted",
+          intentId: stackIntentId("landed-without-top"),
+          observedSha: stackMerge,
+        },
+      ],
+      [
+        "target-rewritten",
+        (github) => github.refs.set(main, external),
+        {
+          status: "preempted_by_external_merge",
+          intentId: stackIntentId("target-rewritten"),
+          observedSha: external,
+        },
+      ],
+    ];
+    for (const [name, contradict, expected] of cases) {
+      const github = stackedGitHub();
+      const queue = stackLander(ledger, github, reportMerged(github, contradict), clock);
+      const outcome = await queue.land(stackRequest(name));
+      assert.deepEqual(outcome, expected, name);
+      const intent = ledger.getOutboxIntent(repositoryId, stackIntentId(name));
+      assert.notEqual(intent?.resolvedAtMs, null, name);
+      // Nothing stays unresolved, so the next landing of the target may proceed.
+      assert.deepEqual(await queue.reconcile(), { ready: true, outcomes: [] }, name);
+    }
+
+    // An open member GitHub has not marked merged yet is waited for, then is a contradiction.
+    const github = stackedGitHub();
+    const queue = stackLander(
+      ledger,
+      github,
+      reportMerged(github, (stack) =>
+        stack.pull(12, layer2, { baseRef: "layer-1", stack: stackOf(2) }),
+      ),
+      clock,
+    );
+    assert.equal((await queue.land(stackRequest("member-still-open"))).status, "receipt_pending");
+    assert.equal((await queue.reconcile()).ready, false);
+    clock.now += queueStackMergeReceiptGraceMs;
+    const reconciled = await queue.reconcile();
+    assert.equal(reconciled.ready, true);
+    assert.equal(
+      (reconciled.outcomes[0] as { status?: unknown } | undefined)?.status,
+      "contradicted",
+    );
+    assert.equal(
+      ledger.getOutboxIntent(repositoryId, stackIntentId("member-still-open"))?.status,
+      queueOutboxStatuses.contradicted,
+    );
+
+    // Unreadable evidence keeps the receipt pending until it can be read.
+    const unreadable = stackedGitHub();
+    const pendingQueue = stackLander(
+      ledger,
+      unreadable,
+      reportMerged(unreadable, (stack) => {
+        stack.readFailure = true;
+      }),
+      clock,
+    );
+    assert.equal((await pendingQueue.land(stackRequest("unreadable"))).status, "receipt_pending");
+    assert.equal((await pendingQueue.reconcile()).ready, false);
+    unreadable.readFailure = false;
+    const landed = await pendingQueue.reconcile();
+    assert.equal(landed.ready, true);
+    assert.equal((landed.outcomes[0] as { status?: unknown } | undefined)?.status, "landed");
+  });
+});
+
 test("GitHub's stack merge transport sends the exact guarded request and classifies answers", async () => {
   const requests: { method: string; url: string; body: unknown }[] = [];
   const pendingFor =

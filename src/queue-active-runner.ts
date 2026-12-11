@@ -60,6 +60,9 @@ function candidateRefusal(outcome: QueueLandingOutcome): string | null {
         : `not_ready:${outcome.reason}`;
     case "checks_unsatisfied":
       return `checks_unsatisfied:${outcome.gate.status}`;
+    // A resolved contradiction released the target; it concerns the stack's own members.
+    case "contradicted":
+      return outcome.status;
     default:
       return null;
   }
@@ -94,6 +97,8 @@ function stackAttemptReason(outcome: QueueLandingOutcome): QueueReason | null {
   switch (outcome.status) {
     case "rejected":
       return "stack_merge_rejected";
+    case "contradicted":
+      return "stack_merge_contradicted";
     case "superseded":
       return outcome.reason;
     case "not_ready":
@@ -239,7 +244,8 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       if (
         prior === undefined ||
         (prior.status !== queueOutboxStatuses.notApplied &&
-          prior.status !== queueOutboxStatuses.rejected)
+          prior.status !== queueOutboxStatuses.rejected &&
+          prior.status !== queueOutboxStatuses.contradicted)
       ) {
         return batchId;
       }
@@ -372,7 +378,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
               ? { githubMessage: outcome.message }
               : {}),
           };
-    noteStackLanding?.(stack.stackId, note);
+    noteStackLanding?.(stack.stackNumber, note);
     return outcome;
   }
 }

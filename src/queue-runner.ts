@@ -133,7 +133,7 @@ export interface QueueModeCycle {
     mode: SpeculativeMode,
   ) => Promise<boolean>;
   /** Records why a stack landing attempt did not land, for its members' check runs. */
-  readonly noteStackLanding?: (stackId: number, note: QueueStackLandingNote | null) => void;
+  readonly noteStackLanding?: (stackNumber: number, note: QueueStackLandingNote | null) => void;
 }
 
 export interface QueueModeRunner {
@@ -457,6 +457,19 @@ export class QueueRunner {
       const intent = repository.getOutboxIntent(this.#repositoryId, intentId);
       if (intent?.kind !== queueOutboxKinds.mergeStack || intent.resolvedAtMs === null) continue;
       const { stackNumber, members } = queueStackIntentPayload(intent);
+      // The members stay queued; their check runs name why the stack did not land.
+      if (
+        intent.status === queueOutboxStatuses.rejected ||
+        intent.status === queueOutboxStatuses.contradicted
+      ) {
+        this.#stackNotes.set(stackNumber, {
+          members,
+          reasonCode:
+            intent.status === queueOutboxStatuses.rejected
+              ? "stack_merge_rejected"
+              : "stack_merge_contradicted",
+        });
+      }
       flight.stackLanding({
         repositoryId: this.#repositoryId,
         targetRef,
@@ -749,13 +762,13 @@ export class QueueRunner {
     for (const plan of plans) {
       const prefix = plan.prefix.map(({ prNumber }) => prNumber);
       const heads = JSON.stringify(plan.prefix.map(({ prNumber, headSha }) => [prNumber, headSha]));
-      const stored = this.#stackNotes.get(plan.id);
+      const stored = this.#stackNotes.get(plan.number);
       const note =
         stored !== undefined &&
         JSON.stringify(stored.members.map(({ prNumber, headSha }) => [prNumber, headSha])) === heads
           ? stored
           : undefined;
-      if (stored !== undefined && note === undefined) this.#stackNotes.delete(plan.id);
+      if (stored !== undefined && note === undefined) this.#stackNotes.delete(plan.number);
       const blocking =
         plan.blocking !== null && "reason" in plan.blocking.readiness
           ? { prNumber: plan.blocking.prNumber, reasonCode: plan.blocking.readiness.reason }
@@ -1409,9 +1422,9 @@ export class QueueRunner {
         },
         verifySpeculation: (baseSha, members, speculativeMode) =>
           this.#verifySpeculation(baseSha, members, speculativeMode),
-        noteStackLanding: (stackId, note) => {
-          if (note === null) this.#stackNotes.delete(stackId);
-          else this.#stackNotes.set(stackId, note);
+        noteStackLanding: (stackNumber, note) => {
+          if (note === null) this.#stackNotes.delete(stackNumber);
+          else this.#stackNotes.set(stackNumber, note);
         },
       };
       if (await runner.settle(cycle)) await runner.advance(cycle);

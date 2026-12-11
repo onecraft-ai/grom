@@ -127,6 +127,8 @@ export const queueLifecycleReasons = [
   "stack_changed",
   // GitHub answered an atomic stack merge with a failure; the members return to the queue.
   "stack_merge_rejected",
+  // GitHub reported a stack merge merged, but live pull requests or commits contradict it.
+  "stack_merge_contradicted",
   // GitHub built a landed stack merge on a target tip other than the verified one.
   "landed_on_moved_base",
   // The merge method rewrote the stack, so the tip it landed on cannot be proved.

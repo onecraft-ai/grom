@@ -790,6 +790,13 @@ export type QueueLandingOutcome =
   // `message` is GitHub's own untrusted text about a refused stack merge, for display only.
   | { readonly status: "rejected"; readonly intentId: string; readonly message?: string }
   | { readonly status: "not_applied"; readonly intentId: string }
+  // GitHub reported a stack merge merged, but live state contradicts it: a member is closed
+  // unmerged, or the landed commit lacks the verified top head. The target is released.
+  | {
+      readonly status: "contradicted";
+      readonly intentId: string;
+      readonly observedSha: string | null;
+    }
   | {
       readonly status: "blocked";
       readonly reason:
@@ -1335,27 +1342,31 @@ export class QueueLander {
   }
 
   // A stack merge counts as landed only when live GitHub shows every member merged and the
-  // target carrying the landed commit; anything unreadable keeps the receipt pending.
+  // target carrying the landed commit. Unreadable evidence keeps the receipt pending; definite
+  // contrary evidence resolves the intent, so the target never stays frozen on it.
   async #confirmStackLanding(
     intent: QueueOutboxRecord,
     landedSha: string,
   ): Promise<QueueLandingOutcome> {
     const { members, mergeMethod } = queueStackIntentPayload(intent);
+    let evidence:
+      | { readonly status: "unreadable" }
+      | { readonly status: "contradicted" | "preempted"; readonly tip: string | null }
+      | { readonly status: "confirmed" };
     try {
-      for (const member of members) {
-        if ((await this.#observer.member(member.prNumber)).merged !== true) {
-          return this.#receiptPending(intent);
-        }
-      }
-      if (mergeMethod === "merge" && (await this.#contains(landedSha, intent.newSha)) !== true) {
-        return this.#receiptPending(intent);
-      }
-      const tip = await this.#transport.readRef(intent.targetRef);
-      if (tip === null || (await this.#contains(tip, landedSha)) !== true) {
-        return this.#receiptPending(intent);
-      }
+      evidence = await this.#stackLandingEvidence(intent, landedSha, members, mergeMethod);
     } catch {
-      return this.#receiptPending(intent);
+      evidence = { status: "unreadable" };
+    }
+    switch (evidence.status) {
+      case "unreadable":
+        return this.#receiptPending(intent);
+      case "contradicted":
+        return this.#resolve(intent, queueOutboxStatuses.contradicted, evidence.tip);
+      case "preempted":
+        return this.#resolve(intent, queueOutboxStatuses.preemptedByExternalMerge, evidence.tip);
+      case "confirmed":
+        break;
     }
     // A merge commit's first parent is the tip GitHub merged onto. Rebase and squash rewrite the
     // stack, so the tip they landed on stays unproved and is recorded as such.
@@ -1368,6 +1379,46 @@ export class QueueLander {
       }
     }
     return this.#resolve(intent, queueOutboxStatuses.landed, landedSha, landedBaseSha);
+  }
+
+  // Live evidence for a stack merge GitHub reported merged. A read failure throws, which the
+  // caller treats as unreadable.
+  async #stackLandingEvidence(
+    intent: QueueOutboxRecord,
+    landedSha: string,
+    members: readonly QueueLandingMember[],
+    mergeMethod: QueueStackMergeMethod,
+  ): Promise<
+    | { readonly status: "unreadable" }
+    | { readonly status: "contradicted" | "preempted"; readonly tip: string | null }
+    | { readonly status: "confirmed" }
+  > {
+    const contradicted = async () => ({
+      status: "contradicted" as const,
+      tip: await this.#transport.readRef(intent.targetRef),
+    });
+    for (const member of members) {
+      const live = await this.#observer.member(member.prNumber);
+      if (live.merged === true) continue;
+      // GitHub may still be marking an open member merged. A closed unmerged member, or one still
+      // open long after the reported merge, contradicts the atomic stack merge.
+      if (live.open && this.#now() - intent.updatedAtMs < queueStackMergeReceiptGraceMs) {
+        return { status: "unreadable" };
+      }
+      return contradicted();
+    }
+    if (mergeMethod === "merge") {
+      const carriesTop = await this.#contains(landedSha, intent.newSha);
+      if (carriesTop === null) return { status: "unreadable" };
+      // GitHub merged something other than the verified top head.
+      if (!carriesTop) return contradicted();
+    }
+    const tip = await this.#transport.readRef(intent.targetRef);
+    if (tip === null) return { status: "unreadable" };
+    const carried = await this.#contains(tip, landedSha);
+    if (carried === null) return { status: "unreadable" };
+    // The target was rewritten past the landed commit, as `land_ref` reconciliation treats it.
+    return carried ? { status: "confirmed" } : { status: "preempted", tip };
   }
 
   // Classifies a stack merge intent from GitHub's stored result, or, without a readable one,
@@ -1637,6 +1688,8 @@ function outcomeOf(intent: QueueOutboxRecord): QueueLandingOutcome {
       return { status: "rejected", intentId: intent.id };
     case queueOutboxStatuses.notApplied:
       return { status: "not_applied", intentId: intent.id };
+    case queueOutboxStatuses.contradicted:
+      return { status: "contradicted", intentId: intent.id, observedSha: intent.observedSha };
     case queueOutboxStatuses.pending:
     case queueOutboxStatuses.receiptPending:
       return { status: "receipt_pending", intentId: intent.id };

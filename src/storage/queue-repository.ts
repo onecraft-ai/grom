@@ -87,6 +87,8 @@ export const queueOutboxStatuses = {
   preemptedByExternalMerge: "preempted_by_external_merge",
   rejected: "rejected",
   notApplied: "not_applied",
+  // GitHub reported a stack merge merged, but live pull requests or commits contradict the plan.
+  contradicted: "contradicted",
 } as const;
 
 export function queueLandingIntentId(repositoryId: string, batchId: string): string {
