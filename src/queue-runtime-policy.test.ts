@@ -800,6 +800,36 @@ test("check runs show a confirmation in progress and a landing after a flake", a
   ]);
 });
 
+test("check runs of pull requests held by a workflow barrier say so until it ends", async () => {
+  const { calls, publish } = recordingPublisher();
+  const sync = new QueueCheckRunSync(publish);
+  const verify = async () => true;
+  const optIn = { eligible: true, via: "label", headSha: head } as const;
+  const target = { repositoryId: "20002", prNumber: 7, headSha: head, policy: active, verify };
+  const eligible = { status: "eligible" } as const;
+  await sync.sync({ ...target, optIn, readiness: eligible, held: true });
+  await sync.sync({ ...target, optIn, readiness: eligible, testing: true, held: true });
+  // An existing reason and a state other than waiting or testing are never overwritten.
+  await sync.sync({
+    ...target,
+    optIn,
+    readiness: eligible,
+    testing: true,
+    confirming: true,
+    held: true,
+  });
+  const failed = { status: "blocked", reason: "required_check_failed" } as const;
+  await sync.sync({ ...target, optIn, readiness: failed, held: true });
+  await sync.sync({ ...target, optIn, readiness: eligible });
+  assert.deepEqual(calls, [
+    "head:queued:workflow_barrier",
+    "head:testing:workflow_barrier",
+    "head:testing:confirming_failure",
+    "head:blocked:required_check_failed",
+    "head:queued:",
+  ]);
+});
+
 test("check runs are never published in shadow mode or after a failed live re-check", async () => {
   const { calls, publish } = recordingPublisher();
   const sync = new QueueCheckRunSync(publish);

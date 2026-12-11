@@ -134,6 +134,13 @@ speculativeQueueScenario("workflow_isolated");
 speculativeQueueScenario("workflow_isolated_behind");
 speculativeQueueScenario("workflow_isolated_canary");
 speculativeQueueScenario("workflow_isolated_mixed");
+speculativeQueueScenario("workflow_barrier");
+speculativeQueueScenario("workflow_barrier_batch");
+speculativeQueueScenario("workflow_barrier_bound");
+speculativeQueueScenario("workflow_barrier_behind");
+speculativeQueueScenario("workflow_barrier_failed");
+speculativeQueueScenario("workflow_barrier_moved");
+speculativeQueueScenario("workflow_barrier_block");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
 speculativeQueueScenario("hung");
@@ -674,7 +681,12 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
       requestWake: () => {},
       verifySpeculation: async (checkBase: string) => checkBase === targetTip,
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+      prepareCandidates: async () => ({
+        paths: items,
+        candidates: items,
+        isolated: [],
+        barrier: [],
+      }),
     };
   };
 

@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { type QueueLander, type QueueLandingOutcome, queueLandingModes } from "./queue-landing.js";
 import { planQueueBatch } from "./queue-policy.js";
-import type { QueueCandidateInLane, QueueModeCycle, QueueModeRunner } from "./queue-runner.js";
+import type {
+  QueueCandidateInLane,
+  QueueModeCycle,
+  QueueModeRunner,
+  QueueWorkflowBarrier,
+} from "./queue-runner.js";
 import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
 import type { QueueReason } from "./queue-state-machine.js";
 import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
@@ -22,6 +27,8 @@ interface FastPathAttempt {
   readonly path?: LandingPath;
   readonly skipped: readonly { readonly prNumber: number; readonly reason: string }[];
 }
+
+const workflowBarrierReason: QueueReason = "workflow_barrier";
 
 // Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
 // skipped until the base or the head moves.
@@ -96,16 +103,29 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     },
   ) {}
 
-  settle(cycle: QueueModeCycle): Promise<boolean> {
-    return this.options.speculation.settle(cycle, this);
+  async settle(cycle: QueueModeCycle): Promise<boolean> {
+    if (await this.options.speculation.settle(cycle, this)) return true;
+    // A workflow barrier still lets its own fast path run while it holds batches in flight.
+    return (await this.#workflowBarrier(cycle)).length > 0;
+  }
+
+  // Prepared candidates are shared by the whole cycle, so this reads them at most once.
+  async #workflowBarrier(cycle: QueueModeCycle): Promise<readonly QueueWorkflowBarrier[]> {
+    if (cycle.policy.workflowChanges !== "isolated") return [];
+    return (await cycle.prepareCandidates())?.barrier ?? [];
   }
 
   async advance(cycle: QueueModeCycle): Promise<void> {
     const prepared = await cycle.prepareCandidates();
     if (prepared === null) return;
     // Isolated workflow changes compete for the fast path with every other candidate, but only
-    // there: speculation reads `prepared.paths`, which never contains them.
-    const fastPathCandidates = [...prepared.candidates, ...prepared.isolated];
+    // there: speculation reads `prepared.paths`, which never contains them. While a workflow
+    // barrier holds, only its own members may land: any other landing would put it behind.
+    const holding = new Set(prepared.barrier.map(({ prNumber }) => prNumber));
+    const fastPathCandidates =
+      holding.size > 0
+        ? prepared.isolated.filter(({ prNumber }) => holding.has(prNumber))
+        : [...prepared.candidates, ...prepared.isolated];
     const isolated = new Set(prepared.isolated.map(({ id }) => id));
     const landed = await cycle.attemptRead("landing", () =>
       this.#landFastPath(cycle.baseSha, fastPathCandidates, isolated, cycle.startedAtMs, {
@@ -122,15 +142,31 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       landed.skipped.some(({ reason }) => reason === "base_moved")
     )
       return;
+    // The barrier keeps observing but starts no speculative batch for the target.
+    if (holding.size > 0) return;
     await this.options.speculation.advance(cycle, this.mode);
   }
 
-  async passed({ batch, members }: QueueBatchComposition, cycle: QueueModeCycle): Promise<"stop"> {
+  async passed(
+    { batch, members }: QueueBatchComposition,
+    cycle: QueueModeCycle,
+  ): Promise<"continue" | "stop"> {
     const { speculation, lander, targetRef, onLanding } = this.options;
     const { id: batchId, batchSha } = batch;
     if (batchSha === null) throw new Error("Missing built queue batch SHA");
     const payload = { batchId };
     if (batch.state === "testing") speculation.record({ kind: "batch_checks_passed", payload });
+    const barrier = await this.#workflowBarrier(cycle);
+    if (barrier.length > 0) {
+      // The green batch waits in `passed`; it lands once the barrier ends, if still current.
+      cycle.detail.speculativeLanding = {
+        status: "held",
+        reason: workflowBarrierReason,
+        batchId,
+        barrier: barrier.map(({ prNumber }) => prNumber),
+      };
+      return "continue";
+    }
     speculation.record({ kind: "batch_landing_started", payload });
     const outcome = await lander.land({
       batchId,

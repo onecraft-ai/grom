@@ -29,6 +29,7 @@ import {
   type QueueRefUpdateResult,
   QueueWorkflowLandingTokenProvider,
   QueueWorkflowLandingTokenRejected,
+  queueLandingLogFields,
   queueLandingReceiptGraceMs,
   queueRefPushOutcome,
 } from "./queue-landing.js";
@@ -1529,6 +1530,7 @@ test("an isolated workflow landing writes once through a freshly opened workflow
       status: "landed",
       intentId: `land:${repositoryId}:isolated`,
       landedSha: head,
+      path: "workflow_isolated",
     });
     assert.equal(opened, 1);
     const landed = [{ ref: main, beforeOid: base, afterOid: head, force: false }];
@@ -1537,6 +1539,57 @@ test("an isolated workflow landing writes once through a freshly opened workflow
     // A retry reports the recorded landing without minting another workflow token.
     assert.equal((await queue().land(request("isolated"))).status, "landed");
     assert.equal(opened, 1);
+  });
+});
+
+test("a lost isolated workflow landing reconciles with its path and landed head", async () => {
+  await withLedger(async (open) => {
+    const ledger = await open();
+    const github = new FakeGitHub();
+    github.pull(7, head);
+    github.descends(head, base);
+    github.green(head);
+    github.updateFailure = "after_apply";
+    const queue = new QueueLander({
+      repositoryId,
+      ledger,
+      transport: github,
+      observer: github,
+      now: () => 5_000,
+      verifyAuthority: async () => "verified_workflow_isolated",
+      openWorkflowLanding: async () => github,
+    });
+    const intentId = `land:${repositoryId}:lost`;
+    const pending = await queue.land({
+      batchId: "lost",
+      targetBranch: "main",
+      baseSha: base,
+      candidateSha: head,
+      mode: "fast_path",
+      members: [{ prNumber: 7, headSha: head }],
+      path: queueWorkflowIsolatedPath,
+    });
+    assert.deepEqual(pending, { status: "receipt_pending", intentId });
+    assert.deepEqual(queueLandingLogFields(pending, queueWorkflowIsolatedPath), {
+      status: "receipt_pending",
+      landingPath: "workflow_isolated",
+    });
+    const { outcomes } = await queue.reconcile();
+    assert.deepEqual(outcomes, [
+      { status: "landed", intentId, landedSha: head, path: "workflow_isolated" },
+    ]);
+    // The reconciled log line names the path and the landed head without the caller's help.
+    assert.deepEqual(queueLandingLogFields(outcomes[0]), {
+      status: "landed",
+      landingPath: "workflow_isolated",
+      exactHead: head,
+    });
+    assert.deepEqual(
+      queueLandingLogFields({ status: "landed", intentId: "other", landedSha: batch }),
+      { status: "landed" },
+    );
+    assert.equal(queueLandingLogFields("landed"), null);
+    assert.equal(queueLandingLogFields({ status: 1 }), null);
   });
 });
 

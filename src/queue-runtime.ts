@@ -55,6 +55,7 @@ import {
   QueueLander,
   QueueLandingTokenProvider,
   QueueWorkflowLandingTokenProvider,
+  queueLandingLogFields,
 } from "./queue-landing.js";
 import { QueueRunner } from "./queue-runner.js";
 import {
@@ -583,15 +584,11 @@ async function startRepositoryQueue(
     canary?: CanaryQueueRunner;
     active?: ActiveQueueRunner;
   } = { shadow: new ShadowQueueRunner(resources) };
-  const logLanding = (
-    status: string,
-    detail: { readonly landingPath?: string; readonly exactHead?: string } = {},
-  ) =>
-    logger.info("queue.landing", {
-      repository: `${config.owner}/${config.name}`,
-      status,
-      ...detail,
-    });
+  const logLanding = (fields: ReturnType<typeof queueLandingLogFields>) => {
+    if (fields !== null) {
+      logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, ...fields });
+    }
+  };
   const actionsCancelApi = createQueueActionsCancelApi({
     appId: config.appId,
     installationId: config.installationId,
@@ -694,16 +691,7 @@ async function startRepositoryQueue(
       ...resources,
       lander,
       speculation,
-      onLanding: (outcome, path) =>
-        logLanding(
-          outcome.status,
-          path === undefined
-            ? {}
-            : {
-                landingPath: path,
-                ...(outcome.status === "landed" ? { exactHead: outcome.landedSha } : {}),
-              },
-        ),
+      onLanding: (outcome, path) => logLanding(queueLandingLogFields(outcome, path)),
     });
   }
   const commands = new QueueCommandLedger();
@@ -747,16 +735,7 @@ async function startRepositoryQueue(
       : {
           landingReconciler: lander,
           onLandingReconciled: (outcomes: readonly unknown[]) => {
-            for (const outcome of outcomes) {
-              if (
-                typeof outcome === "object" &&
-                outcome !== null &&
-                "status" in outcome &&
-                typeof outcome.status === "string"
-              ) {
-                logLanding(outcome.status);
-              }
-            }
+            for (const outcome of outcomes) logLanding(queueLandingLogFields(outcome));
           },
         }),
     queuePolicy: new QueueExactBasePolicy({

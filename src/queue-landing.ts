@@ -641,7 +641,13 @@ export interface QueueLandingRequest {
 }
 
 export type QueueLandingOutcome =
-  | { readonly status: "landed"; readonly intentId: string; readonly landedSha: string }
+  | {
+      readonly status: "landed";
+      readonly intentId: string;
+      readonly landedSha: string;
+      // Read back from the outbox payload, so a reconciled landing names its path too.
+      readonly path?: typeof queueWorkflowIsolatedPath;
+    }
   | { readonly status: "receipt_pending"; readonly intentId: string }
   // The target moved outside this landing. No member is blamed; members return to the queue.
   | {
@@ -1156,10 +1162,55 @@ export class QueueLander {
   }
 }
 
+// The coordinator wrote the payload itself; anything unexpected simply names no path.
+function landingPathOf(intent: QueueOutboxRecord): { path?: typeof queueWorkflowIsolatedPath } {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(intent.payloadJson);
+  } catch {
+    return {};
+  }
+  return payload !== null &&
+    typeof payload === "object" &&
+    Reflect.get(payload, "path") === queueWorkflowIsolatedPath
+    ? { path: queueWorkflowIsolatedPath }
+    : {};
+}
+
+/**
+ * The `queue.landing` log fields of a landing outcome, whether it came straight from a landing
+ * or from reconciliation; null for a value that is not an outcome.
+ */
+export function queueLandingLogFields(
+  outcome: unknown,
+  path?: typeof queueWorkflowIsolatedPath,
+): { readonly status: string; readonly landingPath?: string; readonly exactHead?: string } | null {
+  if (typeof outcome !== "object" || outcome === null) return null;
+  const status: unknown = Reflect.get(outcome, "status");
+  if (typeof status !== "string") return null;
+  const landingPath =
+    path ??
+    (Reflect.get(outcome, "path") === queueWorkflowIsolatedPath
+      ? queueWorkflowIsolatedPath
+      : undefined);
+  if (landingPath === undefined) return { status };
+  const landedSha: unknown = Reflect.get(outcome, "landedSha");
+  return {
+    status,
+    landingPath,
+    ...(status === "landed" && typeof landedSha === "string" ? { exactHead: landedSha } : {}),
+  };
+}
+
 function outcomeOf(intent: QueueOutboxRecord): QueueLandingOutcome {
   switch (intent.status) {
     case queueOutboxStatuses.landed:
-      return { status: "landed", intentId: intent.id, landedSha: intent.newSha };
+      return {
+        status: "landed",
+        intentId: intent.id,
+        landedSha: intent.newSha,
+        ...landingPathOf(intent),
+      };
     case queueOutboxStatuses.preemptedByExternalMerge:
       return {
         status: "preempted_by_external_merge",

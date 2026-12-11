@@ -81,6 +81,13 @@ const speculativeScenarios = [
   "workflow_isolated_behind",
   "workflow_isolated_canary",
   "workflow_isolated_mixed",
+  "workflow_barrier",
+  "workflow_barrier_batch",
+  "workflow_barrier_bound",
+  "workflow_barrier_behind",
+  "workflow_barrier_failed",
+  "workflow_barrier_moved",
+  "workflow_barrier_block",
   "unsupported_rule",
   "conflicting_suite",
   "hung",
@@ -141,10 +148,15 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     await runGit(work, "commit", "--allow-empty", "-m", "base");
     const base = await runGit(work, "rev-parse", "HEAD");
     const workflow = scenario.startsWith("workflow");
+    // A workflow change (pull request 1) next to an ordinary change behind the base (2).
+    const barrier = scenario.startsWith("workflow_barrier");
     // Both the instance and the repository opt in to isolated workflow landings.
-    const isolatedWorkflows = scenario.startsWith("workflow_isolated");
+    const isolatedWorkflows =
+      scenario.startsWith("workflow_isolated") ||
+      (barrier && scenario !== "workflow_barrier_block");
     const mixed = scenario === "workflow_isolated_mixed";
-    const fast = scenario === "fast_land" || scenario === "fast_opt_out" || (workflow && !mixed);
+    const twoPulls = mixed || barrier;
+    const fast = scenario === "fast_land" || scenario === "fast_opt_out" || (workflow && !twoPulls);
     const largeBatch = scenario === "bisect_eight";
     const pipeline = scenario.startsWith("pipeline_");
     // Singleton batches with the failed-singleton confirmation opted in.
@@ -154,7 +166,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     for (let number = 1; number <= prCount; number++) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
       const directory =
-        workflow && (!mixed || number === 1)
+        workflow && (!twoPulls || number === 1)
           ? ".github/workflows"
           : pipeline
             ? `src/lane-${number}`
@@ -170,7 +182,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       await runGit(work, "commit", "--allow-empty", "-m", "new base");
     }
     const advancedBase = await runGit(work, "rev-parse", "HEAD");
-    if (mixed) {
+    if (twoPulls && scenario !== "workflow_barrier_behind") {
       // The workflow change is current with the base, so only its own fast path may land it.
       await runGit(work, "rebase", "--quiet", "main", "pull-1");
       heads.set(1, await runGit(work, "rev-parse", "HEAD"));
@@ -227,7 +239,17 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     const checks = new Map([...heads.values()].map((head) => [head, "success"]));
     const optedIn = new Set(heads.keys());
     if (scenario === "pipeline_reorder") optedIn.delete(1);
+    if (barrier) {
+      // The workflow change's required checks are still running, except where they already failed.
+      checks.set(
+        heads.get(1) ?? "",
+        scenario === "workflow_barrier_failed" ? "failure" : "pending",
+      );
+      // The batch scenario opts the workflow change in only once a batch is under test.
+      if (scenario === "workflow_barrier_batch") optedIn.delete(1);
+    }
     let merged = false;
+    const closedPulls = new Set<number>();
     let ruleType: string | null = scenario === "fast_land" ? "required_linear_history" : null;
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const api = new QueueGitHubPoller({
@@ -277,7 +299,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           const number = Number(pull[1]);
           return Response.json({
             number,
-            state: merged ? "closed" : "open",
+            state: merged || closedPulls.has(number) ? "closed" : "open",
             draft: false,
             // GitHub has not computed mergeability for the mixed scenario's workflow change yet.
             mergeable: mixed && number === 1 ? null : true,
@@ -324,6 +346,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       repository,
       "recordOutboxIntent",
       repository.recordOutboxIntent.bind(repository),
+    );
+    const pollCycles = t.mock.method(
+      repository,
+      "recordPollCycle",
+      repository.recordPollCycle.bind(repository),
     );
     t.after(() => repository.close());
     const flight = createQueueFlightRecorder({
@@ -779,8 +806,149 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       }
       return;
     }
+    const cycleDetail = () => pollCycles.mock.calls.at(-1)?.arguments[0].detail ?? {};
+    const maxWaitMs = defaultGromConfig.queue.speculation.maxWaitMs;
+    if (barrier) {
+      const head1 = heads.get(1);
+      const head2 = heads.get(2);
+      assert.ok(head1 && head2);
+      const writesFor = (prNumber: number) =>
+        checkWrites.filter((write) => write.startsWith(`${prNumber}:`));
+      // Once the hold ends, the ordinary change gets its speculative batch on the current base.
+      const released = (expectedBase: string) => {
+        const [only, ...rest] = publications;
+        assert.ok(only);
+        assert.deepEqual(rest, []);
+        assert.equal(batchFor(only.afterOid)?.baseSha, expectedBase);
+        assert.deepEqual(
+          batchFor(only.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),
+          [head2],
+        );
+        assert.equal(cycleDetail().workflowBarrier, undefined);
+      };
+      // While the hold lasts, nothing lands and no batch starts, and the held change says why.
+      const holding = async (headSha: string) => {
+        assert.equal(publications.length, 0);
+        assert.equal(await readRef(target), advancedBase);
+        assert.deepEqual(cycleDetail().workflowBarrier, {
+          held: [{ prNumber: 1, headSha, untilMs: barrierUntil(headSha) }],
+        });
+        assert.equal(writesFor(2).at(-1), "2:queued:workflow_barrier");
+      };
+      const firstSeen = new Map<string, number>([[head1, Date.parse("2026-03-01T10:00:00Z")]]);
+      const barrierUntil = (headSha: string) => (firstSeen.get(headSha) ?? 0) + maxWaitMs;
+      switch (scenario) {
+        case "workflow_barrier_block":
+        case "workflow_barrier_failed":
+          // No hold with `block`, and none for a workflow change whose required check failed.
+          released(advancedBase);
+          assert.deepEqual(writesFor(1), [
+            scenario === "workflow_barrier_failed"
+              ? "1:blocked:required_check_failed"
+              : "1:queued:required_check_pending",
+          ]);
+          return;
+        case "workflow_barrier_behind":
+          // No hold for a workflow change behind the base; its author hears it before CI ends.
+          released(advancedBase);
+          assert.deepEqual(writesFor(1), ["1:blocked:behind_base"]);
+          return;
+        case "workflow_barrier_batch": {
+          const [testing] = publications;
+          assert.ok(testing);
+          optedIn.add(1);
+          checks.set(testing.afterOid, "success");
+          now += 1_000;
+          await cycle();
+          // The green batch is held in `passed` instead of landing while the workflow change runs CI.
+          assert.equal(batchFor(testing.afterOid)?.state, "passed");
+          assert.equal(await readRef(target), advancedBase);
+          assert.deepEqual(cycleDetail().speculativeLanding, {
+            status: "held",
+            reason: "workflow_barrier",
+            batchId: batchFor(testing.afterOid)?.id,
+            barrier: [1],
+          });
+          assert.equal(writesFor(2).at(-1), "2:queued:workflow_barrier");
+          checks.set(head1, "success");
+          now += 1_000;
+          await cycle();
+          // The workflow change lands first, alone; the held batch is now stale and never lands.
+          assert.equal(await readRef(target), head1);
+          assert.deepEqual(
+            workflowWrites.map(({ afterOid }) => afterOid),
+            [head1],
+          );
+          now += 1_000;
+          await cycle();
+          assert.equal(batchFor(testing.afterOid)?.state, "superseded");
+          assert.ok(updates.every(({ afterOid }) => afterOid !== testing.afterOid));
+          return;
+        }
+      }
+      await holding(head1);
+      switch (scenario) {
+        case "workflow_barrier": {
+          checks.set(head1, "success");
+          now += 1_000;
+          await cycle();
+          // The hold ends when the workflow change lands through its own fast path.
+          assert.equal(await readRef(target), head1);
+          assert.deepEqual(
+            workflowWrites.map(({ afterOid }) => afterOid),
+            [head1],
+          );
+          assert.equal(publications.length, 0);
+          closedPulls.add(1);
+          now += 1_000;
+          await cycle();
+          released(head1);
+          return;
+        }
+        case "workflow_barrier_bound":
+          // A restart-safe bound: the hold expires at the first sighting of the head plus maxWaitMs.
+          assert.equal(runner.wakeAtMs, barrierUntil(head1));
+          now = barrierUntil(head1) - 1;
+          await cycle();
+          await holding(head1);
+          now = barrierUntil(head1);
+          await cycle();
+          assert.equal(publications.length, 1);
+          assert.deepEqual(
+            batchFor(publications[0]?.afterOid ?? "")?.members.map(({ prHeadSha }) => prHeadSha),
+            [head2],
+          );
+          assert.deepEqual(cycleDetail().workflowBarrier, {
+            held: [],
+            expired: [{ prNumber: 1, headSha: head1 }],
+          });
+          return;
+        case "workflow_barrier_moved": {
+          // A moved head ends the hold of the old head; the new head is bounded on its own.
+          await runGit(work, "switch", "pull-1");
+          await writeFile(join(work, ".github/workflows", "feature-1.txt"), "pull 1 again\n");
+          await runGit(work, "commit", "-am", "pull 1 again");
+          const moved = await runGit(work, "rev-parse", "HEAD");
+          await runGit(remote, "fetch", work, "+refs/heads/pull-1:refs/heads/pull-1");
+          heads.set(1, moved);
+          checks.set(moved, "pending");
+          now += 60_000;
+          firstSeen.set(moved, now);
+          await cycle();
+          await holding(moved);
+          assert.ok(barrierUntil(moved) > barrierUntil(head1));
+          return;
+        }
+      }
+      assert.fail(`Unhandled barrier scenario ${scenario}`);
+    }
     if (mixed) {
-      // The workflow change waits for its own fast path and never joins a speculative batch.
+      // The workflow change holds the target while it waits for its own fast path.
+      assert.equal(publications.length, 0);
+      assert.ok(checkWrites.includes("2:queued:workflow_barrier"), checkWrites.join(","));
+      // Past the bound, the ordinary change is batched without the workflow change.
+      now += maxWaitMs;
+      await cycle();
       assert.equal(publications.length, 1);
       const [only] = publications;
       assert.ok(only);

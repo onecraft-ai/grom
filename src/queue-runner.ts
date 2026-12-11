@@ -89,6 +89,20 @@ export interface PreparedCandidates {
   // Workflow changes under `queue.workflowChanges: isolated` in active mode. They may land only
   // alone on the fast path, so they are never part of `candidates` or `paths` for speculation.
   readonly isolated: readonly QueueCandidateInLane[];
+  // Isolated workflow changes that hold the target as a barrier this cycle; see `workflowBarrier`.
+  readonly barrier: readonly QueueWorkflowBarrier[];
+}
+
+/**
+ * An isolated workflow change that contains the current target tip, is opted in and approved,
+ * and is waiting only for its required checks or for its own fast path. While it holds, active
+ * mode lands no speculative batch and starts none for the target, so batch landings cannot keep
+ * pushing it behind the base. The hold belongs to the exact head and ends at `untilMs`.
+ */
+export interface QueueWorkflowBarrier {
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly untilMs: number;
 }
 
 export interface QueueModeCycle {
@@ -703,6 +717,8 @@ export class QueueRunner {
     let closedPrsComplete = false;
     let enabled = false;
     let syncCheckRuns: (() => Promise<void>) | undefined;
+    // Pull requests of the workflow barrier held in this cycle, once candidates are prepared.
+    let barrierMembers: ReadonlySet<number> = new Set();
     let outcome = "ok";
     const attemptRead = async <T>(gap: string, operation: () => Promise<T>): Promise<T | null> => {
       try {
@@ -1170,6 +1186,10 @@ export class QueueRunner {
                 );
               }
             }
+            const held =
+              barrierMembers.size > 0 &&
+              !barrierMembers.has(pull.prNumber) &&
+              (testedInfo !== undefined || effectiveReadiness.status === "eligible");
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1177,6 +1197,7 @@ export class QueueRunner {
                 prNumber: pull.prNumber,
                 headSha: pull.headSha,
                 optIn,
+                ...(held ? { held } : {}),
                 // An eviction recorded in this cycle is shown now, not one poll later.
                 readiness: effectiveReadiness,
                 testing: testedInfo !== undefined,
@@ -1219,7 +1240,10 @@ export class QueueRunner {
             detail,
             coverageGaps,
             attemptRead,
-          )),
+          ).then((result) => {
+            barrierMembers = new Set(result?.barrier.map(({ prNumber }) => prNumber));
+            return result;
+          })),
         mirrorTransport: this.options.mirrorTransport,
         localHeads,
         observedMembers,
@@ -1340,12 +1364,29 @@ export class QueueRunner {
         item.baseRef === targetRef &&
         eligible.has(item.prNumber),
     );
+    const isolating = policy.mode === "active" && policy.workflowChanges === "isolated";
+    // An opted-in, approved pull request whose required checks are still running may be an
+    // isolated workflow change that should already hold the target.
+    const awaitingChecks = isolating
+      ? [...observations]
+          .filter(
+            ([pull, readiness]) =>
+              pull.open &&
+              pull.baseRef === targetRef &&
+              readiness.status === "blocked" &&
+              readiness.reason === "required_check_pending",
+          )
+          .map(([pull]) => pull)
+      : [];
     const transport = await attemptRead("mirror", this.options.mirrorTransport);
     if (transport === null) return null;
     const fetched = await mirror.fetch({
       ...transport,
       base: { ref: targetRef, sha: base },
-      pulls: queued.map(({ prNumber, headSha }) => ({ prNumber, sha: headSha })),
+      pulls: [...queued, ...awaitingChecks].map(({ prNumber, headSha }) => ({
+        prNumber,
+        sha: headSha,
+      })),
       ...(signal && { signal }),
     });
     detail.mirror = fetched.status;
@@ -1419,6 +1460,50 @@ export class QueueRunner {
       })),
     );
     if (isolated.length > 0) detail.workflowIsolated = isolated.map(({ prNumber }) => prNumber);
-    return { candidates, paths, isolated };
+    const holding: { readonly prNumber: number; readonly headSha: string }[] = [...isolated];
+    for (const pull of awaitingChecks) {
+      const changedPaths = await mirror.changedPaths(base, pull.headSha, signal);
+      if (changedPaths === null || !touchesQueueWorkflows(changedPaths)) continue;
+      const current = await mirror.contains(pull.headSha, base, signal);
+      // Telling the author now saves a CI run that could never land at this head.
+      if (current === false) await block(pull.prNumber, workflowBehindBase);
+      else if (current === true) holding.push(pull);
+    }
+    const barrier = this.#workflowBarrier(holding, policy, detail);
+    return { candidates, paths, isolated, barrier };
+  }
+
+  /**
+   * Bounds each hold by `queue.speculation.maxWaitMs`, the longest the queue waits for a
+   * candidate's required checks, counted from the first sighting of the exact head in the ledger.
+   * A restart therefore never extends a hold, and a new head starts its own.
+   */
+  #workflowBarrier(
+    holding: readonly { readonly prNumber: number; readonly headSha: string }[],
+    policy: QueuePolicy,
+    detail: Record<string, unknown>,
+  ): readonly QueueWorkflowBarrier[] {
+    const nowMs = this.#now();
+    const barrier: QueueWorkflowBarrier[] = [];
+    const expired: { readonly prNumber: number; readonly headSha: string }[] = [];
+    for (const { prNumber, headSha } of holding) {
+      const sightings = this.options.repository
+        .listPrHeadObservations(this.#repositoryId, prNumber)
+        .filter((observation) => observation.headSha === headSha)
+        .map(({ atMs }) => atMs);
+      const untilMs = Math.min(nowMs, ...sightings) + policy.speculation.maxWaitMs;
+      if (nowMs < untilMs) barrier.push({ prNumber, headSha, untilMs });
+      else expired.push({ prNumber, headSha });
+    }
+    if (barrier.length > 0 || expired.length > 0) {
+      detail.workflowBarrier = {
+        held: barrier,
+        ...(expired.length > 0 ? { expired } : {}),
+      };
+    }
+    // The bound releases the hold even when GitHub stays silent.
+    for (const { untilMs } of barrier)
+      this.#wakeAtMs = Math.min(this.#wakeAtMs ?? untilMs, untilMs);
+    return barrier;
   }
 }

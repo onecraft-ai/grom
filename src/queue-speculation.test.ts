@@ -132,7 +132,12 @@ test("advance isolates conflicting member and immediately builds clean prefix on
       requestWake: () => {},
       verifySpeculation: async () => true,
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+      prepareCandidates: async () => ({
+        paths: items,
+        candidates: items,
+        isolated: [],
+        barrier: [],
+      }),
     },
     "active",
   );
@@ -328,7 +333,7 @@ test("speculation assembles, bisects, and replays batches larger than 16 members
     requestWake: () => {},
     verifySpeculation: async () => true,
     mirrorTransport: async () => ({ remote }),
-    prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+    prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
 
   await speculation.advance(cycle as never, "active");
@@ -505,7 +510,7 @@ test("speculation respects custom missingCheckWaitMs and speculativeAttempts", a
     requestWake: () => {},
     verifySpeculation: async () => true,
     mirrorTransport: async () => ({ remote }),
-    prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+    prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
 
   await speculation.advance(cycle as never, "active");
@@ -648,7 +653,12 @@ test("speculation persists bypassCount, pins bypassed PRs after maxBypass, and p
       requestWake: () => {},
       verifySpeculation: async () => true,
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+      prepareCandidates: async () => ({
+        paths: items,
+        candidates: items,
+        isolated: [],
+        barrier: [],
+      }),
     };
   };
 
@@ -902,7 +912,12 @@ test("active mode fills 2-deep pipeline, blocks dependent on receipt_pending, an
       requestWake: () => {},
       verifySpeculation: async () => true,
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+      prepareCandidates: async () => ({
+        paths: items,
+        candidates: items,
+        isolated: [],
+        barrier: [],
+      }),
     };
   };
 
@@ -1051,7 +1066,7 @@ test("speculation retries after mergeability_pending, approvals_unreadable, and 
     requestWake: () => {},
     verifySpeculation: async () => true,
     mirrorTransport: async () => ({ remote }),
-    prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
+    prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
 
   // Attempt 1: cancelled by transient mergeability_pending.
@@ -1329,6 +1344,7 @@ test("detectRunnerShutdown retries pure runner shutdowns once, refuses mixed fai
       candidates: items,
       paths: items,
       isolated: [],
+      barrier: [],
     }),
     mirrorTransport: async () => ({ remote }),
     localHeads: new Set([head1]),
@@ -1397,7 +1413,12 @@ test("detectRunnerShutdown retries pure runner shutdowns once, refuses mixed fai
       { name: "ci", appId: 15368 },
       { name: "lint", appId: 15368 },
     ],
-    prepareCandidates: async () => ({ candidates: items2, paths: items2, isolated: [] }),
+    prepareCandidates: async () => ({
+      candidates: items2,
+      paths: items2,
+      isolated: [],
+      barrier: [],
+    }),
   };
   delete detail.infraFailureDetail;
   await speculation.advance(mixedCycle as never, "active");

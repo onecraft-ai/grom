@@ -112,6 +112,10 @@ const reasonHints: ReadonlyMap<string, string> = new Map([
     "A required check failed on the first merge candidate and passed on a freshly assembled one. The first failure was recorded as a flake.",
   ],
   [
+    "workflow_barrier",
+    "A pull request that changes `.github/workflows/` is waiting for its own required checks on the current base. Until it lands, fails, moves, falls behind, or the hold expires, the merge queue lands no merge batch and starts none.",
+  ],
+  [
     queueWorkflowIsolatedPath,
     "This pull request changes `.github/workflows/`. The merge queue landed it alone at this exact head on the isolated workflow path, outside speculative batches.",
   ],

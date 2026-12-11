@@ -163,6 +163,15 @@ test("queue check run names the isolated workflow landing path and the landed he
     landed.output.summary,
   );
   assert.match(landed.output.summary, /changes `\.github\/workflows\/`/u);
+  const held = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 43,
+    headSha: head,
+    state: "queued",
+    reasonCode: "workflow_barrier",
+  });
+  assert.equal(held.status, "queued");
+  assert.match(held.output.summary, /Reason: `workflow_barrier`\.\n\nA pull request that changes/u);
 });
 
 test("queue check run explains the outcome of a failed-singleton confirmation", () => {
