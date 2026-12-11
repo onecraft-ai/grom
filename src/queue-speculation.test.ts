@@ -132,6 +132,7 @@ test("advance isolates conflicting member and immediately builds clean prefix on
       requestWake: () => {},
       verifySpeculation: async () => true,
       holdWorkflowBarrier: () => {},
+      ledgerWorkflowBarrier: () => [],
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,
@@ -334,6 +335,7 @@ test("speculation assembles, bisects, and replays batches larger than 16 members
     requestWake: () => {},
     verifySpeculation: async () => true,
     holdWorkflowBarrier: () => {},
+    ledgerWorkflowBarrier: () => [],
     mirrorTransport: async () => ({ remote }),
     prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
@@ -512,6 +514,7 @@ test("speculation respects custom missingCheckWaitMs and speculativeAttempts", a
     requestWake: () => {},
     verifySpeculation: async () => true,
     holdWorkflowBarrier: () => {},
+    ledgerWorkflowBarrier: () => [],
     mirrorTransport: async () => ({ remote }),
     prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
@@ -656,6 +659,7 @@ test("speculation persists bypassCount, pins bypassed PRs after maxBypass, and p
       requestWake: () => {},
       verifySpeculation: async () => true,
       holdWorkflowBarrier: () => {},
+      ledgerWorkflowBarrier: () => [],
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,
@@ -916,6 +920,7 @@ test("active mode fills 2-deep pipeline, blocks dependent on receipt_pending, an
       requestWake: () => {},
       verifySpeculation: async () => true,
       holdWorkflowBarrier: () => {},
+      ledgerWorkflowBarrier: () => [],
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,
@@ -1071,6 +1076,7 @@ test("speculation retries after mergeability_pending, approvals_unreadable, and 
     requestWake: () => {},
     verifySpeculation: async () => true,
     holdWorkflowBarrier: () => {},
+    ledgerWorkflowBarrier: () => [],
     mirrorTransport: async () => ({ remote }),
     prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [], barrier: [] }),
   };
@@ -1360,6 +1366,7 @@ test("detectRunnerShutdown retries pure runner shutdowns once, refuses mixed fai
     requestWake() {},
     verifySpeculation: async () => true,
     holdWorkflowBarrier: () => {},
+    ledgerWorkflowBarrier: () => [],
   };
 
   // 1. First batch created in testing.

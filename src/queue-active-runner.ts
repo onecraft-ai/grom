@@ -159,7 +159,8 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
   // Prepared candidates are shared by the whole cycle, so this reads them at most once.
   async #workflowBarrier(cycle: QueueModeCycle): Promise<readonly QueueWorkflowBarrier[]> {
     if (cycle.policy.workflowChanges !== "isolated") return [];
-    const candidates = (await cycle.prepareCandidates())?.barrier ?? [];
+    // Unavailable candidates never lift the barrier: the ledger keeps an unbroken hold.
+    const candidates = (await cycle.prepareCandidates())?.barrier ?? cycle.ledgerWorkflowBarrier();
     for (const key of this.#releasedBarriers.keys()) {
       if (!key.startsWith(`${cycle.baseSha}:`)) this.#releasedBarriers.delete(key);
     }

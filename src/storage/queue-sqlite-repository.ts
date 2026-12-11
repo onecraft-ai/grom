@@ -989,7 +989,19 @@ export class SqliteQueueRepository implements QueueRepository {
     readonly targetRef: string;
     readonly baseSha: string;
     readonly sinceMs: number;
-  }): QueueWorkflowBarrierHold[] {
+  }): {
+    readonly lastEvaluatedAtMs: number | null;
+    readonly holds: readonly QueueWorkflowBarrierHold[];
+  } {
+    const evaluated = this.#database
+      .prepare(
+        `SELECT max(started_at_ms) AS startedAtMs FROM poll_cycles
+         WHERE repository_id = ? AND target_ref = ? AND started_at_ms >= ?
+           AND json_extract(detail_json, '$.workflowBarrier.baseSha') = ?`,
+      )
+      .get(input.repositoryId, input.targetRef, input.sinceMs, input.baseSha) as {
+      startedAtMs: number | null;
+    };
     const rows = this.#database
       .prepare(
         `SELECT json_extract(held.value, '$.prNumber') AS prNumber,
@@ -1007,11 +1019,12 @@ export class SqliteQueueRepository implements QueueRepository {
       lastHeldAtMs: number;
     }[];
     // The coordinator wrote these details itself; anything malformed simply held nothing.
-    return rows.flatMap(({ prNumber, headSha, firstHeldAtMs, lastHeldAtMs }) =>
+    const holds = rows.flatMap(({ prNumber, headSha, firstHeldAtMs, lastHeldAtMs }) =>
       Number.isSafeInteger(prNumber) && typeof headSha === "string"
         ? [{ prNumber: prNumber as number, headSha, firstHeldAtMs, lastHeldAtMs }]
         : [],
     );
+    return { lastEvaluatedAtMs: evaluated.startedAtMs, holds };
   }
 
   lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {

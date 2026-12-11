@@ -155,6 +155,15 @@ speculativeQueueScenario("workflow_barrier_sticky_reviews");
 speculativeQueueScenario("workflow_barrier_sticky_permission");
 speculativeQueueScenario("workflow_barrier_sticky_ci");
 speculativeQueueScenario("workflow_barrier_unreadable_first");
+speculativeQueueScenario("workflow_barrier_no_revival");
+speculativeQueueScenario("workflow_barrier_matrix_closed");
+speculativeQueueScenario("workflow_barrier_matrix_retargeted");
+speculativeQueueScenario("workflow_barrier_matrix_unlabeled");
+speculativeQueueScenario("workflow_barrier_matrix_tip_moved");
+speculativeQueueScenario("workflow_barrier_matrix_mirror_unavailable");
+speculativeQueueScenario("workflow_barrier_matrix_pull_unreadable");
+speculativeQueueScenario("workflow_barrier_matrix_targeted_wake");
+speculativeQueueScenario("workflow_barrier_matrix_restart");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
 speculativeQueueScenario("hung");
@@ -498,6 +507,7 @@ test("fast-path skips merge_conflict and github_merge_blocked candidates, and sp
         requestWake: () => {},
         verifySpeculation: async () => true,
         holdWorkflowBarrier: () => {},
+        ledgerWorkflowBarrier: () => [],
       });
       const finished = repo.getBatch(repoKey, batchId)?.batch;
       assert.equal(finished?.state, "cancelled");
@@ -696,6 +706,7 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
       requestWake: () => {},
       verifySpeculation: async (checkBase: string) => checkBase === targetTip,
       holdWorkflowBarrier: () => {},
+      ledgerWorkflowBarrier: () => [],
       mirrorTransport: async () => ({ remote }),
       prepareCandidates: async () => ({
         paths: items,

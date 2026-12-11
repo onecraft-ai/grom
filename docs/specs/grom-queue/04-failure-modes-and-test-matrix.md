@@ -21,6 +21,27 @@
 | 15 | **Workflow changes without a workflow grant** | GitHub refuses ref updates that bring in `.github/workflows/` changes without `workflows` permission. `block` (default) refuses them with `workflow_permission_required` in canary and active. `isolated` (instance and repository) lands each alone in active mode on the fast path at its exact head, never in a speculative batch or on a `grom-queue/*` ref, with a per-landing token that must carry exactly `metadata: read`, `contents: write`, `workflows: write`; any other grant fails closed before the intent. While it is current, otherwise landable, approved on its exact head by a write holder, and waits only for its checks or its fast path, a `workflow_barrier` holds speculative landings, new batches, and other fast-path landings so it cannot starve behind them. It gets one `queue.speculation.maxWaitMs` window per PR and target tip, and only a refusal proving its head cannot land on that tip releases it. | Queue |
 | 16 | **Ref cleanup failure or restart** | Record the cleanup obligation before ref publication and clear it after verified deletion. Writable cycles retry pending cleanup for finished batches. Shadow and disabled cycles perform no GitHub writes. | Hosted speculation |
 
+### Workflow barrier cycle matrix
+
+Applies only in active mode with `queue.workflowChanges: isolated`. "Held" means: green speculative batches wait in `passed`, no batch starts, and the fast path is offered only to barrier members. Scenarios run through `speculativeQueueScenario` in `src/queue-active-runner.test.ts`.
+
+| Cycle state | Barrier | Others may land | Scenario |
+|---|---|---|---|
+| First hold: current tip, pending checks, readable positive admission | held | no | `workflow_barrier`, `workflow_barrier_batch` |
+| First hold with unreadable reviews, `block`, failed checks, behind, no write approval, mergeability pending | none | yes | `workflow_barrier_unreadable_first`, `_block`, `_failed`, `_behind`, `_unapproved`, `workflow_isolated_mixed` |
+| Unbroken hold; this cycle cannot read reviews, permissions, CI, or the pull request itself | held (`unreadable`) | no | `workflow_barrier_sticky_*`, `workflow_barrier_matrix_pull_unreadable` |
+| Unbroken hold; mirror or candidate preparation unavailable | held from the ledger | no | `workflow_barrier_matrix_mirror_unavailable` |
+| Unbroken hold; targeted wake without the barrier pull request | held (cached observation) | no | `workflow_barrier_matrix_targeted_wake` |
+| Unbroken hold; process restart | held (window and continuity from the ledger) | no | `workflow_barrier_matrix_restart`, `workflow_barrier_bound` |
+| Barrier pull request closed, retargeted, unlabeled, or approval revoked | released, never revived on unreadable facts on that tip | yes | `workflow_barrier_matrix_closed`, `_retargeted`, `_unlabeled`, `workflow_barrier_no_revival` |
+| Target tip moved externally | none on the new tip (pull request behind) | the stale batch is superseded | `workflow_barrier_matrix_tip_moved` |
+| New head of the same pull request | held in the same window | no | `workflow_barrier_moved` |
+| Window closed | expired | yes | `workflow_barrier_bound`, `workflow_barrier_moved` |
+| Own fast path refused definitely (missing approval, conflict, failed check, behind, exhausted attempts) | released | yes | `workflow_barrier_refused_*`, `workflow_barrier_exhausted` |
+| Own fast path refused transiently (unreadable approvals or ancestry, token unavailable, mergeability pending) | held | no | `workflow_barrier_transient_*` |
+| Barrier pull request green on the current tip | held until it lands on its own fast path | no | `workflow_barrier`, `workflow_barrier_batch` |
+| Landing receipt pending or another landing in flight | unchanged; the cycle lands nothing until reconciliation | no | existing receipt scenarios |
+
 ---
 
 ## 2. Verification Matrix (`node:test`)

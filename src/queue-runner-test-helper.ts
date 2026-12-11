@@ -102,6 +102,15 @@ const speculativeScenarios = [
   "workflow_barrier_sticky_permission",
   "workflow_barrier_sticky_ci",
   "workflow_barrier_unreadable_first",
+  "workflow_barrier_no_revival",
+  "workflow_barrier_matrix_closed",
+  "workflow_barrier_matrix_retargeted",
+  "workflow_barrier_matrix_unlabeled",
+  "workflow_barrier_matrix_tip_moved",
+  "workflow_barrier_matrix_mirror_unavailable",
+  "workflow_barrier_matrix_pull_unreadable",
+  "workflow_barrier_matrix_targeted_wake",
+  "workflow_barrier_matrix_restart",
   "unsupported_rule",
   "conflicting_suite",
   "hung",
@@ -265,6 +274,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         scenario.startsWith("workflow_barrier_refused") ||
         scenario.startsWith("workflow_barrier_transient") ||
         scenario.startsWith("workflow_barrier_sticky") ||
+        scenario.startsWith("workflow_barrier_matrix") ||
         scenario === "workflow_barrier_exhausted"
       ) {
         optedIn.delete(1);
@@ -277,6 +287,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     let failReviews = scenario === "workflow_barrier_unreadable_first";
     let failPermission = false;
     let failHeadChecks = false;
+    let failMirror = false;
+    const failPulls = new Set<number>();
+    const retargeted = new Set<number>();
     // Live landing reads that differ from what the poller observed.
     const landingMember = new Map<number, Partial<QueueLandingMemberState>>();
     if (scenario === "workflow_barrier_refused_approval") {
@@ -338,6 +351,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           );
         }
         const pull = /^\/pulls\/(\d+)$/u.exec(path);
+        if (pull !== null && failPulls.has(Number(pull[1]))) {
+          return Response.json({}, { status: 502 });
+        }
         if (pull !== null) {
           const number = Number(pull[1]);
           return Response.json({
@@ -349,7 +365,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             mergeable_state: fast ? "clean" : "behind",
             labels: optedIn.has(number) ? [{ name: "queue" }] : [],
             head: { sha: heads.get(number), repo: { id: repositoryId } },
-            base: { ref: "main", sha: await readRef(target), repo: { id: repositoryId } },
+            base: {
+              ref: retargeted.has(number) ? "release" : "main",
+              sha: await readRef(target),
+              repo: { id: repositoryId },
+            },
             merged_at: merged ? new Date(now).toISOString() : null,
             merge_commit_sha: merged ? await readRef(target) : null,
           });
@@ -560,6 +580,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         flight,
         mirrorTransport: async () => {
           mirrorReads++;
+          if (failMirror) throw new Error("Mirror transport is unavailable");
           return { remote };
         },
         recentClosedMs: 600_000,
@@ -915,7 +936,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           batchFor(only.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),
           [head2],
         );
-        assert.equal(cycleDetail().workflowBarrier, undefined);
+        const recorded = cycleDetail().workflowBarrier as { held?: unknown[] } | undefined;
+        assert.deepEqual(recorded?.held ?? [], []);
       };
       // While the hold lasts, nothing lands and no batch starts, and the held change says why.
       const holding = async (headSha: string) => {
@@ -975,6 +997,85 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           // The first hold on a tip needs readable, positive facts: unreadable reviews admit none.
           released(advancedBase);
           return;
+        case "workflow_barrier_matrix_closed":
+        case "workflow_barrier_matrix_retargeted":
+        case "workflow_barrier_matrix_unlabeled":
+        case "workflow_barrier_matrix_tip_moved":
+        case "workflow_barrier_matrix_mirror_unavailable":
+        case "workflow_barrier_matrix_pull_unreadable":
+        case "workflow_barrier_matrix_targeted_wake":
+        case "workflow_barrier_matrix_restart": {
+          // From a hold over a green batch, each row perturbs one fact for a cycle. A row either
+          // keeps the barrier (the batch stays `passed`, nothing lands) or definitely ends it.
+          const [testing] = publications;
+          assert.ok(testing);
+          optedIn.add(1);
+          checks.set(testing.afterOid, "success");
+          now += 1_000;
+          await cycle();
+          assert.deepEqual(
+            (cycleDetail().workflowBarrier as { held: { prNumber: number }[] }).held.map(
+              ({ prNumber }) => prNumber,
+            ),
+            [1],
+          );
+          assert.equal(batchFor(testing.afterOid)?.state, "passed");
+          let externalTip: string | undefined;
+          const row = scenario.slice("workflow_barrier_matrix_".length);
+          const holds = ["mirror_unavailable", "pull_unreadable", "targeted_wake", "restart"];
+          if (row === "closed") closedPulls.add(1);
+          if (row === "retargeted") retargeted.add(1);
+          if (row === "unlabeled") optedIn.delete(1);
+          if (row === "mirror_unavailable") failMirror = true;
+          if (row === "pull_unreadable") failPulls.add(1);
+          if (row === "tip_moved") {
+            await runGit(work, "commit", "--allow-empty", "-m", "external push");
+            externalTip = await runGit(work, "rev-parse", "HEAD");
+            await runGit(remote, "fetch", work, "+refs/heads/main:refs/heads/main");
+          }
+          if (row === "restart") {
+            await repository.close();
+            repository = await openQueueRepository(database);
+            pollCycles = observePollCycles();
+            runner = makeRunner();
+            failReviews = true;
+          }
+          now += 1_000;
+          await (row === "targeted_wake"
+            ? runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 }, undefined, {
+                subjectNumbers: [2],
+                hasAmbiguousEvent: false,
+              })
+            : cycle());
+          const heldNow = () =>
+            (
+              (cycleDetail().workflowBarrier as { held: { prNumber: number }[] } | undefined)
+                ?.held ?? []
+            ).map(({ prNumber }) => prNumber);
+          if (holds.includes(row)) {
+            assert.deepEqual(heldNow(), [1], row);
+            assert.equal(batchFor(testing.afterOid)?.state, "passed", row);
+            assert.equal(await readRef(target), advancedBase, row);
+            return;
+          }
+          assert.deepEqual(heldNow(), [], row);
+          if (externalTip !== undefined) {
+            // An external push moves the tip: the workflow change is behind, the batch stale.
+            assert.equal(await readRef(target), externalTip);
+            assert.deepEqual(writesFor(1).at(-1), "1:blocked:behind_base");
+            now += 1_000;
+            await cycle();
+            assert.equal(batchFor(testing.afterOid)?.state, "superseded");
+          } else {
+            assert.equal(await readRef(target), testing.afterOid, row);
+          }
+          // A released hold never comes back on unreadable facts alone.
+          failPulls.add(1);
+          now += 1_000;
+          await cycle();
+          assert.deepEqual(heldNow(), [], row);
+          return;
+        }
         case "workflow_barrier_sticky_reviews":
         case "workflow_barrier_sticky_permission":
         case "workflow_barrier_sticky_ci": {
@@ -1019,6 +1120,16 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           now += 1_000;
           await cycle();
           assert.equal(await readRef(target), testing.afterOid);
+          // Once released, unreadable facts alone never bring the hold back on that tip.
+          if (scenario === "workflow_barrier_sticky_ci") {
+            checks.set(head1, "pending");
+            failHeadChecks = true;
+          } else {
+            failReviews = true;
+          }
+          now += 1_000;
+          await cycle();
+          assert.deepEqual((cycleDetail().workflowBarrier as { held: unknown[] }).held, []);
           return;
         }
         case "workflow_barrier_transient_approvals":
@@ -1158,6 +1269,22 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           released(head1);
           return;
         }
+        case "workflow_barrier_no_revival": {
+          // A definite negative (the approval is gone) releases the hold and a batch starts.
+          writeApproved.delete(1);
+          now += 1_000;
+          await cycle();
+          assert.deepEqual((cycleDetail().workflowBarrier as { held: unknown[] }).held, []);
+          assert.equal(publications.length, 1);
+          // Unreadable reviews later never bring the released hold back on the same tip.
+          writeApproved.add(1);
+          failReviews = true;
+          now += 1_000;
+          await cycle();
+          assert.deepEqual((cycleDetail().workflowBarrier as { held: unknown[] }).held, []);
+          assert.equal(await readRef(target), advancedBase);
+          return;
+        }
         case "workflow_barrier_bound":
           // A restart-safe bound: the ledger's first holding cycle on this tip plus maxWaitMs.
           assert.equal(runner.wakeAtMs, barrierUntil);
@@ -1213,7 +1340,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     if (mixed) {
       // The workflow change waits for GitHub's mergeability: it holds nothing and never joins
       // a speculative batch.
-      assert.equal(cycleDetail().workflowBarrier, undefined);
+      assert.deepEqual(cycleDetail().workflowBarrier, { baseSha: advancedBase, held: [] });
       assert.equal(publications.length, 1);
       const [only] = publications;
       assert.ok(only);
