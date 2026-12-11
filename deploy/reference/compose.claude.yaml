@@ -10,7 +10,7 @@
 services:
   claude-image:
     profiles: ["claude"]
-    image: grom-claude:0.28.0
+    image: grom-claude:0.28.1
     build:
       context: ${GROM_CLAUDE_CONTEXT:?set GROM_CLAUDE_CONTEXT to your local GROM checkout path or https://github.com/onecraft-ai/grom.git#<40-char-sha>}
       dockerfile: docker/claude.Dockerfile
