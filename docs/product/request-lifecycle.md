@@ -21,6 +21,7 @@ Each command carries its own request identity (`request-<delivery id>`). Its out
 | Unauthorized actor | Request-local `confused` reaction; canonical status of trusted runs is never overwritten |
 | PR/Issue closed, draft, or revision changed | `rejected` before start or `cancelled` after admission |
 | Workflow disabled via exact-base or instance config (`review.enabled`, `triage.enabled`) | `rejected` receipt with `review_disabled` or `triage_disabled`; automatic events and ordinary comments end silently |
+| Stacked PR layer whose trunk merge base (its policy revision) cannot be resolved | `failed` with `stack_policy_base_unresolved` before any model call; no fallback to the lower layer's policy |
 | Provider failed pre-inference with proved zero usage | Same run hands off once to the other configured provider; routing switch stays in durable logs only |
 | Post-inference provider failure, coordinator quota, timeout, or validation failure | `failed` status/receipt without model retry |
 | Accepted command did not reach a run within 3 hours | Delivery terminates with `command_not_started`; request-local reaction to author, evidence in durable log |

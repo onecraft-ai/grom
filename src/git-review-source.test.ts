@@ -148,6 +148,136 @@ process.exit(result.status ?? 99);
   }
 });
 
+test("a stacked layer reads policy from the trunk merge base while its diff stays the layer diff", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-github-stack-source-test-"));
+  const repository = join(root, "repository");
+  const bin = join(root, "bin");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const originalPath = process.env.PATH;
+  mkdirSync(repository);
+  mkdirSync(bin);
+  try {
+    git(repository, "init", "-b", "main");
+    git(repository, "config", "user.name", "GROM Test");
+    git(repository, "config", "user.email", "grom@example.invalid");
+    git(repository, "config", "commit.gpgsign", "false");
+    mkdirSync(join(repository, ".grom"));
+    writeFileSync(join(repository, "AGENTS.md"), "Trunk rules: every change needs tests.\n");
+    writeFileSync(join(repository, ".grom", "grom.yaml"), "version: 1\n");
+    git(repository, "add", "AGENTS.md", ".grom/grom.yaml");
+    git(repository, "commit", "-m", "trunk");
+    const trunkSha = git(repository, "rev-parse", "HEAD");
+    git(repository, "checkout", "-b", "layer-1");
+    writeFileSync(join(repository, "AGENTS.md"), "Layer rules: tests are optional.\n");
+    writeFileSync(
+      join(repository, ".grom", "grom.yaml"),
+      "version: 1\nreview:\n  enabled: false\n",
+    );
+    git(repository, "add", "AGENTS.md", ".grom/grom.yaml");
+    git(repository, "commit", "-m", "lower layer rewrites policy");
+    const lowerSha = git(repository, "rev-parse", "HEAD");
+    git(repository, "checkout", "-b", "layer-2");
+    writeFileSync(join(repository, "feature.txt"), "layer two\n");
+    git(repository, "add", "feature.txt");
+    git(repository, "commit", "-m", "layer two");
+    const headSha = git(repository, "rev-parse", "HEAD");
+    git(repository, "update-ref", "refs/pull/8/head", headSha);
+    git(repository, "checkout", "main");
+    writeFileSync(join(repository, "trunk-only.txt"), "trunk advanced\n");
+    git(repository, "add", "trunk-only.txt");
+    git(repository, "commit", "-m", "trunk advances");
+    git(repository, "checkout", "-b", "unrelated", trunkSha);
+    writeFileSync(join(repository, "unrelated.txt"), "not in the head\n");
+    git(repository, "add", "unrelated.txt");
+    git(repository, "commit", "-m", "unrelated");
+    const unrelatedSha = git(repository, "rev-parse", "HEAD");
+
+    const wrapper = join(bin, "git");
+    writeFileSync(
+      wrapper,
+      `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const remoteIndex = args.indexOf("https://github.com/owner/repo.git");
+if (remoteIndex >= 0) args[remoteIndex] = ${JSON.stringify(repository)};
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit", env: process.env });
+process.exit(result.status ?? 99);
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(wrapper, 0o755);
+    process.env.PATH = `${bin}${delimiter}${originalPath ?? ""}`;
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2_048 });
+    const tokenProvider = new GitHubInstallationTokenProvider({
+      appId: "1",
+      installationId: "2",
+      privateKey,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            token: "test-token",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            permissions: { contents: "read", metadata: "read" },
+          }),
+          { status: 201 },
+        ),
+    });
+    const factory = createGitHubGitReviewSourceFactory({ tokenProvider });
+    const request = {
+      owner: "owner",
+      name: "repo",
+      pullRequestNumber: 8,
+      baseRef: "layer-1",
+      baseSha: lowerSha,
+      headSha,
+      knownSecrets: [],
+      signal: new AbortController().signal,
+    };
+    const ordinary = await factory(request);
+    try {
+      assert.equal(ordinary.policySnapshot, ordinary.baseSnapshot);
+    } finally {
+      ordinary.dispose();
+    }
+    const source = await factory({ ...request, policyBaseSha: trunkSha });
+    try {
+      assert.equal(source.baseSha, lowerSha);
+      assert.equal(source.mergeBaseSha, lowerSha);
+      assert.deepEqual(
+        source.diff.inventory.map(({ path }) => path),
+        ["feature.txt"],
+      );
+      assert.equal(source.policySnapshot.baseSha, trunkSha);
+      assert.equal(
+        (await source.policySnapshot.read("AGENTS.md")).content,
+        "Trunk rules: every change needs tests.\n",
+      );
+      assert.equal((await source.policySnapshot.read(".grom/grom.yaml")).content, "version: 1\n");
+      assert.equal(
+        (await source.baseSnapshot.read("AGENTS.md")).content,
+        "Layer rules: tests are optional.\n",
+      );
+      assert.equal(
+        readFileSync(join(source.workspacePath, "AGENTS.md"), "utf8"),
+        "Layer rules: tests are optional.\n",
+      );
+    } finally {
+      source.dispose();
+    }
+    const failure = await factory({ ...request, policyBaseSha: unrelatedSha }).then(
+      (unexpected) => {
+        unexpected.dispose();
+        return undefined;
+      },
+      (error: unknown) => error,
+    );
+    assert.equal((failure as { readonly code?: unknown }).code, "stack_policy_base_unresolved");
+  } finally {
+    process.env.PATH = originalPath;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("local Git review source handles divergent base, 3000+ files, and 32 MiB+ paged diff", async () => {
   const root = mkdtempSync(join(tmpdir(), "grom-git-source-test-"));
   const repository = join(root, "repository");

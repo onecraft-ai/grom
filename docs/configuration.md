@@ -4,7 +4,7 @@ GROM resolves configuration by merging three layers in order of authority:
 
 1. **Built-in defaults** (`src/grom-config.ts`)
 2. **Instance configuration** (`GROM_CONFIG_PATH`, owned by the self-hosting operator)
-3. **Repository configuration** (`.grom/grom.yaml` read strictly from the **exact base SHA** of the PR or default branch for issues)
+3. **Repository configuration** (`.grom/grom.yaml` read strictly from the **exact base SHA** of the PR or default branch for issues; for a GitHub stacked PR above the bottom layer, from the merge base of the stack trunk and the PR head)
 
 ## Four-Layer Limit Model
 
