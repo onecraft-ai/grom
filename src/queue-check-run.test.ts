@@ -147,6 +147,24 @@ test("queue check run payloads are deterministic for every state", () => {
   );
 });
 
+test("queue check run names the isolated workflow landing path and the landed head", () => {
+  const landed = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 42,
+    headSha: head,
+    state: "landed",
+    reasonCode: "workflow_isolated",
+  });
+  assert.equal(landed.conclusion, "success");
+  assert.ok(
+    landed.output.summary.startsWith(
+      `Pull request #42 at \`${head}\` was landed by the merge queue.\n\nReason: \`workflow_isolated\`.\n\n`,
+    ),
+    landed.output.summary,
+  );
+  assert.match(landed.output.summary, /changes `\.github\/workflows\/`/u);
+});
+
 test("queue check run explains the outcome of a failed-singleton confirmation", () => {
   const target = { repositoryId: "20002", prNumber: 42, headSha: head };
   const confirming = buildQueueCheckRun({

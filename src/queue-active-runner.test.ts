@@ -130,6 +130,10 @@ speculativeQueueScenario("fast_land");
 speculativeQueueScenario("fast_opt_out");
 speculativeQueueScenario("speculative_opt_out");
 speculativeQueueScenario("workflow");
+speculativeQueueScenario("workflow_isolated");
+speculativeQueueScenario("workflow_isolated_behind");
+speculativeQueueScenario("workflow_isolated_canary");
+speculativeQueueScenario("workflow_isolated_mixed");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
 speculativeQueueScenario("hung");
@@ -670,7 +674,7 @@ test("active 2-deep pipeline lands A then promotes and lands AB with fresh CAS",
       requestWake: () => {},
       verifySpeculation: async (checkBase: string) => checkBase === targetTip,
       mirrorTransport: async () => ({ remote }),
-      prepareCandidates: async () => ({ paths: items, candidates: items }),
+      prepareCandidates: async () => ({ paths: items, candidates: items, isolated: [] }),
     };
   };
 

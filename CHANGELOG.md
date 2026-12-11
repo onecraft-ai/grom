@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Opt-in isolated landing for pull requests that change `.github/workflows/` (#219):**
+  - Added `queue.workflowChanges: block | isolated` (default `block`, which keeps today's `workflow_permission_required` refusal unchanged). `isolated` applies only when both the instance and the repository's exact-base `.grom/grom.yaml` set it.
+  - With `isolated`, active mode keeps workflow changes out of lanes, speculative batches, and `grom-queue/*` refs, and lands each one alone on the existing single-PR fast path at its exact head (live re-verification, durable outbox intent, one non-force compare-and-swap). A workflow change that is behind the target is blocked with `behind_base` until the author updates the branch. Canary mode still blocks workflow changes.
+  - The one landing ref update uses a new `QueueWorkflowLandingTokenProvider`. Each landing mints a fresh repository-scoped token with exactly `metadata: read`, `contents: write`, and `workflows: write`, and the token is never cached. Any other grant ends the landing as `not_ready: workflow_permission_unavailable` before an intent is recorded. The regular landing token and the App manifest still carry no workflow grant.
+  - `grom doctor` requires the installation's `workflows: write` permission only when the instance sets `queue.workflowChanges: isolated`. The outbox payload, the `queue.landing` log event (`landingPath`, `exactHead`), and the landed `grom/queue` Check Run name the `workflow_isolated` path with the landed head.
+
 ## [0.27.1] - 2026-12-10
 
 ### Fixed

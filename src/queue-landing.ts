@@ -32,6 +32,7 @@ import {
 import type { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
 import { type QueueBatchState, shadowQueueAttemptKind } from "./queue-state-machine.js";
+import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import {
   type QueueBatchComposition,
   type QueueOutboxRecord,
@@ -52,6 +53,24 @@ const ephemeralRefPrefix = "refs/heads/grom-queue/";
 // Live re-verification reads go through the separate read-only Queue poller token.
 const queueLandingTokenPermissions = { metadata: "read", contents: "write" } as const;
 
+// GitHub refuses ref updates that bring in `.github/workflows/` changes without the `workflows`
+// permission. Only an isolated workflow landing holds this token, for its one ref update.
+const queueWorkflowLandingTokenPermissions = {
+  metadata: "read",
+  contents: "write",
+  workflows: "write",
+} as const;
+
+function sameGrants(
+  granted: Readonly<Record<string, string>>,
+  expected: Readonly<Record<string, string>>,
+): boolean {
+  return (
+    JSON.stringify(Object.entries(granted).sort()) ===
+    JSON.stringify(Object.entries(expected).sort())
+  );
+}
+
 export class QueueLandingTokenRejected extends Error {
   constructor() {
     super("GitHub did not grant the exact narrowed Queue landing token");
@@ -59,17 +78,19 @@ export class QueueLandingTokenRejected extends Error {
   }
 }
 
+interface QueueLandingTokenOptions {
+  readonly appId: string;
+  readonly installationId: string;
+  readonly privateKey: KeyLike;
+  readonly repositoryId: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly nowMs?: () => number;
+}
+
 export class QueueLandingTokenProvider {
   readonly #provider: GitHubInstallationTokenProvider;
 
-  constructor(options: {
-    readonly appId: string;
-    readonly installationId: string;
-    readonly privateKey: KeyLike;
-    readonly repositoryId: string;
-    readonly fetch?: typeof globalThis.fetch;
-    readonly nowMs?: () => number;
-  }) {
+  constructor(options: QueueLandingTokenOptions) {
     this.#provider = new GitHubInstallationTokenProvider({
       repositoryIds: [options.repositoryId],
       permissions: queueLandingTokenPermissions,
@@ -84,9 +105,43 @@ export class QueueLandingTokenProvider {
   // GitHub may grant less than requested; anything other than the exact narrowed set fails closed.
   async token(): Promise<string> {
     const { token, permissions } = await this.#provider.getToken();
-    const granted = JSON.stringify(Object.entries(permissions).sort());
-    const expected = JSON.stringify(Object.entries(queueLandingTokenPermissions).sort());
-    if (granted !== expected) throw new QueueLandingTokenRejected();
+    if (!sameGrants(permissions, queueLandingTokenPermissions)) {
+      throw new QueueLandingTokenRejected();
+    }
+    return token;
+  }
+}
+
+export class QueueWorkflowLandingTokenRejected extends Error {
+  constructor() {
+    super("GitHub did not grant the exact Queue workflow landing token");
+    this.name = "QueueWorkflowLandingTokenRejected";
+  }
+}
+
+export class QueueWorkflowLandingTokenProvider {
+  readonly #options: QueueLandingTokenOptions;
+
+  constructor(options: QueueLandingTokenOptions) {
+    this.#options = options;
+  }
+
+  // Minted for one landing and never cached, so the workflow grant outlives no ref update. GitHub
+  // may grant less than requested; anything other than the exact set fails closed.
+  async token(): Promise<string> {
+    const options = this.#options;
+    const { token, permissions } = await new GitHubInstallationTokenProvider({
+      repositoryIds: [options.repositoryId],
+      permissions: queueWorkflowLandingTokenPermissions,
+      appId: options.appId,
+      installationId: options.installationId,
+      privateKey: options.privateKey,
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+    }).getToken();
+    if (!sameGrants(permissions, queueWorkflowLandingTokenPermissions)) {
+      throw new QueueWorkflowLandingTokenRejected();
+    }
     return token;
   }
 }
@@ -581,6 +636,8 @@ export interface QueueLandingRequest {
   readonly candidateSha: string;
   readonly mode: QueueLandingMode;
   readonly members: readonly QueueLandingMember[];
+  // Set by the planner for a fast-path landing of a workflow change kept out of speculation.
+  readonly path?: typeof queueWorkflowIsolatedPath;
 }
 
 export type QueueLandingOutcome =
@@ -626,7 +683,9 @@ export type QueueLandingOutcome =
         | "approvals_unreadable"
         | "candidate_not_fast_forward"
         | "ancestry_unreadable"
-        | "mergeability_pending";
+        | "mergeability_pending"
+        // The workflow landing token could not be minted with exactly its grants.
+        | "workflow_permission_unavailable";
     }
   | {
       readonly status: "checks_unsatisfied";
@@ -707,15 +766,17 @@ export interface QueueLanderOptions {
   readonly ledger: QueueLandingLedger;
   readonly transport: QueueRefTransport;
   readonly observer: QueueLandingObserver;
-  readonly verifyAuthority: (
-    request: QueueLandingRequest,
-  ) => Promise<
+  readonly verifyAuthority: (request: QueueLandingRequest) => Promise<
     | "verified"
+    // Verified as an isolated workflow landing; see `queueLandingWriteAuthority`.
+    | "verified_workflow_isolated"
     | "not_opted_in"
     | "landing_authority_unavailable"
     | "workflow_permission_required"
     | "changed_paths_unreadable"
   >;
+  // Mints a fresh workflow landing token and returns a writer for exactly one ref update.
+  readonly openWorkflowLanding?: () => Promise<Pick<QueueRefTransport, "updateRef">>;
   readonly now?: () => number;
 }
 
@@ -738,7 +799,9 @@ function assertLandingRequest(request: QueueLandingRequest): string {
       ({ prNumber, headSha }) =>
         !Number.isSafeInteger(prNumber) || prNumber < 1 || !isQueueGitOid(headSha),
     ) ||
-    !Object.values<string>(queueLandingModes).includes(request.mode)
+    !Object.values<string>(queueLandingModes).includes(request.mode) ||
+    (request.path !== undefined &&
+      (request.path !== queueWorkflowIsolatedPath || request.mode !== queueLandingModes.fastPath))
   ) {
     throw new Error("Invalid queue landing request");
   }
@@ -759,6 +822,7 @@ export class QueueLander {
   readonly #transport: QueueRefTransport;
   readonly #observer: QueueLandingObserver;
   readonly #verifyAuthority: QueueLanderOptions["verifyAuthority"];
+  readonly #openWorkflowLanding: QueueLanderOptions["openWorkflowLanding"];
   readonly #now: () => number;
 
   constructor(options: QueueLanderOptions) {
@@ -767,6 +831,7 @@ export class QueueLander {
     this.#transport = options.transport;
     this.#observer = options.observer;
     this.#verifyAuthority = options.verifyAuthority;
+    this.#openWorkflowLanding = options.openWorkflowLanding;
     this.#now = options.now ?? Date.now;
   }
 
@@ -831,6 +896,7 @@ export class QueueLander {
       newSha: request.candidateSha,
       payloadJson: JSON.stringify({
         mode: request.mode,
+        ...(request.path === undefined ? {} : { path: request.path }),
         members: request.members.map(({ prNumber, headSha }) => ({ prNumber, headSha })),
       }),
     };
@@ -861,9 +927,30 @@ export class QueueLander {
     if (refusal !== null) return refusal;
     const authority = await this.#verifyAuthority(request);
     if (authority === "not_opted_in") return { status: "superseded", reason: authority };
-    if (authority === "workflow_permission_required")
-      return { status: "blocked", reason: authority };
-    if (authority !== "verified") return { status: "not_ready", reason: authority };
+    const isolated = request.path === queueWorkflowIsolatedPath;
+    // A workflow change that was not planned as an isolated landing never gets the workflow write.
+    if (
+      authority === "workflow_permission_required" ||
+      (authority === "verified_workflow_isolated" && !isolated)
+    ) {
+      return { status: "blocked", reason: "workflow_permission_required" };
+    }
+    if (authority === "verified" && isolated) {
+      return { status: "not_ready", reason: "landing_authority_unavailable" };
+    }
+    if (authority !== "verified" && authority !== "verified_workflow_isolated") {
+      return { status: "not_ready", reason: authority };
+    }
+    let writer: Pick<QueueRefTransport, "updateRef"> = this.#transport;
+    if (authority === "verified_workflow_isolated") {
+      // The token is minted before the intent, so a refused or narrower grant records nothing.
+      try {
+        if (this.#openWorkflowLanding === undefined) throw new QueueWorkflowLandingTokenRejected();
+        writer = await this.#openWorkflowLanding();
+      } catch {
+        return { status: "not_ready", reason: "workflow_permission_unavailable" };
+      }
+    }
 
     const recorded = this.#ledger.recordOutboxIntent({ ...plan, createdAtMs: this.#now() });
     const intent = recorded.record;
@@ -874,7 +961,7 @@ export class QueueLander {
 
     let result: QueueRefUpdateResult;
     try {
-      result = await this.#transport.updateRef({
+      result = await writer.updateRef({
         ref: targetRef,
         beforeOid: request.baseSha,
         afterOid: request.candidateSha,

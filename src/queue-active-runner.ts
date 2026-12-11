@@ -4,6 +4,7 @@ import { planQueueBatch } from "./queue-policy.js";
 import type { QueueCandidateInLane, QueueModeCycle, QueueModeRunner } from "./queue-runner.js";
 import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
 import type { QueueReason } from "./queue-state-machine.js";
+import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import {
   type QueueBatchComposition,
   type QueueRepository,
@@ -13,9 +14,12 @@ import {
 
 type ActiveLander = Pick<QueueLander, "selectFastPath" | "land">;
 
+type LandingPath = typeof queueWorkflowIsolatedPath;
+
 interface FastPathAttempt {
   readonly prNumber?: number;
   readonly outcome?: QueueLandingOutcome;
+  readonly path?: LandingPath;
   readonly skipped: readonly { readonly prNumber: number; readonly reason: string }[];
 }
 
@@ -88,7 +92,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       readonly signal?: AbortSignal;
       readonly lander: ActiveLander;
       readonly speculation: QueueSpeculation;
-      readonly onLanding?: (outcome: QueueLandingOutcome) => void;
+      readonly onLanding?: (outcome: QueueLandingOutcome, path?: LandingPath) => void;
     },
   ) {}
 
@@ -99,8 +103,12 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
   async advance(cycle: QueueModeCycle): Promise<void> {
     const prepared = await cycle.prepareCandidates();
     if (prepared === null) return;
+    // Isolated workflow changes compete for the fast path with every other candidate, but only
+    // there: speculation reads `prepared.paths`, which never contains them.
+    const fastPathCandidates = [...prepared.candidates, ...prepared.isolated];
+    const isolated = new Set(prepared.isolated.map(({ id }) => id));
     const landed = await cycle.attemptRead("landing", () =>
-      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs, {
+      this.#landFastPath(cycle.baseSha, fastPathCandidates, isolated, cycle.startedAtMs, {
         agingStepMs: cycle.policy.batch.agingStepMs,
         maxBypass: cycle.policy.batch.maxBypass,
         fastPathAttempts: cycle.policy.landing.fastPathAttempts,
@@ -207,6 +215,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
   async #landFastPath(
     baseSha: string,
     candidates: readonly QueueCandidateInLane[],
+    isolated: ReadonlySet<string>,
     nowMs: number,
     policy: {
       readonly agingStepMs: number;
@@ -233,6 +242,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
         continue;
       }
       const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
+      const path = isolated.has(member.id) ? queueWorkflowIsolatedPath : undefined;
       if (member.fastPathAllowed === false) {
         skipped.push({ prNumber: member.prNumber, reason: "mergeability_pending" });
         continue;
@@ -251,10 +261,18 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
         candidateSha: selection.candidateSha,
         mode: queueLandingModes.fastPath,
         members,
+        ...(path === undefined ? {} : { path }),
       });
-      onLanding?.(outcome);
+      onLanding?.(outcome, path);
       const own = candidateRefusal(outcome);
-      if (own === null) return { prNumber: member.prNumber, outcome, skipped };
+      if (own === null) {
+        return {
+          prNumber: member.prNumber,
+          outcome,
+          ...(path === undefined ? {} : { path }),
+          skipped,
+        };
+      }
       skipped.push({ prNumber: member.prNumber, reason: own });
     }
     return { skipped };

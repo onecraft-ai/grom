@@ -334,30 +334,50 @@ test("content write permission belongs to the own-thread resolution and queue la
     "src/queue-landing.ts",
     "src/serve.ts",
   ]);
-  // Active-mode landing (Constitution §8) holds the only other runtime write token: one
-  // repository-scoped provider whose narrowed permission set is used nowhere else.
+  // Active-mode landing (Constitution §8) holds the only other runtime write tokens: the queue
+  // landing token, and the workflow landing token used only for an isolated workflow landing.
+  // Each is a repository-scoped provider whose narrowed permission set is used nowhere else.
   const landing = readFileSync("src/queue-landing.ts", "utf8");
-  assert.equal(landing.split('contents: "write"').length, 2);
+  assert.equal(landing.split('contents: "write"').length, 3);
   assert.match(
     landing,
     /\nconst queueLandingTokenPermissions = \{ metadata: "read", contents: "write" \} as const;\n/u,
   );
-  assert.equal(landing.split("new GitHubInstallationTokenProvider(").length, 2);
-  const landingProviderStart = landing.indexOf("export class QueueLandingTokenProvider ");
-  const landingProvider = landing.slice(
-    landingProviderStart,
-    landing.indexOf("\nexport ", landingProviderStart + 1),
-  );
-  assert.ok(landingProviderStart > 0);
   assert.match(
-    landingProvider,
-    /new GitHubInstallationTokenProvider\(\{\s*repositoryIds: \[options\.repositoryId\],\s*permissions: queueLandingTokenPermissions,/u,
+    landing,
+    /\nconst queueWorkflowLandingTokenPermissions = \{\s*metadata: "read",\s*contents: "write",\s*workflows: "write",\s*\} as const;\n/u,
   );
-  assert.equal(
-    landing.split("queueLandingTokenPermissions").length -
-      landingProvider.split("queueLandingTokenPermissions").length,
-    1,
-  );
+  assert.equal(landing.split("new GitHubInstallationTokenProvider(").length, 3);
+  for (const [providerClass, permissions] of [
+    ["QueueLandingTokenProvider", "queueLandingTokenPermissions"],
+    ["QueueWorkflowLandingTokenProvider", "queueWorkflowLandingTokenPermissions"],
+  ] as const) {
+    const providerStart = landing.indexOf(`export class ${providerClass} `);
+    const provider = landing.slice(providerStart, landing.indexOf("\nexport ", providerStart + 1));
+    assert.ok(providerStart > 0, providerClass);
+    assert.equal(provider.split("new GitHubInstallationTokenProvider(").length, 2, providerClass);
+    assert.match(
+      provider,
+      new RegExp(
+        `new GitHubInstallationTokenProvider\\(\\{\\s*repositoryIds: \\[options\\.repositoryId\\],\\s*permissions: ${permissions},`,
+        "u",
+      ),
+    );
+    assert.equal(
+      landing.split(new RegExp(`\\b${permissions}\\b`, "u")).length -
+        provider.split(new RegExp(`\\b${permissions}\\b`, "u")).length,
+      1,
+      permissions,
+    );
+  }
+  // The workflow grant is requested by the workflow landing token alone: no other runtime token,
+  // and not the App manifest, which keeps it an opt-in permission checked by `grom doctor`.
+  const workflowGrants = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => /\bworkflows"?:\s*"(?:read|write)"/u.test(readFileSync(path, "utf8")))
+    .map((path) => relative(".", path));
+  assert.deepEqual(workflowGrants, ["src/queue-landing.ts"]);
+  assert.equal(landing.split(/\bworkflows:\s*"write"/u).length, 2);
   const operator = readFileSync("src/operator.ts", "utf8");
   assert.equal(operator.split('contents: "write"').length, 2);
   assert.match(operator, /requiredPermissions[^}]+contents: "write"/u);
@@ -383,6 +403,7 @@ test("content write permission belongs to the own-thread resolution and queue la
   assert.equal(manifest.split("githubAppManifestPermissions").length, 3);
   assert.match(manifest, /default_permissions: \{ \.\.\.githubAppManifestPermissions \}/u);
   assert.equal(manifest.includes("GitHubInstallationTokenProvider"), false);
+  assert.equal(manifest.includes("workflows"), false);
   assert.doesNotMatch(manifest, /from "\.\/github-app\.js"|import\("\.\/github-app\.js"\)/u);
   assert.equal(manifest.includes("access_tokens"), false);
   assert.doesNotMatch(manifest, /authorization/iu);
@@ -1457,7 +1478,7 @@ test("queue write capabilities are constructed only at runtime startup", () => {
   );
   for (const [pattern, owner] of [
     [
-      /\bnew\s+(?:QueueLander|QueueEphemeralRefPublisher|QueueLandingTokenProvider|GitHubQueueRefTransport)\s*\(/u,
+      /\bnew\s+(?:QueueLander|QueueEphemeralRefPublisher|QueueLandingTokenProvider|QueueWorkflowLandingTokenProvider|GitHubQueueRefTransport)\s*\(/u,
       "src/queue-runtime.ts",
     ],
     [/\.\s*(?:land|selectFastPath)\s*\(/u, "src/queue-active-runner.ts"],

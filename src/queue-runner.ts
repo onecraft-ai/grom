@@ -55,6 +55,11 @@ import {
   terminalQueueItemStates,
 } from "./queue-state-machine.js";
 import {
+  queueLandingWriteAuthority,
+  queueWorkflowIsolatedPath,
+  touchesQueueWorkflows,
+} from "./queue-workflow-landing.js";
+import {
   type QueueBatchComposition,
   queueDeliveryDispositions,
   queueLandingIntentId,
@@ -81,6 +86,9 @@ export interface PreparedCandidates {
   readonly paths: readonly (QueueItemRecord & {
     readonly changedPaths: readonly string[] | null;
   })[];
+  // Workflow changes under `queue.workflowChanges: isolated` in active mode. They may land only
+  // alone on the fast path, so they are never part of `candidates` or `paths` for speculation.
+  readonly isolated: readonly QueueCandidateInLane[];
 }
 
 export interface QueueModeCycle {
@@ -118,12 +126,7 @@ type QueueModes = { readonly [K in QueueModeName]?: QueueModeRunner & { readonly
 };
 
 const workflowBlocked = { status: "blocked", reason: "workflow_permission_required" } as const;
-
-function touchesWorkflow(paths: readonly string[]): boolean {
-  return paths.some(
-    (path) => path === ".github/workflows" || path.startsWith(".github/workflows/"),
-  );
-}
+const workflowBehindBase = { status: "blocked", reason: "behind_base" } as const;
 
 const confirmedFailure = { status: "blocked", reason: "singleton_failure_confirmed" } as const;
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
@@ -456,16 +459,29 @@ export class QueueRunner {
     const { mirror, repository, signal, targetRef } = this.options;
     if (request.targetBranch !== targetRef) return "landing_authority_unavailable";
 
+    let touchesWorkflows = false;
     for (const head of new Set([
       request.candidateSha,
       ...request.members.map(({ headSha }) => headSha),
     ])) {
       const paths = await mirror.changedPaths(request.baseSha, head, signal);
       if (paths === null) return "changed_paths_unreadable";
-      if (touchesWorkflow(paths)) return "workflow_permission_required";
+      if (touchesQueueWorkflows(paths)) {
+        if (request.path !== queueWorkflowIsolatedPath) return "workflow_permission_required";
+        touchesWorkflows = true;
+        break;
+      }
     }
 
     const policy = await this.#livePolicy(request.baseSha);
+    const write = queueLandingWriteAuthority({
+      workflowChanges: policy?.workflowChanges ?? "block",
+      touchesWorkflows,
+      request,
+    });
+    if (write === "refused") {
+      return touchesWorkflows ? "workflow_permission_required" : "landing_authority_unavailable";
+    }
     if (!policy?.enabled || policy.mode !== "active") return "landing_authority_unavailable";
     for (const member of request.members) {
       if (!(await this.#verifyMember(member, policy, true, request.mode))) {
@@ -486,7 +502,7 @@ export class QueueRunner {
     ) {
       return "landing_authority_unavailable";
     }
-    return "verified";
+    return write === "workflow" ? "verified_workflow_isolated" : "verified";
   }
 
   async #verifySpeculation(
@@ -620,6 +636,7 @@ export class QueueRunner {
         const landedBatch = snapshot.batches.get(receipt.batchId);
         const flake =
           landedBatch !== undefined && this.#confirmedBatchId(landedBatch, snapshot) !== null;
+        const isolated = object(payload).path === queueWorkflowIsolatedPath;
         let published = true;
         for (const value of members) {
           const member = object(value);
@@ -628,7 +645,11 @@ export class QueueRunner {
             repositoryId: this.#repositoryId,
             prNumber: id(member.prNumber),
             headSha: sha(member.headSha),
-            ...(flake ? { reasonCode: "flake_confirmed" } : {}),
+            ...(flake
+              ? { reasonCode: "flake_confirmed" }
+              : isolated
+                ? { reasonCode: queueWorkflowIsolatedPath }
+                : {}),
             verify: async () => {
               const live = await this.#livePolicy();
               return live !== null && queueCheckRunsAllowed(live);
@@ -1333,18 +1354,44 @@ export class QueueRunner {
       return null;
     }
     const paths = [];
+    const isolated: QueueCandidateInLane[] = [];
     const pulls = new Map([...observations.keys()].map((pull) => [pull.prNumber, pull]));
+    const block = async (prNumber: number, readiness: Readiness) => {
+      const pull = pulls.get(prNumber);
+      if (pull !== undefined) {
+        observations.set(pull, readiness);
+        await this.#snapshot(pull, readiness, detail);
+      }
+    };
     for (const item of queued) {
       const changedPaths = await mirror.changedPaths(base, item.headSha, signal);
       if (policy.mode !== "shadow" && changedPaths === null) {
         coverageGaps.add("changed_paths");
         continue;
       }
-      if (policy.mode !== "shadow" && changedPaths !== null && touchesWorkflow(changedPaths)) {
-        const pull = pulls.get(item.prNumber);
-        if (pull !== undefined) {
-          observations.set(pull, workflowBlocked);
-          await this.#snapshot(pull, workflowBlocked, detail);
+      if (
+        policy.mode !== "shadow" &&
+        changedPaths !== null &&
+        touchesQueueWorkflows(changedPaths)
+      ) {
+        if (policy.mode !== "active" || policy.workflowChanges !== "isolated") {
+          await block(item.prNumber, workflowBlocked);
+          continue;
+        }
+        // An isolated workflow change lands only at its own exact head, so the queue never
+        // rebuilds it on a newer base: the author updates the branch instead.
+        const current = await mirror.contains(item.headSha, base, signal);
+        if (current === null) {
+          coverageGaps.add("changed_paths");
+        } else if (!current) {
+          await block(item.prNumber, workflowBehindBase);
+        } else {
+          isolated.push({
+            ...item,
+            barrier: true,
+            cohortLane: queueWorkflowIsolatedPath,
+            fastPathAllowed: pulls.get(item.prNumber)?.mergeable === true,
+          });
         }
         continue;
       }
@@ -1371,6 +1418,7 @@ export class QueueRunner {
         fastPathAllowed: pulls.get(item.prNumber)?.mergeable === true,
       })),
     );
-    return { candidates, paths };
+    if (isolated.length > 0) detail.workflowIsolated = isolated.map(({ prNumber }) => prNumber);
+    return { candidates, paths, isolated };
   }
 }

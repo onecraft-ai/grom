@@ -77,6 +77,10 @@ const speculativeScenarios = [
   "fast_opt_out",
   "speculative_opt_out",
   "workflow",
+  "workflow_isolated",
+  "workflow_isolated_behind",
+  "workflow_isolated_canary",
+  "workflow_isolated_mixed",
   "unsupported_rule",
   "conflicting_suite",
   "hung",
@@ -136,7 +140,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     await runGit(work, "init", "--initial-branch=main");
     await runGit(work, "commit", "--allow-empty", "-m", "base");
     const base = await runGit(work, "rev-parse", "HEAD");
-    const fast = scenario === "fast_land" || scenario === "fast_opt_out" || scenario === "workflow";
+    const workflow = scenario.startsWith("workflow");
+    // Both the instance and the repository opt in to isolated workflow landings.
+    const isolatedWorkflows = scenario.startsWith("workflow_isolated");
+    const mixed = scenario === "workflow_isolated_mixed";
+    const fast = scenario === "fast_land" || scenario === "fast_opt_out" || (workflow && !mixed);
     const largeBatch = scenario === "bisect_eight";
     const pipeline = scenario.startsWith("pipeline_");
     // Singleton batches with the failed-singleton confirmation opted in.
@@ -146,7 +154,11 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
     for (let number = 1; number <= prCount; number++) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
       const directory =
-        scenario === "workflow" ? ".github/workflows" : pipeline ? `src/lane-${number}` : "src";
+        workflow && (!mixed || number === 1)
+          ? ".github/workflows"
+          : pipeline
+            ? `src/lane-${number}`
+            : "src";
       await mkdir(join(work, directory), { recursive: true });
       await writeFile(join(work, directory, `feature-${number}.txt`), `pull ${number}\n`);
       await runGit(work, "add", ".");
@@ -154,8 +166,16 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       heads.set(number, await runGit(work, "rev-parse", "HEAD"));
     }
     await runGit(work, "switch", "main");
-    if (!fast) await runGit(work, "commit", "--allow-empty", "-m", "new base");
+    if (!fast || scenario === "workflow_isolated_behind") {
+      await runGit(work, "commit", "--allow-empty", "-m", "new base");
+    }
     const advancedBase = await runGit(work, "rev-parse", "HEAD");
+    if (mixed) {
+      // The workflow change is current with the base, so only its own fast path may land it.
+      await runGit(work, "rebase", "--quiet", "main", "pull-1");
+      heads.set(1, await runGit(work, "rev-parse", "HEAD"));
+      await runGit(work, "switch", "main");
+    }
     await runGit(work, "clone", "--bare", ".", remote);
     const target = "refs/heads/main";
     const zero = "0".repeat(40);
@@ -259,7 +279,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             number,
             state: merged ? "closed" : "open",
             draft: false,
-            mergeable: true,
+            // GitHub has not computed mergeability for the mixed scenario's workflow change yet.
+            mergeable: mixed && number === 1 ? null : true,
             mergeable_state: fast ? "clean" : "behind",
             labels: optedIn.has(number) ? [{ name: "queue" }] : [],
             head: { sha: heads.get(number), repo: { id: repositoryId } },
@@ -334,6 +355,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       },
     });
     const observer = createGitHubQueueLandingObserver(api, repoPath);
+    const workflowWrites: QueueRefUpdate[] = [];
     let runner: QueueRunner;
     let landingChecks = 0;
     const createLander = () =>
@@ -383,12 +405,17 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         },
         now: () => now,
         verifyAuthority: (request) => runner.verifyLandingAuthority(request),
+        openWorkflowLanding: async () => ({
+          updateRef: (update) => {
+            workflowWrites.push(update);
+            return transport.updateRef(update);
+          },
+        }),
       });
     const checkWrites: string[] = [];
     const landedHeads: string[] = [];
     const checkRuns = new QueueCheckRunSync(async ({ prNumber, state, headSha, reasonCode }) => {
-      const reason =
-        scenario === "workflow" || (confirms && reasonCode !== undefined) ? `:${reasonCode}` : "";
+      const reason = (workflow || confirms) && reasonCode !== undefined ? `:${reasonCode}` : "";
       checkWrites.push(`${prNumber}:${state}${reason}`);
       if (state === "landed") landedHeads.push(headSha);
       return { status: "created", checkRunId: String(prNumber) };
@@ -428,6 +455,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               ? { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1, minWaitSeconds: 0 }
               : batchPolicy,
             checkRun: { enabled: true },
+            workflowChanges: isolatedWorkflows ? "isolated" : "block",
             ...(confirms && {
               batch: { ...defaultGromConfig.queue.batch, minSize: 1, maxSize: 1 },
               speculation: { ...defaultGromConfig.queue.speculation, confirmFailedSingleton: true },
@@ -478,7 +506,8 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       scenario === "retry" ||
       scenario === "missing" ||
       scenario === "min_wait" ||
-      scenario === "min_wait_full"
+      scenario === "min_wait_full" ||
+      scenario === "workflow_isolated_canary"
         ? "canary"
         : "active";
     await cycle();
@@ -709,25 +738,63 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       return;
     }
     if (fast) {
-      const expected = scenario === "fast_land" ? heads.get(1) : advancedBase;
+      const isolatedLanding = scenario === "workflow_isolated";
+      const lands = scenario === "fast_land" || isolatedLanding;
+      const expected = lands ? heads.get(1) : advancedBase;
       assert.equal(await readRef(target), expected);
       assert.equal(publications.length, 0);
-      assert.equal(updates.length, scenario === "fast_land" ? 1 : 0);
-      if (scenario === "fast_land") {
-        assert.deepEqual(checkWrites, ["1:landed"]);
+      assert.equal(updates.length, lands ? 1 : 0);
+      // Only the isolated workflow landing ever uses the workflow-capable write.
+      assert.equal(workflowWrites.length, isolatedLanding ? 1 : 0);
+      if (lands) {
+        assert.deepEqual(checkWrites, [
+          isolatedLanding ? "1:landed:workflow_isolated" : "1:landed",
+        ]);
         assert.deepEqual(landedHeads, [expected]);
+        if (isolatedLanding) {
+          const [receipt, ...others] = repository.listLandedOutbox(String(repositoryId), target);
+          assert.deepEqual(others, []);
+          assert.equal(receipt?.newSha, expected);
+          assert.deepEqual(JSON.parse(receipt?.payloadJson ?? "null"), {
+            mode: "fast_path",
+            path: "workflow_isolated",
+            members: [{ prNumber: 1, headSha: expected }],
+          });
+        }
         merged = true;
         await cycle();
         assert.equal(await runGit(mirror.path, "for-each-ref", "refs/grom-queue/pull/"), "");
       } else {
         assert.equal(recordIntent.mock.callCount(), 0);
-        if (scenario === "workflow") {
+        if (scenario === "workflow" || scenario === "workflow_isolated_canary") {
           assert.deepEqual(checkWrites, ["1:blocked:workflow_permission_required"]);
+          assert.equal(landingChecks, 0);
+        } else if (scenario === "workflow_isolated_behind") {
+          // The author updates the branch; the queue never rebuilds a workflow change itself.
+          assert.deepEqual(checkWrites, ["1:blocked:behind_base"]);
           assert.equal(landingChecks, 0);
         } else {
           assert.equal(landingChecks, 2);
         }
       }
+      return;
+    }
+    if (mixed) {
+      // The workflow change waits for its own fast path and never joins a speculative batch.
+      assert.equal(publications.length, 1);
+      const [only] = publications;
+      assert.ok(only);
+      assert.deepEqual(
+        batchFor(only.afterOid)?.members.map(({ prHeadSha }) => prHeadSha),
+        [heads.get(2)],
+      );
+      assert.deepEqual(
+        (await runGit(remote, "ls-tree", "-r", "--name-only", only.afterOid)).split("\n"),
+        ["src/feature-2.txt"],
+      );
+      assert.ok(updates.every(({ ref }) => ref !== target));
+      assert.equal(workflowWrites.length, 0);
+      assert.ok(checkWrites.includes("1:queued"), checkWrites.join(","));
       return;
     }
     const [first] = publications;

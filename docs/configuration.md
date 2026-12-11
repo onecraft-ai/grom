@@ -72,6 +72,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `queue.speculation.siblingTransitionGraceMs` | `120000` | `min(instance, repository)`; grace period after a sibling check completes |
 | `queue.speculation.speculativeAttempts` | `3` | `min(instance, repository)`; maximum speculative batch attempts for the same composition |
 | `queue.landing.fastPathAttempts` | `3` | `min(instance, repository)`; maximum fast-path landing attempts for the same candidate |
+| `queue.workflowChanges` | `block` | `isolated` only when **both** instance and repository set `isolated`; see [workflow changes](#workflow-changes) |
 | `queue.poller.maxPages` | `100` | Repository value replaces the instance value; `0` disables the GitHub pagination page limit |
 | `queue.advisor.enabled` | `false` | `true` only when **both** instance and repository set `true`; schedules a non-blocking, read-only AI log diagnosis when a PR reaches `singleton_failure_confirmed` |
 | `queue.advisor.publish` | `false` | `true` only when **both** instance and repository set `true`; renders the coordinator-validated `Failure diagnosis` section inside the `grom/queue` Check Run summary |
@@ -176,6 +177,7 @@ queue:
     enabled: true # Needs the instance to agree and canary or active mode
   speculation:
     confirmFailedSingleton: true # Needs the instance to agree; spends one extra CI run per failure
+  workflowChanges: block # isolated lands .github/workflows/ changes alone; needs the instance to agree
 ```
 
 With the instance queue enabled, a registered repository whose exact-base policy leaves the queue disabled stays dormant. Regular polling checks the default-branch head conditionally. On `304 Not Modified`, GROM reuses the cached head and its `.grom/grom.yaml` policy. A push to the default branch wakes the runner to resolve policy at the live head. The runner skips PR and CI polling while dormant.
@@ -186,7 +188,20 @@ The repository must run its required checks on the ephemeral branches. Each requ
 
 When a hosted repository downgrades to shadow or disables the queue, GROM reconciles pending landing receipts against the live target and records any resolved outcome. Other open speculative batches are superseded locally. GROM defers ref cleanup until canary or active mode is available again. A missing repository node ID falls back to local shadow assembly and records `queueModeDegraded: runner_unavailable`.
 
-Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out of these workflows and use `permissions: read-all` for their GitHub Actions token. Publishing canary refs requires the GitHub App's `contents: write` permission. Canary and active block PRs that modify `.github/workflows/` with `workflow_permission_required` because the queue's write token has no workflow write grant. Use the repository's normal human merge process for those changes.
+Push-triggered workflows on `grom-queue/*` run candidate code. Keep secrets out of these workflows and use `permissions: read-all` for their GitHub Actions token. Publishing canary refs requires the GitHub App's `contents: write` permission.
+
+#### Workflow changes
+
+GitHub refuses a ref update that brings in changes under `.github/workflows/` unless the token has the `workflows` permission. The queue's landing and ephemeral-ref token never has it. With the default `queue.workflowChanges: block`, canary and active mode block such PRs with `workflow_permission_required`; land them through the repository's normal human merge process.
+
+With `queue.workflowChanges: isolated` set in **both** the instance configuration and the repository's exact-base `.grom/grom.yaml`, active mode lands such a PR through the queue, alone:
+
+- It never joins a speculative batch and never gets a `grom-queue/*` ref. It lands only on the single-PR fast path, at its own exact head, through the same live re-verification, durable outbox intent, and one non-force compare-and-swap ref update as any other fast-path landing.
+- It must already contain the current target tip. A PR that is behind is blocked with `behind_base`, and the author updates the branch; the queue never rebuilds a workflow change on a newer base. A head change, a missing approval, or a required check that is not green stops the landing like any other.
+- That one ref update uses a separate repository-scoped token with exactly `metadata: read`, `contents: write`, and `workflows: write`. GROM mints it for each landing, never caches or reuses it, and lands nothing unless GitHub grants exactly that set; otherwise the landing ends as `not_ready` with `workflow_permission_unavailable`.
+- The outbox payload, the `queue.landing` log event (`landingPath`, `exactHead`), and the landed `grom/queue` Check Run name the path `workflow_isolated` together with the landed head.
+
+Canary mode keeps blocking workflow changes, and shadow mode is unchanged. Detection covers `.github/workflows/` only; changes under `.github/actions/` are treated like any other path. The GitHub App needs the optional `workflows: write` installation permission, which the default App manifest does not request. Grant it on the App and accept it on the installation; when the instance sets `isolated`, `grom doctor` fails until the installation grants it.
 
 | Hosted queue environment variable | Default | Effect |
 | --- | --- | --- |

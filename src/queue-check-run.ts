@@ -1,5 +1,6 @@
 import type { GitHubRestApi } from "./github-publication.js";
 import type { GromConfig } from "./grom-config.js";
+import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 
 export const queueCheckRunName = "grom/queue";
@@ -109,6 +110,10 @@ const reasonHints: ReadonlyMap<string, string> = new Map([
   [
     "flake_confirmed",
     "A required check failed on the first merge candidate and passed on a freshly assembled one. The first failure was recorded as a flake.",
+  ],
+  [
+    queueWorkflowIsolatedPath,
+    "This pull request changes `.github/workflows/`. The merge queue landed it alone at this exact head on the isolated workflow path, outside speculative batches.",
   ],
   [
     "singleton_failure_confirmed",

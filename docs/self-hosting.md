@@ -33,6 +33,7 @@ Whichever path you take, the App ends up with these permissions and events (the 
   - **Commit statuses (`statuses`):** Read-only
   - **Actions (`actions`):** Read-only
   - *(Optional)* **Organization Projects:** Read & write (only if using ProjectV2 `Size` recommendations). The manifest does not request it; add it in the App settings if you need it.
+  - *(Optional)* **Workflows:** Read & write (only if the instance sets `queue.workflowChanges: isolated`, so active mode can land pull requests that change `.github/workflows/`; see [workflow changes](configuration.md#workflow-changes)). The manifest does not request it; add it in the App settings and accept it on the installation.
 - **Subscribe to events:**
   - `Issues`
   - `Issue comment`
@@ -311,6 +312,7 @@ A healthy `doctor` check confirms:
 - GitHub App identity and required installation permissions (`issues:write`, `pull_requests:write`, `checks:write`, `contents:write`, `metadata:read`, `statuses:read`, `actions:read`)
 - Repository authority and default branch resolution
 - When the instance queue is enabled for registered repositories, valid queue settings, a writable mirror directory or one that can be created under state, and Git 2.38 or newer
+- When the instance sets `queue.workflowChanges: isolated`, the `workflows:write` installation permission
 - SQLite quick check and zero foreign-key violations
 - Enabled provider image availability and auth/quota status; for `credential: api_key`, and for both credentials of the Claude `messages_api` runtime, only that the provider inside the image loaded the credential (`verification: "local_configuration"`, `authenticated: null`), not that it is valid or has credit or model access
 - That `GROM_CLAUDE_IMAGE` fits `engine.providers.claude.runtime`, by its `org.onecraft-ai.grom.claude-runtime` label: a failure names `claude_image_missing`, `claude_image_inspect_failed`, `claude_runtime_mismatch`, or `claude_auth_unavailable`

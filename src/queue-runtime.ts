@@ -54,6 +54,7 @@ import {
   QueueEphemeralRefPublisher,
   QueueLander,
   QueueLandingTokenProvider,
+  QueueWorkflowLandingTokenProvider,
 } from "./queue-landing.js";
 import { QueueRunner } from "./queue-runner.js";
 import {
@@ -582,8 +583,15 @@ async function startRepositoryQueue(
     canary?: CanaryQueueRunner;
     active?: ActiveQueueRunner;
   } = { shadow: new ShadowQueueRunner(resources) };
-  const logLanding = (status: string) =>
-    logger.info("queue.landing", { repository: `${config.owner}/${config.name}`, status });
+  const logLanding = (
+    status: string,
+    detail: { readonly landingPath?: string; readonly exactHead?: string } = {},
+  ) =>
+    logger.info("queue.landing", {
+      repository: `${config.owner}/${config.name}`,
+      status,
+      ...detail,
+    });
   const actionsCancelApi = createQueueActionsCancelApi({
     appId: config.appId,
     installationId: config.installationId,
@@ -604,12 +612,20 @@ async function startRepositoryQueue(
       privateKey,
       repositoryId,
     });
+    const reader = createGitHubQueueRefReader(api, root);
+    const repositoryNodeId = identity.repositoryNodeId;
     const transport = new GitHubQueueRefTransport({
       tokens,
-      reader: createGitHubQueueRefReader(api, root),
+      reader,
       owner: config.owner,
       name: config.name,
-      repositoryNodeId: identity.repositoryNodeId,
+      repositoryNodeId,
+    });
+    const workflowTokens = new QueueWorkflowLandingTokenProvider({
+      appId: config.appId,
+      installationId: config.installationId,
+      privateKey,
+      repositoryId,
     });
     lander = new QueueLander({
       repositoryId,
@@ -617,6 +633,17 @@ async function startRepositoryQueue(
       transport,
       observer: createGitHubQueueLandingObserver(api, root),
       verifyAuthority: (request) => runner.verifyLandingAuthority(request),
+      // Each isolated workflow landing mints its own token for its one ref update.
+      openWorkflowLanding: async () => {
+        const token = await workflowTokens.token();
+        return new GitHubQueueRefTransport({
+          tokens: { token: async () => token },
+          reader,
+          owner: config.owner,
+          name: config.name,
+          repositoryNodeId,
+        });
+      },
     });
     const refPublisher = new QueueEphemeralRefPublisher(transport, {
       push: createGitQueueRefPush({
@@ -667,7 +694,16 @@ async function startRepositoryQueue(
       ...resources,
       lander,
       speculation,
-      onLanding: ({ status }) => logLanding(status),
+      onLanding: (outcome, path) =>
+        logLanding(
+          outcome.status,
+          path === undefined
+            ? {}
+            : {
+                landingPath: path,
+                ...(outcome.status === "landed" ? { exactHead: outcome.landedSha } : {}),
+              },
+        ),
     });
   }
   const commands = new QueueCommandLedger();
