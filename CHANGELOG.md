@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Workflow barrier admission uses the target branch's approval rule (the same as landing) instead of requiring a human write-holder approval, so repositories whose code owners are GitHub Apps get the barrier.
+- Workflow barrier admission uses the target branch's approval rule (the same as landing) instead of requiring a human write-holder approval, so a branch whose approvals come from a GitHub App code owner, or that requires no reviews, gets the barrier. Branches with classic protection or a code-owner review rule still report approvals as unreadable while checks are pending, so the barrier does not engage there.
 
 ## [0.28.1] - 2026-12-11
 
