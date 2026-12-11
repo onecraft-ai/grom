@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **GROM Queue lands native GitHub stacked pull requests (#218):**
+  - A pull request's queue base is its native stack's trunk (`stack.base.ref`), so stacked members based on a parent branch are observed, opted in, approved under the trunk's policy, and tracked like other pull requests. Open pull requests are listed without a base filter so upper layers are found.
+  - Opting in a stack's top lands the whole prefix below it in `active` mode, as one unit and through GitHub's atomic stack merge (`PUT /pulls/{top}/merge-async` with the exact top head as `sha`). Every member must be eligible on its own, and the top must contain the current target tip.
+  - A new `merge_stack` outbox kind records the intent before submission. Append-only migration `0008` stores GitHub's merge receipt and the tip a landed merge commit was built on. Pending results reconcile through the receipt, and after it expires through the live top pull request.
+  - Stacks never enter speculation, lanes, or canary refs. `shadow` and `canary` report them as `stack_requires_active`. `grom/queue` check runs show each member's stack position, the landing prefix, and the blocking member. The flight log records stack landings with their members.
+  - Workflow-touching stacks are refused with `workflow_permission_required` through one shared runner decision.
+- **Constitution §8 and review invariant 13:** Native stacks land only through GitHub's atomic stack merge, with the same live re-verification and durable intent, the exact top-head guard, and target exclusivity until the result is known. A landing on a moved target tip is recorded as `landed_on_moved_base`, never hidden.
+
 ## [0.27.1] - 2026-12-10
 
 ### Fixed

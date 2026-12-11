@@ -8,6 +8,7 @@ import {
   queueFlightLogDirectory,
   queueFlightSchemaVersion,
   serializeQueueFlightRecord,
+  serializeQueueFlightStackLanding,
 } from "./queue-flight-recorder.js";
 import {
   applyQueueStep,
@@ -44,6 +45,40 @@ const baseAdvanced: QueueEvent = {
   kind: "base_advanced",
   payload: { targetRef: "main", sha: "d".repeat(40) },
 };
+
+test("stack landings carry the stack number and its members in the flight log", () => {
+  const line = serializeQueueFlightStackLanding({
+    repositoryId: "20002",
+    targetRef: "main",
+    stackNumber: 4,
+    members: [
+      { prNumber: 11, headSha: "1".repeat(40) },
+      { prNumber: 12, headSha },
+    ],
+    baseSha: "a".repeat(40),
+    status: "landed",
+    intentId: "land:20002:stack-x-1",
+    landedSha: "4".repeat(40),
+    landedOnMovedBase: true,
+  });
+  assert.equal(line.includes("\n"), false);
+  assert.deepEqual(JSON.parse(line), {
+    schema_version: queueFlightSchemaVersion,
+    kind: "stack_landing",
+    repository_id: "20002",
+    target_ref: "main",
+    stack_number: 4,
+    members: [
+      { pr_number: 11, head_sha: "1".repeat(40) },
+      { pr_number: 12, head_sha: headSha },
+    ],
+    base_sha: "a".repeat(40),
+    status: "landed",
+    intent_id: "land:20002:stack-x-1",
+    landed_sha: "4".repeat(40),
+    landed_on_moved_base: true,
+  });
+});
 
 test("flight records follow the grom-queue-flight.v1 line shape", () => {
   const plan = planRecordedQueueStep(emptyQueueSnapshot(), observed);

@@ -171,6 +171,65 @@ test("queue check run explains the outcome of a failed-singleton confirmation", 
   assert.match(evicted.output.summary, /new commit or, where command opt-in is enabled/u);
 });
 
+test("queue check run shows a stack member's position, landing prefix, and blocker", () => {
+  const target = { repositoryId: "20002", prNumber: 12, headSha: head };
+  const blocked = buildQueueCheckRun({
+    ...target,
+    state: "blocked",
+    reasonCode: "missing_approval",
+    stack: {
+      number: 4,
+      position: 2,
+      size: 3,
+      prefix: [11, 12, 13],
+      blocking: { prNumber: 11, reasonCode: "missing_approval" },
+      lastAttemptReasonCode: "stack_merge_rejected",
+      githubMessage: "Pull request head branch was `modified`\n@octo",
+    },
+  });
+  assert.equal(
+    blocked.output.summary,
+    [
+      `Pull request #12 at \`${head}\` cannot proceed in the merge queue until the blocking condition is resolved.`,
+      "Reason: `missing_approval`.",
+      [
+        "Native stack 4: position 2 of 3.",
+        "Landing prefix: #11, #12, #13, landed together through GitHub's atomic stack merge.",
+        "Blocked by #11: `missing_approval`.",
+        "Last landing attempt: `stack_merge_rejected`.",
+        // GitHub's own text is untrusted: it is shown verbatim inside inline code.
+        "GitHub's answer: `` Pull request head branch was `modified` @octo ``",
+      ].join("\n\n"),
+    ].join("\n\n"),
+  );
+  const moved = buildQueueCheckRun({
+    ...target,
+    state: "landed",
+    reasonCode: "landed_on_moved_base",
+    stack: { number: 4, position: 2, size: 3, prefix: [11, 12, 13] },
+  });
+  assert.match(
+    moved.output.summary,
+    /Reason: `landed_on_moved_base`\.\n\nGitHub merged the stack/u,
+  );
+  const idle = buildQueueCheckRun({
+    ...target,
+    state: "evicted",
+    reasonCode: "not_opted_in",
+    stack: { number: 4, position: 2, size: 3, prefix: [] },
+  });
+  assert.match(idle.output.summary, /No pull request at or above this one is opted in/u);
+  assert.throws(
+    () =>
+      buildQueueCheckRun({
+        ...target,
+        state: "queued",
+        stack: { number: 4, position: 0, size: 3, prefix: [11] },
+      }),
+    /stack context is invalid/u,
+  );
+});
+
 test("queue check run rejects malformed identity and reason codes", () => {
   assert.equal(
     queueCheckRunExternalId({ repositoryId: "1", prNumber: 7, headSha: head }),

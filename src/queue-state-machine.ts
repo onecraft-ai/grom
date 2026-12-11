@@ -88,6 +88,10 @@ export const queueBlockedReasons = [
   "workflow_permission_required",
   // A required check failed on two independently assembled singleton candidates of this head.
   "singleton_failure_confirmed",
+  // A native stack whose open members do not form one contiguous chain onto the target.
+  "stack_incomplete",
+  // Native stacks land only through GitHub's atomic stack merge, which needs `active` mode.
+  "stack_requires_active",
 ] as const;
 
 export const queueUnknownReasons = [
@@ -119,6 +123,14 @@ export const queueLifecycleReasons = [
   "queue_reordered",
   "predecessor_invalidated",
   "shutdown",
+  // A member left its native stack, or the stack's order or bottom changed under the plan.
+  "stack_changed",
+  // GitHub answered an atomic stack merge with a failure; the members return to the queue.
+  "stack_merge_rejected",
+  // GitHub built a landed stack merge on a target tip other than the verified one.
+  "landed_on_moved_base",
+  // The merge method rewrote the stack, so the tip it landed on cannot be proved.
+  "landing_base_unverified",
 ] as const;
 
 // Why a recorded event produced no transition. The event stays in the ledger as an observed fact.

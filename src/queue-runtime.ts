@@ -615,6 +615,8 @@ async function startRepositoryQueue(
       repositoryId,
       ledger: repository,
       transport,
+      stackTransport: transport,
+      signal,
       observer: createGitHubQueueLandingObserver(api, root),
       verifyAuthority: (request) => runner.verifyLandingAuthority(request),
     });

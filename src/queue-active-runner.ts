@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
+import type { QueueFlightRecorder } from "./queue-flight-recorder.js";
 import { type QueueLander, type QueueLandingOutcome, queueLandingModes } from "./queue-landing.js";
 import { planQueueBatch } from "./queue-policy.js";
-import type { QueueCandidateInLane, QueueModeCycle, QueueModeRunner } from "./queue-runner.js";
+import type {
+  QueueCandidateInLane,
+  QueueModeCycle,
+  QueueModeRunner,
+  QueueStackCandidate,
+  QueueStackLandingNote,
+} from "./queue-runner.js";
 import type { QueueSpeculation, QueueSpeculativeVerdict } from "./queue-speculation.js";
 import type { QueueReason } from "./queue-state-machine.js";
 import {
@@ -15,9 +22,14 @@ type ActiveLander = Pick<QueueLander, "selectFastPath" | "land">;
 
 interface FastPathAttempt {
   readonly prNumber?: number;
+  // Set when the landing was a native stack's atomic merge led by `prNumber`.
+  readonly stackNumber?: number;
   readonly outcome?: QueueLandingOutcome;
   readonly skipped: readonly { readonly prNumber: number; readonly reason: string }[];
 }
+
+// A fast-path entry is a single pull request, or a native stack ranked by its top member.
+type FastPathEntry = QueueCandidateInLane & { readonly stack?: QueueStackCandidate };
 
 // Fast-path landings of one `(base, pull request, head)` that GitHub may refuse before it is
 // skipped until the base or the head moves.
@@ -77,6 +89,25 @@ function landingCancelReason(outcome: QueueLandingOutcome): QueueReason {
   return "landing_refused";
 }
 
+// Why a stack landing attempt did not land, for its members' check runs; null clears the note.
+function stackAttemptReason(outcome: QueueLandingOutcome): QueueReason | null {
+  switch (outcome.status) {
+    case "rejected":
+      return "stack_merge_rejected";
+    case "superseded":
+      return outcome.reason;
+    case "not_ready":
+      return outcome.reason === "candidate_not_fast_forward"
+        ? "behind_base"
+        : landingCancelReason(outcome);
+    case "blocked":
+    case "checks_unsatisfied":
+      return landingCancelReason(outcome);
+    default:
+      return null;
+  }
+}
+
 export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdict {
   readonly mode = "active";
 
@@ -89,6 +120,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       readonly lander: ActiveLander;
       readonly speculation: QueueSpeculation;
       readonly onLanding?: (outcome: QueueLandingOutcome) => void;
+      readonly flight?: QueueFlightRecorder;
     },
   ) {}
 
@@ -100,11 +132,20 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     const prepared = await cycle.prepareCandidates();
     if (prepared === null) return;
     const landed = await cycle.attemptRead("landing", () =>
-      this.#landFastPath(cycle.baseSha, prepared.candidates, cycle.startedAtMs, {
-        agingStepMs: cycle.policy.batch.agingStepMs,
-        maxBypass: cycle.policy.batch.maxBypass,
-        fastPathAttempts: cycle.policy.landing.fastPathAttempts,
-      }),
+      this.#landFastPath(
+        cycle.baseSha,
+        [
+          ...prepared.candidates,
+          ...(prepared.stacks ?? []).map((stack) => ({ ...stack.top, stack })),
+        ],
+        cycle.startedAtMs,
+        {
+          agingStepMs: cycle.policy.batch.agingStepMs,
+          maxBypass: cycle.policy.batch.maxBypass,
+          fastPathAttempts: cycle.policy.landing.fastPathAttempts,
+        },
+        cycle.noteStackLanding,
+      ),
     );
     if (landed === null) return;
     cycle.detail.landing = landed;
@@ -171,17 +212,26 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
    */
   #fastPathBatchId(
     baseSha: string,
-    member: QueueCandidateInLane,
+    member: FastPathEntry,
     fastPathAttempts: number,
   ): string | null {
     const { repository, repositoryId, targetRef } = this.options;
-    const digest = createHash("sha256")
-      .update(
-        JSON.stringify([String(repositoryId), targetRef, baseSha, member.prNumber, member.headSha]),
-      )
-      .digest("hex");
+    // A stack's identity is its whole prefix: any moved member head is a new landing.
+    const identity =
+      member.stack === undefined
+        ? [String(repositoryId), targetRef, baseSha, member.prNumber, member.headSha]
+        : [
+            String(repositoryId),
+            targetRef,
+            baseSha,
+            "stack",
+            member.stack.stackId,
+            ...member.stack.members.flatMap(({ prNumber, headSha }) => [prNumber, headSha]),
+          ];
+    const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+    const prefix = member.stack === undefined ? "fast-path" : "stack";
     for (let attempt = 1; attempt <= fastPathAttempts; attempt++) {
-      const batchId = `fast-path-${digest}-${attempt}`;
+      const batchId = `${prefix}-${digest}-${attempt}`;
       const prior = repository.getOutboxIntent(
         String(repositoryId),
         queueLandingIntentId(String(repositoryId), batchId),
@@ -206,13 +256,14 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
    */
   async #landFastPath(
     baseSha: string,
-    candidates: readonly QueueCandidateInLane[],
+    candidates: readonly FastPathEntry[],
     nowMs: number,
     policy: {
       readonly agingStepMs: number;
       readonly maxBypass: number;
       readonly fastPathAttempts: number;
     } = { agingStepMs: 60_000, maxBypass: 3, fastPathAttempts: defaultFastPathAttempts },
+    noteStackLanding?: QueueModeCycle["noteStackLanding"],
   ): Promise<FastPathAttempt> {
     const { lander, targetRef, signal, onLanding } = this.options;
     const skipped: { prNumber: number; reason: string }[] = [];
@@ -230,6 +281,20 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       const batchId = this.#fastPathBatchId(baseSha, member, policy.fastPathAttempts);
       if (batchId === null) {
         skipped.push({ prNumber: member.prNumber, reason: "attempts_exhausted" });
+        continue;
+      }
+      if (member.stack !== undefined) {
+        const outcome = await this.#landStack(baseSha, batchId, member.stack, noteStackLanding);
+        const own = candidateRefusal(outcome);
+        if (own === null) {
+          return {
+            prNumber: member.prNumber,
+            stackNumber: member.stack.stackNumber,
+            outcome,
+            skipped,
+          };
+        }
+        skipped.push({ prNumber: member.prNumber, reason: own });
         continue;
       }
       const members = [{ prNumber: member.prNumber, headSha: member.headSha }];
@@ -258,5 +323,56 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       skipped.push({ prNumber: member.prNumber, reason: own });
     }
     return { skipped };
+  }
+
+  // Lands a native stack's whole prefix through GitHub's atomic stack merge. Every attempt goes
+  // to the flight log with the stack and its members.
+  async #landStack(
+    baseSha: string,
+    batchId: string,
+    stack: QueueStackCandidate,
+    noteStackLanding?: QueueModeCycle["noteStackLanding"],
+  ): Promise<QueueLandingOutcome> {
+    const { lander, targetRef, onLanding, flight, repositoryId } = this.options;
+    const top = stack.members.at(-1);
+    if (top === undefined) throw new Error("A queue stack candidate has no members");
+    const outcome = await lander.land({
+      batchId,
+      targetBranch: targetRef,
+      baseSha,
+      candidateSha: top.headSha,
+      mode: queueLandingModes.stack,
+      stack: { id: stack.stackId, number: stack.stackNumber },
+      members: stack.members,
+    });
+    onLanding?.(outcome);
+    flight?.stackLanding({
+      repositoryId: String(repositoryId),
+      targetRef,
+      stackNumber: stack.stackNumber,
+      members: stack.members,
+      baseSha,
+      status: outcome.status,
+      intentId: "intentId" in outcome ? outcome.intentId : null,
+      ...(outcome.status === "landed"
+        ? {
+            landedSha: outcome.landedSha,
+            landedOnMovedBase: outcome.landedOnMovedBase ?? null,
+          }
+        : {}),
+    });
+    const reasonCode = stackAttemptReason(outcome);
+    const note: QueueStackLandingNote | null =
+      reasonCode === null
+        ? null
+        : {
+            members: stack.members,
+            reasonCode,
+            ...(outcome.status === "rejected" && outcome.message !== undefined
+              ? { githubMessage: outcome.message }
+              : {}),
+          };
+    noteStackLanding?.(stack.stackId, note);
+    return outcome;
   }
 }

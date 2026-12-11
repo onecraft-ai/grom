@@ -77,9 +77,45 @@ export function serializeQueueFlightRecord(entry: QueueFlightEntry): string {
   });
 }
 
+// One attempt or resolution of GitHub's atomic stack merge, which has no batch event of its own.
+export interface QueueFlightStackLanding {
+  readonly repositoryId: string;
+  readonly targetRef: string;
+  readonly stackNumber: number;
+  readonly members: readonly { readonly prNumber: number; readonly headSha: string }[];
+  readonly baseSha: string;
+  // The landing outcome status, from the landing vocabulary.
+  readonly status: string;
+  readonly intentId: string | null;
+  readonly landedSha?: string;
+  readonly landedOnMovedBase?: boolean | null;
+}
+
+export function serializeQueueFlightStackLanding(entry: QueueFlightStackLanding): string {
+  return JSON.stringify({
+    schema_version: queueFlightSchemaVersion,
+    kind: "stack_landing",
+    repository_id: entry.repositoryId,
+    target_ref: entry.targetRef,
+    stack_number: entry.stackNumber,
+    members: entry.members.map(({ prNumber, headSha }) => ({
+      pr_number: prNumber,
+      head_sha: headSha,
+    })),
+    base_sha: entry.baseSha,
+    status: entry.status,
+    intent_id: entry.intentId,
+    ...(entry.landedSha === undefined ? {} : { landed_sha: entry.landedSha }),
+    ...(entry.landedOnMovedBase === undefined
+      ? {}
+      : { landed_on_moved_base: entry.landedOnMovedBase }),
+  });
+}
+
 export interface QueueFlightRecorder {
   // Called only after the event's transaction has committed.
   record(entry: QueueFlightEntry): void;
+  stackLanding(entry: QueueFlightStackLanding): void;
   close(): void;
 }
 
@@ -96,6 +132,9 @@ export function createQueueFlightRecorder(
   return {
     record(entry: QueueFlightEntry): void {
       sink.write(serializeQueueFlightRecord(entry));
+    },
+    stackLanding(entry: QueueFlightStackLanding): void {
+      sink.write(serializeQueueFlightStackLanding(entry));
     },
     close(): void {
       sink.close();
