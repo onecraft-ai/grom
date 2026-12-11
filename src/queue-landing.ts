@@ -837,6 +837,8 @@ export type QueueLandingOutcome =
       // For a stack merge: whether GitHub built it on another tip than the verified one, or
       // null when the merge method leaves that unprovable.
       readonly landedOnMovedBase?: boolean | null;
+      // For a stack merge: the exact top head that guarded it; `landedSha` is GitHub's commit.
+      readonly guardedHead?: string;
       // Read back from the outbox payload, so a reconciled landing names its path too.
       readonly path?: typeof queueWorkflowIsolatedPath;
     }
@@ -1809,7 +1811,12 @@ function landingPathOf(intent: QueueOutboxRecord): { path?: typeof queueWorkflow
 export function queueLandingLogFields(
   outcome: unknown,
   path?: typeof queueWorkflowIsolatedPath,
-): { readonly status: string; readonly landingPath?: string; readonly exactHead?: string } | null {
+): {
+  readonly status: string;
+  readonly landingPath?: string;
+  readonly exactHead?: string;
+  readonly landedSha?: string;
+} | null {
   if (typeof outcome !== "object" || outcome === null) return null;
   const status: unknown = Reflect.get(outcome, "status");
   if (typeof status !== "string") return null;
@@ -1818,8 +1825,19 @@ export function queueLandingLogFields(
     (Reflect.get(outcome, "path") === queueWorkflowIsolatedPath
       ? queueWorkflowIsolatedPath
       : undefined);
-  if (landingPath === undefined) return { status };
   const landedSha: unknown = Reflect.get(outcome, "landedSha");
+  // A stack merge lands GitHub's own commit: the exact head is the guarded top head, and the
+  // landed commit is reported beside it.
+  const guardedHead: unknown = Reflect.get(outcome, "guardedHead");
+  if (status === "landed" && typeof guardedHead === "string" && typeof landedSha === "string") {
+    return {
+      status,
+      ...(landingPath === undefined ? {} : { landingPath }),
+      exactHead: guardedHead,
+      landedSha,
+    };
+  }
+  if (landingPath === undefined) return { status };
   return {
     status,
     landingPath,
@@ -1837,6 +1855,7 @@ function outcomeOf(intent: QueueOutboxRecord): QueueLandingOutcome {
             intentId: intent.id,
             landedSha: intent.observedSha ?? intent.newSha,
             landedOnMovedBase: queueLandedOnMovedBase(intent),
+            guardedHead: intent.newSha,
             ...landingPathOf(intent),
           }
         : {

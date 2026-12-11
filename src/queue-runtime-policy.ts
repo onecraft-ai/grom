@@ -497,7 +497,10 @@ export class QueueCheckRunSync {
   }
 
   async landed(
-    input: Pick<QueueCheckRunContent, "repositoryId" | "prNumber" | "headSha" | "reasonCode"> & {
+    input: Pick<
+      QueueCheckRunContent,
+      "repositoryId" | "prNumber" | "headSha" | "reasonCode" | "landingPath"
+    > & {
       readonly policy: QueuePolicy;
       readonly verify: () => Promise<boolean>;
     },

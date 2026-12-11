@@ -759,27 +759,26 @@ export class QueueRunner {
         const flake =
           landedBatch !== undefined && this.#confirmedBatchId(landedBatch, snapshot) !== null;
         const isolated = object(payload).path === queueWorkflowIsolatedPath;
-        // GitHub's stack merge cannot compare-and-swap the target, so a moved base outranks the
-        // landing path; an isolated path outranks an unprovable base.
+        const stack = receipt.kind === queueOutboxKinds.mergeStack;
+        // GitHub's stack merge cannot compare-and-swap the target, so the reason states what is
+        // known about its base, and an isolated stack names its path on a line of its own.
         const movedBase = queueLandedOnMovedBase(receipt);
         const reasonCode:
           | QueueReason
           | "flake_confirmed"
           | typeof queueWorkflowIsolatedPath
-          | undefined =
-          receipt.kind !== queueOutboxKinds.mergeStack
-            ? flake
-              ? "flake_confirmed"
-              : isolated
-                ? queueWorkflowIsolatedPath
-                : undefined
-            : movedBase === true
-              ? "landed_on_moved_base"
-              : isolated
-                ? queueWorkflowIsolatedPath
-                : movedBase === null
-                  ? "landing_base_unverified"
-                  : undefined;
+          | undefined = !stack
+          ? flake
+            ? "flake_confirmed"
+            : isolated
+              ? queueWorkflowIsolatedPath
+              : undefined
+          : movedBase === true
+            ? "landed_on_moved_base"
+            : movedBase === null
+              ? "landing_base_unverified"
+              : undefined;
+        const landingPath = stack && isolated ? queueWorkflowIsolatedPath : undefined;
         let published = true;
         for (const value of members) {
           const member = object(value);
@@ -789,6 +788,7 @@ export class QueueRunner {
             prNumber: id(member.prNumber),
             headSha: sha(member.headSha),
             ...(reasonCode === undefined ? {} : { reasonCode }),
+            ...(landingPath === undefined ? {} : { landingPath }),
             verify: async () => {
               const live = await this.#livePolicy();
               return live !== null && queueCheckRunsAllowed(live);

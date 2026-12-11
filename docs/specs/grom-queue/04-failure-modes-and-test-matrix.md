@@ -44,7 +44,7 @@ Applies only in active mode with `queue.workflowChanges: isolated`. "Held" means
 | Own fast path refused transiently (unreadable approvals or ancestry, token unavailable, mergeability pending) | held | no | `workflow_barrier_transient_*` |
 | Barrier pull request green on the current tip | held until it lands on its own fast path | no | `workflow_barrier`, `workflow_barrier_batch` |
 | Landing receipt pending or another landing in flight | unchanged; the cycle lands nothing until reconciliation | no | existing receipt scenarios |
-| A ready native stack, with or without workflow changes, while a barrier holds | unchanged; a stack never holds one | no stack lands until the barrier ends | `workflow_barrier_stack` |
+| A ready native stack, with or without workflow changes, while a barrier holds | unchanged; a stack never holds one | no stack lands until the barrier ends | `src/queue-active-runner.test.ts`: "a held workflow barrier keeps a ready stack from landing until it is released" |
 
 ---
 

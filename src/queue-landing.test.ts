@@ -2058,6 +2058,7 @@ test("a native stack lands atomically through GitHub's stack merge after live ve
       intentId: stackIntentId(),
       landedSha: stackMerge,
       landedOnMovedBase: false,
+      guardedHead: layer3,
     });
     // Exactly one submission for the top, guarded by its exact head; no compare-and-swap.
     assert.deepEqual(merges.submissions, [{ prNumber: 13, headSha: layer3, mergeMethod: "merge" }]);
@@ -2096,6 +2097,7 @@ test("a stack merge on a target that moved during GitHub's execution is recorded
       intentId: stackIntentId(),
       landedSha: stackMerge,
       landedOnMovedBase: true,
+      guardedHead: layer3,
     });
     assert.equal(ledger.getOutboxIntent(repositoryId, stackIntentId())?.landedBaseSha, external);
   });
@@ -2284,6 +2286,7 @@ test("a stack merge still pending after the bounded wait is reconciled through i
         intentId: stackIntentId(),
         landedSha: stackMerge,
         landedOnMovedBase: false,
+        guardedHead: layer3,
       },
     ]);
     assert.equal(merges.submissions.length, 1);
@@ -2307,6 +2310,7 @@ test("an expired or missing stack merge receipt is reconciled from the live pull
         intentId: stackIntentId("expired-merged"),
         landedSha: stackMerge,
         landedOnMovedBase: false,
+        guardedHead: layer3,
       },
     ]);
 
@@ -2533,6 +2537,7 @@ test("an isolated workflow stack merges through a freshly minted workflow token"
       intentId: stackIntentId("isolated"),
       landedSha: stackMerge,
       landedOnMovedBase: false,
+      guardedHead: layer3,
       path: queueWorkflowIsolatedPath,
     });
     // One token with exactly the workflow grants, used for the one guarded stack merge.
@@ -2548,11 +2553,21 @@ test("an isolated workflow stack merges through a freshly minted workflow token"
     assert.deepEqual(standard.submissions, []);
     const intent = ledger.getOutboxIntent(repositoryId, stackIntentId("isolated"));
     assert.equal(JSON.parse(intent?.payloadJson ?? "{}").path, queueWorkflowIsolatedPath);
+    // The log names the guarded top head as the exact head and GitHub's commit beside it.
     assert.deepEqual(queueLandingLogFields(outcome), {
       status: "landed",
       landingPath: queueWorkflowIsolatedPath,
-      exactHead: stackMerge,
+      exactHead: layer3,
+      landedSha: stackMerge,
     });
+    // A single pull request keeps its exact head as the landed head.
+    assert.deepEqual(
+      queueLandingLogFields(
+        { status: "landed", intentId: "x", landedSha: head },
+        queueWorkflowIsolatedPath,
+      ),
+      { status: "landed", landingPath: queueWorkflowIsolatedPath, exactHead: head },
+    );
   });
 });
 

@@ -1066,7 +1066,13 @@ test("an opted-in stack top lands the whole native stack as one active unit", as
       targetRef: "refs/heads/main",
       expectedOldSha: stack.base,
       newSha: stack.heads.get(3) ?? "",
-      payloadJson: JSON.stringify({ mode: "stack", stackNumber: 4, members, mergeMethod: "merge" }),
+      payloadJson: JSON.stringify({
+        mode: "stack",
+        path: "workflow_isolated",
+        stackNumber: 4,
+        members,
+        mergeMethod: "merge",
+      }),
       createdAtMs: stack.now,
     });
     stack.repository.resolveOutbox(
@@ -1082,11 +1088,12 @@ test("an opted-in stack top lands the whole native stack as one active unit", as
     assert.deepEqual(
       stack.published
         .filter(({ state }) => state === "landed")
-        .map(({ prNumber, reasonCode }) => [prNumber, reasonCode]),
+        .map(({ prNumber, reasonCode, landingPath }) => [prNumber, reasonCode, landingPath]),
+      // An isolated stack on a moved base shows both facts: the reason and the path.
       [
-        [1, "landed_on_moved_base"],
-        [2, "landed_on_moved_base"],
-        [3, "landed_on_moved_base"],
+        [1, "landed_on_moved_base", "workflow_isolated"],
+        [2, "landed_on_moved_base", "workflow_isolated"],
+        [3, "landed_on_moved_base", "workflow_isolated"],
       ],
     );
   } finally {

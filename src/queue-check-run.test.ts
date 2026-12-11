@@ -234,11 +234,14 @@ test("queue check run shows a stack member's position, landing prefix, and block
     state: "landed",
     reasonCode: "landed_on_moved_base",
     stack: { number: 4, position: 2, size: 3, prefix: [11, 12, 13] },
+    landingPath: "workflow_isolated",
   });
   assert.match(
     moved.output.summary,
     /Reason: `landed_on_moved_base`\.\n\nGitHub merged the stack/u,
   );
+  // The isolated path is shown beside the moved base, not dropped.
+  assert.match(moved.output.summary, /\n\nLanding path: `workflow_isolated`\. The stack changes/u);
   const idle = buildQueueCheckRun({
     ...target,
     state: "evicted",

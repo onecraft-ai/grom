@@ -74,6 +74,9 @@ export interface QueueCheckRunContent extends QueueCheckRunTarget {
   readonly conflictContext?: QueueCheckRunConflictContext;
   readonly advisorDiagnosis?: QueueDiagnosisStructuredOutput;
   readonly stack?: QueueCheckRunStackContext;
+  // A landed native stack's isolated workflow path, shown beside its reason code so a moved base
+  // never hides the path.
+  readonly landingPath?: typeof queueWorkflowIsolatedPath;
 }
 
 const presentation: Readonly<
@@ -345,6 +348,11 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     ...(input.reasonCode === undefined ? [] : [`Reason: \`${input.reasonCode}\`.`]),
     ...(hint === undefined ? [] : [hint]),
     ...(stack === undefined ? [] : [renderStackContext(stack)]),
+    ...(input.landingPath === undefined
+      ? []
+      : [
+          `Landing path: \`${input.landingPath}\`. The stack changes \`.github/workflows/\` and landed through GitHub's atomic stack merge with the workflow landing token, outside speculative batches.`,
+        ]),
     ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
       ? []
       : [input.rejectionNote]),
