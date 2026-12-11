@@ -15,6 +15,11 @@ const ansiSequencePattern = new RegExp(
 // `##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.`
 const runnerShutdownPattern =
   /^(?:\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+)?##\[error\]The runner has received a shutdown signal(?:\.|\s|$)/u;
+const errorLinePattern = /^(?:\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+)?##\[error\]/u;
+// The runner's own line for a step that exited non-zero, e.g. an aggregator job's `test` of its
+// dependencies' results. Annotations such as `::error::` render as other `##[error]` lines.
+const genericStepFailurePattern =
+  /^(?:\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+)?##\[error\]Process completed with exit code \d+\.$/u;
 
 const allowedLogHostPatterns: readonly RegExp[] = [
   /^pipelines[a-z0-9-]*\.actions\.githubusercontent\.com$/iu,
@@ -68,6 +73,18 @@ export function detectRunnerShutdownInLog(logText: string): boolean {
     if (line.length > 0 && runnerShutdownPattern.test(line)) return true;
   }
   return false;
+}
+
+/** True when the log has error lines and every one is the generic non-zero step exit. */
+export function hasOnlyGenericStepFailureErrors(logText: string): boolean {
+  let failed = false;
+  for (const rawLine of stripAnsiAndNormalizeLines(logText)) {
+    const line = rawLine.trim();
+    if (!errorLinePattern.test(line)) continue;
+    if (!genericStepFailurePattern.test(line)) return false;
+    failed = true;
+  }
+  return failed;
 }
 
 async function readBoundedText(

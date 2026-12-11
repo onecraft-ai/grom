@@ -9,7 +9,12 @@ import {
   queueLandingChecks,
 } from "./queue-github-observations.js";
 import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.js";
-import { detectRunnerShutdownInLog, type QueueJobLogFetcher } from "./queue-job-logs.js";
+import {
+  detectRunnerShutdownInLog,
+  hasOnlyGenericStepFailureErrors,
+  type QueueJobLogFetcher,
+  type QueueJobLogFetchResult,
+} from "./queue-job-logs.js";
 import { planSpeculativeQueueBatch } from "./queue-policy.js";
 import type { PreparedCandidates, QueueModeCycle } from "./queue-runner.js";
 import {
@@ -44,6 +49,13 @@ const defaultMissingCheckWaitMs = 10 * 60_000;
 const defaultSiblingTransitionGraceMs = 2 * 60_000;
 const defaultSpeculativeAttempts = 3;
 const defaultRunnerShutdownTimeoutMs = 5_000;
+// Why runner-shutdown detection kept a failed gate, recorded as `runnerShutdownSkip`: a job log
+// fetch failure or budget timeout, a log that does not explain the failure, or a sibling job of
+// an aggregator that has not completed yet.
+type RunnerShutdownSkip =
+  | Exclude<QueueJobLogFetchResult["status"], "ok">
+  | "not_matched"
+  | "sibling_incomplete";
 const retryableFailureReasons: ReadonlySet<QueueReason> = new Set([
   "ref_publish_failed",
   "queue_mode_changed",
@@ -565,7 +577,8 @@ export class QueueSpeculation {
         .filter(({ conclusion }) => conclusion === "failure")
         .map(({ name }) => name),
     );
-    const jobIds = new Set<number>();
+    type Fact = (typeof observed.latestCheckRunFacts)[number];
+    const requiredFacts = new Map<number, Fact>();
     for (const { name, appId } of failedRequired) {
       if (failedStatusNames.has(name)) return gate;
       const matchingFacts = observed.latestCheckRunFacts.filter(
@@ -578,32 +591,83 @@ export class QueueSpeculation {
       if (matchingFacts.length === 0) return gate;
       for (const fact of matchingFacts) {
         if (fact.checkRunId === null) return gate;
-        jobIds.add(fact.checkRunId);
+        requiredFacts.set(fact.checkRunId, fact);
       }
     }
 
+    const skip = (reason: RunnerShutdownSkip) => {
+      if (detail !== undefined) detail.runnerShutdownSkip = reason;
+      return gate;
+    };
+    // One budget covers every inspected log, fetched in a fixed order: the failed required checks,
+    // then the siblings of aggregators among them. The first log that cannot be read or does not
+    // match ends the inspection with the gate unchanged.
     const totalBudgetMs = this.options.runnerShutdownTimeoutMs ?? defaultRunnerShutdownTimeoutMs;
     const deadlineMs = this.#now() + totalBudgetMs;
-    for (const jobId of jobIds) {
+    const readLog = async (
+      jobId: number,
+    ): Promise<{ readonly text: string } | { readonly skip: RunnerShutdownSkip }> => {
       const remainingMs = deadlineMs - this.#now();
-      if (remainingMs <= 0) {
-        if (detail !== undefined) detail.runnerShutdownSkip = "timeout";
-        return gate;
-      }
+      if (remainingMs <= 0) return { skip: "timeout" };
       const logResult = await fetcher(jobId, remainingMs);
-      if (logResult.status !== "ok") {
-        if (detail !== undefined) detail.runnerShutdownSkip = logResult.status;
-        return gate;
-      }
-      if (!detectRunnerShutdownInLog(logResult.text)) {
-        if (detail !== undefined) detail.runnerShutdownSkip = "not_matched";
-        return gate;
+      return logResult.status === "ok" ? { text: logResult.text } : { skip: logResult.status };
+    };
+
+    // A required check that shows the shutdown itself is a shutdown, whatever else failed. A
+    // generic step failure is an aggregator only if it started after every other failed job of
+    // its workflow run (its check suite) had completed, as a job with `needs:` does; a real test
+    // failure runs alongside them. Those jobs must then all show the shutdown.
+    const suiteKey = (fact: Fact) =>
+      fact.checkSuiteId === null ? null : `${fact.appId}:${fact.checkSuiteId}`;
+    const aggregators: Fact[] = [];
+    const shutdownJobs = new Set<number>();
+    for (const [jobId, fact] of requiredFacts) {
+      const log = await readLog(jobId);
+      if ("skip" in log) return skip(log.skip);
+      if (detectRunnerShutdownInLog(log.text)) shutdownJobs.add(jobId);
+      else if (hasOnlyGenericStepFailureErrors(log.text)) aggregators.push(fact);
+      else return skip("not_matched");
+    }
+    const siblingsOf = new Map<Fact, Fact[]>();
+    for (const aggregator of aggregators) {
+      const suite = suiteKey(aggregator);
+      const siblings = observed.latestCheckRunFacts
+        .filter(
+          (fact) =>
+            fact !== aggregator &&
+            suite !== null &&
+            suiteKey(fact) === suite &&
+            !(
+              fact.status === "completed" &&
+              (fact.conclusion === "success" ||
+                fact.conclusion === "neutral" ||
+                fact.conclusion === "skipped")
+            ),
+        )
+        .sort((a, b) => (a.checkRunId ?? 0) - (b.checkRunId ?? 0));
+      if (siblings.some(({ status }) => status !== "completed")) return skip("sibling_incomplete");
+      const startedAtMs = aggregator.startedAtMs;
+      const startedAfterSiblings =
+        siblings.length > 0 &&
+        startedAtMs !== null &&
+        siblings.every(
+          ({ completedAtMs }) => completedAtMs !== null && startedAtMs >= completedAtMs,
+        );
+      if (!startedAfterSiblings) return skip("not_matched");
+      siblingsOf.set(aggregator, siblings);
+    }
+    for (const siblings of siblingsOf.values()) {
+      // Every failed sibling must show the shutdown, including cancelled ones.
+      for (const { checkRunId } of siblings) {
+        if (checkRunId === null) return skip("not_matched");
+        if (shutdownJobs.has(checkRunId)) continue;
+        const log = await readLog(checkRunId);
+        if ("skip" in log) return skip(log.skip);
+        if (!detectRunnerShutdownInLog(log.text)) return skip("not_matched");
+        shutdownJobs.add(checkRunId);
       }
     }
-    if (this.#now() > deadlineMs) {
-      if (detail !== undefined) detail.runnerShutdownSkip = "timeout";
-      return gate;
-    }
+    if (this.#now() > deadlineMs) return skip("timeout");
 
     // Record `cancelled` in the ledger for v0.24.1 rollback compatibility while preserving the
     // specific `runner_shutdown` diagnosis in operational diagnostics.
