@@ -1454,6 +1454,14 @@ export class QueueRunner {
         };
       }
       closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
+      if (reconcile && !closedPrsComplete) {
+        // The ledger otherwise shows only that closed pull requests are incomplete, not why.
+        detail.closedPrs = {
+          listingComplete: closed.complete,
+          listed: closed.items.length,
+          pending: [...closedPending],
+        };
+      }
       // A pull response can carry an older base SHA. Assembly uses the observed branch tip.
       const baseShaMismatches = [...observations.keys()]
         .filter((pull) => pull.open && pull.baseSha !== base)

@@ -262,30 +262,54 @@ test("pagination rejects a failed second page or a truncated reported count", as
   assert.deepEqual(await crawl(), { items: [1, 2], complete: true });
 });
 
-test("updated pagination rejects overlaps and out-of-order pages and accepts list exhaustion", async () => {
+test("updated pagination tolerates index lag but rejects overlaps and unsorted pages", async () => {
   const updatedAtMs = Date.parse("2026-03-01T10:00:00Z");
+  const tolerance = 10 * 60_000;
   const pull = (number: number, offset: number) => ({
     number,
     updated_at: new Date(updatedAtMs + offset).toISOString(),
   });
-  let second = pull(1, -2_000);
-  const { poller, verifyRequests } = fixture(["/pulls"], (url) =>
-    url.searchParams.has("page")
-      ? Response.json([second])
-      : Response.json([pull(1, 0)], {
-          headers: { link: `<${url.href}&page=2>; rel="next"` },
-        }),
-  );
-  const crawl = () =>
-    poller.pages("/pulls?state=closed&sort=updated&direction=desc", pullNumbers, {
+  let second = [pull(1, -2_000)];
+  let third: ReturnType<typeof pull>[] | null = null;
+  const requested: string[] = [];
+  const { poller, verifyRequests } = fixture(["/pulls"], (url) => {
+    const page = url.searchParams.get("page") ?? "1";
+    requested.push(page);
+    if (page === "1") {
+      return Response.json([pull(1, 0)], {
+        headers: { link: `<${url.href}&page=2>; rel="next"` },
+      });
+    }
+    if (page === "2") {
+      const next = new URL(url.href);
+      next.searchParams.set("page", "3");
+      return Response.json(second, {
+        headers: third === null ? {} : { link: `<${next.href}>; rel="next"` },
+      });
+    }
+    return Response.json(third ?? []);
+  });
+  const crawl = () => {
+    requested.length = 0;
+    return poller.pages("/pulls?state=closed&sort=updated&direction=desc", pullNumbers, {
       cutoffMs: updatedAtMs - 1_000,
       number: (item) => item.number,
       updatedAtMs: (item) => item.updatedAtMs,
     });
+  };
   assert.equal((await crawl()).complete, false);
-  second = pull(2, 1_000);
+  second = [pull(2, tolerance + 1_000)];
   assert.equal((await crawl()).complete, false);
-  second = pull(2, -1_000);
+  // GitHub listed a closed pull request 93 seconds after an older one; that is not a gap.
+  second = [pull(2, 93_000)];
+  assert.deepEqual(await crawl(), {
+    items: [
+      { number: 1, updatedAtMs },
+      { number: 2, updatedAtMs: updatedAtMs + 93_000 },
+    ],
+    complete: true,
+  });
+  second = [pull(2, -1_000)];
   assert.deepEqual(await crawl(), {
     items: [
       { number: 1, updatedAtMs },
@@ -293,6 +317,23 @@ test("updated pagination rejects overlaps and out-of-order pages and accepts lis
     ],
     complete: true,
   });
+  // A page just past the cutoff does not end the crawl: a lagging entry may still follow.
+  third = [pull(3, -tolerance), pull(4, -tolerance - 3_000)];
+  assert.deepEqual(
+    (await crawl()).items.map(({ number }) => number),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(requested, ["1", "2", "3"]);
+  // Once a page is older than the cutoff by the tolerance, the crawl stops there.
+  second = [pull(2, -tolerance - 2_000)];
+  assert.deepEqual(await crawl(), {
+    items: [
+      { number: 1, updatedAtMs },
+      { number: 2, updatedAtMs: updatedAtMs - tolerance - 2_000 },
+    ],
+    complete: true,
+  });
+  assert.deepEqual(requested, ["1", "2"]);
   verifyRequests();
 });
 
