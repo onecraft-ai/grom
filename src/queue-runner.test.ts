@@ -67,7 +67,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
       }
       if (path === "/pulls") {
         return Response.json(
-          [1, 2].map((number) => ({
+          (open ? [1, 2] : [2]).map((number) => ({
             number,
             labels: number === 1 && labeled ? [{ name: "queue" }] : [],
             head: { sha: heads.get(number) },
@@ -89,7 +89,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
         const number = Number(pullNumber);
         return Response.json({
           number,
-          state: "open",
+          state: number === 1 && !open ? "closed" : "open",
           draft: false,
           mergeable: true,
           mergeable_state: "clean",
@@ -116,6 +116,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     maxFiles: 3,
     maxTotalBytes: 3 * 1024 ** 2,
   });
+  let open = true;
   let labeled = true;
   let failWithdrawal = false;
   const published: string[] = [];
@@ -246,6 +247,13 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     failWithdrawal = true;
     await runner.cycle(false, counts());
     assert.ok(repository.listTrackedChecks(String(repositoryId), "main").includes(1));
+    // Closing pauses the retry. Reopening on the same head must resume it.
+    open = false;
+    await runner.cycle(false, counts());
+    requests.length = 0;
+    await runner.cycle(false, counts());
+    assert.ok(!requests.some((r) => r.endsWith("/pulls/1")));
+    open = true;
     failWithdrawal = false;
     await runner.cycle(false, counts());
     assert.ok(published.includes("1:evicted"));

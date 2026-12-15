@@ -905,6 +905,24 @@ export class SqliteQueueRepository implements QueueRepository {
       .deferred();
   }
 
+  lastCompletedPollStart(repositoryId: string, targetRef: string): number | null {
+    // A partial poll may have landed a batch but failed to publish its checks. On a new
+    // installation with no successful poll yet, the latest finished cycle is the only anchor.
+    return this.#database
+      .prepare(`SELECT coalesce(
+        (SELECT started_at_ms FROM poll_cycles
+          WHERE repository_id = @repositoryId AND target_ref = @targetRef
+            AND finished_at_ms IS NOT NULL AND outcome = 'ok' AND partial = 0
+          ORDER BY started_at_ms DESC LIMIT 1),
+        (SELECT started_at_ms FROM poll_cycles
+          WHERE repository_id = @repositoryId AND target_ref = @targetRef
+            AND finished_at_ms IS NOT NULL
+          ORDER BY started_at_ms DESC LIMIT 1)
+      )`)
+      .pluck()
+      .get({ repositoryId, targetRef }) as number | null;
+  }
+
   recordPollCycle(cycle: QueuePollCycleRecord): boolean {
     this.#assertWritable();
     return (

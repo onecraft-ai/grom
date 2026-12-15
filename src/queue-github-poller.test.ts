@@ -13,6 +13,7 @@ import {
   QueueTokenRejected,
 } from "./queue-github-poller.js";
 
+import { commandSawHead } from "./queue-runtime-policy.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -281,7 +282,7 @@ test("discovery reads all open pages and selects opted-in pulls, stack peers and
         { ...pull(7, true, "parent"), stack: { ...stack, position: 2 } },
         pull(8, true, "other"),
         pull(9, true),
-        ...(duplicate ? [pull(1)] : []),
+        ...(duplicate ? [{ ...pull(1), head: { sha: "c".repeat(40) } }] : []),
       ]);
     }
     return Response.json(
@@ -312,7 +313,46 @@ test("discovery reads all open pages and selects opted-in pulls, stack peers and
   duplicate = true;
   const incomplete = await discover();
   assert.equal(incomplete.complete, false);
-  assert.equal(incomplete.heads.size, 0);
+  assert.ok(incomplete.numbers.has(1), "read the duplicate pull directly");
+  assert.deepEqual(
+    incomplete.heads,
+    new Map([2, 3, 4, 5, 6, 7, 9].map((number) => [number, head])),
+  );
+  verifyRequests();
+});
+
+test("a later page failure cannot erase an intervening head seen before a bare enqueue", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "queue-listed-head-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const original = "a".repeat(40);
+  const changed = "b".repeat(40);
+  const { poller, verifyRequests } = fixture(["/pulls"], (url) =>
+    url.searchParams.has("page")
+      ? Response.json({}, { status: 500 })
+      : Response.json([{ number: 42, head: { sha: changed }, base: { ref: "main" }, labels: [] }], {
+          headers: { link: `<${url.href}&page=2>; rel="next"` },
+        }),
+  );
+  const discovery = await discoverQueuePulls(
+    poller,
+    "",
+    "main",
+    { ...defaultGromConfig.queue, enabled: true },
+    () => [],
+    new Set(),
+  );
+  assert.equal(discovery.complete, false);
+  assert.equal(discovery.numbers.size, 0);
+  const repository = await openQueueRepository(join(directory, "queue.sqlite"));
+  try {
+    repository.recordListedHeads("7", new Map([[42, original]]), 1000);
+    repository.recordListedHeads("7", discovery.heads, 60_000);
+    // The branch moved back to the original commit after the comment.
+    const history = repository.listPrHeadObservations("7", 42);
+    assert.equal(commandSawHead(history, 90_000, original), false);
+  } finally {
+    await repository.close();
+  }
   verifyRequests();
 });
 

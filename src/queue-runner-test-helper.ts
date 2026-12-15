@@ -565,7 +565,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       });
     const checkWrites: string[] = [];
     const landedHeads: string[] = [];
+    let failLandingCheck = scenario === "receipt";
     const checkRuns = new QueueCheckRunSync(async ({ prNumber, state, headSha, reasonCode }) => {
+      if (state === "landed" && failLandingCheck) throw new Error("Check publication unavailable");
       const reason = (workflow || confirms) && reasonCode !== undefined ? `:${reasonCode}` : "";
       checkWrites.push(`${prNumber}:${state}${reason}`);
       if (state === "landed") landedHeads.push(headSha);
@@ -903,6 +905,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           isolatedLanding ? "1:landed:workflow_isolated" : "1:landed",
         ]);
         assert.deepEqual(landedHeads, [expected]);
+        assert.deepEqual(repository.listTrackedChecks(String(repositoryId), "main"), []);
         if (isolatedLanding) {
           const [receipt, ...others] = repository.listLandedOutbox(String(repositoryId), target);
           assert.deepEqual(others, []);
@@ -1759,6 +1762,14 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
           return;
         }
+        // The landing succeeded, but the final check failed before an outage longer than the
+        // normal replay window. Recovery must publish the checks without landing twice.
+        assert.equal(batchFor(first.afterOid)?.state, "landed");
+        assert.deepEqual(checkWrites, ["1:testing", "2:testing"]);
+        failLandingCheck = false;
+        now += 15 * 60_000;
+        runner = makeRunner();
+        await cycle();
       }
       assert.equal(batchFor(first.afterOid)?.state, "landed");
       assert.deepEqual(updates, [

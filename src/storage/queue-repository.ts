@@ -259,6 +259,7 @@ export interface QueueRepository {
   ): { seq: number; eventId: string; latestItemState: string | null } | undefined;
   // Observations retain first and last sighting times. The result tells whether a row was inserted.
   recordPollCycle(cycle: QueuePollCycleRecord): boolean;
+  lastCompletedPollStart(repositoryId: string, targetRef: string): number | null;
   recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean;
   // The workflow barrier as poll cycles started since `sinceMs` evaluated it on this target tip:
   // the start of the latest such cycle, and each pull request head that held in any of them with

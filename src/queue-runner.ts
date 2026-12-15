@@ -244,7 +244,12 @@ export class QueueRunner {
     this.#repositoryId = String(options.repositoryId);
     this.#root = `/repos/${options.owner}/${options.name}`;
     this.#now = options.now ?? Date.now;
-    this.#landingCheckRunSinceMs = this.#now() - options.landingLookbackMs;
+    // Downtime must not consume the window for publishing already-landed checks.
+    const lastPoll = options.repository.lastCompletedPollStart(
+      this.#repositoryId,
+      options.targetRef,
+    );
+    this.#landingCheckRunSinceMs = (lastPoll ?? this.#now()) - options.landingLookbackMs;
     this.#observations = new QueueEventRecorder(options, true);
     this.#speculativeEvents = new QueueEventRecorder(options, false);
   }
@@ -768,6 +773,8 @@ export class QueueRunner {
               return live !== null && queueCheckRunsAllowed(live);
             },
           });
+          if (settled)
+            repository.trackCheck(this.#repositoryId, targetRef, id(member.prNumber), false);
           published &&= settled;
         }
         if (published) this.#publishedLandings.add(receipt.id);
@@ -941,9 +948,16 @@ export class QueueRunner {
         });
 
       const trackedChecks = new Set(repository.listTrackedChecks(this.#repositoryId, targetRef));
-      const tracked = new Set(trackedChecks);
+      // Dormant checks on closed or retargeted PRs resume only when the listing
+      // shows them back on this branch. Active items still need a direct closure read.
+      const tracked = new Set<number>();
       for (const item of knownItems) {
-        if (item.baseRef === targetRef && (item.state === "queued" || item.state === "batched"))
+        if (
+          item.baseRef === targetRef &&
+          (item.state === "queued" ||
+            item.state === "batched" ||
+            (item.state === "observed" && trackedChecks.has(item.prNumber)))
+        )
           tracked.add(item.prNumber);
       }
       const {
@@ -957,10 +971,10 @@ export class QueueRunner {
         policy,
         (number) => this.options.commands?.facts(number) ?? [],
         tracked,
+        trackedChecks,
       );
       if (!openComplete) coverageGaps.add("open_prs");
-      if (policy.optIn.commands)
-        repository.recordListedHeads(this.#repositoryId, heads, this.#now());
+      repository.recordListedHeads(this.#repositoryId, heads, this.#now());
 
       const ci = new Map<string, Ci | null>();
       const observations = new Map<ObservedPull, Readiness>();
@@ -1000,13 +1014,13 @@ export class QueueRunner {
             pull.open ? partialReadiness : { status: "blocked", reason: "closed" },
             cleanupDetail,
           );
-          if (trackedChecks.has(number))
+          if (pull.mergedAtMs !== null && trackedChecks.has(number))
             repository.trackCheck(this.#repositoryId, targetRef, number, false);
           continue;
         }
         if (!pull.open) {
           await this.#snapshot(pull, { status: "blocked", reason: "closed" }, cleanupDetail);
-          if (trackedChecks.has(number))
+          if (pull.mergedAtMs !== null && trackedChecks.has(number))
             repository.trackCheck(this.#repositoryId, targetRef, number, false);
           continue;
         }
@@ -1292,10 +1306,6 @@ export class QueueRunner {
               !barrierMembers.has(pull.prNumber) &&
               (testedInfo !== undefined || effectiveReadiness.status === "eligible");
             const participating = optIn?.eligible === true || stackView?.inPrefix === true;
-            if (participating && !trackedChecks.has(pull.prNumber)) {
-              // Record before the remote write so a restart cannot strand the check.
-              repository.trackCheck(this.#repositoryId, targetRef, pull.prNumber, true);
-            }
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1321,7 +1331,14 @@ export class QueueRunner {
                 ...(stackView === undefined
                   ? {}
                   : { stack: stackView.context, inStackPrefix: stackView.inPrefix }),
-                verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
+                verify: async () => {
+                  if (!(await this.#verifyPublication(pull, base, optIn?.eligible === true)))
+                    return false;
+                  // Persist before the remote write, but never re-arm a settled landing.
+                  if (participating && !trackedChecks.has(pull.prNumber))
+                    repository.trackCheck(this.#repositoryId, targetRef, pull.prNumber, true);
+                  return true;
+                },
               }),
             );
             if (

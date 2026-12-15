@@ -844,6 +844,47 @@ test("queue events and transitions are append-only in the database itself", asyn
   }
 });
 
+test("landing check recovery uses the last complete poll on the same repository and branch", async () => {
+  await withRepository((repository) => {
+    const anchor = () => repository.lastCompletedPollStart(repositoryId, "main");
+    const cycle = {
+      id: "partial",
+      repositoryId,
+      targetRef: "main",
+      scope: "poll",
+      startedAtMs: 2_000,
+      finishedAtMs: 2_500,
+      outcome: "partial",
+      http200: 1,
+      http304: 0,
+      httpErr: 1,
+      partial: true,
+      detail: null,
+    };
+    assert.equal(anchor(), null);
+    repository.recordPollCycle(cycle);
+    assert.equal(anchor(), 2_000);
+    const complete = { ...cycle, outcome: "ok", partial: false, httpErr: 0 };
+    repository.recordPollCycle({ ...complete, id: "other", repositoryId: "99999" });
+    repository.recordPollCycle({ ...complete, id: "branch", targetRef: "release" });
+    repository.recordPollCycle({ ...complete, id: "running", finishedAtMs: null });
+    repository.recordPollCycle({
+      ...complete,
+      id: "before",
+      startedAtMs: 1_000,
+      finishedAtMs: 1_200,
+    });
+    assert.equal(anchor(), 1_000);
+    repository.recordPollCycle({
+      ...complete,
+      id: "after",
+      startedAtMs: 3_000,
+      finishedAtMs: 3_500,
+    });
+    assert.equal(anchor(), 3_000);
+  });
+});
+
 test("raw observations are recorded once by id and only their owner can refresh them", async () => {
   await withRepository((repository, path) => {
     const cycle = {

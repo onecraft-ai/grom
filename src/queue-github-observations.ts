@@ -138,6 +138,7 @@ export async function discoverQueuePulls(
   policy: QueuePolicy,
   commands: (prNumber: number) => readonly QueueCommandFact[],
   tracked: ReadonlySet<number>,
+  trackedChecks?: ReadonlySet<number>,
 ) {
   // Upper stack members target their parent branch, so a GitHub base filter would miss them.
   const open = await api.pages(
@@ -148,18 +149,28 @@ export async function discoverQueuePulls(
   const numbers = new Set(tracked);
   const heads = new Map<number, string>();
   const stacks = new Set<number>();
+  // A later page error cannot erase a head change already seen before a bare command.
+  // Duplicate entries may disagree, so only a direct read can establish their heads.
+  const duplicates = new Set<number>();
+  if (!open.complete) {
+    const seen = new Set<number>();
+    for (const { number } of open.items) {
+      if (seen.has(number)) duplicates.add(number);
+      seen.add(number);
+    }
+  }
   for (const pull of open.items) {
     if (pull.queueBaseRef !== null && pull.queueBaseRef !== targetRef) continue;
-    if (open.complete && pull.queueBaseRef === targetRef && pull.headSha !== null) {
-      heads.set(pull.number, pull.headSha);
-    }
+    const head = duplicates.has(pull.number) || pull.queueBaseRef === null ? null : pull.headSha;
+    if (head !== null) heads.set(pull.number, head);
     if (
       numbers.has(pull.number) ||
+      trackedChecks?.has(pull.number) ||
+      head === null ||
       pull.labels === null ||
-      pull.headSha === null ||
       evaluateQueueOptIn({
         config: { queue: policy },
-        prHeadSha: pull.headSha,
+        prHeadSha: head,
         labels: pull.labels,
         commands: commands(pull.number),
       }).eligible
