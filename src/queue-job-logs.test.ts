@@ -256,3 +256,59 @@ test("hasOnlyGenericStepFailureErrors accepts only the runner's generic step fai
   );
   assert.equal(hasOnlyGenericStepFailureErrors(""), false);
 });
+
+test("fetchQueueJobLog reports stage and safe errorCode on network failures", async () => {
+  const tokenFail = await fetchQueueJobLog({
+    owner: "octo",
+    name: "repo",
+    jobId: 1,
+    getToken: async () => {
+      throw Object.assign(new Error("token failed"), { code: "ECONNREFUSED" });
+    },
+  });
+  assert.deepEqual(tokenFail, {
+    status: "network_error",
+    stage: "token",
+    errorCode: "ECONNREFUSED",
+  });
+
+  const apiFail = await fetchQueueJobLog({
+    owner: "octo",
+    name: "repo",
+    jobId: 2,
+    getToken: async () => "tok",
+    fetch: async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+      });
+    },
+  });
+  assert.deepEqual(apiFail, {
+    status: "network_error",
+    stage: "api",
+    errorCode: "ECONNRESET",
+  });
+
+  const downloadFail = await fetchQueueJobLog({
+    owner: "octo",
+    name: "repo",
+    jobId: 3,
+    getToken: async () => "tok",
+    fetch: async (url) => {
+      if (String(url).startsWith("https://api.github.com/")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://productionresultssa5.blob.core.windows.net/logs/3" },
+        });
+      }
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("self signed"), { code: "SELF_SIGNED_CERT_IN_CHAIN" }),
+      });
+    },
+  });
+  assert.deepEqual(downloadFail, {
+    status: "network_error",
+    stage: "log_download",
+    errorCode: "SELF_SIGNED_CERT_IN_CHAIN",
+  });
+});

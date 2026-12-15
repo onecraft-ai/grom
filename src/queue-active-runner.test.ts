@@ -1422,3 +1422,152 @@ test("a held workflow barrier keeps a ready stack from landing until it is relea
   assert.deepEqual(landings[0]?.members, members);
   assert.equal(released.detail.stacksHeld, undefined);
 });
+
+test("an in-flight isolated workflow batch holds fast-path and stack landings and lands with workflow_isolated", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-active-isolated-hold-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const repository = await openQueueRepository(join(root, "queue.sqlite"));
+  t.after(() => repository.close());
+
+  const base = "a".repeat(40);
+  const ordinaryHead = "b".repeat(40);
+  const workflowHead = "c".repeat(40);
+  const candidateSha = "d".repeat(40);
+  const selections: number[] = [];
+  const landings: { mode: string; path?: string; candidateSha: string }[] = [];
+  let inFlightIsolated = true;
+
+  const active = new ActiveQueueRunner({
+    repositoryId: 902,
+    repository,
+    targetRef: "main",
+    lander: {
+      async selectFastPath({ members }) {
+        selections.push(members[0]?.prNumber ?? 0);
+        return { eligible: true as const, candidateSha: members[0]?.headSha ?? ordinaryHead };
+      },
+      async land(request) {
+        landings.push({
+          mode: request.mode,
+          ...(request.path === undefined ? {} : { path: request.path }),
+          candidateSha: request.candidateSha,
+        });
+        return {
+          status: "landed" as const,
+          intentId: `intent:${request.batchId}`,
+          landedSha: request.candidateSha,
+          ...(request.path === undefined ? {} : { path: request.path }),
+        };
+      },
+    },
+    speculation: {
+      settle: async () => true,
+      advance: async () => {
+        assert.fail(
+          "Should not start a new speculative batch while isolated workflow batch is in flight",
+        );
+      },
+      cleanBeforeFinish: async () => {},
+      record: () => {},
+      hasInFlightWorkflowIsolated: () => inFlightIsolated,
+    } as never,
+  });
+
+  const detail: Record<string, unknown> = {};
+  const cycle = {
+    baseSha: base,
+    policy: {
+      ...defaultGromConfig.queue,
+      enabled: true,
+      mode: "active" as const,
+      workflowChanges: "isolated" as const,
+    },
+    startedAtMs: 1_000,
+    detail,
+    attemptRead: async <T>(_gap: string, operation: () => Promise<T>) => operation(),
+    requestWake: () => {},
+    prepareCandidates: async () => ({
+      candidates: [
+        {
+          id: "item:2",
+          repositoryId: "902",
+          prNumber: 2,
+          headSha: ordinaryHead,
+          baseRef: "main",
+          laneKey: "fifo",
+          priority: 0,
+          enqueuedAtMs: 100,
+          eligibleAtMs: 100,
+          bypassCount: 0,
+          state: "queued" as const,
+          simulated: true,
+          cohortLane: "/",
+          barrier: false,
+          fastPathAllowed: true,
+        },
+      ],
+      paths: [],
+      isolated: [],
+      barrier: [],
+      stacks: [
+        {
+          stackNumber: 4,
+          members: [{ prNumber: 3, headSha: ordinaryHead }],
+          top: {
+            id: "item:3",
+            repositoryId: "902",
+            prNumber: 3,
+            headSha: ordinaryHead,
+            baseRef: "main",
+            laneKey: "fifo",
+            priority: 0,
+            enqueuedAtMs: 100,
+            eligibleAtMs: 100,
+            bypassCount: 0,
+            state: "queued" as const,
+            simulated: true,
+            cohortLane: "stack:4",
+            barrier: false,
+            fastPathAllowed: true,
+          },
+        },
+      ],
+    }),
+    ledgerWorkflowBarrier: () => [],
+    holdWorkflowBarrier: () => {},
+    noteStackLanding: () => {},
+  };
+
+  // While isolated workflow batch is in flight, neither fast-path PR #2 nor stack #4 can land.
+  await active.advance(cycle as never);
+  assert.deepEqual(selections, []);
+  assert.equal(landings.length, 0);
+  assert.deepEqual(detail.stacksHeld, { reason: "workflow_barrier", stacks: [4] });
+
+  // When the isolated workflow batch passes CI, passed() lands it with path: "workflow_isolated".
+  inFlightIsolated = false;
+  await active.passed(
+    {
+      batch: {
+        id: "batch-iso-1",
+        repositoryId: "902",
+        targetRef: "main",
+        baseSha: base,
+        batchSha: candidateSha,
+        state: "testing",
+        scenarioId: "active",
+        attemptKind: "speculative_initial",
+        laneKey: "workflow_isolated",
+        parentBatchId: null,
+        depth: 0,
+        failureReason: null,
+        createdAtMs: 100,
+        finishedAtMs: null,
+        members: [],
+      },
+      members: [{ itemId: "item:1", prNumber: 1, headSha: workflowHead }],
+    } as never,
+    cycle as never,
+  );
+  assert.deepEqual(landings, [{ mode: "speculative", path: "workflow_isolated", candidateSha }]);
+});

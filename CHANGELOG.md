@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-15
+
+### Added
+- **Isolated speculative integration for behind-base workflow PRs:** Under `queue.mode: active` and `queue.workflowChanges: isolated`, local-repo PRs touching `.github/workflows/` that fall behind the target tip are automatically assembled and tested as isolated singletons on `grom-queue/workflow_isolated/*` (holding other fast-path/stack landings while in flight) and landed via compare-and-swap with a per-operation `workflows: write` token.
+- **Queue Check Run hints:** Added `reasonHints` for `behind_base`, `stale_head_sha` (with `neutral` conclusion instead of generic `not_opted_in` when `/grom queue` was bound to an earlier head), and active `workflow_isolated` testing.
+
+### Fixed
+- **Runner-shutdown diagnostics & active suite retry coordination (#237):** `fetchQueueJobLog` now surfaces safe `stage` (`token`, `api`, `log_download`) and bounded `errorCode` (recorded in `runnerShutdownSkipDetail`) instead of collapsing proxy/TLS or redirect download errors into opaque `network_error`; `#classifyRunnerShutdown` records explicit skip reasons for status-check conflicts and missing check-run facts; and `#observeGate` keeps a failing batch `pending` (bounded by `maxWaitMs`) when an active rerun sibling is already running in the same check suite, preventing duplicate `speculative_confirm` commits.
+
 ## [0.29.0] - 2026-12-15
 
 ### Changed

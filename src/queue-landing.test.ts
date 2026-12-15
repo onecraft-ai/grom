@@ -1339,6 +1339,14 @@ test("only an isolated single-member fast-path landing of a workflow change gets
     request: Parameters<typeof queueLandingWriteAuthority>[0]["request"],
   ) => queueLandingWriteAuthority({ workflowChanges, touchesWorkflows, request });
   assert.equal(decide("isolated", true, isolatedRequest), "workflow");
+  assert.equal(
+    decide("isolated", true, {
+      ...isolatedRequest,
+      mode: "speculative",
+      candidateSha: batch,
+    }),
+    "workflow",
+  );
   assert.equal(decide("block", true, isolatedRequest), "refused");
   assert.equal(decide("isolated", true, fastPath), "refused");
   assert.equal(decide("block", true, fastPath), "refused");
@@ -1469,7 +1477,13 @@ test("an isolated workflow landing writes once through a freshly opened workflow
       reason: "workflow_permission_required",
     });
     await assert.rejects(
-      queue().land(request("speculative", { mode: "speculative", candidateSha: batch })),
+      queue().land(
+        request("speculative-multi", {
+          mode: "speculative",
+          candidateSha: batch,
+          members: [...members, { prNumber: 8, headSha: otherHead }],
+        }),
+      ),
       /Invalid queue landing request/u,
     );
 

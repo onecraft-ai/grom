@@ -33,6 +33,7 @@ type RunnerOptions = Omit<ConstructorParameters<typeof QueueRunner>[0], "modes" 
   readonly queuePolicy?: ConstructorParameters<typeof QueueRunner>[0]["queuePolicy"];
   readonly lander?: Pick<QueueLander, "reconcile" | "selectFastPath" | "land">;
   readonly refPublisher?: QueueRefPublisher;
+  readonly workflowRefPublisher?: QueueRefPublisher;
   readonly onLanding?: (outcome: QueueLandingOutcome) => void;
 };
 
@@ -52,7 +53,13 @@ export function makeTestQueueRunner(options: RunnerOptions) {
       assert.fail("Unexpected deletion");
     },
   };
-  const speculation = new QueueSpeculation({ ...options, refPublisher });
+  const speculation = new QueueSpeculation({
+    ...options,
+    refPublisher,
+    ...(options.workflowRefPublisher === undefined
+      ? {}
+      : { workflowRefPublisher: options.workflowRefPublisher }),
+  });
   return new QueueRunner({
     ...options,
     queuePolicy,
@@ -178,13 +185,17 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       scenario.startsWith("workflow_isolated") ||
       (barrier && scenario !== "workflow_barrier_block");
     const mixed = scenario === "workflow_isolated_mixed";
+    const behindIsolated = scenario === "workflow_isolated_behind";
     const twoPulls = mixed || barrier;
-    const fast = scenario === "fast_land" || scenario === "fast_opt_out" || (workflow && !twoPulls);
+    const fast =
+      scenario === "fast_land" ||
+      scenario === "fast_opt_out" ||
+      (workflow && !twoPulls && !behindIsolated);
     const largeBatch = scenario === "bisect_eight";
     const pipeline = scenario.startsWith("pipeline_");
     // Singleton batches with the failed-singleton confirmation opted in.
     const confirms = scenario.startsWith("confirm_");
-    const prCount = largeBatch ? 8 : pipeline ? 3 : fast ? 1 : 2;
+    const prCount = largeBatch ? 8 : pipeline ? 3 : fast || behindIsolated ? 1 : 2;
     const heads = new Map<number, string>();
     for (let number = 1; number <= prCount; number++) {
       await runGit(work, "switch", "-c", `pull-${number}`, base);
@@ -201,7 +212,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       heads.set(number, await runGit(work, "rev-parse", "HEAD"));
     }
     await runGit(work, "switch", "main");
-    if (!fast || scenario === "workflow_isolated_behind") {
+    if (!fast) {
       await runGit(work, "commit", "--allow-empty", "-m", "new base");
     }
     const advancedBase = await runGit(work, "rev-parse", "HEAD");
@@ -471,6 +482,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       remote,
     });
     const publications: QueueRefUpdate[] = [];
+    const workflowPublications: QueueRefUpdate[] = [];
     const refPublisher = new QueueEphemeralRefPublisher(transport, {
       push: async (update) => {
         publications.push(update);
@@ -480,6 +492,12 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           throw new Error("Publication response lost");
         }
         return result;
+      },
+    });
+    const workflowRefPublisher = new QueueEphemeralRefPublisher(transport, {
+      push: async (update) => {
+        workflowPublications.push(update);
+        return push(update);
       },
     });
     const observer = createGitHubQueueLandingObserver(api, repoPath);
@@ -634,6 +652,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           }),
         },
         refPublisher,
+        workflowRefPublisher,
         checkRuns,
         lander: createLander(),
         onLanding: (outcome) => landingOutcomes.push(outcome),
@@ -891,6 +910,31 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       );
       return;
     }
+    if (behindIsolated) {
+      // Behind-base local workflow PRs are assembled and tested as isolated speculative singletons.
+      assert.equal(publications.length, 0);
+      assert.equal(workflowPublications.length, 1);
+      const published = workflowPublications[0];
+      assert.ok(published);
+      assert.match(published.ref, /^refs\/heads\/grom-queue\/workflow_isolated\/batch-/u);
+      assert.deepEqual(checkWrites, ["1:testing:workflow_isolated"]);
+      checks.set(published.afterOid, "success");
+      now += 1_000;
+      await cycle();
+      assert.equal(await readRef(target), published.afterOid);
+      assert.equal(workflowWrites.length, 1);
+      assert.equal(await readRef(published.ref), null);
+      assert.deepEqual(checkWrites, ["1:testing:workflow_isolated", "1:landed:workflow_isolated"]);
+      const [receipt, ...others] = repository.listLandedOutbox(String(repositoryId), target);
+      assert.deepEqual(others, []);
+      assert.equal(receipt?.newSha, published.afterOid);
+      assert.deepEqual(JSON.parse(receipt?.payloadJson ?? "null"), {
+        mode: "speculative",
+        path: "workflow_isolated",
+        members: [{ prNumber: 1, headSha: heads.get(1) }],
+      });
+      return;
+    }
     if (fast) {
       const isolatedLanding = scenario === "workflow_isolated";
       const lands = scenario === "fast_land" || isolatedLanding;
@@ -923,10 +967,6 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         assert.equal(recordIntent.mock.callCount(), 0);
         if (scenario === "workflow" || scenario === "workflow_isolated_canary") {
           assert.deepEqual(checkWrites, ["1:blocked:workflow_permission_required"]);
-          assert.equal(landingChecks, 0);
-        } else if (scenario === "workflow_isolated_behind") {
-          // The author updates the branch; the queue never rebuilds a workflow change itself.
-          assert.deepEqual(checkWrites, ["1:blocked:behind_base"]);
           assert.equal(landingChecks, 0);
         } else {
           assert.equal(landingChecks, 2);
@@ -1000,9 +1040,10 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           ]);
           return;
         case "workflow_barrier_behind":
-          // No hold for a workflow change behind the base; its author hears it before CI ends.
+          // A local workflow PR behind the base waits for its own checks to finish before entering
+          // isolated speculation, without holding a barrier on the current tip.
           released(advancedBase);
-          assert.deepEqual(writesFor(1), ["1:blocked:behind_base"]);
+          assert.deepEqual(writesFor(1), ["1:queued:required_check_pending"]);
           return;
         case "workflow_barrier_unapproved":
           // A label alone never holds the target: the branch's approval rule must be satisfied.
@@ -1070,9 +1111,10 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           }
           assert.deepEqual(heldNow(), [], row);
           if (externalTip !== undefined) {
-            // An external push moves the tip: the workflow change is behind, the batch stale.
+            // An external push moves the tip: the workflow change is behind (staying queued for
+            // isolated speculation once checks finish), and the green batch is stale.
             assert.equal(await readRef(target), externalTip);
-            assert.deepEqual(writesFor(1).at(-1), "1:blocked:behind_base");
+            assert.deepEqual(writesFor(1).at(-1), "1:queued:required_check_pending");
             now += 1_000;
             await cycle();
             assert.equal(batchFor(testing.afterOid)?.state, "superseded");
