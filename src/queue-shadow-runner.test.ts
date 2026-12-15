@@ -14,7 +14,7 @@ import { queueItemId } from "./queue-state-machine.js";
 import { buildQueueReport } from "./storage/queue-report-storage.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
-test("shadow cycles capture exact CI and API squash landings and assemble real B=1 and B=3 trees", async (t) => {
+test("shadow cycles follow selected heads through external squash landings and assemble real B=1 and B=3 trees", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "queue-shadow-"));
   const work = join(root, "work");
   const remote = join(root, "remote.git");
@@ -60,13 +60,10 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
   const started = new Date(now - 20_000).toISOString();
   let firstLanded = false;
   let thirdRetargeted = false;
-  let thirdClosed = false;
   let paginated = false;
   let secondBehind = false;
-  let secondCompletedAt = stamp;
-  let closedUpdatedAt: string | null = null;
-  let closedListFailed = false;
-  let closedDetailsFailed = false;
+  let optedIn = true;
+  let transports = 0;
   const requests: string[] = [];
   const nonGets: string[] = [];
   const violations: string[] = [];
@@ -81,7 +78,6 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     pull_requests: "read",
     checks: "read",
     statuses: "read",
-    actions: "read",
   };
   const conditional =
     (respond: typeof fetch): typeof fetch =>
@@ -159,28 +155,21 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
         });
       }
       if (path === "/pulls") {
-        if (url.searchParams.get("state") === "closed") {
-          if (closedListFailed) return Response.json({}, { status: 500 });
-          if (closedUpdatedAt !== null) {
-            return Response.json([{ number: 104, updated_at: closedUpdatedAt }]);
-          }
-          if (url.searchParams.get("page") === "2") {
-            return Response.json([
-              { number: 104, updated_at: stamp },
-              { number: 105, updated_at: new Date(Date.parse(stamp) - 600_000).toISOString() },
-            ]);
-          }
-          return Response.json(
-            Array.from({ length: 100 }, (_, index) => ({ number: index + 4, updated_at: stamp })),
-            { headers: { link: `<${url.href}&page=2>; rel="next"` } },
-          );
-        }
+        if (url.searchParams.get("state") !== "open") violations.push(url.href);
         if (url.searchParams.has("page")) return Response.json({}, { status: 500 });
         const numbers = [1, 2, 3].filter(
           (number) => !(number === 1 && firstLanded) && !(number === 3 && thirdRetargeted),
         );
         return Response.json(
-          numbers.map((number) => ({ number, updated_at: stamp })),
+          [
+            ...numbers.map((number) => ({
+              number,
+              labels: optedIn ? [{ name: "queue" }] : [],
+              head: { sha: heads.get(number) },
+              base: { ref: "main" },
+            })),
+            { number: 4, labels: [], head: { sha: landed }, base: { ref: "main" } },
+          ],
           {
             headers: paginated ? { link: `<${url.href}&page=2>; rel="next"` } : {},
           },
@@ -189,28 +178,27 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       const pullNumber = path.match(/^\/pulls\/(\d+)$/u)?.[1];
       if (pullNumber) {
         const number = Number(pullNumber);
-        if (number === 104 && closedDetailsFailed) return Response.json({}, { status: 500 });
-        const merged = number === 4 || (number === 1 && firstLanded);
-        const closed = merged || number >= 5 || (number === 3 && thirdClosed);
+        if (number === 4) violations.push(request);
+        const merged = number === 1 && firstLanded;
         return Response.json({
           number,
-          state: closed ? "closed" : "open",
+          state: merged ? "closed" : "open",
           draft: false,
-          labels: [{ name: "queue" }],
-          mergeable: !closed,
-          mergeable_state: closed
+          labels: optedIn ? [{ name: "queue" }] : [],
+          mergeable: !merged,
+          mergeable_state: merged
             ? "unknown"
             : number === 2 && (secondBehind || firstLanded)
               ? "behind"
               : "clean",
-          head: { sha: heads.get(closed && number >= 4 ? 1 : number) },
+          head: { sha: heads.get(number) },
           base: {
             ref: number === 3 && thirdRetargeted ? "release" : "main",
             sha: base,
             repo: { id: repositoryId },
           },
           merged_at: merged ? stamp : null,
-          merge_commit_sha: merged ? landed : null,
+          merge_commit_sha: merged ? landed : "a".repeat(40),
         });
       }
       const reviewNumber = path.match(/^\/pulls\/(\d+)\/reviews$/u)?.[1];
@@ -227,6 +215,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
         return Response.json({ user: { id: 11 }, permission: "write" });
       }
       const oid = path.match(/^\/commits\/([0-9a-f]{40})\/check-runs$/u)?.[1];
+      if (oid === "a".repeat(40)) violations.push(request);
       if (oid)
         return Response.json({
           check_runs: [
@@ -238,32 +227,11 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
               status: "completed",
               conclusion: "success",
               started_at: started,
-              completed_at: oid === heads.get(2) ? secondCompletedAt : stamp,
+              completed_at: stamp,
             },
           ],
         });
       if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
-      if (path === "/actions/runs")
-        return Response.json({
-          workflow_runs:
-            url.searchParams.get("head_sha") === heads.get(2)
-              ? [
-                  {
-                    id: 21,
-                    run_attempt: 1,
-                    name: "Build",
-                    event: "pull_request",
-                    head_sha: heads.get(2),
-                    run_started_at: started,
-                    status: "completed",
-                    conclusion: "success",
-                  },
-                ]
-              : [],
-        });
-      if (path === "/actions/runs/21/attempts/1/jobs") {
-        return Response.json({ jobs: [{ completed_at: stamp }] });
-      }
       violations.push(request);
       return Response.json({}, { status: 400 });
     }),
@@ -289,9 +257,11 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
         repository,
         mirror,
         flight,
-        mirrorTransport: async () => ({ remote }),
-        recentClosedMs: 600_000,
-        reconciledFromMs: repository.lastCompleteReconcile(String(repositoryId), "main"),
+        mirrorTransport: async () => {
+          transports++;
+          return { remote };
+        },
+        landingLookbackMs: 600_000,
         now: () => now,
       });
     const runner = newRunner();
@@ -310,7 +280,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     );
     assert.ok(batches.every((batch) => batch.simulated && batch.finishedAtMs !== null));
     const report = buildQueueReport({ databasePath: database, since: "1h", asOfMs: now + 1 });
-    assert.equal(report.observed.coverage.last_full_reconcile_at, new Date(now).toISOString());
+    assert.equal(report.observed.coverage.poll_cycles.complete, 1);
     assert.deepEqual(report.observed.assembly.by_scenario, [
       { key: "b1", count: 3 },
       { key: "b3", count: 1 },
@@ -318,12 +288,6 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     assert.equal(report.observed.assembly.clean, 3);
     assert.equal(report.observed.assembly.conflicts, 1);
     assert.equal(report.observed.assembly.ort_duration_ms.n, 6);
-    const nextWindow = buildQueueReport({
-      databasePath: database,
-      since: "1h",
-      asOfMs: now + 3_600_001,
-    });
-    assert.equal(nextWindow.scenario.assumption_set.worst_case.ort_conflict_rate, 1);
     assert.equal(snapshot.items.get(queueItemId(String(repositoryId), 1, 1))?.state, "queued");
     assert.match(
       await git(mirror.path, ["rev-parse", "refs/grom-queue/base/main"]),
@@ -342,7 +306,7 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     const db = new Database(database, { readonly: true });
     try {
       assert.deepEqual(db.prepare("SELECT scope, outcome, partial FROM poll_cycles").all(), [
-        { scope: "reconcile", outcome: "ok", partial: 0 },
+        { scope: "poll", outcome: "ok", partial: 0 },
       ]);
       assert.deepEqual(
         db
@@ -354,34 +318,21 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
         { reasons: "[]", lanes: '[{"key":"/","barrier":false,"members":[1,2,3]}]' },
       );
       assert.deepEqual(
-        db.prepare("SELECT pr_number FROM pr_snapshots WHERE pr_number >= 104").all(),
-        [{ pr_number: 104 }],
+        db.prepare("SELECT pr_number FROM pr_snapshots ORDER BY pr_number").pluck().all(),
+        [1, 2, 3],
       );
-      assert.deepEqual(
-        db
-          .prepare(
-            "SELECT workflow_run_id, run_attempt, completed_at_ms FROM ci_observations WHERE workflow_run_id IS NOT NULL",
-          )
-          .all(),
-        [{ workflow_run_id: 21, run_attempt: 1, completed_at_ms: Date.parse(stamp) }],
+      assert.deepEqual(violations, []);
+      assert.equal(
+        repository.listPrHeadObservations(String(repositoryId), 4).at(-1)?.headSha,
+        landed,
       );
-      assert.deepEqual(
-        db
-          .prepare(
-            "SELECT pr_number, merge_commit_sha FROM pr_snapshots WHERE merged_at_ms IS NOT NULL",
-          )
-          .all(),
-        [{ pr_number: 4, merge_commit_sha: landed }],
-      );
-
       const totals = () =>
         db
           .prepare(
-            `SELECT (SELECT count(*) FROM ci_observations) AS ci,
-                (SELECT count(*) FROM pr_snapshots) AS snapshots,
+            `SELECT (SELECT count(*) FROM pr_snapshots) AS snapshots,
                 (SELECT count(*) FROM queue_events) AS events`,
           )
-          .get() as { ci: number; snapshots: number; events: number };
+          .get() as { snapshots: number; events: number };
       const initial = totals();
       await runner.cycle(false, counts);
       assert.deepEqual(totals(), initial);
@@ -393,35 +344,25 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       assert.ok(counts.http304 > before.http304);
       assert.deepEqual(totals(), initial);
       assert.equal(db.prepare("SELECT count(*) FROM poll_cycles").pluck().get(), 3);
-      for (const [table, filter] of [
-        ["pr_snapshots", "pr_number = 2"],
-        ["ci_observations", "check_run_id = 8 AND sha = ?"],
-      ] as const) {
-        const times = db.prepare(
-          `SELECT observed_at_ms, last_seen_at_ms FROM ${table} WHERE ${filter}`,
-        );
-        assert.deepEqual(times.get(...(table === "ci_observations" ? [heads.get(2)] : [])), {
-          observed_at_ms: firstSeen,
-          last_seen_at_ms: now,
-        });
-      }
+      assert.deepEqual(
+        db
+          .prepare("SELECT observed_at_ms, last_seen_at_ms FROM pr_snapshots WHERE pr_number = 2")
+          .get(),
+        { observed_at_ms: firstSeen, last_seen_at_ms: now },
+      );
 
       secondBehind = true;
-      secondCompletedAt = new Date(Date.parse(stamp) + 1_000).toISOString();
       now += 60_000;
       await runner.cycle(false, counts);
       assert.deepEqual(totals(), {
-        ci: initial.ci + 1,
         snapshots: initial.snapshots + 1,
         events: initial.events + 1,
       });
 
       secondBehind = false;
-      secondCompletedAt = stamp;
       now += 60_000;
       await runner.cycle(false, counts);
       assert.deepEqual(totals(), {
-        ci: initial.ci + 1,
         snapshots: initial.snapshots + 1,
         events: initial.events + 2,
       });
@@ -458,15 +399,10 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       [queueItemId(String(repositoryId), 2, 1)],
     );
 
-    thirdClosed = true;
+    const afterMove = requests.length;
     now += 60_000;
     await runner.cycle(false, counts);
-    assert.equal(
-      repository
-        .loadSnapshot(String(repositoryId))
-        .items.get(queueItemId(String(repositoryId), 3, 2))?.state,
-      "withdrawn",
-    );
+    assert.ok(!requests.slice(afterMove).includes(`GET ${repoPath}/pulls/3`));
 
     paginated = true;
     now += 60_000;
@@ -497,89 +433,37 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
       dbAfterGap.close();
     }
 
+    paginated = false;
     now += 60_000;
-    closedUpdatedAt = new Date(now - 1_000).toISOString();
-    await runner.cycle(true, counts);
-    const watermark = now;
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), watermark);
+    await runner.cycle(false, counts);
+    assert.equal(
+      repository
+        .loadSnapshot(String(repositoryId))
+        .items.get(queueItemId(String(repositoryId), 2, 1))?.state,
+      "queued",
+    );
 
-    // The overlap survives restarting the runner even when the open list is still incomplete.
+    optedIn = false;
     now += 60_000;
-    const restarted = newRunner();
-    let before = requests.length;
-    await restarted.cycle(true, counts);
-    assert.ok(requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
-    const nextWatermark = now;
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), nextWatermark);
-
+    await runner.cycle(false, counts);
+    assert.equal(
+      repository
+        .loadSnapshot(String(repositoryId))
+        .items.get(queueItemId(String(repositoryId), 2, 1))?.state,
+      "withdrawn",
+    );
+    const beforeIdle = transports;
+    assert.ok(beforeIdle > 0);
     now += 60_000;
-    before = requests.length;
-    await restarted.cycle(true, counts);
-    assert.ok(!requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
-
-    const lastWatermark = now;
-    now += 60_000;
-    closedListFailed = true;
-    await restarted.cycle(true, counts);
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), lastWatermark);
-    const cycles = new Database(database, { readonly: true });
-    try {
-      assert.deepEqual(
-        cycles
-          .prepare(
-            `SELECT partial, json_extract(detail_json, '$.closedPrsComplete') AS closed_complete,
-                  json_extract(detail_json, '$.coverageGaps') AS gaps,
-                  json_extract(detail_json, '$.closedPrs') AS closed_prs
-           FROM poll_cycles WHERE started_at_ms IN (?, ?) ORDER BY started_at_ms`,
-          )
-          .all(watermark, now),
-        [
-          { partial: 1, closed_complete: 1, gaps: '["open_prs"]', closed_prs: null },
-          {
-            partial: 1,
-            closed_complete: 0,
-            gaps: '["open_prs","closed_prs"]',
-            closed_prs: '{"listingComplete":false,"listed":0,"pending":[]}',
-          },
-        ],
-      );
-    } finally {
-      cycles.close();
-    }
-    closedListFailed = false;
-    closedDetailsFailed = true;
-    closedUpdatedAt = new Date(now).toISOString();
-    now += 60_000;
-    await restarted.cycle(true, counts);
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), lastWatermark);
-    const detailsGap = new Database(database, { readonly: true });
-    try {
-      assert.deepEqual(
-        detailsGap
-          .prepare(
-            "SELECT json_extract(detail_json, '$.closedPrs') AS closed_prs FROM poll_cycles WHERE started_at_ms = ?",
-          )
-          .get(now),
-        { closed_prs: '{"listingComplete":true,"listed":1,"pending":[104]}' },
-      );
-    } finally {
-      detailsGap.close();
-    }
-    // The unreadable pull request no longer holds the window: the next reconcile reads it again
-    // although the listing no longer names it, and completes once it is observed.
-    closedDetailsFailed = false;
-    closedUpdatedAt = null;
-    now += 60_000;
-    before = requests.length;
-    await restarted.cycle(true, counts);
-    assert.ok(requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
-    now += 60_000;
-    before = requests.length;
-    await restarted.cycle(true, counts);
-    assert.ok(!requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
-    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
+    const beforeRestart = requests.length;
+    await newRunner().cycle(true, counts);
+    assert.equal(transports, beforeIdle);
+    const idle = requests.slice(beforeRestart);
+    assert.ok(idle.includes(`GET ${repoPath}/pulls`));
+    assert.ok(
+      !idle.some((path) => path.includes("/pulls/") || path.includes("/commits/")),
+      idle.join(", "),
+    );
     assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
     assert.ok(repository.listEvents(String(repositoryId)).every(({ event }) => event.simulated));
     assert.deepEqual(violations, []);
@@ -695,7 +579,6 @@ test("shadow cycles read the base tip from the branch endpoint and record barrie
         return Response.json({ check_runs: [] });
       }
       if (/^\/commits\/[0-9a-f]{40}\/statuses$/u.test(path)) return Response.json([]);
-      if (path === "/actions/runs") return Response.json({ workflow_runs: [] });
       return Response.json({}, { status: 404 });
     },
   });
@@ -718,7 +601,7 @@ test("shadow cycles read the base tip from the branch endpoint and record barrie
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
     });
     await runner.cycle(true, { http200: 0, http304: 0, httpErr: 0 });

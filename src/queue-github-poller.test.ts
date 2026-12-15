@@ -4,7 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { pullNumbers } from "./queue-github-observations.js";
+import { defaultGromConfig } from "./grom-config.js";
+import { discoverQueuePulls, openPullListing } from "./queue-github-observations.js";
 import {
   QueueGitHubInstallationGate,
   QueueGitHubPaused,
@@ -22,7 +23,6 @@ const readPermissions = {
   pull_requests: "read",
   checks: "read",
   statuses: "read",
-  actions: "read",
 };
 
 function fixture(
@@ -192,7 +192,7 @@ test("pagination follows independent ETags and refuses cross-origin links", asyn
 test("repository pagination only follows HTTPS links for the same resource", async () => {
   const firstPath = "/repos/fixture/sample/pulls";
   const nextPath = "/repositories/51/pulls";
-  const valid = `https://api.github.com${nextPath}?state=closed&per_page=100&page=2`;
+  const valid = `https://api.github.com${nextPath}?state=open&per_page=100&page=2`;
   let next = valid;
   const requests: string[] = [];
   const { poller, verifyRequests } = fixture([firstPath, nextPath], (url) => {
@@ -203,13 +203,9 @@ test("repository pagination only follows HTTPS links for the same resource", asy
         })
       : Response.json([{ number: 1, updated_at: "2026-03-01T09:00:00Z" }]);
   });
-  const window = {
-    cutoffMs: 0,
-    number: (pull: { number: number }) => pull.number,
-    updatedAtMs: (pull: { updatedAtMs: number }) => pull.updatedAtMs,
-  };
   poller.scopeToRepository(51);
-  const crawl = () => poller.pages(`${firstPath}?state=closed`, pullNumbers, window);
+  const crawl = () =>
+    poller.pages(`${firstPath}?state=open`, openPullListing, { number: (pull) => pull.number });
   const complete = await crawl();
   assert.equal(complete.complete, true);
   assert.deepEqual(
@@ -223,7 +219,7 @@ test("repository pagination only follows HTTPS links for the same resource", asy
     valid.replace("api.github.com", "user@api.github.com"),
     valid.replace("/51/", "/sample/"),
     valid.replace("/51/", "/52/"),
-    `https://api.github.com/repos/fixture/another/pulls?state=closed&per_page=100&page=2`,
+    `https://api.github.com/repos/fixture/another/pulls?state=open&per_page=100&page=2`,
     valid.replace("/pulls?", "/issues?"),
   ]) {
     next = foreign;
@@ -262,78 +258,61 @@ test("pagination rejects a failed second page or a truncated reported count", as
   assert.deepEqual(await crawl(), { items: [1, 2], complete: true });
 });
 
-test("updated pagination tolerates index lag but rejects overlaps and unsorted pages", async () => {
-  const updatedAtMs = Date.parse("2026-03-01T10:00:00Z");
-  const tolerance = 10 * 60_000;
-  const pull = (number: number, offset: number) => ({
-    number,
-    updated_at: new Date(updatedAtMs + offset).toISOString(),
-  });
-  let second = [pull(1, -2_000)];
-  let third: ReturnType<typeof pull>[] | null = null;
-  const requested: string[] = [];
-  const { poller, verifyRequests } = fixture(["/pulls"], (url) => {
-    const page = url.searchParams.get("page") ?? "1";
-    requested.push(page);
-    if (page === "1") {
-      return Response.json([pull(1, 0)], {
-        headers: { link: `<${url.href}&page=2>; rel="next"` },
-      });
-    }
-    if (page === "2") {
-      const next = new URL(url.href);
-      next.searchParams.set("page", "3");
-      return Response.json(second, {
-        headers: third === null ? {} : { link: `<${next.href}>; rel="next"` },
-      });
-    }
-    return Response.json(third ?? []);
-  });
-  const crawl = () => {
-    requested.length = 0;
-    return poller.pages("/pulls?state=closed&sort=updated&direction=desc", pullNumbers, {
-      cutoffMs: updatedAtMs - 1_000,
-      number: (item) => item.number,
-      updatedAtMs: (item) => item.updatedAtMs,
-    });
+test("discovery reads all open pages and selects opted-in pulls, stack peers and tracked exits", async () => {
+  const head = "a".repeat(40);
+  const policy = {
+    ...defaultGromConfig.queue,
+    enabled: true,
+    optIn: { commands: true, label: "merge-me" },
   };
-  assert.equal((await crawl()).complete, false);
-  second = [pull(2, tolerance + 1_000)];
-  assert.equal((await crawl()).complete, false);
-  // GitHub listed a closed pull request 93 seconds after an older one; that is not a gap.
-  second = [pull(2, 93_000)];
-  assert.deepEqual(await crawl(), {
-    items: [
-      { number: 1, updatedAtMs },
-      { number: 2, updatedAtMs: updatedAtMs + 93_000 },
-    ],
+  const pull = (number: number, label = false, ref = "main") => ({
+    number,
+    head: { sha: head },
+    base: { ref },
+    labels: label ? [{ name: "Merge-Me" }] : [],
+  });
+  const stack = { number: 7, position: 1, size: 2, base: { ref: "main", sha: null } };
+  const pages: string[] = [];
+  let duplicate = false;
+  const { poller, verifyRequests } = fixture(["/pulls"], (url) => {
+    pages.push(url.searchParams.get("state") ?? "");
+    if (url.searchParams.has("page")) {
+      return Response.json([
+        { ...pull(7, true, "parent"), stack: { ...stack, position: 2 } },
+        pull(8, true, "other"),
+        pull(9, true),
+        ...(duplicate ? [pull(1)] : []),
+      ]);
+    }
+    return Response.json(
+      [pull(1), pull(2, true), pull(3), pull(4), { ...pull(5), stack }, pull(6, true)],
+      { headers: { link: `<${url.href}&page=2>; rel="next"` } },
+    );
+  });
+  const discover = () =>
+    discoverQueuePulls(
+      poller,
+      "",
+      "main",
+      policy,
+      (number) => {
+        if (number === 3 || number === 4)
+          return [{ command: "enqueue", boundHeadSha: number === 3 ? head : "b".repeat(40) }];
+        if (number === 6) return [{ command: "remove", boundHeadSha: head }];
+        return [];
+      },
+      new Set([10]),
+    );
+  assert.deepEqual(await discover(), {
+    numbers: new Set([2, 3, 5, 7, 9, 10]),
+    heads: new Map([1, 2, 3, 4, 5, 6, 7, 9].map((number) => [number, head])),
     complete: true,
   });
-  second = [pull(2, -1_000)];
-  assert.deepEqual(await crawl(), {
-    items: [
-      { number: 1, updatedAtMs },
-      { number: 2, updatedAtMs: updatedAtMs - 1_000 },
-    ],
-    complete: true,
-  });
-  // A page just past the cutoff does not end the crawl: a lagging entry may still follow.
-  third = [pull(3, -tolerance), pull(4, -tolerance - 3_000)];
-  assert.deepEqual(
-    (await crawl()).items.map(({ number }) => number),
-    [1, 2, 3, 4],
-  );
-  assert.deepEqual(requested, ["1", "2", "3"]);
-  // Once a page is older than the cutoff by the tolerance, the crawl stops there.
-  second = [pull(2, -tolerance - 2_000)];
-  assert.deepEqual(await crawl(), {
-    items: [
-      { number: 1, updatedAtMs },
-      { number: 2, updatedAtMs: updatedAtMs - tolerance - 2_000 },
-    ],
-    complete: true,
-  });
-  assert.deepEqual(requested, ["1", "2"]);
+  assert.deepEqual(pages, ["open", "open"]);
+  duplicate = true;
+  const incomplete = await discover();
+  assert.equal(incomplete.complete, false);
+  assert.equal(incomplete.heads.size, 0);
   verifyRequests();
 });
 

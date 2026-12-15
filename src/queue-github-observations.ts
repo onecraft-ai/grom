@@ -1,9 +1,10 @@
 import { parsePullRequestStack } from "./pull-request-stack.js";
+import { evaluateQueueOptIn, type QueueCommandFact } from "./queue-authority.js";
 import type { QueueCiObservation } from "./queue-ci-gate.js";
-import { QueueGitHubFatal, type QueueGitHubPoller } from "./queue-github-poller.js";
+import type { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueReadinessInput } from "./queue-policy.js";
+import { parseQueueLabels, type QueuePolicy } from "./queue-runtime-policy.js";
 import { isQueueInfraFailureReason } from "./queue-state-machine.js";
-import type { QueueCiObservationRecord } from "./storage/queue-repository.js";
 
 export function object(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) invalid();
@@ -35,13 +36,6 @@ function timestamp(value: unknown): number | null {
   if (value === null) return null;
   const time = Date.parse(string(value));
   return Number.isFinite(time) && time >= 0 ? time : invalid();
-}
-
-function latestTime(times: readonly (number | null)[]): number | null {
-  return times.reduce<number | null>(
-    (latest, time) => (time === null ? latest : Math.max(latest ?? time, time)),
-    null,
-  );
 }
 
 export async function read<T>(
@@ -120,28 +114,64 @@ export function parsePull(body: unknown) {
 
 export type ObservedPull = ReturnType<typeof parsePull>;
 
-export function pullNumbers(body: unknown) {
-  return array(body).map((entry) => {
-    const pull = object(entry);
-    return { number: id(pull.number), updatedAtMs: timestamp(pull.updated_at) ?? invalid() };
-  });
-}
-
-/**
- * Open pull requests with the branch each lands on, when the listing carries it. Discovery only:
- * the pull request read decides membership, so an entry without base facts is read in full.
- */
 export function openPullListing(body: unknown) {
   return array(body).map((entry) => {
     const pull = object(entry);
+    const stack = parseStack(pull);
     const base = pull.base === undefined ? null : object(pull.base);
     return {
       number: id(pull.number),
-      updatedAtMs: timestamp(pull.updated_at) ?? invalid(),
-      queueBaseRef:
-        base === null ? null : queueBaseRef({ baseRef: string(base.ref), stack: parseStack(pull) }),
+      headSha: pull.head === undefined ? null : sha(object(pull.head).sha),
+      labels: Array.isArray(pull.labels) ? parseQueueLabels(pull) : null,
+      stackNumber: stack?.number ?? null,
+      queueBaseRef: base === null ? null : queueBaseRef({ baseRef: string(base.ref), stack }),
     };
   });
+}
+
+// Discovery never grants authority. A missing listing field needs a detail read, as does a
+// previously tracked pull that may have closed, lost its label, or moved to another branch.
+export async function discoverQueuePulls(
+  api: QueueGitHubPoller,
+  root: string,
+  targetRef: string,
+  policy: QueuePolicy,
+  commands: (prNumber: number) => readonly QueueCommandFact[],
+  tracked: ReadonlySet<number>,
+) {
+  // Upper stack members target their parent branch, so a GitHub base filter would miss them.
+  const open = await api.pages(
+    `${root}/pulls?state=open&direction=desc&sort=created`,
+    openPullListing,
+    { number: (pull) => pull.number },
+  );
+  const numbers = new Set(tracked);
+  const heads = new Map<number, string>();
+  const stacks = new Set<number>();
+  for (const pull of open.items) {
+    if (pull.queueBaseRef !== null && pull.queueBaseRef !== targetRef) continue;
+    if (open.complete && pull.queueBaseRef === targetRef && pull.headSha !== null) {
+      heads.set(pull.number, pull.headSha);
+    }
+    if (
+      numbers.has(pull.number) ||
+      pull.labels === null ||
+      pull.headSha === null ||
+      evaluateQueueOptIn({
+        config: { queue: policy },
+        prHeadSha: pull.headSha,
+        labels: pull.labels,
+        commands: commands(pull.number),
+      }).eligible
+    ) {
+      numbers.add(pull.number);
+      if (pull.stackNumber !== null) stacks.add(pull.stackNumber);
+    }
+  }
+  for (const pull of open.items) {
+    if (pull.stackNumber !== null && stacks.has(pull.stackNumber)) numbers.add(pull.number);
+  }
+  return { numbers, heads, complete: open.complete };
 }
 
 interface BranchPolicy {
@@ -361,7 +391,6 @@ async function latestReviews(api: QueueGitHubPoller, root: string, prNumber: num
         {
           reviewer: id(user.id),
           login: string(user.login),
-          human: user.type === "User",
           reviewId: id(review.id),
           state,
           sha: sha(review.commit_id),
@@ -391,119 +420,46 @@ function reviewerPermission(
   });
 }
 
-/**
- * Whether a human collaborator who can push to the repository approved the exact head, as the
- * latest non-dismissed review of that reviewer. Independent of the branch's required review
- * count, so a label-only opt-in can never land without a write holder's approval. Null when the
- * reviews or a reviewer's permission cannot be read.
- */
-export async function observeWriteApprovalOnHead(
-  api: QueueGitHubPoller,
-  root: string,
-  pull: Pick<ObservedPull, "prNumber" | "headSha">,
-): Promise<boolean | null> {
-  const reviews = await latestReviews(api, root, pull.prNumber);
-  if (reviews === null) return null;
-  let unreadable = false;
-  for (const review of reviews) {
-    if (review.state !== "APPROVED" || review.sha !== pull.headSha || !review.human) continue;
-    let permission: string;
-    try {
-      permission = await reviewerPermission(api, root, review);
-    } catch (error) {
-      if (error instanceof QueueGitHubFatal) throw error;
-      unreadable = true;
-      continue;
-    }
-    // The permission endpoint reports `maintain` as `write`; both spellings are accepted.
-    if (permission === "write" || permission === "maintain" || permission === "admin") {
-      return true;
-    }
-  }
-  return unreadable ? null : false;
-}
-
-type CiFact = Omit<QueueCiObservationRecord, "id" | "repositoryId" | "observedAtMs">;
-
-type CheckRunFact = CiFact & { readonly checkSuiteId: number | null };
-
 function totalCount(body: unknown): number | undefined {
   const count = object(body).total_count;
   if (count === undefined) return undefined;
   return count === 0 ? 0 : id(count);
 }
 
-function parseCheckRuns(body: unknown, oid: string): CheckRunFact[] {
+function parseCheckRuns(body: unknown, oid: string) {
   return array(object(body).check_runs).map((entry) => {
     const run = object(entry);
     if (sha(run.head_sha) !== oid) invalid();
     return {
-      sha: oid,
       checkRunId: id(run.id),
       checkSuiteId: run.check_suite == null ? null : id(object(run.check_suite).id),
-      workflowRunId: null,
-      runAttempt: null,
       name: string(run.name),
       appId: run.app === null ? null : id(object(run.app).id),
-      eventName: null,
       status: string(run.status),
       conclusion: run.conclusion === null ? null : string(run.conclusion),
-      headSha: null,
-      mergeSha: null,
       startedAtMs: timestamp(run.started_at),
       completedAtMs: timestamp(run.completed_at),
     };
   });
 }
 
-function parseStatuses(body: unknown, oid: string): CiFact[] {
+function parseStatuses(body: unknown) {
   return array(body).map((entry) => {
     const status = object(entry);
-    const state = string(status.state);
-    return {
-      sha: oid,
-      checkRunId: null,
-      workflowRunId: null,
-      runAttempt: null,
-      name: string(status.context),
-      appId: null,
-      eventName: null,
-      status: state === "pending" ? "pending" : "completed",
-      conclusion: state,
-      headSha: null,
-      mergeSha: null,
-      startedAtMs: null,
-      completedAtMs: null,
-    };
+    return { name: string(status.context), conclusion: string(status.state) };
   });
-}
-
-function parseRun(body: unknown, oid: string) {
-  const run = object(body);
-  if (sha(run.head_sha) !== oid) invalid();
-  return {
-    workflowRunId: id(run.id),
-    runAttempt: id(run.run_attempt),
-    name: string(run.name),
-    eventName: string(run.event),
-    status: string(run.status),
-    conclusion: run.conclusion === null ? null : string(run.conclusion),
-    startedAtMs: timestamp(run.run_started_at ?? null),
-  };
 }
 
 export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: string, oid: string) {
   const checks = await api.pages(
     `${root}/commits/${oid}/check-runs?filter=all`,
     (body) => parseCheckRuns(body, oid),
-    { number: (fact) => fact.checkRunId ?? undefined, totalCount },
+    { number: (fact) => fact.checkRunId, totalCount },
   );
-  const statuses = await api.pages(`${root}/commits/${oid}/statuses`, (body) =>
-    parseStatuses(body, oid),
-  );
+  const statuses = await api.pages(`${root}/commits/${oid}/statuses`, parseStatuses);
   // Reruns replace a result within a suite. Distinct suites are independent CI evidence.
-  const latest = new Map<string, CheckRunFact>();
-  for (const fact of checks.items.sort((a, b) => (b.checkRunId ?? 0) - (a.checkRunId ?? 0))) {
+  const latest = new Map<string, (typeof checks.items)[number]>();
+  for (const fact of checks.items.sort((a, b) => b.checkRunId - a.checkRunId)) {
     const identity = JSON.stringify([
       fact.name,
       fact.appId,
@@ -553,61 +509,12 @@ export async function observeQueueCommitChecks(api: QueueGitHubPoller, root: str
     );
   }
   return {
-    facts: [...checks.items.map(({ checkSuiteId: _suite, ...fact }) => fact), ...statuses.items],
     latestCheckRunFacts: pairs.map(({ fact }) => fact),
     readinessChecks,
     gateChecks,
     statusChecks: [...statusChecks].map(([name, conclusion]) => ({ name, conclusion })),
     checksComplete: checks.complete && statuses.complete,
   };
-}
-
-export async function observeCi(api: QueueGitHubPoller, root: string, oid: string) {
-  const commit = await observeQueueCommitChecks(api, root, oid);
-  const runs = await api.pages(`${root}/actions/runs?head_sha=${oid}`, (body) =>
-    array(object(body).workflow_runs).map((entry) => parseRun(entry, oid)),
-  );
-  const facts = [...commit.facts];
-  let complete = runs.complete;
-  for (const latest of runs.items) {
-    const path = `${root}/actions/runs/${latest.workflowRunId}/attempts`;
-    for (let attempt = 1; attempt <= latest.runAttempt; attempt++) {
-      const readAttempt = (body: unknown) => {
-        const parsed = parseRun(body, oid);
-        if (parsed.workflowRunId !== latest.workflowRunId || parsed.runAttempt !== attempt)
-          invalid();
-        return parsed;
-      };
-      // A missing attempt is a coverage gap, not an inferred CI result.
-      let run = latest;
-      if (attempt !== latest.runAttempt) {
-        try {
-          run = await read(api, `${path}/${attempt}`, readAttempt);
-        } catch (error) {
-          if (error instanceof QueueGitHubFatal) throw error;
-          complete = false;
-          continue;
-        }
-      }
-      const jobs = await api.pages(`${path}/${attempt}/jobs`, (body) =>
-        array(object(body).jobs).map((value) => timestamp(object(value).completed_at)),
-      );
-      complete &&= jobs.complete;
-      facts.push({
-        ...run,
-        sha: oid,
-        checkRunId: null,
-        appId: null,
-        headSha: null,
-        mergeSha: null,
-        completedAtMs:
-          run.status === "completed" && jobs.complete && jobs.items.every((time) => time !== null)
-            ? latestTime(jobs.items)
-            : null,
-      });
-    }
-  }
-  return { ...commit, facts, complete: complete && commit.checksComplete };
 }
 
 // GitHub satisfies a required check by name from either a check run or a commit status, so a

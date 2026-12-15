@@ -1,9 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GromConfig } from "./grom-config.js";
 import type { QueueAdvisor } from "./queue-advisor.js";
-import type { QueueCheckRunStackContext } from "./queue-check-run.js";
-import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 import { evaluateQueueOptIn } from "./queue-authority.js";
+import type { QueueCheckRunStackContext } from "./queue-check-run.js";
 import {
   type QueueCommandDelivery,
   type QueueDeliverySettlement,
@@ -12,15 +11,14 @@ import {
 import { QueueEventRecorder, type QueueEventResources } from "./queue-flight-recorder.js";
 import type { QueueGitMirror } from "./queue-git-mirror.js";
 import {
+  discoverQueuePulls,
   id,
   type ObservedPull,
   object,
   observeApprovals,
   observeBranchPolicy,
-  observeCi,
-  openPullListing,
+  observeQueueCommitChecks,
   parsePull,
-  pullNumbers,
   queueBaseRef,
   read,
   sha,
@@ -70,18 +68,18 @@ import {
   queueWorkflowIsolatedPath,
   touchesQueueWorkflows,
 } from "./queue-workflow-landing.js";
+import type { QueueDiagnosisStructuredOutput } from "./storage/queue-advisor-storage.js";
 import {
   type QueueBatchComposition,
   queueDeliveryDispositions,
   queueLandingIntentId,
   queueOutboxKinds,
   queueOutboxStatuses,
-  queuePollScopes,
 } from "./storage/queue-repository.js";
 
 type Readiness = ReturnType<typeof evaluateQueueEligibility>;
 type BranchPolicy = Awaited<ReturnType<typeof observeBranchPolicy>>["policy"];
-type Ci = Awaited<ReturnType<typeof observeCi>>;
+type Ci = Awaited<ReturnType<typeof observeQueueCommitChecks>>;
 type MirrorTransport = Pick<Parameters<QueueGitMirror["fetch"]>[0], "remote" | "credentials">;
 type BatchMember = QueueBatchComposition["members"][number];
 type AttemptRead = <T>(gap: string, operation: () => Promise<T>) => Promise<T | null>;
@@ -198,33 +196,8 @@ const workflowBehindBase = { status: "blocked", reason: "behind_base" } as const
 
 const confirmedFailure = { status: "blocked", reason: "singleton_failure_confirmed" } as const;
 const partialReadiness = { status: "unknown", reason: "coverage_partial" } as const;
-// GitHub timestamps have second precision, and changes can become visible during the crawl.
-const closedReconcileOverlapMs = 5_000;
-
 function observationDigest(fact: object): string {
   return createHash("sha256").update(JSON.stringify(fact)).digest("hex");
-}
-
-export interface QueueCycleWakeTarget {
-  readonly subjectNumbers: readonly number[];
-  readonly hasAmbiguousEvent: boolean;
-  readonly fullPoll?: boolean;
-}
-
-interface CachedPullObservation {
-  readonly pull: ObservedPull;
-  readonly labels: readonly string[];
-  readonly localHead: boolean;
-  readonly readiness: Readiness;
-  // Readiness before the opt-in gate, which a lower native-stack member lands with.
-  readonly ownReadiness: Readiness;
-  readonly optIn: ReturnType<typeof gateQueueReadiness>["optIn"];
-}
-
-interface CachedCycleObservations {
-  readonly baseSha: string;
-  readonly policyDigest: string;
-  readonly entries: Map<number, CachedPullObservation>;
 }
 
 export class QueueRunner {
@@ -237,13 +210,8 @@ export class QueueRunner {
   readonly #publishedLandings = new Set<string>();
   readonly #landingCheckRunSinceMs: number;
   #policy: BranchPolicy = null;
-  #cachedObservations: CachedCycleObservations | null = null;
   readonly #stackNotes = new Map<number, QueueStackLandingNote>();
-  #reconcileFromMs: number | null;
   #needsReconcile = false;
-  // Closed pull requests a complete listing named but this runner could not observe. The next
-  // reconcile reads them again, so one unreadable pull request does not hold the window back.
-  #closedRetry: ReadonlySet<number> = new Set();
   #wakeAtMs: number | null = null;
   readonly #mergeTreeCache = new Map<
     string,
@@ -258,8 +226,7 @@ export class QueueRunner {
       readonly api: QueueGitHubPoller;
       readonly mirror: QueueGitMirror;
       readonly mirrorTransport: () => Promise<MirrorTransport>;
-      readonly recentClosedMs: number;
-      readonly reconciledFromMs?: number | null;
+      readonly landingLookbackMs: number;
       readonly onIncomplete?: (outcome: string) => void;
       readonly signal?: AbortSignal;
       readonly queuePolicy: { resolve(baseSha: string): Promise<QueuePolicy | null> };
@@ -277,8 +244,7 @@ export class QueueRunner {
     this.#repositoryId = String(options.repositoryId);
     this.#root = `/repos/${options.owner}/${options.name}`;
     this.#now = options.now ?? Date.now;
-    this.#reconcileFromMs = options.reconciledFromMs ?? null;
-    this.#landingCheckRunSinceMs = (this.#reconcileFromMs ?? this.#now()) - options.recentClosedMs;
+    this.#landingCheckRunSinceMs = this.#now() - options.landingLookbackMs;
     this.#observations = new QueueEventRecorder(options, true);
     this.#speculativeEvents = new QueueEventRecorder(options, false);
   }
@@ -347,7 +313,13 @@ export class QueueRunner {
     });
     const previous = repository.latestPrObservation(this.#repositoryId, prNumber);
     const prefix = `pr:${id}:`;
-    if (previous?.eventId.startsWith(prefix)) return;
+    // A confirmed failure can end the generation between identical eligible observations.
+    // A re-enqueue before the next poll must create a new generation even on the same head.
+    if (
+      previous?.eventId.startsWith(prefix) &&
+      !(readiness.status === "eligible" && previous.latestItemState === "evicted")
+    )
+      return;
     // Include the predecessor so returning to a previously seen state records a new transition.
     await this.#appendWithCleanup(
       this.#observations.event(
@@ -871,7 +843,6 @@ export class QueueRunner {
       }[];
     },
     applyCommands?: (policy: QueuePolicy) => Promise<boolean>,
-    wake?: QueueCycleWakeTarget,
   ) {
     const { api, repository, targetRef, signal } = this.options;
     const cycleId = randomUUID();
@@ -881,9 +852,6 @@ export class QueueRunner {
     const detail: Record<string, unknown> = { barrier_reason: [] };
     api.pruneCache();
     const coverageGaps = new Set<string>();
-    let closedPrsComplete = false;
-    let closedListingComplete = false;
-    let closedUnobserved: ReadonlySet<number> = new Set();
     let enabled = false;
     let syncCheckRuns: (() => Promise<void>) | undefined;
     // Pull requests of the workflow barrier held in this cycle, once candidates are prepared.
@@ -923,7 +891,6 @@ export class QueueRunner {
       if (!policy.enabled) {
         this.#needsReconcile = true;
         this.#policy = null;
-        this.#cachedObservations = null;
         reconcile = false;
       }
       if (applyCommands !== undefined && !(await applyCommands(policy))) {
@@ -950,7 +917,6 @@ export class QueueRunner {
           cleanupDetail,
         );
         this.#lastBase = base;
-        this.#cachedObservations = null;
       }
       if (!enabled) return;
       if (reconcile || this.#policy === null) {
@@ -958,20 +924,9 @@ export class QueueRunner {
           observeBranchPolicy(api, this.#root, targetRef),
         );
         this.#policy = result?.policy ?? null;
-        if (!result?.complete) coverageGaps.add("branch_policy");
+        this.#needsReconcile = !result?.complete;
+        if (this.#needsReconcile) coverageGaps.add("branch_policy");
       }
-      const policyDigest = observationDigest(policy);
-      const cached = this.#cachedObservations;
-      const targeted =
-        wake !== undefined &&
-        wake.fullPoll !== true &&
-        !wake.hasAmbiguousEvent &&
-        !reconcile &&
-        this.#policy !== null &&
-        cached !== null &&
-        cached.baseSha === base &&
-        cached.policyDigest === policyDigest;
-
       const snapshotBeforeCrawl = repository.loadSnapshot(this.#repositoryId);
       const knownItems = [...snapshotBeforeCrawl.items.values()];
       const stillEvicted = (pull: ObservedPull, items: readonly QueueItemRecord[]) =>
@@ -985,64 +940,27 @@ export class QueueRunner {
             : null,
         });
 
-      let openComplete = true;
-      let closed: { items: readonly { number: number; updatedAtMs: number }[]; complete: boolean } =
-        {
-          items: [],
-          complete: true,
-        };
-      const closedPending = new Set<number>();
-      const numbers = new Set<number>();
-
-      if (targeted) {
-        for (const number of wake.subjectNumbers) numbers.add(number);
-        for (const batch of snapshotBeforeCrawl.batches.values()) {
-          if (batch.targetRef === targetRef && batch.finishedAtMs === null) {
-            for (const member of batch.members) {
-              const item = snapshotBeforeCrawl.items.get(member.itemId);
-              if (item !== undefined) numbers.add(item.prNumber);
-            }
-          }
-        }
-      } else {
-        const filters = `base=${encodeURIComponent(targetRef)}&direction=desc`;
-        // Upper native-stack members are based on their parent's branch, so open pull requests
-        // are listed without a base filter and kept when they land on the target.
-        const open = await api.pages(
-          `${this.#root}/pulls?state=open&direction=desc&sort=created`,
-          (body) =>
-            openPullListing(body).filter(
-              (pull) => pull.queueBaseRef === null || pull.queueBaseRef === targetRef,
-            ),
-          { number: (pull) => pull.number },
-        );
-        if (!open.complete) coverageGaps.add("open_prs");
-        openComplete = open.complete;
-        const cutoff =
-          this.#reconcileFromMs === null
-            ? startedAtMs - this.options.recentClosedMs
-            : this.#reconcileFromMs - closedReconcileOverlapMs;
-        closed = reconcile
-          ? await api.pages(
-              `${this.#root}/pulls?state=closed&${filters}&sort=updated`,
-              pullNumbers,
-              {
-                cutoffMs: cutoff,
-                number: (pull) => pull.number,
-                updatedAtMs: (pull) => pull.updatedAtMs,
-              },
-            )
-          : { items: [], complete: true };
-        for (const pull of closed.items) {
-          if (pull.updatedAtMs >= cutoff) closedPending.add(pull.number);
-        }
-        for (const pull of open.items) numbers.add(pull.number);
-        if (reconcile) for (const number of this.#closedRetry) closedPending.add(number);
-        for (const number of closedPending) numbers.add(number);
-        for (const item of knownItems) {
-          if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
-        }
+      const trackedChecks = new Set(repository.listTrackedChecks(this.#repositoryId, targetRef));
+      const tracked = new Set(trackedChecks);
+      for (const item of knownItems) {
+        if (item.baseRef === targetRef && (item.state === "queued" || item.state === "batched"))
+          tracked.add(item.prNumber);
       }
+      const {
+        numbers,
+        complete: openComplete,
+        heads,
+      } = await discoverQueuePulls(
+        api,
+        this.#root,
+        targetRef,
+        policy,
+        (number) => this.options.commands?.facts(number) ?? [],
+        tracked,
+      );
+      if (!openComplete) coverageGaps.add("open_prs");
+      if (policy.optIn.commands)
+        repository.recordListedHeads(this.#repositoryId, heads, this.#now());
 
       const ci = new Map<string, Ci | null>();
       const observations = new Map<ObservedPull, Readiness>();
@@ -1052,9 +970,6 @@ export class QueueRunner {
       const localHeads = new Set<string>();
       const observedMembers = new Set<number>();
       const optIns = new Map<ObservedPull, ReturnType<typeof gateQueueReadiness>["optIn"]>();
-      const nextEntries = new Map<number, CachedPullObservation>(
-        targeted ? cached.entries : undefined,
-      );
       for (const number of numbers) {
         const path = `${this.#root}/pulls/${number}`;
         const details = await attemptRead("pull_details", () =>
@@ -1085,22 +1000,28 @@ export class QueueRunner {
             pull.open ? partialReadiness : { status: "blocked", reason: "closed" },
             cleanupDetail,
           );
-          closedPending.delete(number);
-          nextEntries.delete(number);
+          if (trackedChecks.has(number))
+            repository.trackCheck(this.#repositoryId, targetRef, number, false);
           continue;
         }
-        const revisions = new Set([pull.headSha]);
-        if (pull.open && pull.mergeCommitSha) revisions.add(pull.mergeCommitSha);
-        for (const oid of revisions) {
-          if (!ci.has(oid))
-            ci.set(oid, await attemptRead("ci", () => observeCi(api, this.#root, oid)));
-          if (!ci.get(oid)?.complete) coverageGaps.add("ci");
+        if (!pull.open) {
+          await this.#snapshot(pull, { status: "blocked", reason: "closed" }, cleanupDetail);
+          if (trackedChecks.has(number))
+            repository.trackCheck(this.#repositoryId, targetRef, number, false);
+          continue;
         }
+        const oid = pull.headSha;
+        if (!ci.has(oid))
+          ci.set(
+            oid,
+            await attemptRead("ci", () => observeQueueCommitChecks(api, this.#root, oid)),
+          );
+        const observed = ci.get(oid);
+        if (!observed?.checksComplete) coverageGaps.add("ci");
         const approvals = await attemptRead("approvals", () =>
           observeApprovals(api, this.#root, pull, this.#policy),
         );
         if (!approvals?.complete) coverageGaps.add("approvals");
-        const observed = ci.get(pull.headSha);
         const speculativeMergeabilityAllowed =
           this.#policy !== null &&
           !this.#policy.legacyProtection &&
@@ -1134,6 +1055,8 @@ export class QueueRunner {
         if (readiness.status === "eligible" && pull.mergeableState === "blocked") {
           readiness = { status: "unknown", reason: "mergeability_pending" };
         }
+        // A lower stack member can land without its own opt-in, but never through an eviction.
+        if (stillEvicted(pull, knownItems)) readiness = confirmedFailure;
         const own = readiness;
         ownReadiness.set(pull, own);
         const gated = gateQueueReadiness({
@@ -1145,44 +1068,12 @@ export class QueueRunner {
           readiness,
         });
         readiness = gated.readiness;
-        if (gated.optIn?.eligible === true && stillEvicted(pull, knownItems)) {
-          readiness = confirmedFailure;
-        }
         optIns.set(pull, gated.optIn);
         observations.set(pull, readiness);
-        if (pull.open) {
-          nextEntries.set(number, {
-            pull,
-            labels,
-            localHead: details.localHead,
-            readiness,
-            ownReadiness: own,
-            optIn: gated.optIn,
-          });
-        } else {
-          nextEntries.delete(number);
-        }
-      }
-      if (targeted) {
-        for (const [number, entry] of cached.entries) {
-          if (numbers.has(number)) continue;
-          observedMembers.add(number);
-          if (entry.localHead) localHeads.add(entry.pull.headSha);
-          const readiness =
-            entry.optIn?.eligible === true && stillEvicted(entry.pull, knownItems)
-              ? confirmedFailure
-              : entry.readiness;
-          optIns.set(entry.pull, entry.optIn);
-          observations.set(entry.pull, readiness);
-          ownReadiness.set(entry.pull, entry.ownReadiness);
-          if (readiness !== entry.readiness) {
-            nextEntries.set(number, { ...entry, readiness });
-          }
-        }
       }
 
       // A native stack lands or waits as one unit, so every member of its landing prefix is
-      // recorded with the prefix's readiness. Members keep their own readiness in the cache.
+      // recorded with the prefix's readiness.
       const stackPlans = planQueueStacks(
         [...observations.keys()].flatMap((pull) =>
           pull.open && pull.stack !== null
@@ -1204,7 +1095,6 @@ export class QueueRunner {
         ),
         { targetRef, active: mode === "active" },
       );
-      const stackPrefixed = new Set<number>();
       const openPulls = new Map(
         [...observations.keys()].filter(({ open }) => open).map((pull) => [pull.prNumber, pull]),
       );
@@ -1213,7 +1103,6 @@ export class QueueRunner {
           const pull = openPulls.get(prNumber);
           if (pull === undefined) continue;
           observations.set(pull, readiness);
-          stackPrefixed.add(prNumber);
         }
       }
       if (stackPlans.length > 0)
@@ -1232,32 +1121,8 @@ export class QueueRunner {
               }),
         }));
 
-      for (const [oid, observed] of ci) {
-        if (observed === null) continue;
-        const heads = new Set(
-          [...observations.keys()]
-            .filter((pull) => pull.headSha === oid || (pull.open && pull.mergeCommitSha === oid))
-            .map((pull) => pull.headSha),
-        );
-        const headSha = heads.size === 1 ? (heads.values().next().value ?? null) : null;
-        for (const fact of observed.facts) {
-          const observation = {
-            ...fact,
-            repositoryId: this.#repositoryId,
-            headSha,
-            mergeSha: headSha !== null && headSha !== oid ? oid : null,
-          };
-          repository.recordCiObservation({
-            ...observation,
-            id: observationDigest(observation),
-            observedAtMs: this.#now(),
-          });
-        }
-      }
-
       for (const [pull, readiness] of observations) {
         await this.#snapshot(pull, readiness, cleanupDetail);
-        closedPending.delete(pull.prNumber);
       }
       const { checkRuns } = this.options;
       if (checkRuns !== undefined && queueCheckRunsAllowed(policy)) {
@@ -1426,6 +1291,11 @@ export class QueueRunner {
               barrierMembers.size > 0 &&
               !barrierMembers.has(pull.prNumber) &&
               (testedInfo !== undefined || effectiveReadiness.status === "eligible");
+            const participating = optIn?.eligible === true || stackView?.inPrefix === true;
+            if (participating && !trackedChecks.has(pull.prNumber)) {
+              // Record before the remote write so a restart cannot strand the check.
+              repository.trackCheck(this.#repositoryId, targetRef, pull.prNumber, true);
+            }
             const result = await attemptRead("check_run", () =>
               checkRuns.sync({
                 policy,
@@ -1454,20 +1324,17 @@ export class QueueRunner {
                 verify: () => this.#verifyPublication(pull, base, optIn?.eligible === true),
               }),
             );
+            if (
+              !participating &&
+              trackedChecks.has(pull.prNumber) &&
+              result !== null &&
+              (result.status !== "skipped" || result.reason === "check_run_absent")
+            ) {
+              repository.trackCheck(this.#repositoryId, targetRef, pull.prNumber, false);
+            }
             if (result !== null) published[result.status] = (published[result.status] ?? 0) + 1;
           }
           if (Object.keys(published).length > 0) detail.checkRuns = published;
-        };
-      }
-      closedListingComplete = reconcile && closed.complete;
-      closedUnobserved = closedPending;
-      closedPrsComplete = closedListingComplete && closedPending.size === 0;
-      if (reconcile && !closedPrsComplete) {
-        // The ledger otherwise shows only that closed pull requests are incomplete, not why.
-        detail.closedPrs = {
-          listingComplete: closed.complete,
-          listed: closed.items.length,
-          pending: [...closedPending],
         };
       }
       // A pull response can carry an older base SHA. Assembly uses the observed branch tip.
@@ -1530,35 +1397,7 @@ export class QueueRunner {
         },
       };
       if (await runner.settle(cycle)) await runner.advance(cycle);
-      const observationsComplete =
-        !coverageGaps.has("open_prs") &&
-        !coverageGaps.has("pull_details") &&
-        !coverageGaps.has("ci") &&
-        !coverageGaps.has("approvals") &&
-        !coverageGaps.has("branch_policy");
-      if (observationsComplete) {
-        for (const [pull, readiness] of observations) {
-          // A stack prefix's shared readiness is derived anew each cycle, never cached.
-          if (stackPrefixed.has(pull.prNumber)) continue;
-          const existing = nextEntries.get(pull.prNumber);
-          if (
-            existing !== undefined &&
-            existing.pull === pull &&
-            existing.readiness !== readiness
-          ) {
-            nextEntries.set(pull.prNumber, { ...existing, readiness });
-          }
-        }
-        this.#cachedObservations = {
-          baseSha: base,
-          policyDigest,
-          entries: nextEntries,
-        };
-      } else {
-        this.#cachedObservations = null;
-      }
     } catch (error) {
-      this.#cachedObservations = null;
       outcome = signal?.aborted ? "cancelled" : "failed";
       coverageGaps.add(outcome);
       throw error;
@@ -1570,10 +1409,6 @@ export class QueueRunner {
           await attemptRead("mirror", () => this.#sweepPullPins());
         }
       } finally {
-        if (reconcile) {
-          detail.closedPrsComplete = closedPrsComplete;
-          if (!closedPrsComplete) coverageGaps.add("closed_prs");
-        }
         const partial = coverageGaps.size > 0;
         if (partial) detail.coverageGaps = [...coverageGaps];
         if (counts.httpErrors !== undefined && counts.httpErrors.length > 0) {
@@ -1604,18 +1439,13 @@ export class QueueRunner {
           id: cycleId,
           repositoryId: this.#repositoryId,
           targetRef,
-          scope: reconcile ? queuePollScopes.reconcile : queuePollScopes.poll,
+          scope: "poll",
           startedAtMs,
           finishedAtMs: this.#now(),
           outcome,
           partial,
           detail,
         });
-        if (closedListingComplete) {
-          this.#reconcileFromMs = Math.max(this.#reconcileFromMs ?? 0, startedAtMs);
-          this.#needsReconcile = false;
-          this.#closedRetry = new Set(closedUnobserved);
-        }
       }
     }
   }
@@ -1677,26 +1507,29 @@ export class QueueRunner {
           )
           .map(([pull]) => pull)
       : [];
-    const transport = await attemptRead("mirror", this.options.mirrorTransport);
-    if (transport === null) return null;
-    const fetched = await mirror.fetch({
-      ...transport,
-      base: { ref: targetRef, sha: base },
-      pulls: [
-        ...[...queued, ...awaitingChecks].map(({ prNumber, headSha }) => ({
-          prNumber,
-          sha: headSha,
-        })),
-        ...landable.flatMap(({ plan }) =>
-          plan.prefix.map(({ prNumber, headSha }) => ({ prNumber, sha: headSha })),
-        ),
-      ],
-      ...(signal && { signal }),
-    });
-    detail.mirror = fetched.status;
-    if (fetched.status !== "fetched") {
-      coverageGaps.add("mirror");
-      return null;
+    const pullsToFetch = [
+      ...[...queued, ...awaitingChecks].map(({ prNumber, headSha }) => ({
+        prNumber,
+        sha: headSha,
+      })),
+      ...landable.flatMap(({ plan }) =>
+        plan.prefix.map(({ prNumber, headSha }) => ({ prNumber, sha: headSha })),
+      ),
+    ];
+    if (pullsToFetch.length > 0) {
+      const transport = await attemptRead("mirror", this.options.mirrorTransport);
+      if (transport === null) return null;
+      const fetched = await mirror.fetch({
+        ...transport,
+        base: { ref: targetRef, sha: base },
+        pulls: pullsToFetch,
+        ...(signal && { signal }),
+      });
+      detail.mirror = fetched.status;
+      if (fetched.status !== "fetched") {
+        coverageGaps.add("mirror");
+        return null;
+      }
     }
     const paths = [];
     const isolated: QueueCandidateInLane[] = [];

@@ -222,7 +222,7 @@ Canary mode keeps blocking workflow changes, and shadow mode is unchanged. Detec
 | Hosted queue environment variable | Default | Effect |
 | --- | --- | --- |
 | `GROM_QUEUE_POLL_INTERVAL_SECONDS` | `60` | Interval for periodic GitHub reads, subject to GitHub's poll interval and jitter |
-| `GROM_QUEUE_RECONCILE_INTERVAL_SECONDS` | `600` | Full reconciliation interval and recent-closure lookback |
+| `GROM_QUEUE_RECONCILE_INTERVAL_SECONDS` | `600` | Branch policy refresh interval and startup lookback for landed check publications |
 | `GROM_QUEUE_WEBHOOK_DEBOUNCE_SECONDS` | `5` | Quiet period before a webhook-triggered read |
 | `GROM_QUEUE_WEBHOOK_MAX_DEBOUNCE_SECONDS` | `30` | Upper debounce bound during bursts, at least the quiet period |
 | `GROM_QUEUE_WEBHOOK_GAP_SECONDS` | `900` | Webhook silence threshold for requesting reconciliation |

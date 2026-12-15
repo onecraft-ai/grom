@@ -1,13 +1,15 @@
 # GROM Merge Queue Specifications
 
-GROM Queue runs in `grom serve` for one configured repository and its default branch. It shares the GitHub App, webhook receiver, and exact-base repository configuration used by the rest of GROM. Its SQLite ledger, writer lock, flight recorder, and bare mirror are independent of the analysis workflows.
+GROM Queue runs in `grom serve` with a runner for each registered repository and its default branch. It shares the GitHub App, webhook receiver, and exact-base repository configuration used by the rest of GROM. Its SQLite ledger, writer lock, flight recorder, and bare mirror are independent of the analysis workflows.
 
 | Mode | Work | GitHub writes |
 | --- | --- | --- |
-| Disabled policy | Observe the base, pull requests, and CI | None |
+| Disabled policy | Watch the base for policy changes and reconcile outstanding work | None |
 | Shadow | Assemble local singleton and size-three scenarios | None |
 | Canary | Publish exact speculative commits and evaluate required CI | Ephemeral refs, optional Check Runs, and `confused` reactions + PR comments on rejected commands |
 | Active | Try an already-green head or native stack on the live base, then fall back to speculative CI | Canary writes and verified target-branch landing |
+
+Each enabled cycle lists open PRs, then reads queue participants and their native stacks in detail. It keeps tracking pending work even when a PR disappears from the list.
 
 The instance and repository both enable the queue. The safer of their modes wins. An unresolved landing receipt blocks new speculative work until the live target resolves it. On a downgrade the queue reconciles receipts, supersedes other open speculative batches, and defers ref cleanup until canary or active mode allows writes.
 

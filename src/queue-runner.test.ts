@@ -7,16 +7,16 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { execFileAsync, gitEnvironment } from "./git-process.js";
 import { defaultGromConfig } from "./grom-config.js";
-import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueDeliveryConsumer } from "./queue-delivery-consumer.js";
+import { createQueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
 import { QueueRunner } from "./queue-runner.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
-import { planRecordedQueueStep } from "./queue-state-machine.js";
 import { ShadowQueueRunner } from "./queue-shadow-runner.js";
+import { planRecordedQueueStep } from "./queue-state-machine.js";
 import { recordQueueWebhookDelivery } from "./queue-webhook.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
@@ -67,7 +67,13 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
       }
       if (path === "/pulls") {
         return Response.json(
-          [1, 2].map((number) => ({ number, updated_at: new Date(now).toISOString() })),
+          [1, 2].map((number) => ({
+            number,
+            labels: number === 1 && labeled ? [{ name: "queue" }] : [],
+            head: { sha: heads.get(number) },
+            base: { ref: "main" },
+            updated_at: new Date(now).toISOString(),
+          })),
         );
       }
       if (path === "/pulls/78") return Response.json({}, { status: 502 });
@@ -87,7 +93,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
           draft: false,
           mergeable: true,
           mergeable_state: "clean",
-          labels: number === 1 ? [{ name: "queue" }] : [],
+          labels: number === 1 && labeled ? [{ name: "queue" }] : [],
           head: { sha: heads.get(number) },
           base: { ref: "main", sha: base, repo: { id: repositoryId } },
           merged_at: null,
@@ -110,8 +116,11 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     maxFiles: 3,
     maxTotalBytes: 3 * 1024 ** 2,
   });
+  let labeled = true;
+  let failWithdrawal = false;
   const published: string[] = [];
   const checkRuns = new QueueCheckRunSync(async ({ prNumber, state }) => {
+    if (failWithdrawal && state === "evicted") throw new Error("temporary failure");
     published.push(`${String(prNumber)}:${state}`);
     return { status: "created", checkRunId: String(prNumber) };
   });
@@ -140,7 +149,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
       mirrorTransport: async () => {
         throw new Error("the mirror is not part of this test");
       },
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async (baseSha) => {
@@ -156,7 +165,12 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
 
     // Shadow mode with an enabled queue: only the labeled pull request is opted in.
     await runner.cycle(false, counts());
-    assert.deepEqual(readiness(), { 1: "eligible", 2: "blocked:not_opted_in" });
+    assert.deepEqual(readiness(), { 1: "eligible" });
+    assert.ok(
+      !requests.some(
+        (r) => r.endsWith("/pulls/2") || r.includes("/actions/runs") || r.includes("state=closed"),
+      ),
+    );
 
     const enqueue = (deliveryId: string, prNumber: number, commentCreatedAtMs: number) => ({
       source: "comment" as const,
@@ -189,7 +203,7 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     });
     await runner.cycle(false, counts());
     assert.deepEqual(readiness(), { 1: "eligible", 2: "eligible" });
-    assert.deepEqual(published, []);
+    assert.equal(published.length, 0);
 
     // Active mode publishes when the check run is enabled.
     policy = { ...enabled, mode: "active", checkRun: { enabled: true } };
@@ -204,8 +218,8 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     // One resolution per cycle, plus a live re-resolution before each of the two writes.
     assert.deepEqual(resolvedBases, [base, base, base, base, base, base]);
     const prTwoReads = requests.filter((request) => request === `GET ${repoPath}/pulls/2`);
-    // The first three cycles each read PR 2; the commands read it twice; the write re-read it once.
-    assert.equal(prTwoReads.length, 6);
+    // Only the two opted-in cycles read PR 2; the commands read it twice; the write re-read it once.
+    assert.equal(prTwoReads.length, 5);
 
     // The runtime itself never sent anything but reads; only the token exchange is a POST.
     const writes = requests.filter(
@@ -225,6 +239,20 @@ test("exact-base queue policy gates opt-in and controls check run publication", 
     } finally {
       db.close();
     }
+
+    // A failed withdrawal remains discoverable even after the queue item is terminal.
+    policy = { ...enabled, mode: "active", checkRun: { enabled: true } };
+    labeled = false;
+    failWithdrawal = true;
+    await runner.cycle(false, counts());
+    assert.ok(repository.listTrackedChecks(String(repositoryId), "main").includes(1));
+    failWithdrawal = false;
+    await runner.cycle(false, counts());
+    assert.ok(published.includes("1:evicted"));
+    assert.ok(!repository.listTrackedChecks(String(repositoryId), "main").includes(1));
+    requests.length = 0;
+    await runner.cycle(false, counts());
+    assert.ok(!requests.some((r) => r.endsWith("/pulls/1")));
 
     // Only GitHub's answer that a pull request is gone settles a command for good. A transient
     // read failure decides nothing, so that delivery stays pending for a later wake.
@@ -373,7 +401,7 @@ test("only an active exact-base policy reconciles and lands an eligible pull req
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: { resolve: async () => policy },
       commands: new QueueCommandLedger(),
@@ -546,7 +574,7 @@ test("dormant applyCommands authorizes opt-out commands so labeled PRs stay opte
       mirrorTransport: async () => {
         throw new Error("the mirror is not part of this test");
       },
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: { resolve: async () => ({ ...defaultGromConfig.queue, enabled: true }) },
       commands,
@@ -728,7 +756,7 @@ test("immediate /grom queue on PR open queues check run while CI is pending and 
       mirrorTransport: async () => {
         throw new Error("the mirror is not part of this test");
       },
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async () => ({
@@ -941,7 +969,7 @@ test("check_run requeue button re-queues an evicted PR, creates a new queued che
         remote: "https://example.invalid/repo.git",
         credentials: { owner: "fixture", name: "sample", token: "fixture-token" },
       }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: { resolve: async () => policy },
       commands,
@@ -1226,7 +1254,7 @@ test("10 queued PRs with mergeable: null under a simple ruleset are all eligible
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async () => ({
@@ -1387,7 +1415,7 @@ test("conflicting PR with mergeable: null is isolated by ORT", async (t) => {
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async () => ({
@@ -1556,7 +1584,7 @@ test("legacyProtection, advancedReviews, and strictRequiredChecks still withhold
         mirrorTransport: async () => {
           throw new Error("mirror should not be fetched when PR is withheld");
         },
-        recentClosedMs: 600_000,
+        landingLookbackMs: 600_000,
         now: () => now,
         queuePolicy: {
           resolve: async () => ({
@@ -1582,7 +1610,7 @@ test("legacyProtection, advancedReviews, and strictRequiredChecks still withhold
   }
 });
 
-test("targeted webhook wake re-reads only touched PR and active batch members while preserving all queued PRs", async (t) => {
+test("each cycle refreshes all queued heads and retires a closed member without a closed listing", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "queue-cached-poll-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -1673,7 +1701,7 @@ test("targeted webhook wake re-reads only touched PR and active batch members wh
     syncedPrs.push(input.prNumber);
     return origSync(input);
   };
-  let policy: QueuePolicy = {
+  const policy: QueuePolicy = {
     ...defaultGromConfig.queue,
     enabled: true,
     mode: "canary",
@@ -1741,7 +1769,7 @@ test("targeted webhook wake re-reads only touched PR and active batch members wh
       mirror,
       flight,
       mirrorTransport: async () => ({ remote: seed }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: { resolve: async () => policy },
       commands: new QueueCommandLedger(),
@@ -1765,7 +1793,6 @@ test("targeted webhook wake re-reads only touched PR and active batch members wh
     });
     const counts = () => ({ http200: 0, http304: 0, httpErr: 0 });
 
-    // Cycle 1: full crawl populates cache and enqueues PRs 1, 2, 3.
     await runner.cycle(false, counts());
     assert.deepEqual([...lastObservedMembers].sort(), [1, 2, 3]);
     assert.equal(lastLocalHeads.size, 3);
@@ -1795,112 +1822,27 @@ test("targeted webhook wake re-reads only touched PR and active batch members wh
       },
     });
 
-    // Cycle 2: targeted wake for PR 3 only -> re-reads PR 3 (subject) and PR 1 (active batch member),
-    // skips /pulls?state=open and PR 2, while preserving all 3 in prepareCandidates & syncCheckRuns.
-    now += 1_000;
+    now += 1000;
     requests.length = 0;
     syncedPrs.length = 0;
-    await runner.cycle(false, counts(), undefined, {
-      subjectNumbers: [3],
-      hasAmbiguousEvent: false,
-      fullPoll: false,
-    });
-    assert.equal(
-      requests.some((req) => req.includes("/pulls?state=open")),
-      false,
-      "targeted wake must not list open PRs",
-    );
-    assert.equal(
-      requests.some((req) => req.includes("/pulls/2")),
-      false,
-      "targeted wake must not re-read untouched PR 2",
-    );
-    assert.ok(
-      requests.some((req) => req.includes("/pulls/1")),
-      "targeted wake must re-read active batch member PR 1",
-    );
-    assert.ok(
-      requests.some((req) => req.includes("/pulls/3")),
-      "targeted wake must re-read touched PR 3",
-    );
+    await runner.cycle(true, counts());
+    assert.ok(requests.some((req) => req.includes("/pulls?state=open")));
+    assert.ok(!requests.some((req) => req.includes("state=closed")));
+    for (const n of [1, 2, 3]) assert.ok(requests.includes(`GET /pulls/${String(n)}`));
     assert.deepEqual([...lastObservedMembers].sort(), [1, 2, 3]);
     assert.equal(lastLocalHeads.size, 3);
     assert.deepEqual([...lastCandidatePrs].sort(), [1, 2, 3]);
     assert.deepEqual([...syncedPrs].sort(), [1, 2, 3]);
 
-    // Cycle 3: targeted wake when PR 3 closes -> removes PR 3 from cache.
     closedPrs.add(3);
-    now += 1_000;
-    requests.length = 0;
+    now += 1000;
     syncedPrs.length = 0;
-    await runner.cycle(false, counts(), undefined, {
-      subjectNumbers: [3],
-      hasAmbiguousEvent: false,
-      fullPoll: false,
-    });
+    await runner.cycle(false, counts());
     assert.deepEqual([...lastCandidatePrs].sort(), [1, 2]);
     assert.deepEqual([...syncedPrs].sort(), [1, 2]);
-
-    // Cycle 4: subsequent targeted wake for PR 2 no longer includes closed PR 3.
-    now += 1_000;
-    requests.length = 0;
-    await runner.cycle(false, counts(), undefined, {
-      subjectNumbers: [2],
-      hasAmbiguousEvent: false,
-      fullPoll: false,
-    });
+    now += 1000;
+    await runner.cycle(false, counts());
     assert.deepEqual([...lastObservedMembers].sort(), [1, 2]);
-    assert.deepEqual([...lastCandidatePrs].sort(), [1, 2]);
-
-    // Cycle 5: ambiguous webhook (e.g. push/status) forces a full crawl.
-    now += 1_000;
-    requests.length = 0;
-    await runner.cycle(false, counts(), undefined, {
-      subjectNumbers: [2],
-      hasAmbiguousEvent: true,
-      fullPoll: false,
-    });
-    assert.ok(
-      requests.some((req) => req.includes("/pulls?state=open")),
-      "ambiguous webhook must force a full open-PR crawl",
-    );
-
-    // Cycle 6: base_advanced forces a full crawl even on a targeted wake.
-    now += 1_000;
-    requests.length = 0;
-    await execFileAsync("git", ["checkout", "-B", "main", base], {
-      cwd: seed,
-      env: gitEnv,
-    });
-    await writeFile(join(seed, "base2.txt"), "base2\n");
-    await execFileAsync("git", ["add", "base2.txt"], { cwd: seed, env: gitEnv });
-    await execFileAsync("git", ["commit", "-m", "base2"], { cwd: seed, env: gitEnv });
-    base = (
-      await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: seed, env: gitEnv })
-    ).stdout.trim();
-    await runner.cycle(false, counts(), undefined, {
-      subjectNumbers: [2],
-      hasAmbiguousEvent: false,
-      fullPoll: false,
-    });
-    assert.ok(
-      requests.some((req) => req.includes("/pulls?state=open")),
-      "base_advanced must force a full open-PR crawl",
-    );
-
-    // Cycle 7: policy change forces a full crawl even on a targeted wake.
-    now += 1_000;
-    requests.length = 0;
-    policy = { ...policy, batch: { ...policy.batch, maxSize: 4 } };
-    await runner.cycle(false, counts(), undefined, {
-      subjectNumbers: [2],
-      hasAmbiguousEvent: false,
-      fullPoll: false,
-    });
-    assert.ok(
-      requests.some((req) => req.includes("/pulls?state=open")),
-      "policy change must force a full open-PR crawl",
-    );
   } finally {
     flight.close();
     await repository.close();
@@ -1997,7 +1939,7 @@ test("QueueRunner accepts #178 same-actor synchronize in same or separate wake w
     mirrorTransport: async () => {
       throw new Error("the mirror is not part of this test");
     },
-    recentClosedMs: 600_000,
+    landingLookbackMs: 600_000,
     now: () => now,
     queuePolicy: { resolve: async () => ({ ...defaultGromConfig.queue, enabled: true }) },
     commands: ledger,
@@ -2211,7 +2153,7 @@ test("QueueRunner propagates repository poller.maxPages and records grouped http
       api: api as never,
       mirror: mirror as never,
       mirrorTransport: async () => ({ remote: "https://example.invalid/repo.git" }),
-      recentClosedMs: 60_000,
+      landingLookbackMs: 60_000,
       now: () => clock.now,
       modes: {
         shadow: new ShadowQueueRunner({

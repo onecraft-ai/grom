@@ -124,7 +124,7 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
     await repository.close();
     withRawDatabase(path, (database) => {
       assert.equal(database.pragma("journal_mode", { simple: true }), "wal");
-      assert.equal(database.pragma("user_version", { simple: true }), 8);
+      assert.equal(database.pragma("user_version", { simple: true }), 9);
       const tables = (
         database
           .prepare(
@@ -142,9 +142,11 @@ test("the queue ledger opens its own WAL database behind an exclusive writer loc
         "queue_events",
         "queue_github_pause",
         "queue_items",
+        "queue_listed_heads",
         "queue_outbox",
         "queue_ownership",
         "queue_pending_refs",
+        "queue_tracked_checks",
         "queue_transitions",
         "schema_migrations",
       ]);
@@ -183,7 +185,7 @@ test("migration 0004 upgrades a v3 ledger and uses structural delivery checks", 
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 8);
+        assert.equal(database.pragma("user_version", { simple: true }), 9);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_deliveries'")
@@ -392,6 +394,139 @@ test("head observations merge poll sightings with pull request webhooks in time 
     ]);
     assert.deepEqual(repository.listPrHeadObservations("99999", 42), []);
   });
+});
+
+test("listed heads retain the current run and the last conflicting sighting across restarts", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    let repository = await openQueueRepository(path);
+    try {
+      const record = (head: string, at: number) =>
+        repository.recordListedHeads(repositoryId, new Map([[42, sha(head)]]), at);
+      record("a", 100);
+      record("b", 200);
+      record("b", 250);
+      record("a", 300);
+      record("a", 400);
+      record("a", 500);
+      repository.recordListedHeads("99999", new Map([[42, sha("b")]]), 600);
+      assert.throws(() =>
+        repository.recordListedHeads(
+          repositoryId,
+          new Map([
+            [42, sha("c")],
+            [43, "bad"],
+          ]),
+          700,
+        ),
+      );
+    } finally {
+      await repository.close();
+    }
+    repository = await openQueueRepository(path);
+    try {
+      const listed = (head: string, atMs: number) => ({
+        headSha: sha(head),
+        atMs,
+        synchronize: false,
+        opened: false,
+        senderId: null,
+      });
+      assert.deepEqual(repository.listPrHeadObservations(repositoryId, 42), [
+        listed("b", 250),
+        listed("a", 300),
+        listed("a", 500),
+      ]);
+      assert.deepEqual(repository.listPrHeadObservations("99999", 42), [listed("b", 600)]);
+      assert.deepEqual(repository.listPrHeadObservations(repositoryId, 43), []);
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function dropPollingTables(database: Database.Database): void {
+  database.exec("DROP TABLE queue_listed_heads; DROP TABLE queue_tracked_checks");
+}
+
+test("migration 0009 tracks only open queue checks, including waiting and evicted heads", async () => {
+  const { directory, path } = temporaryDatabase();
+  try {
+    let repository = await openQueueRepository(path);
+    try {
+      commit(repository, prObserved(100, 1, "a"));
+      commit(
+        repository,
+        prObserved(101, 2, "b", {
+          readiness: "blocked",
+          readinessReason: "required_check_pending",
+        }),
+      );
+      commit(repository, prObserved(102, 3, "c"));
+      commit(
+        repository,
+        queueEvent(103, {
+          kind: "item_evicted",
+          payload: { itemId: item(3), reason: "singleton_failure_confirmed" },
+        }),
+      );
+      // The old writer could fail withdrawing this check after recording the opt-out.
+      commit(repository, prObserved(104, 4, "d"));
+      commit(
+        repository,
+        prObserved(105, 4, "d", { readiness: "blocked", readinessReason: "not_opted_in" }),
+      );
+      commit(repository, prObserved(106, 5, "e"));
+      commit(
+        repository,
+        queueEvent(107, {
+          kind: "pr_closed",
+          payload: { prNumber: 5, mergedAtMs: null, mergeCommitSha: null },
+        }),
+      );
+      commit(
+        repository,
+        prObserved(108, 6, "f", { readiness: "blocked", readinessReason: "not_opted_in" }),
+      );
+      commit(repository, prObserved(109, 7, "a", { baseRef: "release" }));
+      commit(repository, prObserved(110, 8, "a"));
+      commit(
+        repository,
+        prObserved(111, 8, "b", { readiness: "blocked", readinessReason: "not_opted_in" }),
+      );
+    } finally {
+      await repository.close();
+    }
+    withRawDatabase(path, (database) => {
+      dropPollingTables(database);
+      database.exec("DELETE FROM schema_migrations WHERE version = 9; PRAGMA user_version = 8");
+    });
+    repository = await openQueueRepository(path);
+    try {
+      assert.deepEqual(repository.listTrackedChecks(repositoryId, "main"), [1, 2, 3, 4]);
+      assert.deepEqual(repository.listTrackedChecks(repositoryId, "release"), [7]);
+      repository.trackCheck(repositoryId, "main", 1, false);
+      repository.trackCheck(repositoryId, "main", 1, false);
+      repository.trackCheck(repositoryId, "main", 9, true);
+      repository.trackCheck(repositoryId, "main", 9, true);
+      repository.trackCheck(repositoryId, "main", 4, false);
+      repository.trackCheck("99999", "main", 1, true);
+    } finally {
+      await repository.close();
+    }
+    repository = await openQueueRepository(path);
+    try {
+      assert.deepEqual(repository.listTrackedChecks(repositoryId, "main"), [2, 3, 9]);
+      assert.deepEqual(repository.listTrackedChecks("99999", "main"), [1]);
+      assert.deepEqual(repository.listTrackedChecks(repositoryId, "release"), [7]);
+    } finally {
+      await repository.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("deliveries are listed by settlement reason in receipt order", async () => {
@@ -743,36 +878,11 @@ test("raw observations are recorded once by id and only their owner can refresh 
     };
     assert.equal(repository.recordPrSnapshot(snapshot), true);
     assert.equal(repository.recordPrSnapshot(snapshot), false);
-    const observation = {
-      id: "check-1",
-      repositoryId,
-      sha: sha("b"),
-      checkRunId: 11,
-      workflowRunId: 12,
-      runAttempt: 1,
-      name: "test",
-      appId: 15368,
-      eventName: "pull_request",
-      status: "completed",
-      conclusion: "success",
-      headSha: sha("b"),
-      mergeSha: null,
-      startedAtMs: 900,
-      completedAtMs: 990,
-      observedAtMs: 1_000,
-    };
-    assert.equal(repository.recordCiObservation(observation), true);
-    assert.equal(repository.recordCiObservation(observation), false);
     const foreign = { repositoryId: "30003", observedAtMs: 2_000 };
     assert.equal(repository.recordPrSnapshot({ ...snapshot, ...foreign }), false);
-    assert.equal(repository.recordCiObservation({ ...observation, ...foreign }), false);
     withRawDatabase(path, (database) => {
       assert.equal(
         database.prepare("SELECT last_seen_at_ms FROM pr_snapshots").pluck().get(),
-        1_000,
-      );
-      assert.equal(
-        database.prepare("SELECT last_seen_at_ms FROM ci_observations").pluck().get(),
         1_000,
       );
     });
@@ -1168,7 +1278,7 @@ test("migration 0007 compacts a populated v0.19.0 ledger and preserves delivery 
       await repository.close();
     }
     withRawDatabase(path, (database) => {
-      assert.equal(database.pragma("user_version", { simple: true }), 8);
+      assert.equal(database.pragma("user_version", { simple: true }), 9);
       assert.deepEqual(migrationHistory(database).slice(0, 6), history);
       assert.deepEqual(deliveryMetadata(database).slice(0, metadata.length), metadata);
       assert.equal(
@@ -1242,7 +1352,7 @@ test("migration 0005 adds a strict outbox with structural checks on a v4 ledger"
     const repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 8);
+        assert.equal(database.pragma("user_version", { simple: true }), 9);
         assert.equal(
           database
             .prepare("SELECT strict FROM pragma_table_list WHERE name = 'queue_outbox'")
@@ -1328,6 +1438,7 @@ test("migration 0006 seeds cleanup for older batches that reached testing", asyn
     withRawDatabase(path, (database) => {
       database.exec("DROP TABLE queue_pending_refs");
       database.exec("ALTER TABLE queue_deliveries DROP COLUMN digest_is_raw");
+      dropPollingTables(database);
       database.exec("DROP TRIGGER queue_outbox_receipt_once");
       database.exec("ALTER TABLE queue_outbox DROP COLUMN receipt_ref");
       database.exec("ALTER TABLE queue_outbox DROP COLUMN landed_base_sha");
@@ -1472,6 +1583,7 @@ test("migration 0008 stores one stack merge receipt and the landed base, with re
       await repository.close();
     }
     withRawDatabase(path, (database) => {
+      dropPollingTables(database);
       database.exec("DROP TRIGGER queue_outbox_receipt_once");
       database.exec("ALTER TABLE queue_outbox DROP COLUMN receipt_ref");
       database.exec("ALTER TABLE queue_outbox DROP COLUMN landed_base_sha");
@@ -1490,7 +1602,7 @@ test("migration 0008 stores one stack merge receipt and the landed base, with re
     repository = await openQueueRepository(path);
     try {
       withRawDatabase(path, (database) => {
-        assert.equal(database.pragma("user_version", { simple: true }), 8);
+        assert.equal(database.pragma("user_version", { simple: true }), 9);
       });
       const legacy = repository.getOutboxIntent(repositoryId, "legacy");
       assert.equal(legacy?.receiptRef, null);
@@ -1627,6 +1739,7 @@ test("the queue schema checks structure, never a closed copy of a runtime vocabu
     "0001_initial.sql",
     "0005_queue_outbox.sql",
     "0008_queue_outbox_receipts.sql",
+    "0009_queue_polling.sql",
   ]) {
     const sql = readFileSync(`migrations/queue/${file}`, "utf8");
     for (const value of Object.values<string>(queueOutboxStatuses)) {

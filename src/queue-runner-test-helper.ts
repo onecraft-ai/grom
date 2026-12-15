@@ -110,7 +110,6 @@ const speculativeScenarios = [
   "workflow_barrier_matrix_tip_moved",
   "workflow_barrier_matrix_mirror_unavailable",
   "workflow_barrier_matrix_pull_unreadable",
-  "workflow_barrier_matrix_targeted_wake",
   "workflow_barrier_matrix_restart",
   "unsupported_rule",
   "conflicting_suite",
@@ -529,7 +528,6 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               mergeable: true,
               mergeableState: "clean",
               approvalsSatisfied: true,
-              writeApprovalOnHead: true,
               ...landingMember.get(prNumber),
             };
           },
@@ -598,7 +596,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           if (failMirror) throw new Error("Mirror transport is unavailable");
           return { remote };
         },
-        recentClosedMs: 600_000,
+        landingLookbackMs: 600_000,
         now: () => now,
         queuePolicy: {
           resolve: async () => ({
@@ -1018,7 +1016,6 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         case "workflow_barrier_matrix_tip_moved":
         case "workflow_barrier_matrix_mirror_unavailable":
         case "workflow_barrier_matrix_pull_unreadable":
-        case "workflow_barrier_matrix_targeted_wake":
         case "workflow_barrier_matrix_restart": {
           // From a hold over a green batch, each row perturbs one fact for a cycle. A row either
           // keeps the barrier (the batch stays `passed`, nothing lands) or definitely ends it.
@@ -1037,7 +1034,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           assert.equal(batchFor(testing.afterOid)?.state, "passed");
           let externalTip: string | undefined;
           const row = scenario.slice("workflow_barrier_matrix_".length);
-          const holds = ["mirror_unavailable", "pull_unreadable", "targeted_wake", "restart"];
+          const holds = ["mirror_unavailable", "pull_unreadable", "restart"];
           if (row === "closed") closedPulls.add(1);
           if (row === "retargeted") retargeted.add(1);
           if (row === "unlabeled") optedIn.delete(1);
@@ -1056,12 +1053,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             failReviews = true;
           }
           now += 1_000;
-          await (row === "targeted_wake"
-            ? runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 }, undefined, {
-                subjectNumbers: [2],
-                hasAmbiguousEvent: false,
-              })
-            : cycle());
+          await cycle();
           const heldNow = () =>
             (
               (cycleDetail().workflowBarrier as { held: { prNumber: number }[] } | undefined)

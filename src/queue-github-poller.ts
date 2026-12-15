@@ -5,10 +5,6 @@ import { GROM_VERSION } from "./version.js";
 
 const pageSize = 100;
 const defaultMaxPages = 100;
-// GitHub orders `sort=updated` listings by an index that can lag the returned `updated_at`: a
-// closed pull request was observed listed 93 seconds after an older one. A listing is treated as
-// unsorted only past this tolerance, and a cutoff ends the crawl only once it is older by as much.
-const updatedOrderToleranceMs = 10 * 60_000;
 const origin = "https://api.github.com";
 const permissions = {
   metadata: "read",
@@ -16,7 +12,6 @@ const permissions = {
   pull_requests: "read",
   checks: "read",
   statuses: "read",
-  actions: "read",
 } as const;
 
 export interface QueueGitHubResponse {
@@ -350,8 +345,6 @@ export class QueueGitHubPoller {
     parse: (body: unknown) => T[],
     consistency?: {
       readonly number?: (item: T) => number | undefined;
-      readonly cutoffMs?: number;
-      readonly updatedAtMs?: (item: T) => number;
       readonly totalCount?: (body: unknown) => number | undefined;
     },
   ): Promise<{ items: T[]; complete: boolean }> {
@@ -364,7 +357,6 @@ export class QueueGitHubPoller {
     const visited = new Set<string>();
     const items: T[] = [];
     const seenNumbers = new Set<number>();
-    let oldestUpdatedAtMs = Infinity;
     let totalCount: number | undefined;
     const maxPages = this.#maxPages;
     while (url !== null) {
@@ -386,17 +378,9 @@ export class QueueGitHubPoller {
         }
         for (const item of page) {
           const number = consistency?.number?.(item);
-          const updatedAtMs = consistency?.updatedAtMs?.(item);
-          if (
-            (number !== undefined && seenNumbers.has(number)) ||
-            (updatedAtMs !== undefined && updatedAtMs > oldestUpdatedAtMs + updatedOrderToleranceMs)
-          ) {
-            return { items, complete: false };
-          }
-          if (number !== undefined) seenNumbers.add(number);
-          if (updatedAtMs !== undefined) {
-            oldestUpdatedAtMs = Math.min(oldestUpdatedAtMs, updatedAtMs);
-          }
+          if (number === undefined) continue;
+          if (seenNumbers.has(number)) return { items, complete: false };
+          seenNumbers.add(number);
         }
         const link = response.headers.get("link");
         const links = new Map<string, URL>();
@@ -425,12 +409,6 @@ export class QueueGitHubPoller {
           ) {
             return { items, complete: false };
           }
-        }
-        if (
-          consistency?.cutoffMs !== undefined &&
-          oldestUpdatedAtMs < consistency.cutoffMs - updatedOrderToleranceMs
-        ) {
-          return { items, complete: true };
         }
         if (following === undefined) {
           const last = links.get("last");

@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
-    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.28.3-0969DA?style=flat-square" alt="Version 0.28.3" /></a>
+    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.29.0-0969DA?style=flat-square" alt="Version 0.29.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2DA44E?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-26-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 26" />
     <img src="https://img.shields.io/badge/containers-Docker%20hardened-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker hardened" />
@@ -106,7 +106,7 @@ Set `queue.enabled: true` in the instance configuration to host queues for repos
 | Mode | What It Does | GitHub Writes |
 | :--- | :--- | :--- |
 | Dormant | Conditionally polls the default-branch head. A `304` reuses cached policy from `.grom/grom.yaml`. A push to the default branch wakes the runner to check for updated policy. | None |
-| **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly and estimates batching savings. | None |
+| **`shadow`** | Simulates `B=1` and `B=3` batches with local Git ORT assembly. | None |
 | **`canary`** | Tests exact-base batches of up to three PRs on ephemeral `grom-queue/*` branches, with required checks matched by name and App ID. | Ephemeral refs, optional `grom/queue` Check Runs, and `confused` reactions + explanatory PR comments on rejected commands |
 | **`active`** | Tries the single-PR fast path first and lands opted-in native GitHub stacks through GitHub's atomic stack merge. Otherwise, tests speculative batches and lands the exact green commit by compare-and-swap after live verification. | Canary writes plus target-branch landing |
 
@@ -118,17 +118,13 @@ The hosted queue polls CI across cycles and resumes in-flight batches from SQLit
 - **Path-disjoint lanes + barrier globs:** Union-find path-prefix lanes (`apps/core`, `packages/api`, etc.) separate failure attribution while conservative barrier globs (`.github/workflows/**`, lockfiles, root configs) route cross-cutting changes to `global`.
 - **Exact-head authority & check integrity:** Enqueue via `queue.optIn.label` or `/grom queue` (bound to the exact `head.sha`; a new push dequeues as `stale_head_sha`). Required checks are matched strictly by `(name, app_id)`; `skipped`, `neutral`, and missing checks never count as green. Pure GitHub Actions runner-shutdown failures can be retried as infrastructure failures when `queue.speculation.detectRunnerShutdown` is enabled.
 - **Actionable `grom/queue` diagnostics:** When `grom/queue` Check Runs are enabled, `merge_conflict` and `batch_composition` blocks surface conflicting paths and prefix PRs; when `queue.advisor` is enabled, confirmed singleton failures (`singleton_failure_confirmed`) receive a non-blocking, read-only AI failure diagnosis over CI logs without any queue mutation or automatic retry authority.
-- **Honest telemetry & deterministic replay:** Queue reports keep **Observed** facts separate from bounded **Scenario** estimates, and replay verifies event and materialized state parity from a read-only snapshot of the live ledger.
+- **Queue polling:** Every cycle lists open PRs, then reads details for queue members, their native stacks and pending check updates. The queue checks the current head and revalidates landing authority before a merge.
+- **Reports and replay:** `queue report` shows observed poll coverage, assembly, speculative checks and landings. Replay verifies the ledger against materialized state.
 
 <p align="center">
   <img src="docs/assets/screenshots/queue-check-run.png" alt="Live grom/queue Check Run on PR #55 showing Landed by the merge queue" width="880" />
 </p>
 <p align="center"><em>Live <code>grom/queue</code> Check Run on <a href="https://github.com/onecraft-ai/grom/pull/55/checks?check_run_id=146649743872">PR #55</a> after GROM Queue verified the speculative commit and landed it into <code>main</code>.</em></p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/queue-report.png" alt="Real grom queue report --since 12h output from active mode on onecraft-ai/grom" width="880" />
-</p>
-<p align="center"><em>Live <code>grom queue report --since 12h</code> output from <code>onecraft-ai/grom</code> after landing PR #55 and PR #56 in active mode.</em></p>
 
 ### Queue CLI Commands
 
@@ -137,6 +133,8 @@ grom queue report --since <duration> [--json] [--repo <owner/name|id>]...
 grom queue replay --verify [--repo <owner/name|id>]
 grom queue plan <mirror-path> <base-sha> <pr>=<sha>...  # Dry-run lane partitioning and B=1/B=3 plan
 ```
+
+JSON consumers should use `grom-queue-report.v2`. Version 2 removes historical CI cost estimates and closed-list coverage.
 
 Without `--repo`, `report` uses the only repository in a single-repository ledger and requires a selector when it finds data for multiple repositories, including dormant repositories with recorded polls. Repeat `--repo` to get separate reports from one snapshot. With `--json`, multiple reports are returned in a `repositories` array.
 
@@ -203,14 +201,14 @@ docker build -t grom:dev .
 docker build -t grom-codex:dev -f docker/codex.Dockerfile .
 ```
 
-Once a release (such as `0.28.3`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.28.3` and `--image ghcr.io/onecraft-ai/grom-codex:0.28.3` wherever the commands below say `grom:dev` and `grom-codex:dev`:
+Once a release (such as `0.29.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.29.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.29.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
 
 ```bash
-docker pull ghcr.io/onecraft-ai/grom:0.28.3
-docker pull ghcr.io/onecraft-ai/grom-codex:0.28.3   # or pass --pull to review-local
+docker pull ghcr.io/onecraft-ai/grom:0.29.0
+docker pull ghcr.io/onecraft-ai/grom-codex:0.29.0   # or pass --pull to review-local
 ```
 
-Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.28.3` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.28.3`:
+Claude has two provider images. For the default `agent_sdk` runtime, `grom-claude` is never published: build `grom-claude:0.29.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.29.0`:
 
 ```bash
 GROM_CLAUDE_CONTEXT="$PWD" \
@@ -246,7 +244,7 @@ rm -rf "$state"
 - `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
 - `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
 
-Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.28.3` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.29.0` (the image is built locally and never pulled). For the `messages_api` runtime, mount a configuration that sets `engine.providers.claude.runtime: messages_api`, pass it with `--config`, and use the Messages image instead.
 
 Codex with your own ChatGPT subscription, for a personal local run on your own machine only: create a dedicated auth-only profile directory (`chmod 700 "$codex_profile"`, containing only `auth.json` and no `config.toml` so user MCP servers never enter the review sandbox), replace `-e OPENAI_API_KEY` with the two lines below (mounted at the same path on host and in the coordinator container), and add `--engine codex --credential subscription` after `review-local main HEAD`. `review-local` mounts that directory directly and holds an exclusive lock (`.grom-profile.lock`) until the provider container stops, preventing single-use refresh-token races (`--lock-wait <seconds>` waits instead of failing fast). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`. This is a personal local test-drive with your own Codex profile; for a shared GitHub App deployment use `credential: api_key` (see [`docs/compliance.md`](docs/compliance.md)).
 
@@ -331,7 +329,7 @@ From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t gr
 node dist/cli.js review-local <base> <head> --engine codex --credential subscription --codex-profile <auth-only-dir> --model gpt-6-sol --image grom-codex:dev --format json
 ```
 
-Once `0.28.3` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.28.3` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.28.3`.
+Once `0.29.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.29.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.29.0`.
 
 | Revision range (`onecraft-ai/grom`) | Change under review | Outcome | Tool calls | Duration | Weighted tokens (uncached input / cache-read input / output / reasoning) | Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -360,7 +358,7 @@ To try a review on your own repository before installing the GitHub App, see [5-
 
 ### 1. Scaffold an Instance Directory
 
-The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.28.3` for release `v0.28.3`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
+The host needs only Docker Engine and Docker Compose v2. Copy the pinned coordinator reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of a [GitHub Release](https://github.com/onecraft-ai/grom/releases) (the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>`, for example `:0.29.0` for release `v0.29.0`) and run `init` from it to generate a self-contained instance layout (`config/grom.yaml`, `config/repositories.json`, `.env.example`, `compose.yaml`, `compose.claude.yaml`, `data/`, and `secrets/`):
 
 ```bash
 mkdir -p grom-instance
@@ -404,7 +402,7 @@ The optional Claude provider runs in one of two images, and `GROM_CLAUDE_IMAGE` 
 ```bash
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.28.3
+docker image inspect --format '{{.Id}}' grom-claude:0.29.0
 ```
 
 ### 3. Configure & Start the Stack

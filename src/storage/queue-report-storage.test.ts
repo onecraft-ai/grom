@@ -20,11 +20,7 @@ import {
   formatQueueReportJson,
   formatQueueReportText,
 } from "./queue-report-storage.js";
-import type {
-  QueueCiObservationRecord,
-  QueuePollCycleRecord,
-  QueuePrSnapshotRecord,
-} from "./queue-repository.js";
+import type { QueuePollCycleRecord, QueuePrSnapshotRecord } from "./queue-repository.js";
 import type { SqliteQueueRepository } from "./queue-sqlite-repository.js";
 import { openQueueRepository } from "./queue-sqlite-repository.js";
 
@@ -188,49 +184,12 @@ function pollCycle(
   };
 }
 
-interface CheckFields {
-  readonly checkRunId: number | null;
-  readonly workflowRunId: number | null;
-  readonly runAttempt: number | null;
-  readonly head: string;
-  readonly startedAtMs: number | null;
-  readonly completedAtMs: number | null;
-  readonly conclusion: string | null;
-  readonly observedAtMs: number;
-}
-
-function ciObservation(
-  repositoryId: string,
-  id: string,
-  fields: CheckFields,
-): QueueCiObservationRecord {
-  return {
-    id,
-    repositoryId,
-    sha: sha(fields.head),
-    checkRunId: fields.checkRunId,
-    workflowRunId: fields.workflowRunId,
-    runAttempt: fields.runAttempt,
-    name: `check-${String(fields.checkRunId)}`,
-    appId: 15368,
-    eventName: "pull_request",
-    status: fields.completedAtMs === null ? "in_progress" : "completed",
-    conclusion: fields.conclusion,
-    headSha: sha(fields.head),
-    mergeSha: null,
-    startedAtMs: fields.startedAtMs,
-    completedAtMs: fields.completedAtMs,
-    observedAtMs: fields.observedAtMs,
-  };
-}
-
 function prSnapshot(
   repositoryId: string,
   id: string,
   prNumber: number,
   head: string,
   observedAtMs: number,
-  behind: boolean,
 ): QueuePrSnapshotRecord {
   return {
     id,
@@ -239,9 +198,9 @@ function prSnapshot(
     headSha: sha(head),
     baseRef: "main",
     draft: false,
-    mergeableState: behind ? "behind" : "clean",
-    readiness: behind ? "blocked" : "eligible",
-    readinessReason: behind ? "behind_base" : null,
+    mergeableState: "clean",
+    readiness: "eligible",
+    readinessReason: null,
     mergedAtMs: null,
     mergeCommitSha: null,
     observedAtMs,
@@ -257,7 +216,7 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
   const empty = buildQueueReport({ databasePath: path, since: "24h", asOfMs });
   assert.deepEqual(empty, missing);
   const expected: QueueReport = {
-    schema_version: "grom-queue-report.v1",
+    schema_version: "grom-queue-report.v2",
     as_of: "2026-01-02T12:00:00.000Z",
     window: {
       since: "2026-01-01T12:00:00.000Z",
@@ -268,8 +227,6 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
       coverage: {
         poll_cycles: { total: 0, complete: 0, partial: 0, unfinished: 0, outcomes: [] },
         longest_poll_gap_ms: null,
-        last_full_reconcile_at: null,
-        ci_attempts: { attributable: 0, unattributed: 0 },
       },
       pull_requests: {
         observed: 0,
@@ -292,16 +249,6 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
         ort_duration_ms: noDistribution,
       },
       ci: {
-        attempts: 0,
-        completed: 0,
-        running: 0,
-        failed: 0,
-        unkeyed_checks: 0,
-        same_head_reruns: 0,
-        rebase_triggered_reruns: 0,
-        occupancy_ms: 0,
-        attempt_duration_ms: noDistribution,
-        individual_failure_rate: noRatio,
         speculative_ci_failure_rate: noRatio,
         speculative_flakes: 0,
         speculative_confirmed_failures: 0,
@@ -314,34 +261,15 @@ test("a missing ledger and a new empty ledger produce the same valid zero report
         eligible_to_landed_ms: noDistribution,
       },
     },
-    scenario: {
-      assumption_set: {
-        name: "shadow_bounded_v2",
-        batch_sizes: [1, 3],
-        bisection_extra_runs: 2,
-        best_case: {
-          packing: "Greedy shared eligibility by repository and base, earliest end first",
-          p_speculative_fail: 0,
-          ort_conflict_rate: 0,
-        },
-        worst_case: {
-          packing:
-            "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
-          p_speculative_fail: null,
-          ort_conflict_rate: null,
-        },
-      },
-      eligible_episodes: 0,
-      ci_minutes_per_run: null,
-      ci_runs: { b1: 0, b3_best_case: 0, b3_worst_case: 0 },
-      ci_runs_avoided: { min: 0, max: 0 },
-      ci_minutes_saved: { min: 0, max: 0 },
-    },
   };
   assert.deepEqual(empty, expected);
   // The JSON contract is the report itself: unknown values stay null rather than disappearing.
   assert.deepEqual(JSON.parse(formatQueueReportJson(empty)), expected);
   const text = formatQueueReportText(empty);
+  assert.doesNotMatch(
+    text,
+    /CI attempts|Last full reconcile|Reruns:|occupancy|Individual failure rate|Scenario \(/u,
+  );
   assert.match(text, /^Window: \[2026-01-01T12:00:00\.000Z, 2026-01-02T12:00:00\.000Z\) UTC/mu);
   assert.match(text, /Latency: n=0, p50 N\/A, p95 N\/A/u);
   assert.match(text, /Speculative CI failure rate: 0\/0 = N\/A/u);
@@ -419,8 +347,6 @@ test("coverage, episodes, merges, and ORT assembly respect the half-open as-of w
       ],
     },
     longest_poll_gap_ms: 30 * minute,
-    last_full_reconcile_at: new Date(at(41)).toISOString(),
-    ci_attempts: { attributable: 0, unattributed: 0 },
   });
   // PR 1 is carried in; PRs 3 and 5 are still eligible at the as-of instant; PR 4 never was.
   assert.deepEqual(report.observed.pull_requests, {
@@ -457,26 +383,9 @@ test("coverage, episodes, merges, and ORT assembly respect the half-open as-of w
     right_censored: 2,
     eligible_to_landed_ms: { n: 1, p50: 30 * minute, p95: 30 * minute },
   });
-  assert.equal(report.observed.ci.attempts, 0);
-  assert.equal(report.observed.ci.occupancy_ms, 0);
-  // Without CI evidence the worst case is unknown, not optimistic.
-  assert.equal(report.scenario.eligible_episodes, 3);
-  assert.deepEqual(report.scenario.assumption_set.worst_case, {
-    packing:
-      "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
-    p_speculative_fail: null,
-    ort_conflict_rate: null,
-  });
-  assert.deepEqual(report.scenario.ci_runs, { b1: 3, b3_best_case: 2, b3_worst_case: null });
-  assert.deepEqual(report.scenario.ci_runs_avoided, { min: null, max: 1 });
-  assert.deepEqual(report.scenario.ci_minutes_saved, { min: null, max: null });
-
   const text = formatQueueReportText(report);
-  assert.match(text, /\nObserved\n[\s\S]*\nScenario \(/u);
   assert.match(text, /Eligible episodes: 4 \(1 carry-in, 2 right-censored\)/u);
   assert.match(text, /Conflict rate \(conflicts \/ \(clean \+ conflicts\)\): 1\/2 = 0\.5/u);
-  assert.match(text, /Best-case packing: Greedy shared eligibility/u);
-  assert.match(text, /CI runs: B=1 3; B=3 best 2, worst N\/A/u);
 });
 
 test("ORT latency samples each recorded step and ignores totals when steps are present", async (t) => {
@@ -540,385 +449,7 @@ test("ORT latency samples each recorded step and ignores totals when steps are p
   assert.deepEqual(hourReport(path).observed.assembly.ort_duration_ms, { n: 6, p50: 70, p95: 100 });
 });
 
-test("sequential eligibility yields three singleton runs even when a landing is observed late", async (t) => {
-  const repositoryId = "30003";
-  const path = await ledger(t, (repository) => {
-    commit(repository, prObserved(repositoryId, at(1), 1));
-    commit(repository, prObserved(repositoryId, at(10), 2));
-    commit(repository, prClosed(repositoryId, at(20), 2, false));
-    commit(repository, prObserved(repositoryId, at(20), 3));
-    commit(repository, prClosed(repositoryId, at(25), 1, true, at(10)));
-  });
-  const { scenario } = hourReport(path);
-  assert.deepEqual(scenario.ci_runs, { b1: 3, b3_best_case: 3, b3_worst_case: 3 });
-  assert.deepEqual(scenario.ci_runs_avoided, { min: 0, max: 0 });
-});
-
-test("CI occupancy uses check intervals and scenarios calibrate against earlier observations", async (t) => {
-  const repositoryId = "40004";
-  const path = await ledger(t, (repository) => {
-    commit(repository, prObserved(repositoryId, at(-55), 1));
-    commit(repository, prObserved(repositoryId, at(-54), 4));
-    commit(repository, batchStarted(repositoryId, at(-50), "prior-batch", "b3", [1, 4]));
-    commit(repository, batchBuilt(repositoryId, at(-49), "prior-batch", 100));
-    commit(repository, prClosed(repositoryId, at(-3), 1, false));
-    commit(repository, prClosed(repositoryId, at(-2), 4, false));
-    commit(repository, prObserved(repositoryId, at(1), 2));
-    commit(repository, prObserved(repositoryId, at(2), 3));
-    commit(repository, prObserved(repositoryId, at(3), 9));
-    commit(repository, batchStarted(repositoryId, at(4), "batch-9", "b1", [9]));
-    commit(repository, batchBuilt(repositoryId, at(5), "batch-9", 100));
-    commit(repository, prClosed(repositoryId, at(50), 2, true));
-    commit(repository, prClosed(repositoryId, at(55), 3, true));
-    commit(repository, prClosed(repositoryId, at(56), 9, true));
-    const observations: ReadonlyArray<readonly [string, CheckFields]> = [
-      [
-        "prior-failed-attempt",
-        {
-          checkRunId: null,
-          workflowRunId: 10,
-          runAttempt: 1,
-          head: "1",
-          startedAtMs: at(-45),
-          completedAtMs: at(-35),
-          conclusion: "timed_out",
-          observedAtMs: at(-34),
-        },
-      ],
-      [
-        "prior-successful-attempt",
-        {
-          checkRunId: null,
-          workflowRunId: 20,
-          runAttempt: 1,
-          head: "4",
-          startedAtMs: at(-30),
-          completedAtMs: at(-20),
-          conclusion: "success",
-          observedAtMs: at(-19),
-        },
-      ],
-      // This historical run first appeared inside the window and cannot calibrate the scenario.
-      [
-        "late-historical-attempt",
-        {
-          checkRunId: null,
-          workflowRunId: 30,
-          runAttempt: 1,
-          head: "1",
-          startedAtMs: at(-15),
-          completedAtMs: at(-5),
-          conclusion: "failure",
-          observedAtMs: at(1),
-        },
-      ],
-      // The workflow summary spans two disjoint jobs and must not fill the gap between them.
-      [
-        "workflow-summary",
-        {
-          checkRunId: null,
-          workflowRunId: 100,
-          runAttempt: 1,
-          head: "2",
-          startedAtMs: at(5),
-          completedAtMs: at(24),
-          conclusion: "failure",
-          observedAtMs: at(24),
-        },
-      ],
-      // Attempt 100/1 on PR 2: two parallel jobs, one of them failed.
-      [
-        "running-1",
-        {
-          checkRunId: 1,
-          workflowRunId: 100,
-          runAttempt: 1,
-          head: "2",
-          startedAtMs: at(5),
-          completedAtMs: null,
-          conclusion: null,
-          observedAtMs: at(6),
-        },
-      ],
-      [
-        "done-1",
-        {
-          checkRunId: 1,
-          workflowRunId: 100,
-          runAttempt: 1,
-          head: "2",
-          startedAtMs: at(5),
-          completedAtMs: at(15),
-          conclusion: "success",
-          observedAtMs: at(15),
-        },
-      ],
-      [
-        "done-2",
-        {
-          checkRunId: 2,
-          workflowRunId: 100,
-          runAttempt: 1,
-          head: "2",
-          startedAtMs: at(10),
-          completedAtMs: at(20),
-          conclusion: "failure",
-          observedAtMs: at(20),
-        },
-      ],
-      [
-        "done-disjoint",
-        {
-          checkRunId: 10,
-          workflowRunId: 100,
-          runAttempt: 1,
-          head: "2",
-          startedAtMs: at(22),
-          completedAtMs: at(24),
-          conclusion: "success",
-          observedAtMs: at(24),
-        },
-      ],
-      // Attempt 100/2: a rerun on the same head.
-      [
-        "done-3",
-        {
-          checkRunId: 3,
-          workflowRunId: 100,
-          runAttempt: 2,
-          head: "2",
-          startedAtMs: at(30),
-          completedAtMs: at(40),
-          conclusion: "success",
-          observedAtMs: at(40),
-        },
-      ],
-      // Started before the window: occupancy is clipped, the attempt is not counted.
-      [
-        "carried-4",
-        {
-          checkRunId: 4,
-          workflowRunId: 200,
-          runAttempt: 1,
-          head: "c",
-          startedAtMs: at(-10),
-          completedAtMs: at(2),
-          conclusion: "success",
-          observedAtMs: at(2),
-        },
-      ],
-      // Still running at the as-of instant: its later completion is outside the snapshot.
-      [
-        "running-5",
-        {
-          checkRunId: 5,
-          workflowRunId: 300,
-          runAttempt: 1,
-          head: "3",
-          startedAtMs: at(55),
-          completedAtMs: null,
-          conclusion: null,
-          observedAtMs: at(59),
-        },
-      ],
-      [
-        "late-5",
-        {
-          checkRunId: 5,
-          workflowRunId: 300,
-          runAttempt: 1,
-          head: "3",
-          startedAtMs: at(55),
-          completedAtMs: at(63),
-          conclusion: "success",
-          observedAtMs: at(63),
-        },
-      ],
-      // A status without a workflow run cannot be keyed as an attempt.
-      [
-        "unkeyed-6",
-        {
-          checkRunId: 6,
-          workflowRunId: null,
-          runAttempt: null,
-          head: "a",
-          startedAtMs: at(50),
-          completedAtMs: at(52),
-          conclusion: "success",
-          observedAtMs: at(52),
-        },
-      ],
-      // A head no observed pull request carries.
-      [
-        "foreign-7",
-        {
-          checkRunId: 7,
-          workflowRunId: 500,
-          runAttempt: 1,
-          head: "e",
-          startedAtMs: at(45),
-          completedAtMs: at(46),
-          conclusion: "success",
-          observedAtMs: at(46),
-        },
-      ],
-      [
-        "after-8",
-        {
-          checkRunId: 8,
-          workflowRunId: 400,
-          runAttempt: 1,
-          head: "3",
-          startedAtMs: at(61),
-          completedAtMs: null,
-          conclusion: null,
-          observedAtMs: at(62),
-        },
-      ],
-    ];
-    for (const [id, fields] of observations) {
-      assert.equal(repository.recordCiObservation(ciObservation(repositoryId, id, fields)), true);
-    }
-  });
-  const report = hourReport(path);
-
-  assert.deepEqual(report.observed.coverage.ci_attempts, { attributable: 3, unattributed: 1 });
-  assert.deepEqual(report.observed.ci, {
-    attempts: 4,
-    completed: 3,
-    running: 1,
-    failed: 1,
-    unkeyed_checks: 1,
-    same_head_reruns: 1,
-    rebase_triggered_reruns: 0,
-    // [0,2] + [5,20] + [22,24] + [30,40] + [45,46] + [50,52] minutes.
-    occupancy_ms: 32 * minute,
-    attempt_duration_ms: { n: 3, p50: 10 * minute, p95: 19 * minute },
-    individual_failure_rate: { numerator: 1, denominator: 2, value: 0.5 },
-    speculative_ci_failure_rate: noRatio,
-    speculative_flakes: 0,
-    speculative_confirmed_failures: 0,
-  });
-  assert.deepEqual(report.observed.latency, {
-    cohort_size: 3,
-    landed: 3,
-    exited_without_landing: 0,
-    right_censored: 0,
-    eligible_to_landed_ms: { n: 3, p50: 53 * minute, p95: 53 * minute },
-  });
-  assert.deepEqual(report.observed.assembly.conflict_rate, {
-    numerator: 0,
-    denominator: 1,
-    value: 0,
-  });
-  assert.deepEqual(report.scenario, {
-    assumption_set: {
-      name: "shadow_bounded_v2",
-      batch_sizes: [1, 3],
-      bisection_extra_runs: 2,
-      best_case: {
-        packing: "Greedy shared eligibility by repository and base, earliest end first",
-        p_speculative_fail: 0,
-        ort_conflict_rate: 0,
-      },
-      worst_case: {
-        packing:
-          "One run per singleton or shareable group, plus conflict and bisection overhead for shareable groups",
-        p_speculative_fail: 0.5,
-        ort_conflict_rate: 0,
-      },
-    },
-    eligible_episodes: 3,
-    ci_minutes_per_run: 10,
-    // One shared run plus 2 * (1 - 0.5^3) expected bisection runs.
-    ci_runs: { b1: 3, b3_best_case: 1, b3_worst_case: 2.75 },
-    ci_runs_avoided: { min: 0.25, max: 2 },
-    ci_minutes_saved: { min: 2.5, max: 20 },
-  });
-  const text = formatQueueReportText(report);
-  assert.match(text, /Wall-clock occupancy \(union of intervals\): 1920000 ms/u);
-  assert.match(text, /CI runs avoided: \[0\.25, 2\]/u);
-});
-
-test("completed CI checks fail for every conclusion outside the passing set", async (t) => {
-  const repositoryId = "40004";
-  const path = await ledger(t, (repository) => {
-    commit(repository, prObserved(repositoryId, at(1), 1));
-    const conclusions = [
-      "success",
-      "neutral",
-      "skipped",
-      "failure",
-      "timed_out",
-      "cancelled",
-      "startup_failure",
-      "action_required",
-      "stale",
-      null,
-    ];
-    for (const [index, conclusion] of conclusions.entries()) {
-      const runId = index + 1;
-      const observation = ciObservation(repositoryId, `conclusion-${String(runId)}`, {
-        checkRunId: runId,
-        workflowRunId: runId,
-        runAttempt: 1,
-        head: "1",
-        startedAtMs: at(2),
-        completedAtMs: at(3),
-        conclusion,
-        observedAtMs: at(3),
-      });
-      assert.equal(repository.recordCiObservation(observation), true);
-    }
-  });
-  const { ci } = hourReport(path).observed;
-  assert.equal(ci.completed, 10);
-  assert.equal(ci.failed, 7);
-  assert.deepEqual(ci.individual_failure_rate, { numerator: 7, denominator: 10, value: 0.7 });
-});
-
-test("a rerun counts as rebase-triggered only when it follows a head seen behind its base", async (t) => {
-  const repositoryId = "50005";
-  const path = await ledger(t, (repository) => {
-    const snapshots = [
-      prSnapshot(repositoryId, "rebased-before", 7, "7", at(1), true),
-      prSnapshot(repositoryId, "rebased-after", 7, "8", at(25), false),
-      prSnapshot(repositoryId, "pushed-before", 4, "a", at(1), false),
-      prSnapshot(repositoryId, "pushed-after", 4, "b", at(25), false),
-    ];
-    for (const snapshot of snapshots) assert.equal(repository.recordPrSnapshot(snapshot), true);
-    // The shadow runner emits a readiness event after the snapshot, without the mergeable state.
-    commit(repository, prObserved(repositoryId, at(2), 7));
-    // One attempt per head: PR 7 was rebased from behind its base, PR 4 only received a push.
-    const attempts = [
-      [11, "7", 1],
-      [12, "8", 26],
-      [13, "a", 1],
-      [14, "b", 26],
-    ] as const;
-    for (const [checkRunId, head, startMinute] of attempts) {
-      const observation = ciObservation(repositoryId, `check-${String(checkRunId)}`, {
-        checkRunId,
-        workflowRunId: checkRunId * 100,
-        runAttempt: 1,
-        head,
-        startedAtMs: at(startMinute),
-        completedAtMs: at(startMinute + 2),
-        conclusion: "success",
-        observedAtMs: at(startMinute + 2),
-      });
-      assert.equal(repository.recordCiObservation(observation), true);
-    }
-  });
-  const report = hourReport(path);
-  assert.equal(report.observed.pull_requests.observed, 2);
-  assert.equal(report.observed.ci.attempts, 4);
-  assert.equal(report.observed.ci.same_head_reruns, 0);
-  assert.equal(report.observed.ci.rebase_triggered_reruns, 1);
-  assert.deepEqual(report.observed.coverage.ci_attempts, { attributable: 4, unattributed: 0 });
-});
-
-test("scoped reports match standalone ledgers including carry-in and calibration facts", async (t) => {
+test("scoped reports match standalone ledgers including carry-in", async (t) => {
   const first = "30003";
   const second = "40004";
   const populate = (repository: SqliteQueueRepository, id: string, offset: number) => {
@@ -933,21 +464,9 @@ test("scoped reports match standalone ledgers including carry-in and calibration
     commit(repository, prObserved(id, at(-40), 1));
     commit(repository, batchStarted(id, at(-39), `prior-batch-${id}`, "b1", [1]));
     commit(repository, batchBuilt(id, at(-38), `prior-batch-${id}`, 100));
-    repository.recordCiObservation(
-      ciObservation(id, `prior-ci-${id}`, {
-        checkRunId: 1,
-        workflowRunId: 1,
-        runAttempt: 1,
-        head: "1",
-        startedAtMs: at(-37),
-        completedAtMs: at(-30 + offset),
-        conclusion: "success",
-        observedAtMs: at(-20),
-      }),
-    );
-    const snapshot = prSnapshot(id, `closed-${id}`, 3, "3", at(12), false);
+    const snapshot = prSnapshot(id, `closed-${id}`, 3, "3", at(12));
     repository.recordPrSnapshot({ ...snapshot, mergedAtMs: at(11), mergeCommitSha: sha("f") });
-    repository.recordPrSnapshot(prSnapshot(id, `head-${id}`, 2, "2", at(-1), false));
+    repository.recordPrSnapshot(prSnapshot(id, `head-${id}`, 2, "2", at(-1)));
     commit(repository, prObserved(id, at(1), 2));
     commit(repository, batchStarted(id, at(2), `batch-${id}`, "b1", [2]));
     commit(repository, batchBuilt(id, at(3), `batch-${id}`, 100 + offset));
@@ -962,10 +481,6 @@ test("scoped reports match standalone ledgers including carry-in and calibration
   const firstReport = hourReport(firstPath);
   const secondReport = hourReport(secondPath);
   assert.equal(firstReport.observed.pull_requests.carry_in, 1);
-  assert.notEqual(
-    firstReport.scenario.ci_minutes_per_run,
-    secondReport.scenario.ci_minutes_per_run,
-  );
   assert.deepEqual(buildQueueReports({ databasePath, since: "1h", asOfMs }, [first, second]), [
     { repositoryId: first, report: firstReport },
     { repositoryId: second, report: secondReport },
@@ -990,13 +505,13 @@ test("grom queue report reads the ledger under the state path and validates its 
   const json = run("--since", "7d", "--json");
   assert.equal(json.status, 0, json.stderr);
   const parsed = JSON.parse(json.stdout) as QueueReport;
-  assert.equal(parsed.schema_version, "grom-queue-report.v1");
+  assert.equal(parsed.schema_version, "grom-queue-report.v2");
   assert.equal(parsed.window.duration_ms, 7 * 24 * 60 * minute);
   assert.equal(parsed.observed.pull_requests.observed, 0);
   assert.deepEqual(parsed.observed.ci.speculative_ci_failure_rate, noRatio);
   const text = run("--since", "12h");
   assert.equal(text.status, 0, text.stderr);
-  assert.match(text.stdout, /^GROM Queue report \(grom-queue-report\.v1\)$/mu);
+  assert.match(text.stdout, /^GROM Queue report \(grom-queue-report\.v2\)$/mu);
   assert.match(text.stdout, /Speculative CI failure rate: 0\/0 = N\/A/u);
   assert.equal(run().status, 2);
   assert.equal(run("--since").status, 2);
@@ -1080,12 +595,7 @@ test("grom queue report reads the ledger under the state path and validates its 
       groups[0]?.report.observed.coverage.poll_cycles,
       report.observed.coverage.poll_cycles,
     );
-    assert.equal(groups[0]?.report.observed.coverage.last_full_reconcile_at, null);
     assert.equal(groups[1]?.report.observed.coverage.poll_cycles.total, 0);
-    assert.equal(
-      groups[1]?.report.observed.coverage.last_full_reconcile_at,
-      new Date(startedAtMs).toISOString(),
-    );
     assert.equal(groups[0]?.report.as_of, groups[1]?.report.as_of);
     const groupedText = run("--since", "12h", "--repo", "30003", "--repo", "40004");
     assert.equal(groupedText.status, 0, groupedText.stderr);

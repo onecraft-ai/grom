@@ -14,6 +14,7 @@ import { QueueGitHubPoller } from "./queue-github-poller.js";
 import type { QueueLander, QueueLandingRequest } from "./queue-landing.js";
 import { makeTestQueueRunner, speculativeQueueScenario } from "./queue-runner-test-helper.js";
 import { QueueCheckRunSync, QueueCommandLedger, type QueuePolicy } from "./queue-runtime-policy.js";
+import { planRecordedQueueStep } from "./queue-state-machine.js";
 import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import { openQueueRepository, verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
 
@@ -84,7 +85,7 @@ test("a fast-path candidate that is refused or out of attempts never stalls the 
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async () => ({ ...defaultGromConfig.queue, enabled: true, mode: "active" }),
@@ -165,7 +166,6 @@ speculativeQueueScenario("workflow_barrier_matrix_unlabeled");
 speculativeQueueScenario("workflow_barrier_matrix_tip_moved");
 speculativeQueueScenario("workflow_barrier_matrix_mirror_unavailable");
 speculativeQueueScenario("workflow_barrier_matrix_pull_unreadable");
-speculativeQueueScenario("workflow_barrier_matrix_targeted_wake");
 speculativeQueueScenario("workflow_barrier_matrix_restart");
 speculativeQueueScenario("unsupported_rule");
 speculativeQueueScenario("conflicting_suite");
@@ -320,7 +320,7 @@ test("fast-path landing respects configured fastPathAttempts", async (t) => {
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async () => ({
@@ -379,7 +379,7 @@ test("fast-path skips merge_conflict and github_merge_blocked candidates, and sp
       mirror: await QueueGitMirror.open(root, repositoryId),
       flight,
       mirrorTransport: async () => ({ remote }),
-      recentClosedMs: 600_000,
+      landingLookbackMs: 600_000,
       now: () => now,
       queuePolicy: {
         resolve: async () => ({
@@ -938,7 +938,7 @@ async function setupStackRepo(
     mirror: await QueueGitMirror.open(root, repositoryId),
     flight,
     mirrorTransport: async () => ({ remote }),
-    recentClosedMs: 600_000,
+    landingLookbackMs: 600_000,
     now: () => now,
     queuePolicy: {
       resolve: async () => ({
@@ -1097,6 +1097,84 @@ test("an opted-in stack top lands the whole native stack as one active unit", as
         [3, "landed_on_moved_base", "workflow_isolated"],
       ],
     );
+  } finally {
+    await stack.close();
+  }
+});
+
+async function evictStackMember(
+  stack: Awaited<ReturnType<typeof setupStackRepo>>,
+  prNumber: number,
+) {
+  await stack.cycle();
+  stack.landings.length = 0;
+  stack.published.length = 0;
+  const repositoryId = String(stack.repositoryId);
+  const snapshot = stack.repository.loadSnapshot(repositoryId);
+  const item = [...snapshot.items.values()].find((entry) => entry.prNumber === prNumber);
+  assert.ok(item);
+  const event = {
+    eventId: "evict",
+    repositoryId,
+    observedAtMs: stack.now + 10_000,
+    simulated: false,
+    kind: "item_evicted",
+    payload: { itemId: item.id, reason: "singleton_failure_confirmed" },
+  } as const;
+  stack.repository.appendEvent(event, planRecordedQueueStep(snapshot, event));
+}
+
+test("a confirmed failure on an unlabeled lower member blocks the whole stack", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-stack-held-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active" });
+  try {
+    await evictStackMember(stack, 2);
+    await stack.cycle();
+    const held = "blocked:singleton_failure_confirmed";
+    assert.deepEqual(stack.readiness(), { 1: held, 2: held, 3: held });
+    assert.equal(stack.landings.length, 0);
+    const top = stack.published.find(({ prNumber }) => prNumber === 3);
+    assert.deepEqual(top?.stack?.blocking, {
+      prNumber: 2,
+      reasonCode: "singleton_failure_confirmed",
+    });
+  } finally {
+    await stack.close();
+  }
+});
+
+test("an immediate re-enqueue on an unchanged head creates one new queued generation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "queue-stack-reenqueue-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stack = await setupStackRepo(root, { mode: "active" });
+  try {
+    await evictStackMember(stack, 3);
+    const repositoryId = String(stack.repositoryId);
+    const result = await stack.runner.applyCommands([
+      {
+        source: "comment",
+        deliveryId: "enqueue-top",
+        repositoryId,
+        prNumber: 3,
+        command: "enqueue",
+        commentId: "501",
+        actorId: "30003",
+        actorLogin: "maintainer",
+        actorType: "User",
+        commentCreatedAtMs: stack.now + 60_000,
+        headBeforeCommand: null,
+        headChangedAfterCommand: false,
+      },
+    ]);
+    assert.equal(result.settlements.get("enqueue-top")?.disposition, "processed");
+    await stack.cycle();
+    const items = [...stack.repository.loadSnapshot(repositoryId).items.values()];
+    assert.deepEqual(
+      items.filter(({ prNumber }) => prNumber === 3).map(({ state }) => state),
+      ["evicted", "queued"],
+    );
+    assert.equal(stack.landings.length, 1);
   } finally {
     await stack.close();
   }
