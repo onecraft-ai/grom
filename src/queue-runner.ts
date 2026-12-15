@@ -241,6 +241,9 @@ export class QueueRunner {
   readonly #stackNotes = new Map<number, QueueStackLandingNote>();
   #reconcileFromMs: number | null;
   #needsReconcile = false;
+  // Closed pull requests a complete listing named but this runner could not observe. The next
+  // reconcile reads them again, so one unreadable pull request does not hold the window back.
+  #closedRetry: ReadonlySet<number> = new Set();
   #wakeAtMs: number | null = null;
   readonly #mergeTreeCache = new Map<
     string,
@@ -879,6 +882,8 @@ export class QueueRunner {
     api.pruneCache();
     const coverageGaps = new Set<string>();
     let closedPrsComplete = false;
+    let closedListingComplete = false;
+    let closedUnobserved: ReadonlySet<number> = new Set();
     let enabled = false;
     let syncCheckRuns: (() => Promise<void>) | undefined;
     // Pull requests of the workflow barrier held in this cycle, once candidates are prepared.
@@ -1032,6 +1037,7 @@ export class QueueRunner {
           if (pull.updatedAtMs >= cutoff) closedPending.add(pull.number);
         }
         for (const pull of open.items) numbers.add(pull.number);
+        if (reconcile) for (const number of this.#closedRetry) closedPending.add(number);
         for (const number of closedPending) numbers.add(number);
         for (const item of knownItems) {
           if (!terminalQueueItemStates.has(item.state)) numbers.add(item.prNumber);
@@ -1453,7 +1459,9 @@ export class QueueRunner {
           if (Object.keys(published).length > 0) detail.checkRuns = published;
         };
       }
-      closedPrsComplete = reconcile && closed.complete && closedPending.size === 0;
+      closedListingComplete = reconcile && closed.complete;
+      closedUnobserved = closedPending;
+      closedPrsComplete = closedListingComplete && closedPending.size === 0;
       if (reconcile && !closedPrsComplete) {
         // The ledger otherwise shows only that closed pull requests are incomplete, not why.
         detail.closedPrs = {
@@ -1603,9 +1611,10 @@ export class QueueRunner {
           partial,
           detail,
         });
-        if (closedPrsComplete) {
+        if (closedListingComplete) {
           this.#reconcileFromMs = Math.max(this.#reconcileFromMs ?? 0, startedAtMs);
           this.#needsReconcile = false;
+          this.#closedRetry = new Set(closedUnobserved);
         }
       }
     }

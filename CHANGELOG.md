@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Queue closed-PR reconciliation (#230):** One closed pull request listed by GitHub out of `updated_at` order no longer marks the closed listing incomplete. Such a gap froze the reconcile cutoff, so every following cycle was a reconcile over an ever larger window: on a busy repository a cycle grew to about 16 minutes and the queue landed or started a batch only once per cycle. The listing now tolerates an inversion of up to 10 minutes and ends the crawl only once a page is older than the cutoff by as much. An incomplete reconcile records why in the cycle detail (`closedPrs`: whether the listing was complete, how many pull requests it listed, and which ones stayed unobserved).
+- **Queue closed-PR reconciliation (#230):** One closed pull request listed by GitHub out of `updated_at` order no longer marks the closed listing incomplete. Such a gap froze the reconcile cutoff, so every following cycle was a reconcile over an ever larger window: on a busy repository a cycle grew to about 16 minutes and the queue landed or started a batch only once per cycle. The listing now tolerates an inversion of up to 10 minutes and ends the crawl only once a page is older than the cutoff by as much. A closed pull request that a complete listing names but that cannot be read no longer holds the window either: the cutoff advances and the next reconcile reads that pull request again, while the ledger still reports `closed_prs` as incomplete. An incomplete reconcile records why in the cycle detail (`closedPrs`: whether the listing was complete, how many pull requests it listed, and which ones stayed unobserved).
 
 ## [0.28.2] - 2026-12-11
 

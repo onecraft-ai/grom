@@ -566,6 +566,20 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     } finally {
       detailsGap.close();
     }
+    // The unreadable pull request no longer holds the window: the next reconcile reads it again
+    // although the listing no longer names it, and completes once it is observed.
+    closedDetailsFailed = false;
+    closedUpdatedAt = null;
+    now += 60_000;
+    before = requests.length;
+    await restarted.cycle(true, counts);
+    assert.ok(requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
+    now += 60_000;
+    before = requests.length;
+    await restarted.cycle(true, counts);
+    assert.ok(!requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
     assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
     assert.ok(repository.listEvents(String(repositoryId)).every(({ event }) => event.simulated));
     assert.deepEqual(violations, []);
