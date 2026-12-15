@@ -6,6 +6,6 @@
     "node": ">=26 <27"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.16.0"
+    "@anthropic-ai/sdk": "1.17.0"
   }
 }
