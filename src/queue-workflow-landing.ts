@@ -15,9 +15,9 @@ export function touchesQueueWorkflows(paths: readonly string[]): boolean {
 /**
  * Which write a landing may use. A change touching `.github/workflows/` lands only under
  * `queue.workflowChanges: isolated`, planned as an isolated landing, and only with the workflow
- * landing token: a single member at its own exact head on the fast path, or a native stack's
- * prefix through GitHub's atomic stack merge at its top head. Every other landing uses the
- * standard landing token, which has no workflow grant.
+ * landing token: a single member at its own exact head on the fast path, a single local member's
+ * isolated speculative candidate, or a native stack's prefix through GitHub's atomic stack merge
+ * at its top head. Every other landing uses the standard landing token, which has no workflow grant.
  */
 export function queueLandingWriteAuthority(input: {
   readonly workflowChanges: GromConfig["queue"]["workflowChanges"];
@@ -34,7 +34,9 @@ export function queueLandingWriteAuthority(input: {
     member !== undefined &&
     rest.length === 0 &&
     member.headSha === request.candidateSha;
+  const speculativeSingleton =
+    request.mode === "speculative" && member !== undefined && rest.length === 0;
   const stack =
     request.mode === "stack" && request.members.at(-1)?.headSha === request.candidateSha;
-  return single || stack ? "workflow" : "refused";
+  return single || speculativeSingleton || stack ? "workflow" : "refused";
 }

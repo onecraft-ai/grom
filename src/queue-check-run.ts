@@ -135,8 +135,16 @@ const reasonHints: ReadonlyMap<string, string> = new Map([
     "A pull request that changes `.github/workflows/` is waiting for its own required checks or landing on the current base. Until it lands, fails, falls behind, is refused, or its bounded window closes, the merge queue lands no merge batch and starts none.",
   ],
   [
+    "behind_base",
+    "This pull request does not contain the current target branch tip. Update the branch (required for native stacks, forks, or repositories requiring linear history) so it can advance.",
+  ],
+  [
+    "stale_head_sha",
+    "The previous `/grom queue` command was bound to an earlier commit SHA. Comment `/grom queue` again on this commit to re-enter the merge queue.",
+  ],
+  [
     queueWorkflowIsolatedPath,
-    "This pull request changes `.github/workflows/`. The merge queue landed it alone at this exact head on the isolated workflow path, outside speculative batches.",
+    "This pull request changes `.github/workflows/`. The merge queue handles it alone on the isolated workflow path, outside multi-PR batches.",
   ],
   [
     "singleton_failure_confirmed",
@@ -339,7 +347,12 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
   ) {
     throw new Error("queue check run stack context is invalid");
   }
-  const hint = input.reasonCode === undefined ? undefined : reasonHints.get(input.reasonCode);
+  const hint =
+    input.reasonCode === undefined
+      ? undefined
+      : input.state === "testing" && input.reasonCode === queueWorkflowIsolatedPath
+        ? "This pull request changes `.github/workflows/`. The merge queue is testing an isolated candidate on the latest target base while holding other landings."
+        : reasonHints.get(input.reasonCode);
   const baseParts = [
     `Pull request #${String(input.prNumber)} at \`${input.headSha}\` ${view.summary}`,
     ...(input.state === "testing" && input.batchId !== undefined
@@ -351,7 +364,9 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     ...(input.landingPath === undefined
       ? []
       : [
-          `Landing path: \`${input.landingPath}\`. The stack changes \`.github/workflows/\` and landed through GitHub's atomic stack merge with the workflow landing token, outside speculative batches.`,
+          input.stack !== undefined
+            ? `Landing path: \`${input.landingPath}\`. The stack changes \`.github/workflows/\` and landed through GitHub's atomic stack merge with the workflow landing token, outside speculative batches.`
+            : `Isolated path: \`${input.landingPath}\`. This pull request changes \`.github/workflows/\` and is handled alone outside multi-PR batches.`,
         ]),
     ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
       ? []
@@ -374,7 +389,9 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     advisorSection === undefined ? afterConflict : `${afterConflict}\n\n${advisorSection}`;
   const conclusion =
     input.state === "evicted" &&
-    (input.reasonCode === "not_opted_in" || input.reasonCode === "opted_out")
+    (input.reasonCode === "not_opted_in" ||
+      input.reasonCode === "opted_out" ||
+      input.reasonCode === "stale_head_sha")
       ? "neutral"
       : view.conclusion;
   const actions: readonly QueueCheckRunAction[] | undefined =

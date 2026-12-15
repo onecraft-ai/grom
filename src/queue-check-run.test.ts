@@ -1284,3 +1284,39 @@ test("buildQueueCheckRun renders advisorDiagnosis safely within summary budget",
   assert.match(payload.output.summary, /`` AssertionError: `a` !== `b` ``/u);
   assert.ok(payload.output.summary.length <= 65_535);
 });
+
+test("buildQueueCheckRun surfaces behind_base, stale_head_sha, and testing workflow_isolated hints", () => {
+  const behind = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 17,
+    headSha: head,
+    state: "blocked",
+    reasonCode: "behind_base",
+  });
+  assert.equal(behind.conclusion, "action_required");
+  assert.match(behind.output.summary, /does not contain the current target branch tip/u);
+
+  const stale = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 18,
+    headSha: head,
+    state: "evicted",
+    reasonCode: "stale_head_sha",
+  });
+  assert.equal(stale.conclusion, "neutral");
+  assert.match(stale.output.summary, /bound to an earlier commit SHA/u);
+
+  const testingIsolated = buildQueueCheckRun({
+    repositoryId: "20002",
+    prNumber: 19,
+    headSha: head,
+    state: "testing",
+    batchId: "batch-iso-1",
+    reasonCode: "workflow_isolated",
+  });
+  assert.equal(testingIsolated.status, "in_progress");
+  assert.match(
+    testingIsolated.output.summary,
+    /testing an isolated candidate on the latest target base/u,
+  );
+});

@@ -9,6 +9,7 @@ import { defaultGromConfig } from "./grom-config.js";
 import { QueueEventRecorder, type QueueFlightRecorder } from "./queue-flight-recorder.js";
 import { QueueGitMirror } from "./queue-git-mirror.js";
 import type { QueueGitHubPoller } from "./queue-github-poller.js";
+import type { QueueJobLogFetchResult } from "./queue-job-logs.js";
 import { QueueSpeculation } from "./queue-speculation.js";
 import { replayQueueEvents } from "./queue-state-machine.js";
 import { openQueueRepository, verifyStoredQueueReplay } from "./storage/queue-sqlite-repository.js";
@@ -1487,9 +1488,15 @@ async function runShutdownScenario(
     readonly required?: readonly string[];
     readonly checkRuns: readonly ShutdownScenarioCheckRun[];
     readonly logs: Readonly<
-      Record<number, string | "timeout" | "forbidden" | { readonly advanceMs: number }>
+      Record<
+        number,
+        string | "timeout" | "forbidden" | { readonly advanceMs: number } | QueueJobLogFetchResult
+      >
     >;
     readonly budgetMs?: number;
+    readonly suiteRetry?:
+      | { readonly active: true; readonly runAttempt: number }
+      | { readonly active: false };
   },
 ) {
   const required = input.required ?? ["ci"];
@@ -1615,12 +1622,18 @@ async function runShutdownScenario(
     mirror,
     refPublisher: { async create() {}, async delete() {} },
     ...(input.budgetMs === undefined ? {} : { runnerShutdownTimeoutMs: input.budgetMs }),
+    ...(input.suiteRetry === undefined
+      ? {}
+      : {
+          suiteRetryChecker: async () => input.suiteRetry ?? { active: false },
+        }),
     jobLogFetcher: async (jobId) => {
       fetched.push(jobId);
       const log = input.logs[jobId];
       if (log === undefined) throw new Error(`Unexpected job log ${jobId}`);
       if (log === "timeout" || log === "forbidden") return { status: log };
       if (typeof log === "object") {
+        if ("status" in log) return log;
         now += log.advanceMs;
         return { status: "ok", text: shutdownLog };
       }
@@ -1899,5 +1912,89 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
       logs: { 7001: aggregatorLog },
     });
     assertNoRunnerShutdownRetry(result, "not_matched");
+  });
+
+  await t.test(
+    "an active rerun sibling in the same suite keeps the batch pending instead of launching duplicate confirm",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        suiteRetry: { active: true, runAttempt: 2 },
+        checkRuns: [
+          { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
+          {
+            id: 7005,
+            name: "lane-a",
+            suite: 10,
+            status: "in_progress",
+            conclusion: null,
+            startedAt: "2026-12-08T10:07:00Z",
+            completedAt: null,
+          },
+        ],
+        logs: {},
+      });
+      assert.equal(result.batches.length, 1);
+      assert.equal(result.batches[0]?.state, "testing");
+      assert.deepEqual(result.fetched, []);
+      assert.equal((result.detail.speculation as { status: string }).status, "pending");
+      assert.deepEqual(result.detail.activeSuiteRetry, {
+        batchId: result.batches[0]?.id,
+        checkSuiteId: 10,
+        runAttempt: 2,
+      });
+    },
+  );
+
+  await t.test(
+    "a sequential attempt-1 sibling (needs/always) still running does not delay a genuine failure",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        suiteRetry: { active: false },
+        required: ["test"],
+        checkRuns: [
+          {
+            id: 7001,
+            name: "test",
+            suite: 10,
+            conclusion: "failure",
+            startedAt: "2026-12-08T10:00:00Z",
+            completedAt: "2026-12-08T10:05:00Z",
+          },
+          {
+            id: 7005,
+            name: "cleanup",
+            suite: 10,
+            status: "in_progress",
+            conclusion: null,
+            startedAt: "2026-12-08T10:06:00Z",
+            completedAt: null,
+          },
+        ],
+        logs: {
+          7001: "##[error]AssertionError: expected 1 to equal 2\n##[error]Process completed with exit code 1.",
+        },
+      });
+      assertNoRunnerShutdownRetry(result, "not_matched");
+      assert.equal(result.detail.activeSuiteRetry, undefined);
+    },
+  );
+
+  await t.test("records structured skip diagnostics when job log download fails", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: [{ id: 7001, name: "ci", suite: 10, conclusion: "failure" }],
+      logs: {
+        7001: {
+          status: "network_error",
+          stage: "log_download",
+          errorCode: "SELF_SIGNED_CERT_IN_CHAIN",
+        },
+      },
+    });
+    assertNoRunnerShutdownRetry(result, "network_error");
+    assert.deepEqual(result.detail.runnerShutdownSkipDetail, {
+      reason: "network_error",
+      stage: "log_download",
+      errorCode: "SELF_SIGNED_CERT_IN_CHAIN",
+    });
   });
 });

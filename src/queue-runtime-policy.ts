@@ -28,6 +28,7 @@ import {
 import type { QueueGitHubResponse } from "./queue-github-poller.js";
 import type { evaluateQueueEligibility } from "./queue-policy.js";
 import type { QueueItemRecord, QueueReason } from "./queue-state-machine.js";
+import { queueWorkflowIsolatedPath } from "./queue-workflow-landing.js";
 import {
   type QueueDeliveryRecord,
   type QueuePrHeadObservation,
@@ -526,6 +527,8 @@ export class QueueCheckRunSync {
     readonly testing?: boolean;
     /** The batch under test is the confirmation of a failed singleton. */
     readonly confirming?: boolean;
+    /** The batch under test is an isolated workflow singleton. */
+    readonly workflowIsolated?: boolean;
     readonly batchId?: string;
     readonly startedAt?: string;
     readonly conflictContext?: QueueCheckRunConflictContext;
@@ -552,10 +555,20 @@ export class QueueCheckRunSync {
       ? input.testing
         ? {
             state: "testing" as const,
-            reasonCode: input.confirming ? "confirming_failure" : undefined,
+            reasonCode: input.confirming
+              ? "confirming_failure"
+              : input.workflowIsolated
+                ? queueWorkflowIsolatedPath
+                : undefined,
           }
         : queueCheckRunStateFor(input.readiness)
-      : { state: "evicted" as const, reasonCode: "not_opted_in" };
+      : {
+          state: "evicted" as const,
+          reasonCode:
+            input.optIn?.eligible === false && input.optIn.reason === "stale_head_sha"
+              ? "stale_head_sha"
+              : "not_opted_in",
+        };
     if (observed === null) return null;
     const view =
       input.held === true &&
@@ -568,6 +581,10 @@ export class QueueCheckRunSync {
       view.reasonCode === "singleton_failure_confirmed" &&
       input.policy.optIn.commands;
     const batchTag = view.state === "testing" ? (input.batchId ?? "") : "";
+    const landingPath =
+      input.testing && input.confirming && input.workflowIsolated
+        ? queueWorkflowIsolatedPath
+        : undefined;
     const rejectionNote = this.#rejectionNotes.get(key);
     const conflictDigest =
       input.conflictContext === undefined
@@ -608,7 +625,8 @@ export class QueueCheckRunSync {
       ...(input.conflictContext === undefined ? {} : { conflictContext: input.conflictContext }),
       ...(input.advisorDiagnosis === undefined ? {} : { advisorDiagnosis: input.advisorDiagnosis }),
       ...(input.stack === undefined ? {} : { stack: input.stack }),
-      createIfMissing: optedIn,
+      ...(landingPath === undefined ? {} : { landingPath }),
+      createIfMissing: optedIn || view.reasonCode === "stale_head_sha",
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {
       this.#published.set(key, fingerprint);

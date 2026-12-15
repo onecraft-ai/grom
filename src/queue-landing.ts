@@ -598,7 +598,11 @@ export function createGitQueueRefPush(options: {
 export class QueueEphemeralRefPublisher implements QueueRefPublisher {
   constructor(
     private readonly transport: QueueRefTransport,
-    private readonly options: { readonly push?: QueueRefPush } = {},
+    private readonly options: {
+      readonly push?: QueueRefPush;
+      readonly recoverAmbiguousCreate?: boolean;
+      readonly openDeleteTransport?: () => Promise<Pick<QueueRefTransport, "updateRef">>;
+    } = {},
   ) {}
 
   async create(ref: string, candidateSha: string): Promise<void> {
@@ -611,7 +615,18 @@ export class QueueEphemeralRefPublisher implements QueueRefPublisher {
       force: false,
     };
     const { push } = this.options;
-    const result = await (push === undefined ? this.transport.updateRef(update) : push(update));
+    let result: QueueRefUpdateResult;
+    try {
+      result = await (push === undefined ? this.transport.updateRef(update) : push(update));
+    } catch (error) {
+      if (
+        this.options.recoverAmbiguousCreate &&
+        (await this.transport.readRef(ref).catch(() => null)) === candidateSha
+      ) {
+        return;
+      }
+      throw error;
+    }
     if (result.status === "updated") return;
     if ((await this.transport.readRef(ref)) === candidateSha) return;
     throw new Error("GitHub refused to create the queue ephemeral ref");
@@ -624,12 +639,17 @@ export class QueueEphemeralRefPublisher implements QueueRefPublisher {
     if (current === null) return;
     if (current !== expectedSha) throw new Error("Queue ephemeral ref changed");
     // Deletion is not a fast-forward; `beforeOid` keeps it a compare-and-swap.
-    const result = await this.transport.updateRef({
+    const update: QueueRefUpdate = {
       ref,
       beforeOid: expectedSha,
       afterOid: zeroOid,
       force: true,
-    });
+    };
+    let result = await this.transport.updateRef(update);
+    if (result.status !== "updated" && this.options.openDeleteTransport !== undefined) {
+      const privileged = await this.options.openDeleteTransport();
+      result = await privileged.updateRef(update);
+    }
     if (result.status === "updated") return;
     if ((await this.transport.readRef(ref)) === null) return;
     throw new Error("GitHub refused to delete the queue ephemeral ref");
@@ -1017,7 +1037,9 @@ function assertLandingRequest(request: QueueLandingRequest): string {
     !Object.values<string>(queueLandingModes).includes(request.mode) ||
     (request.path !== undefined &&
       (request.path !== queueWorkflowIsolatedPath ||
-        (request.mode !== queueLandingModes.fastPath && request.mode !== queueLandingModes.stack)))
+        (request.mode !== queueLandingModes.fastPath &&
+          request.mode !== queueLandingModes.stack &&
+          !(request.mode === queueLandingModes.speculative && request.members.length === 1))))
   ) {
     throw new Error("Invalid queue landing request");
   }

@@ -45,7 +45,7 @@ import {
   QueueGitHubInstallationGate,
   QueueGitHubPoller,
 } from "./queue-github-poller.js";
-import { createQueueJobLogFetcher } from "./queue-job-logs.js";
+import { createQueueJobLogFetcher, createQueueSuiteRetryChecker } from "./queue-job-logs.js";
 import {
   createGitHubQueueLandingObserver,
   createGitHubQueueRefReader,
@@ -655,10 +655,31 @@ async function startRepositoryQueue(
         tokens,
       }),
     });
+    const workflowRefPublisher = new QueueEphemeralRefPublisher(transport, {
+      push: createGitQueueRefPush({
+        repositoryPath: mirror.path,
+        credentialDirectory: mirror.credentialDirectory,
+        owner: config.owner,
+        name: config.name,
+        tokens: workflowTokens,
+      }),
+      recoverAmbiguousCreate: true,
+      openDeleteTransport: openWorkflowTransport,
+    });
     speculation = new QueueSpeculation({
       ...resources,
       refPublisher,
+      workflowRefPublisher,
       jobLogFetcher: createQueueJobLogFetcher({
+        appId: config.appId,
+        installationId: config.installationId,
+        privateKey,
+        repositoryId,
+        owner: config.owner,
+        name: config.name,
+        signal,
+      }),
+      suiteRetryChecker: createQueueSuiteRetryChecker({
         appId: config.appId,
         installationId: config.installationId,
         privateKey,

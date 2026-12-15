@@ -117,8 +117,11 @@ export interface PreparedCandidates {
   })[];
   readonly stacks?: readonly QueueStackCandidate[];
   // Workflow changes under `queue.workflowChanges: isolated` in active mode. They may land only
-  // alone on the fast path, so they are never part of `candidates` or `paths` for speculation.
+  // alone on the fast path when current, or as an isolated singleton speculative batch when behind.
   readonly isolated: readonly QueueCandidateInLane[];
+  readonly isolatedSpeculative?: readonly (QueueItemRecord & {
+    readonly changedPaths: readonly string[] | null;
+  })[];
   // Isolated workflow changes that may hold the target as a barrier this cycle. The active runner
   // releases any whose own fast path was refused; see `QueueModeCycle.holdWorkflowBarrier`.
   readonly barrier: readonly QueueWorkflowBarrier[];
@@ -153,6 +156,7 @@ export interface QueueModeCycle {
   readonly prepareCandidates: () => Promise<PreparedCandidates | null>;
   readonly mirrorTransport: () => Promise<MirrorTransport>;
   readonly localHeads: ReadonlySet<string>;
+  readonly localPulls?: ReadonlySet<string>;
   readonly observedMembers: ReadonlySet<number>;
   readonly detail: Record<string, unknown>;
   readonly attemptRead: AttemptRead;
@@ -162,7 +166,8 @@ export interface QueueModeCycle {
     baseSha: string,
     members: readonly BatchMember[],
     mode: SpeculativeMode,
-  ) => Promise<boolean>;
+    options?: { readonly workflowIsolated?: boolean },
+  ) => Promise<boolean | "unreadable">;
   /** Records why a stack landing attempt did not land, for its members' check runs. */
   readonly noteStackLanding?: (stackNumber: number, note: QueueStackLandingNote | null) => void;
   /** Records which workflow barriers hold the target in this cycle and which were released. */
@@ -515,12 +520,12 @@ export class QueueRunner {
 
   // `optedIn` null is a lower native-stack member, which lands through the opt-in of the member
   // above it: it needs no opt-in of its own, but an explicit remove or cancel refuses it.
-  async #verifyMember(
+  async #verifyMemberSnapshot(
     member: Pick<BatchMember, "prNumber" | "headSha">,
     policy: QueuePolicy,
     optedIn: boolean | null,
     landingMode?: QueueLandingRequest["mode"],
-  ): Promise<boolean> {
+  ): Promise<ObservedPull | null> {
     const { api, targetRef, commands } = this.options;
     const live = await read(api, `${this.#root}/pulls/${member.prNumber}`, (body) => ({
       pull: parsePull(body),
@@ -539,7 +544,7 @@ export class QueueRunner {
           live.headRepository === undefined ||
           object(live.headRepository).id !== this.options.repositoryId))
     ) {
-      return false;
+      return null;
     }
     const decision = evaluateQueueOptIn({
       config: { queue: policy },
@@ -547,8 +552,19 @@ export class QueueRunner {
       labels: live.labels,
       commands: commands?.facts(member.prNumber) ?? [],
     });
-    if (optedIn === null) return decision.eligible || decision.reason !== "opted_out";
-    return decision.eligible === optedIn;
+    if (optedIn === null) {
+      return decision.eligible || decision.reason !== "opted_out" ? live.pull : null;
+    }
+    return decision.eligible === optedIn ? live.pull : null;
+  }
+
+  async #verifyMember(
+    member: Pick<BatchMember, "prNumber" | "headSha">,
+    policy: QueuePolicy,
+    optedIn: boolean | null,
+    landingMode?: QueueLandingRequest["mode"],
+  ): Promise<boolean> {
+    return (await this.#verifyMemberSnapshot(member, policy, optedIn, landingMode)) !== null;
   }
 
   async verifyLandingAuthority(
@@ -610,9 +626,59 @@ export class QueueRunner {
     baseSha: string,
     members: readonly BatchMember[],
     mode: SpeculativeMode,
-  ): Promise<boolean> {
+    options?: { readonly workflowIsolated?: boolean },
+  ): Promise<boolean | "unreadable"> {
     const policy = await this.#livePolicy(baseSha);
     if (!policy?.enabled || policy.mode !== mode) return false;
+    if (options?.workflowIsolated) {
+      if (policy.mode !== "active" || policy.workflowChanges !== "isolated") return false;
+      const [member, ...rest] = members;
+      if (member === undefined || rest.length > 0) return false;
+      const verifiedPull = await this.#verifyMemberSnapshot(member, policy, true, "speculative");
+      if (verifiedPull === null) return false;
+      if (
+        this.options.repository
+          .listPendingDeliveries()
+          .some(
+            (delivery) =>
+              delivery.repositoryId === this.#repositoryId &&
+              delivery.eventName === "issue_comment" &&
+              delivery.subjectNumber === member.prNumber,
+          )
+      ) {
+        return "unreadable";
+      }
+      const livePolicy = await observeBranchPolicy(
+        this.options.api,
+        this.#root,
+        this.options.targetRef,
+      );
+      if (!livePolicy.complete || livePolicy.policy === null) return "unreadable";
+      if (
+        livePolicy.policy.linearHistoryRequired ||
+        livePolicy.policy.legacyProtection ||
+        livePolicy.policy.advancedReviews ||
+        livePolicy.policy.strictRequiredChecks ||
+        !livePolicy.policy.mergeMethods.merge
+      ) {
+        return false;
+      }
+      const approvals = await observeApprovals(
+        this.options.api,
+        this.#root,
+        verifiedPull,
+        livePolicy.policy,
+      );
+      if (!approvals.complete) return "unreadable";
+      if (approvals.satisfied !== true) return false;
+      const paths = await this.options.mirror.changedPaths(
+        baseSha,
+        member.headSha,
+        this.options.signal,
+      );
+      if (paths === null) return "unreadable";
+      return touchesQueueWorkflows(paths);
+    }
     for (const member of members) {
       if (!(await this.#verifyMember(member, policy, true, "speculative"))) return false;
     }
@@ -757,7 +823,7 @@ export class QueueRunner {
             : movedBase === null
               ? "landing_base_unverified"
               : undefined;
-        const landingPath = stack && isolated ? queueWorkflowIsolatedPath : undefined;
+        const landingPath = (stack || flake) && isolated ? queueWorkflowIsolatedPath : undefined;
         let published = true;
         for (const value of members) {
           const member = object(value);
@@ -982,6 +1048,7 @@ export class QueueRunner {
       // Pull requests read this cycle with another base branch: they left the target.
       const offTarget = new Set<number>();
       const localHeads = new Set<string>();
+      const localPulls = new Set<string>();
       const observedMembers = new Set<number>();
       const optIns = new Map<ObservedPull, ReturnType<typeof gateQueueReadiness>["optIn"]>();
       for (const number of numbers) {
@@ -1006,7 +1073,10 @@ export class QueueRunner {
         if (details === null) continue;
         const { pull, labels } = details;
         observedMembers.add(number);
-        if (details.localHead) localHeads.add(pull.headSha);
+        if (details.localHead) {
+          localHeads.add(pull.headSha);
+          localPulls.add(`${String(number)}:${pull.headSha}`);
+        }
         if (queueBaseRef(pull) !== targetRef) {
           offTarget.add(number);
           await this.#snapshot(
@@ -1147,6 +1217,7 @@ export class QueueRunner {
             {
               readonly batchId: string;
               readonly confirming: boolean;
+              readonly workflowIsolated: boolean;
               readonly startedAtMs: number;
               readonly dependent: boolean;
             }
@@ -1161,6 +1232,7 @@ export class QueueRunner {
             )
               continue;
             const confirming = this.#confirmedBatchId(batch, snapshot) !== null;
+            const workflowIsolated = batch.laneKey === queueWorkflowIsolatedPath;
             const dependent = batch.predecessor !== undefined;
             for (const { itemId } of batch.members) {
               const existing = testing.get(itemId);
@@ -1168,6 +1240,7 @@ export class QueueRunner {
               testing.set(itemId, {
                 batchId: batch.id,
                 confirming,
+                workflowIsolated,
                 startedAtMs: batch.createdAtMs,
                 dependent,
               });
@@ -1318,6 +1391,7 @@ export class QueueRunner {
                 readiness: effectiveReadiness,
                 testing: testedInfo !== undefined,
                 confirming: testedInfo?.confirming === true,
+                workflowIsolated: testedInfo?.workflowIsolated === true,
                 ...(testedInfo === undefined
                   ? {}
                   : {
@@ -1375,6 +1449,7 @@ export class QueueRunner {
             attemptRead,
             startedAtMs,
             offTarget,
+            localPulls,
             stackPlans,
           )),
         ledgerWorkflowBarrier: () =>
@@ -1400,14 +1475,15 @@ export class QueueRunner {
         },
         mirrorTransport: this.options.mirrorTransport,
         localHeads,
+        localPulls,
         observedMembers,
         detail,
         attemptRead,
         requestWake: (atMs) => {
           this.#wakeAtMs = Math.min(this.#wakeAtMs ?? Infinity, atMs);
         },
-        verifySpeculation: (baseSha, members, speculativeMode) =>
-          this.#verifySpeculation(baseSha, members, speculativeMode),
+        verifySpeculation: (baseSha, members, speculativeMode, options) =>
+          this.#verifySpeculation(baseSha, members, speculativeMode, options),
         noteStackLanding: (stackNumber, note) => {
           if (note === null) this.#stackNotes.delete(stackNumber);
           else this.#stackNotes.set(stackNumber, note);
@@ -1476,6 +1552,7 @@ export class QueueRunner {
     attemptRead: AttemptRead,
     startedAtMs: number,
     offTarget: ReadonlySet<number>,
+    localPulls: ReadonlySet<string>,
     stackPlans: readonly QueueStackPlan[] = [],
   ): Promise<PreparedCandidates | null> {
     const { api, repository, mirror, targetRef, signal } = this.options;
@@ -1550,7 +1627,19 @@ export class QueueRunner {
     }
     const paths = [];
     const isolated: QueueCandidateInLane[] = [];
+    const isolatedSpeculative: (QueueItemRecord & {
+      readonly changedPaths: readonly string[] | null;
+    })[] = [];
     const pulls = new Map([...observations.keys()].map((pull) => [pull.prNumber, pull]));
+    const canSpeculateIsolated = (pull: ObservedPull | undefined): boolean =>
+      pull !== undefined &&
+      localPulls.has(`${String(pull.prNumber)}:${pull.headSha}`) &&
+      this.#policy !== null &&
+      !this.#policy.linearHistoryRequired &&
+      !this.#policy.legacyProtection &&
+      !this.#policy.advancedReviews &&
+      !this.#policy.strictRequiredChecks &&
+      this.#policy.mergeMethods.merge;
     const block = async (prNumber: number, readiness: Readiness) => {
       const pull = pulls.get(prNumber);
       if (pull !== undefined) {
@@ -1573,13 +1662,17 @@ export class QueueRunner {
           await block(item.prNumber, workflowBlocked);
           continue;
         }
-        // An isolated workflow change lands only at its own exact head, so the queue never
-        // rebuilds it on a newer base: the author updates the branch instead.
         const current = await mirror.contains(item.headSha, base, signal);
         if (current === null) {
           coverageGaps.add("changed_paths");
         } else if (!current) {
-          await block(item.prNumber, workflowBehindBase);
+          if (canSpeculateIsolated(pulls.get(item.prNumber))) {
+            isolatedSpeculative.push({ ...item, changedPaths });
+          } else if (this.#policy?.linearHistoryRequired) {
+            await block(item.prNumber, { status: "blocked", reason: "linear_history_unsupported" });
+          } else {
+            await block(item.prNumber, workflowBehindBase);
+          }
         } else {
           isolated.push({
             ...item,
@@ -1658,6 +1751,9 @@ export class QueueRunner {
       })),
     );
     if (isolated.length > 0) detail.workflowIsolated = isolated.map(({ prNumber }) => prNumber);
+    if (isolatedSpeculative.length > 0) {
+      detail.workflowIsolatedSpeculative = isolatedSpeculative.map(({ prNumber }) => prNumber);
+    }
     // A barrier must be able to land once its checks pass: GitHub already reports it mergeable,
     // and the target branch's approval rule that the landing enforces is satisfied at its head.
     const holding: ObservedPull[] = [];
@@ -1676,8 +1772,9 @@ export class QueueRunner {
       }
       const current = await mirror.contains(pull.headSha, base, signal);
       // Telling the author now saves a CI run that could never land at this head.
-      if (current === false) await block(pull.prNumber, workflowBehindBase);
-      else if (current === true && pull.mergeable === true) holding.push(pull);
+      if (current === false) {
+        if (!canSpeculateIsolated(pull)) await block(pull.prNumber, workflowBehindBase);
+      } else if (current === true && pull.mergeable === true) holding.push(pull);
     }
     const approved: ObservedPull[] = [];
     for (const pull of holding) {
@@ -1698,7 +1795,14 @@ export class QueueRunner {
           detail,
         )
       : [];
-    return { candidates, paths, stacks, isolated, barrier };
+    return {
+      candidates,
+      paths,
+      stacks,
+      isolated,
+      ...(isolatedSpeculative.length > 0 ? { isolatedSpeculative } : {}),
+      barrier,
+    };
   }
 
   /**

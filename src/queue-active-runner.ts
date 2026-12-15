@@ -245,18 +245,21 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     // barrier holds, only its own members may land: any other landing would put it behind.
     const barrier = await this.#workflowBarrier(cycle);
     const holding = new Set(barrier.map(({ prNumber }) => prNumber));
+    const workflowBatchInFlight =
+      this.options.speculation.hasInFlightWorkflowIsolated?.(this.mode) === true;
     // Native stacks rank among fast-path candidates by their top member. A stack never holds a
     // barrier, and while one holds no stack lands, like any other non-member.
     const stacks: FastPathEntry[] = (prepared.stacks ?? []).map((stack) => ({
       ...stack.top,
       stack,
     }));
-    const fastPathCandidates =
-      holding.size > 0
+    const fastPathCandidates = workflowBatchInFlight
+      ? []
+      : holding.size > 0
         ? prepared.isolated.filter(({ prNumber }) => holding.has(prNumber))
         : [...prepared.candidates, ...prepared.isolated, ...stacks];
     const isolated = new Set(prepared.isolated.map(({ id }) => id));
-    if (holding.size > 0 && stacks.length > 0) {
+    if ((holding.size > 0 || workflowBatchInFlight) && stacks.length > 0) {
       cycle.detail.stacksHeld = {
         reason: workflowBarrierReason,
         stacks: stacks.flatMap(({ stack }) => (stack === undefined ? [] : [stack.stackNumber])),
@@ -286,7 +289,7 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     )
       return;
     // The barrier keeps observing but starts no speculative batch for the target.
-    if (holding.size > 0) return;
+    if (holding.size > 0 || workflowBatchInFlight) return;
     await this.options.speculation.advance(cycle, this.mode);
   }
 
@@ -299,8 +302,10 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
     if (batchSha === null) throw new Error("Missing built queue batch SHA");
     const payload = { batchId };
     if (batch.state === "testing") speculation.record({ kind: "batch_checks_passed", payload });
+    const isWorkflowIsolated = batch.laneKey === queueWorkflowIsolatedPath && members.length === 1;
+    const landingPath = isWorkflowIsolated ? queueWorkflowIsolatedPath : undefined;
     const barrier = await this.#workflowBarrier(cycle);
-    if (barrier.length > 0) {
+    if (barrier.length > 0 && !isWorkflowIsolated) {
       // The green batch waits in `passed`; it lands once the barrier ends, if still current.
       cycle.detail.speculativeLanding = {
         status: "held",
@@ -317,9 +322,10 @@ export class ActiveQueueRunner implements QueueModeRunner, QueueSpeculativeVerdi
       baseSha: cycle.baseSha,
       candidateSha: batchSha,
       mode: queueLandingModes.speculative,
+      ...(landingPath === undefined ? {} : { path: landingPath }),
       members: members.map(({ prNumber, headSha }) => ({ prNumber, headSha })),
     });
-    onLanding?.(outcome);
+    onLanding?.(outcome, landingPath);
     cycle.detail.speculativeLanding = outcome;
     if (outcome.status === "receipt_pending") {
       speculation.record({ kind: "batch_receipt_pending", payload });

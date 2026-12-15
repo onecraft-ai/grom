@@ -183,8 +183,9 @@ export function partitionQueueLanes<T extends QueueLaneItem>(
     const keys = paths.map((path) => {
       const segments = path.split("/");
       const directory = segments.slice(0, Math.min(depth, segments.length - 1)).join("/") || "/";
-      // The global barrier owns this ID even when a regular directory is named "global".
-      const key = directory === "global" ? "global/" : directory;
+      // Reserved queue lane keys (`global`, `workflow_isolated`) stay distinct from repo paths.
+      const key =
+        directory === "global" || directory === "workflow_isolated" ? `${directory}/` : directory;
       pathKeys.set(path, key);
       return key;
     });

@@ -28,6 +28,8 @@ const allowedLogHostPatterns: readonly RegExp[] = [
   /^github-production-run-log-[a-z0-9-]*\.s3\.amazonaws\.com$/iu,
 ];
 
+export type QueueJobLogStage = "token" | "api" | "log_download";
+
 export type QueueJobLogFetchResult =
   | { readonly status: "ok"; readonly text: string }
   | {
@@ -40,7 +42,20 @@ export type QueueJobLogFetchResult =
         | "http_error"
         | "network_error";
       readonly httpStatus?: number;
+      readonly stage?: QueueJobLogStage;
+      readonly errorCode?: string;
     };
+
+function safeErrorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const cause = Reflect.get(error, "cause");
+  const candidate =
+    (typeof cause === "object" && cause !== null ? Reflect.get(cause, "code") : undefined) ??
+    Reflect.get(error, "code");
+  return typeof candidate === "string" && /^[A-Z0-9_]{1,64}$/u.test(candidate)
+    ? candidate
+    : undefined;
+}
 
 export interface QueueJobLogFetcherOptions {
   readonly appId: string;
@@ -181,9 +196,21 @@ export async function fetchQueueJobLog(input: {
   const { timeout, combined } = combineSignals(timeoutMs, [input.signal]);
   const apiUrl = `${apiOrigin}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.name)}/actions/jobs/${input.jobId}/logs`;
 
+  let token: string;
+  try {
+    token = await input.getToken();
+  } catch (error) {
+    if (input.signal?.aborted) throw input.signal.reason;
+    const errorCode = safeErrorCode(error);
+    return {
+      status: timeout.aborted ? "timeout" : "network_error",
+      stage: "token",
+      ...(errorCode === undefined ? {} : { errorCode }),
+    };
+  }
+
   let first: Response;
   try {
-    const token = await input.getToken();
     first = await baseFetch(apiUrl, {
       method: "GET",
       headers: {
@@ -195,32 +222,46 @@ export async function fetchQueueJobLog(input: {
       redirect: "manual",
       signal: combined,
     });
-  } catch {
+  } catch (error) {
     if (input.signal?.aborted) throw input.signal.reason;
-    return { status: timeout.aborted ? "timeout" : "network_error" };
+    const errorCode = safeErrorCode(error);
+    return {
+      status: timeout.aborted ? "timeout" : "network_error",
+      stage: "api",
+      ...(errorCode === undefined ? {} : { errorCode }),
+    };
   }
 
   if (first.status === 404 || first.status === 410) {
     await first.body?.cancel();
-    return { status: "not_found", httpStatus: first.status };
+    return { status: "not_found", httpStatus: first.status, stage: "api" };
   }
   if (first.status === 401 || first.status === 403) {
     await first.body?.cancel();
-    return { status: "forbidden", httpStatus: first.status };
+    return { status: "forbidden", httpStatus: first.status, stage: "api" };
   }
   if (first.status === 200) {
     try {
       return await readBoundedText(first, maxBytes);
-    } catch {
+    } catch (error) {
       if (input.signal?.aborted) throw input.signal.reason;
-      return { status: timeout.aborted ? "timeout" : "network_error" };
+      const errorCode = safeErrorCode(error);
+      return {
+        status: timeout.aborted ? "timeout" : "network_error",
+        stage: "api",
+        ...(errorCode === undefined ? {} : { errorCode }),
+      };
     }
   }
   if (first.status === 302 || first.status === 307) {
     const target = validateRedirectUrl(first.headers.get("location"));
     await first.body?.cancel();
     if (target === null) {
-      return { status: "disallowed_redirect_host", httpStatus: first.status };
+      return {
+        status: "disallowed_redirect_host",
+        httpStatus: first.status,
+        stage: "log_download",
+      };
     }
     let second: Response;
     try {
@@ -231,32 +272,139 @@ export async function fetchQueueJobLog(input: {
         credentials: "omit",
         signal: combined,
       });
-    } catch {
+    } catch (error) {
       if (input.signal?.aborted) throw input.signal.reason;
-      return { status: timeout.aborted ? "timeout" : "network_error" };
+      const errorCode = safeErrorCode(error);
+      return {
+        status: timeout.aborted ? "timeout" : "network_error",
+        stage: "log_download",
+        ...(errorCode === undefined ? {} : { errorCode }),
+      };
     }
     if (!second.ok) {
       await second.body?.cancel();
       return second.status === 404 || second.status === 410
-        ? { status: "not_found", httpStatus: second.status }
-        : { status: "http_error", httpStatus: second.status };
+        ? { status: "not_found", httpStatus: second.status, stage: "log_download" }
+        : { status: "http_error", httpStatus: second.status, stage: "log_download" };
     }
     try {
       return await readBoundedText(second, maxBytes);
-    } catch {
+    } catch (error) {
       if (input.signal?.aborted) throw input.signal.reason;
-      return { status: timeout.aborted ? "timeout" : "network_error" };
+      const errorCode = safeErrorCode(error);
+      return {
+        status: timeout.aborted ? "timeout" : "network_error",
+        stage: "log_download",
+        ...(errorCode === undefined ? {} : { errorCode }),
+      };
     }
   }
 
   await first.body?.cancel();
-  return { status: "http_error", httpStatus: first.status };
+  return { status: "http_error", httpStatus: first.status, stage: "api" };
 }
 
 export type QueueJobLogFetcher = (
   jobId: number,
   timeoutMs?: number,
 ) => Promise<QueueJobLogFetchResult>;
+
+export type QueueSuiteRetryCheckResult =
+  | { readonly active: true; readonly runAttempt: number }
+  | { readonly active: false; readonly incomplete?: true };
+
+export type QueueSuiteRetryChecker = (
+  headSha: string,
+  checkSuiteId: number,
+) => Promise<QueueSuiteRetryCheckResult>;
+
+function nextPaginationUrl(linkHeader: string | null): string | null {
+  if (linkHeader === null) return null;
+  for (const part of linkHeader.split(",")) {
+    const match = /<([^>]+)>\s*;\s*rel="next"/u.exec(part);
+    if (match?.[1] !== undefined) return match[1];
+  }
+  return null;
+}
+
+export function createQueueSuiteRetryChecker(
+  options: QueueJobLogFetcherOptions,
+): QueueSuiteRetryChecker {
+  const baseFetch = options.fetch ?? globalThis.fetch;
+  let activeDeadlineSignal: AbortSignal | undefined;
+  const provider = new GitHubInstallationTokenProvider({
+    appId: options.appId,
+    installationId: options.installationId,
+    privateKey: options.privateKey,
+    repositoryIds: [options.repositoryId],
+    permissions: { actions: "read" },
+    fetch: (input, init) => {
+      const { combined } = combineSignals(options.timeoutMs ?? defaultJobLogTimeoutMs, [
+        options.signal,
+        activeDeadlineSignal,
+        init?.signal ?? undefined,
+      ]);
+      return baseFetch(input, { ...init, signal: combined, redirect: "error" });
+    },
+  });
+
+  return async (headSha: string, checkSuiteId: number): Promise<QueueSuiteRetryCheckResult> => {
+    const budgetMs = options.timeoutMs ?? defaultJobLogTimeoutMs;
+    const deadlineSignal = AbortSignal.timeout(budgetMs);
+    activeDeadlineSignal = deadlineSignal;
+    const { combined } = combineSignals(budgetMs, [options.signal, deadlineSignal]);
+    try {
+      const token = (await provider.getToken()).token;
+      let url: string | null =
+        `${apiOrigin}/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.name)}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`;
+      for (let page = 0; page < 5 && url !== null; page += 1) {
+        const response = await baseFetch(url, {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${token}`,
+            "User-Agent": `grom/${GROM_VERSION}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+          redirect: "error",
+          signal: combined,
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          return { active: false, incomplete: true };
+        }
+        const link = response.headers.get("link");
+        const body: unknown = await response.json();
+        const runs =
+          typeof body === "object" && body !== null ? Reflect.get(body, "workflow_runs") : null;
+        if (!Array.isArray(runs)) return { active: false, incomplete: true };
+        for (const entry of runs) {
+          if (typeof entry !== "object" || entry === null) continue;
+          const suiteId = Reflect.get(entry, "check_suite_id");
+          const status = Reflect.get(entry, "status");
+          const runAttempt = Reflect.get(entry, "run_attempt");
+          if (
+            suiteId === checkSuiteId &&
+            typeof status === "string" &&
+            status.length > 0 &&
+            status !== "completed" &&
+            typeof runAttempt === "number" &&
+            runAttempt > 1
+          ) {
+            return { active: true, runAttempt };
+          }
+        }
+        url = nextPaginationUrl(link);
+      }
+      return url === null ? { active: false } : { active: false, incomplete: true };
+    } catch {
+      if (options.signal?.aborted) throw options.signal.reason;
+      return { active: false, incomplete: true };
+    } finally {
+      if (activeDeadlineSignal === deadlineSignal) activeDeadlineSignal = undefined;
+    }
+  };
+}
 
 export function createQueueJobLogFetcher(options: QueueJobLogFetcherOptions): QueueJobLogFetcher {
   const baseFetch = options.fetch ?? globalThis.fetch;
