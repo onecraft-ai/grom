@@ -12,8 +12,6 @@ export type QueueAppendResult =
   // The event id was already recorded with the same payload: nothing was written.
   | { readonly status: "duplicate"; readonly seq: number };
 
-export const queuePollScopes = { reconcile: "reconcile", poll: "poll" } as const;
-
 export const queueDeliveryDispositions = {
   pending: "pending",
   processed: "processed",
@@ -213,25 +211,6 @@ export interface QueuePrSnapshotRecord {
   readonly observedAtMs: number;
 }
 
-export interface QueueCiObservationRecord {
-  readonly id: string;
-  readonly repositoryId: string;
-  readonly sha: string;
-  readonly checkRunId: number | null;
-  readonly workflowRunId: number | null;
-  readonly runAttempt: number | null;
-  readonly name: string;
-  readonly appId: number | null;
-  readonly eventName: string | null;
-  readonly status: string;
-  readonly conclusion: string | null;
-  readonly headSha: string | null;
-  readonly mergeSha: string | null;
-  readonly startedAtMs: number | null;
-  readonly completedAtMs: number | null;
-  readonly observedAtMs: number;
-}
-
 export interface QueuePendingRef {
   readonly id: string;
   readonly laneKey: string;
@@ -269,18 +248,19 @@ export interface QueueRepository {
   ): boolean;
   // Deliveries of one repository settled with the given reason, in receipt order.
   listDeliveriesWithReason(repositoryId: string, reasonCode: string): QueueDeliveryRecord[];
-  // Every moment a poll or a webhook reported a head of the pull request, in time order.
+  recordListedHeads(repositoryId: string, heads: ReadonlyMap<number, string>, atMs: number): void;
+  listTrackedChecks(repositoryId: string, targetRef: string): number[];
+  trackCheck(repositoryId: string, targetRef: string, prNumber: number, active: boolean): void;
+  // Retained head sightings from the open listing, detailed snapshots and webhooks, in time order.
   listPrHeadObservations(repositoryId: string, prNumber: number): QueuePrHeadObservation[];
   latestPrObservation(
     repositoryId: string,
     prNumber: number,
-  ): { seq: number; eventId: string } | undefined;
+  ): { seq: number; eventId: string; latestItemState: string | null } | undefined;
   // Observations retain first and last sighting times. The result tells whether a row was inserted.
   recordPollCycle(cycle: QueuePollCycleRecord): boolean;
+  lastCompletedPollStart(repositoryId: string, targetRef: string): number | null;
   recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean;
-  recordCiObservation(observation: QueueCiObservationRecord): boolean;
-  // The start of the latest reconcile cycle that covered closed pull requests completely.
-  lastCompleteReconcile(repositoryId: string, targetRef: string): number | null;
   // The workflow barrier as poll cycles started since `sinceMs` evaluated it on this target tip:
   // the start of the latest such cycle, and each pull request head that held in any of them with
   // its first and last holding cycle, as recorded in the cycle detail.

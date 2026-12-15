@@ -110,7 +110,6 @@ const speculativeScenarios = [
   "workflow_barrier_matrix_tip_moved",
   "workflow_barrier_matrix_mirror_unavailable",
   "workflow_barrier_matrix_pull_unreadable",
-  "workflow_barrier_matrix_targeted_wake",
   "workflow_barrier_matrix_restart",
   "unsupported_rule",
   "conflicting_suite",
@@ -529,7 +528,6 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
               mergeable: true,
               mergeableState: "clean",
               approvalsSatisfied: true,
-              writeApprovalOnHead: true,
               ...landingMember.get(prNumber),
             };
           },
@@ -567,7 +565,9 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
       });
     const checkWrites: string[] = [];
     const landedHeads: string[] = [];
+    let failLandingCheck = scenario === "receipt";
     const checkRuns = new QueueCheckRunSync(async ({ prNumber, state, headSha, reasonCode }) => {
+      if (state === "landed" && failLandingCheck) throw new Error("Check publication unavailable");
       const reason = (workflow || confirms) && reasonCode !== undefined ? `:${reasonCode}` : "";
       checkWrites.push(`${prNumber}:${state}${reason}`);
       if (state === "landed") landedHeads.push(headSha);
@@ -598,7 +598,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           if (failMirror) throw new Error("Mirror transport is unavailable");
           return { remote };
         },
-        recentClosedMs: 600_000,
+        landingLookbackMs: 600_000,
         now: () => now,
         queuePolicy: {
           resolve: async () => ({
@@ -905,6 +905,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           isolatedLanding ? "1:landed:workflow_isolated" : "1:landed",
         ]);
         assert.deepEqual(landedHeads, [expected]);
+        assert.deepEqual(repository.listTrackedChecks(String(repositoryId), "main"), []);
         if (isolatedLanding) {
           const [receipt, ...others] = repository.listLandedOutbox(String(repositoryId), target);
           assert.deepEqual(others, []);
@@ -1018,7 +1019,6 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
         case "workflow_barrier_matrix_tip_moved":
         case "workflow_barrier_matrix_mirror_unavailable":
         case "workflow_barrier_matrix_pull_unreadable":
-        case "workflow_barrier_matrix_targeted_wake":
         case "workflow_barrier_matrix_restart": {
           // From a hold over a green batch, each row perturbs one fact for a cycle. A row either
           // keeps the barrier (the batch stays `passed`, nothing lands) or definitely ends it.
@@ -1037,7 +1037,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           assert.equal(batchFor(testing.afterOid)?.state, "passed");
           let externalTip: string | undefined;
           const row = scenario.slice("workflow_barrier_matrix_".length);
-          const holds = ["mirror_unavailable", "pull_unreadable", "targeted_wake", "restart"];
+          const holds = ["mirror_unavailable", "pull_unreadable", "restart"];
           if (row === "closed") closedPulls.add(1);
           if (row === "retargeted") retargeted.add(1);
           if (row === "unlabeled") optedIn.delete(1);
@@ -1056,12 +1056,7 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
             failReviews = true;
           }
           now += 1_000;
-          await (row === "targeted_wake"
-            ? runner.cycle(false, { http200: 0, http304: 0, httpErr: 0 }, undefined, {
-                subjectNumbers: [2],
-                hasAmbiguousEvent: false,
-              })
-            : cycle());
+          await cycle();
           const heldNow = () =>
             (
               (cycleDetail().workflowBarrier as { held: { prNumber: number }[] } | undefined)
@@ -1767,6 +1762,14 @@ export function speculativeQueueScenario(scenario: (typeof speculativeScenarios)
           assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
           return;
         }
+        // The landing succeeded, but the final check failed before an outage longer than the
+        // normal replay window. Recovery must publish the checks without landing twice.
+        assert.equal(batchFor(first.afterOid)?.state, "landed");
+        assert.deepEqual(checkWrites, ["1:testing", "2:testing"]);
+        failLandingCheck = false;
+        now += 15 * 60_000;
+        runner = makeRunner();
+        await cycle();
       }
       assert.equal(batchFor(first.afterOid)?.state, "landed");
       assert.deepEqual(updates, [

@@ -2,7 +2,7 @@
 
 ## Bare mirror
 
-`src/queue-git-mirror.ts` keys bare mirrors by GitHub repository ID under `<GROM_HOST_STATE_PATH>/queue/mirrors` or `GROM_QUEUE_MIRROR_DIR`. The mirror pins Git settings including disabled automatic GC and hooks, a fixed rename limit, and no custom merge drivers. It fetches exact observed base and head SHAs into isolated refs, verifies their identities, and reports unavailable revisions as stale input. Temporary credentials are removed after the Git operation and swept on startup.
+`src/queue-git-mirror.ts` keys bare mirrors by GitHub repository ID under `<GROM_HOST_STATE_PATH>/queue/mirrors` or `GROM_QUEUE_MIRROR_DIR`. The mirror pins Git settings including disabled automatic GC and hooks, a fixed rename limit, and no custom merge drivers. Candidate preparation skips the fetch when there are no queued candidates, landable stacks, or pending workflow changes to inspect. Otherwise it fetches exact observed base and head SHAs into isolated refs, verifies their identities, and reports unavailable revisions as stale input. Temporary credentials are removed after the Git operation and swept on startup.
 
 ## Candidate assembly
 

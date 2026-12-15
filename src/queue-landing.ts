@@ -23,7 +23,6 @@ import {
   observeBranchPolicy,
   observeLinearHistory,
   observeQueueCommitChecks,
-  observeWriteApprovalOnHead,
   parsePull,
   type QueuePullStack,
   queueBaseRef,
@@ -674,10 +673,6 @@ export interface QueueLandingMemberState {
   readonly mergeableState: string | null;
   // The branch's review requirement, bound to the exact current head; null when unreadable.
   readonly approvalsSatisfied: boolean | null;
-  // A human collaborator with write, maintain, or admin permission approved the exact current
-  // head in their latest non-dismissed review, whatever the branch's required review count;
-  // null when unreadable. A label-only opt-in therefore never lands on its own.
-  readonly writeApprovalOnHead: boolean | null;
   // GitHub's native stack membership; absent or null outside a stack.
   readonly stack?: QueuePullStack | null;
   readonly merged?: boolean;
@@ -761,7 +756,6 @@ export function createGitHubQueueLandingObserver(
         mergeable: pull.mergeable,
         mergeableState: pull.mergeableState,
         approvalsSatisfied: approvals.complete ? approvals.satisfied : null,
-        writeApprovalOnHead: pull.open ? await observeWriteApprovalOnHead(api, root, pull) : false,
         stack: pull.stack,
         merged: pull.mergedAtMs !== null,
         mergeCommitSha: pull.mergeCommitSha,

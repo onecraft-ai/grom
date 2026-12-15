@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-15
+
+### Changed
+- Queue cycles discover members from the paginated open PR list. Scheduled and webhook cycles refresh the same set of queue members, stack dependencies and outstanding checks. External merges are observed directly. Idle cycles skip mirror fetches.
+- Queue eligibility reads checks on the PR head. Landing still verifies current approvals, checks and branch policy. The poller no longer requests Actions access for historical runs and jobs.
+- **Breaking for report consumers.** `grom-queue-report.v2` removes historical CI metrics, scenario projections and closed-list coverage. Back up the stopped queue ledger before migration 0009.
+
+### Fixed
+- An explicit requeue after confirmed CI failure starts a new generation even when the head and readiness are unchanged. A higher stack member cannot bypass a lower member's confirmed failure.
+- Pending queue check withdrawals survive a restart. Head sightings from the open list preserve exact-head validation for comment commands.
+
 ## [0.28.3] - 2026-12-15
 
 ### Fixed

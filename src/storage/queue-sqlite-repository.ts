@@ -32,7 +32,6 @@ import {
   type QueueAppendResult,
   type QueueBatchComposition,
   type QueueBatchConflictContext,
-  type QueueCiObservationRecord,
   type QueueDeliveryDisposition,
   type QueueDeliveryRecord,
   type QueueDeliveryRecordResult,
@@ -50,7 +49,6 @@ import {
   queueDeliveryDispositions,
   queueOutboxKinds,
   queueOutboxStatuses,
-  queuePollScopes,
   type RecordQueueDeliveryInput,
   type RecordQueueOutboxIntentInput,
 } from "./queue-repository.js";
@@ -421,18 +419,71 @@ export class SqliteQueueRepository implements QueueRepository {
       .all(repositoryId, reasonCode) as QueueDeliveryRecord[];
   }
 
+  recordListedHeads(repositoryId: string, heads: ReadonlyMap<number, string>, atMs: number): void {
+    this.#assertWritable();
+    if (heads.size === 0) return;
+    const record = this.#database.prepare(`
+      INSERT INTO queue_listed_heads
+        (repository_id, pr_number, head_sha, first_seen_at_ms, last_seen_at_ms)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (repository_id, pr_number) DO UPDATE SET
+        previous_head_sha = CASE WHEN head_sha <> excluded.head_sha THEN head_sha ELSE previous_head_sha END,
+        previous_seen_at_ms = CASE WHEN head_sha <> excluded.head_sha THEN last_seen_at_ms ELSE previous_seen_at_ms END,
+        first_seen_at_ms = CASE WHEN head_sha <> excluded.head_sha THEN excluded.first_seen_at_ms ELSE first_seen_at_ms END,
+        head_sha = excluded.head_sha,
+        last_seen_at_ms = excluded.last_seen_at_ms
+      WHERE excluded.last_seen_at_ms >= last_seen_at_ms`);
+    this.#database
+      .transaction(() => {
+        for (const [number, head] of heads) record.run(repositoryId, number, head, atMs, atMs);
+      })
+      .immediate();
+  }
+
+  listTrackedChecks(repositoryId: string, targetRef: string): number[] {
+    return this.#database
+      .prepare(`SELECT pr_number FROM queue_tracked_checks
+                WHERE repository_id = ? AND target_ref = ? ORDER BY pr_number`)
+      .pluck()
+      .all(repositoryId, targetRef) as number[];
+  }
+
+  trackCheck(repositoryId: string, targetRef: string, prNumber: number, active: boolean): void {
+    this.#assertWritable();
+    this.#database
+      .prepare(
+        active
+          ? `INSERT INTO queue_tracked_checks (repository_id, target_ref, pr_number)
+           VALUES (?, ?, ?) ON CONFLICT DO NOTHING`
+          : `DELETE FROM queue_tracked_checks
+           WHERE repository_id = ? AND target_ref = ? AND pr_number = ?`,
+      )
+      .run(repositoryId, targetRef, prNumber);
+  }
+
   listPrHeadObservations(repositoryId: string, prNumber: number): QueuePrHeadObservation[] {
     // A snapshot proves its head at its first and at its last sighting, not in between: the
     // head may have moved away and back.
     const rows = this.#database
       .prepare(
-        `SELECT head_sha AS headSha, observed_at_ms AS atMs, 0 AS synchronize, 0 AS opened,
+        `WITH listed AS (
+          SELECT * FROM queue_listed_heads WHERE repository_id = @repositoryId AND pr_number = @prNumber
+        )
+        SELECT head_sha AS headSha, observed_at_ms AS atMs, 0 AS synchronize, 0 AS opened,
           NULL AS senderId
-          FROM pr_snapshots WHERE repository_id = ? AND pr_number = ?
+          FROM pr_snapshots WHERE repository_id = @repositoryId AND pr_number = @prNumber
         UNION ALL
         SELECT head_sha, last_seen_at_ms, 0, 0, NULL
           FROM pr_snapshots
-          WHERE repository_id = ? AND pr_number = ? AND last_seen_at_ms IS NOT NULL
+          WHERE repository_id = @repositoryId AND pr_number = @prNumber AND last_seen_at_ms IS NOT NULL
+        UNION ALL
+        SELECT previous_head_sha, previous_seen_at_ms, 0, 0, NULL
+          FROM listed WHERE previous_head_sha IS NOT NULL
+        UNION ALL
+        SELECT head_sha, first_seen_at_ms, 0, 0, NULL FROM listed
+        UNION ALL
+        SELECT head_sha, last_seen_at_ms, 0, 0, NULL
+          FROM listed WHERE last_seen_at_ms > first_seen_at_ms
         UNION ALL
         SELECT head_sha, received_at_ms, action = 'synchronize', action = 'opened',
           CASE
@@ -441,11 +492,11 @@ export class SqliteQueueRepository implements QueueRepository {
             ELSE NULL
           END
           FROM queue_deliveries
-          WHERE repository_id = ? AND subject_number = ? AND event_name = 'pull_request'
+          WHERE repository_id = @repositoryId AND subject_number = @prNumber AND event_name = 'pull_request'
             AND head_sha IS NOT NULL
         ORDER BY atMs ASC`,
       )
-      .all(repositoryId, prNumber, repositoryId, prNumber, repositoryId, prNumber) as {
+      .all({ repositoryId, prNumber }) as {
       headSha: string;
       atMs: number;
       synchronize: number;
@@ -854,6 +905,24 @@ export class SqliteQueueRepository implements QueueRepository {
       .deferred();
   }
 
+  lastCompletedPollStart(repositoryId: string, targetRef: string): number | null {
+    // A partial poll may have landed a batch but failed to publish its checks. On a new
+    // installation with no successful poll yet, the latest finished cycle is the only anchor.
+    return this.#database
+      .prepare(`SELECT coalesce(
+        (SELECT started_at_ms FROM poll_cycles
+          WHERE repository_id = @repositoryId AND target_ref = @targetRef
+            AND finished_at_ms IS NOT NULL AND outcome = 'ok' AND partial = 0
+          ORDER BY started_at_ms DESC LIMIT 1),
+        (SELECT started_at_ms FROM poll_cycles
+          WHERE repository_id = @repositoryId AND target_ref = @targetRef
+            AND finished_at_ms IS NOT NULL
+          ORDER BY started_at_ms DESC LIMIT 1)
+      )`)
+      .pluck()
+      .get({ repositoryId, targetRef }) as number | null;
+  }
+
   recordPollCycle(cycle: QueuePollCycleRecord): boolean {
     this.#assertWritable();
     return (
@@ -885,15 +954,20 @@ export class SqliteQueueRepository implements QueueRepository {
   latestPrObservation(
     repositoryId: string,
     prNumber: number,
-  ): { seq: number; eventId: string } | undefined {
+  ): { seq: number; eventId: string; latestItemState: string | null } | undefined {
     return this.#database
       .prepare(
-        `SELECT seq, event_id AS eventId FROM queue_events
+        `SELECT seq, event_id AS eventId,
+           (SELECT state FROM queue_items WHERE repository_id = ? AND pr_number = ?
+            ORDER BY generation DESC LIMIT 1) AS latestItemState
+         FROM queue_events
          WHERE simulated = 1 AND kind IN ('pr_observed', 'pr_closed')
            AND repository_id = ? AND json_extract(payload_json, '$.prNumber') = ?
          ORDER BY seq DESC LIMIT 1`,
       )
-      .get(repositoryId, prNumber) as { seq: number; eventId: string } | undefined;
+      .get(repositoryId, prNumber, repositoryId, prNumber) as
+      | { seq: number; eventId: string; latestItemState: string | null }
+      | undefined;
   }
 
   recordPrSnapshot(snapshot: QueuePrSnapshotRecord): boolean {
@@ -922,69 +996,15 @@ export class SqliteQueueRepository implements QueueRepository {
           snapshot.observedAtMs,
           snapshot.observedAtMs,
         ).changes === 1;
-    if (!inserted)
-      this.#recordLastSeen(
-        "pr_snapshots",
-        snapshot.repositoryId,
-        snapshot.id,
-        snapshot.observedAtMs,
-      );
-    return inserted;
-  }
-
-  recordCiObservation(observation: QueueCiObservationRecord): boolean {
-    this.#assertWritable();
-    const inserted =
+    if (!inserted) {
       this.#database
         .prepare(
-          `INSERT INTO ci_observations (
-            id, repository_id, sha, check_run_id, workflow_run_id, run_attempt, name, app_id,
-            event_name, status, conclusion, head_sha, merge_sha, started_at_ms, completed_at_ms,
-            observed_at_ms, last_seen_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (id) DO NOTHING`,
+          `UPDATE pr_snapshots SET last_seen_at_ms = ?
+           WHERE repository_id = ? AND id = ? AND COALESCE(last_seen_at_ms, observed_at_ms) < ?`,
         )
-        .run(
-          observation.id,
-          observation.repositoryId,
-          observation.sha,
-          observation.checkRunId,
-          observation.workflowRunId,
-          observation.runAttempt,
-          observation.name,
-          observation.appId,
-          observation.eventName,
-          observation.status,
-          observation.conclusion,
-          observation.headSha,
-          observation.mergeSha,
-          observation.startedAtMs,
-          observation.completedAtMs,
-          observation.observedAtMs,
-          observation.observedAtMs,
-        ).changes === 1;
-    if (!inserted)
-      this.#recordLastSeen(
-        "ci_observations",
-        observation.repositoryId,
-        observation.id,
-        observation.observedAtMs,
-      );
+        .run(snapshot.observedAtMs, snapshot.repositoryId, snapshot.id, snapshot.observedAtMs);
+    }
     return inserted;
-  }
-
-  #recordLastSeen(
-    table: "pr_snapshots" | "ci_observations",
-    repositoryId: string,
-    id: string,
-    atMs: number,
-  ): void {
-    this.#database
-      .prepare(
-        `UPDATE ${table} SET last_seen_at_ms = ?
-         WHERE repository_id = ? AND id = ? AND COALESCE(last_seen_at_ms, observed_at_ms) < ?`,
-      )
-      .run(atMs, repositoryId, id, atMs);
   }
 
   listWorkflowBarrierHolds(input: {
@@ -1028,17 +1048,6 @@ export class SqliteQueueRepository implements QueueRepository {
         : [],
     );
     return { lastEvaluatedAtMs: evaluated.startedAtMs, holds };
-  }
-
-  lastCompleteReconcile(repositoryId: string, targetRef: string): number | null {
-    const row = this.#database
-      .prepare(
-        `SELECT max(started_at_ms) AS startedAtMs FROM poll_cycles
-         WHERE repository_id = ? AND target_ref = ? AND scope = ?
-           AND COALESCE(json_extract(detail_json, '$.closedPrsComplete'), partial = 0) = 1`,
-      )
-      .get(repositoryId, targetRef, queuePollScopes.reconcile) as { startedAtMs: number | null };
-    return row.startedAtMs;
   }
 
   loadGitHubPause(installationId: string): number {

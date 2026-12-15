@@ -66,8 +66,6 @@ export interface QueueWake {
   readonly reconcile: boolean;
   readonly deliveryIds: readonly string[];
   readonly commands: readonly QueueCommandDelivery[];
-  readonly subjectNumbers: readonly number[];
-  readonly hasAmbiguousEvent: boolean;
 }
 
 export interface QueueDeliveryConsumerOptions {
@@ -346,8 +344,6 @@ export class QueueDeliveryConsumer {
         reconcile: true,
         deliveryIds: [],
         commands: [],
-        subjectNumbers: [],
-        hasAmbiguousEvent: true,
       });
     }
     return wakes;
@@ -355,16 +351,7 @@ export class QueueDeliveryConsumer {
 
   #wake(repositoryId: string, deliveries: readonly QueueDeliveryRecord[]): QueueWake {
     const commands: QueueCommandDelivery[] = [];
-    const subjectNumbers: number[] = [];
-    const seenSubjects = new Set<number>();
-    let hasAmbiguousEvent = false;
     for (const [index, delivery] of deliveries.entries()) {
-      if (delivery.subjectNumber === null) {
-        hasAmbiguousEvent = true;
-      } else if (!seenSubjects.has(delivery.subjectNumber)) {
-        seenSubjects.add(delivery.subjectNumber);
-        subjectNumbers.push(delivery.subjectNumber);
-      }
       if (
         delivery.eventName !== "issue_comment" &&
         !(delivery.eventName === "check_run" && delivery.action === "requested_action")
@@ -398,8 +385,6 @@ export class QueueDeliveryConsumer {
       reconcile: false,
       deliveryIds: deliveries.map(({ id }) => id),
       commands,
-      subjectNumbers,
-      hasAmbiguousEvent,
     };
   }
 

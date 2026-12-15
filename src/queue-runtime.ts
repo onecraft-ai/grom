@@ -7,23 +7,22 @@ import { GitHubRestError, InstallationGitHubRestApi } from "./github-publication
 import { type GromConfig, resolveGromConfig } from "./grom-config.js";
 import { loadLogRotationOptions } from "./log-sink.js";
 import { createLogger } from "./logger.js";
-import { ActiveQueueRunner } from "./queue-active-runner.js";
 import { cancelSupersededActionRuns, createQueueActionsCancelApi } from "./queue-actions-cancel.js";
-import { CanaryQueueRunner } from "./queue-canary-runner.js";
+import { ActiveQueueRunner } from "./queue-active-runner.js";
 import {
   QueueAdvisor,
   type QueueDiagnosisRequest,
   type QueueDiagnosisResult,
 } from "./queue-advisor.js";
-import { createQueueJobLogFetcher } from "./queue-job-logs.js";
+import { CanaryQueueRunner } from "./queue-canary-runner.js";
 import {
   publishQueueCheckRun,
   publishQueueCheckRunRejectionNote,
   queueCheckRunPermissions,
 } from "./queue-check-run.js";
 import {
-  hasLegacyQueueFilter,
   type HostedQueueConfig,
+  hasLegacyQueueFilter,
   loadHostedQueueConfigs,
   type QueueConfig,
 } from "./queue-config.js";
@@ -39,13 +38,14 @@ import {
   type QueueFlightRecorder,
   queueFlightLogDirectory,
 } from "./queue-flight-recorder.js";
-import { queueGitCredentialDirectory, QueueGitMirror } from "./queue-git-mirror.js";
+import { QueueGitMirror, queueGitCredentialDirectory } from "./queue-git-mirror.js";
 import { id, object, observeQueueCommitChecks, read, string } from "./queue-github-observations.js";
 import {
   QueueGitHubFatal,
   QueueGitHubInstallationGate,
   QueueGitHubPoller,
 } from "./queue-github-poller.js";
+import { createQueueJobLogFetcher } from "./queue-job-logs.js";
 import {
   createGitHubQueueLandingObserver,
   createGitHubQueueRefReader,
@@ -69,8 +69,8 @@ import { ShadowQueueRunner } from "./queue-shadow-runner.js";
 import { QueueSpeculation } from "./queue-speculation.js";
 import type { RepositoryRegistration } from "./repository-registry.js";
 import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
-import { queueDeliveryDispositions, type QueueRepository } from "./storage/queue-repository.js";
 import { SqliteQueueAdvisorStorage } from "./storage/queue-advisor-storage.js";
+import { type QueueRepository, queueDeliveryDispositions } from "./storage/queue-repository.js";
 import { openQueueRepository } from "./storage/queue-sqlite-repository.js";
 
 async function prepareQueueDatabase(config: Pick<QueueConfig, "statePath">): Promise<string> {
@@ -752,12 +752,8 @@ async function startRepositoryQueue(
     commandActors,
     appId: Number(config.appId),
     checkRuns,
-    recentClosedMs: config.reconcileIntervalMs,
+    landingLookbackMs: config.reconcileIntervalMs,
     onIncomplete: (outcome) => logger.warn("queue.poll_incomplete", { status: outcome }),
-    reconciledFromMs: repository.lastCompleteReconcile(
-      String(identity.repositoryId),
-      identity.targetRef,
-    ),
     mirrorTransport: async () => ({
       remote: `https://github.com/${config.owner}/${config.name}.git`,
       credentials: { owner: config.owner, name: config.name, token: await api.tokenForMirror() },
@@ -766,7 +762,6 @@ async function startRepositoryQueue(
   await runner.finishInterruptedAttempts();
   let nextReconcile = 0;
   let nextPoll = 0;
-  let nextFullPoll = 0;
   let lastStartMs = Number.NEGATIVE_INFINITY;
   signal.addEventListener("abort", () => void advisor?.close(), { once: true });
   while (!signal.aborted) {
@@ -776,7 +771,7 @@ async function startRepositoryQueue(
       continue;
     }
     const start = Date.now();
-    const pollDue = start >= nextPoll || start >= nextFullPoll;
+    const pollDue = start >= nextPoll;
     if (pollDue) {
       // Claim due deliveries synchronously before starting a scheduled cycle; otherwise a cycle
       // slower than pollIntervalMs starves dispatch() and leaves pending deliveries undrained.
@@ -788,9 +783,6 @@ async function startRepositoryQueue(
     if (pollDue || due.length > 0) {
       wakes.readyAt = Infinity;
       const reconcile = start >= nextReconcile || due.some((item) => item.reconcile);
-      const fullPoll = pollDue;
-      const subjectNumbers = [...new Set(due.flatMap((item) => item.subjectNumbers))];
-      const hasAmbiguousEvent = due.some((item) => item.hasAmbiguousEvent);
       for (const item of due) {
         if (item.trigger === "webhook_gap") {
           logger.warn("queue.webhook_gap", {
@@ -806,167 +798,153 @@ async function startRepositoryQueue(
         let paused = false;
         counts = { http200: 0, http304: 0, httpErr: 0, httpErrors: [] };
         api.resetPollInterval();
-        await runner.cycle(
-          reconcile,
-          counts,
-          async (policy) => {
-            currentPolicy = policy;
-            if (policy.enabled) delete wakes.dormantTargetRef;
-            else wakes.dormantTargetRef = identity.targetRef;
-            if (commands.length === 0) return true;
-            const applied = await runner.applyCommands(
-              commands,
-              policy.enabled,
-              policy.optIn.commands,
-            );
-            for (const [deliveryId, settlement] of applied.settlements) {
-              settlements.set(deliveryId, settlement);
-              deferred.delete(deliveryId);
+        await runner.cycle(reconcile, counts, async (policy) => {
+          currentPolicy = policy;
+          if (policy.enabled) delete wakes.dormantTargetRef;
+          else wakes.dormantTargetRef = identity.targetRef;
+          if (commands.length === 0) return true;
+          const applied = await runner.applyCommands(
+            commands,
+            policy.enabled,
+            policy.optIn.commands,
+          );
+          for (const [deliveryId, settlement] of applied.settlements) {
+            settlements.set(deliveryId, settlement);
+            deferred.delete(deliveryId);
+          }
+          // Commit command decisions before they can authorize a landing.
+          consumer.settleSome(settlements);
+          for (const command of commands) {
+            const settlement = applied.settlements.get(command.deliveryId);
+            if (settlement?.disposition === queueDeliveryDispositions.processed) {
+              checkRuns.clearRejectionNote(command.prNumber, settlement.headSha);
+              continue;
             }
-            // Commit command decisions before they can authorize a landing.
-            consumer.settleSome(settlements);
-            for (const command of commands) {
-              const settlement = applied.settlements.get(command.deliveryId);
-              if (settlement?.disposition === queueDeliveryDispositions.processed) {
-                checkRuns.clearRejectionNote(command.prNumber, settlement.headSha);
-                continue;
+            if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
+              continue;
+            }
+            const repositoryName = `${config.owner}/${config.name}`;
+            const subject = `pull_request#${command.prNumber}`;
+            logger.info("queue.command_rejected", {
+              repository: repositoryName,
+              subject,
+              deliveryId: command.deliveryId,
+              reasonCode: settlement.reasonCode,
+            });
+            if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
+            const notifyErrors: unknown[] = [];
+            if (command.commentId !== undefined) {
+              try {
+                await issueWriteApi.request(
+                  "POST",
+                  `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
+                  { content: "confused" },
+                );
+              } catch (error) {
+                if (!signal.aborted) notifyErrors.push(error);
               }
-              if (settlement?.disposition !== queueDeliveryDispositions.ignored) {
-                continue;
+            }
+            if (!signal.aborted) {
+              try {
+                await issueWriteApi.request("POST", `${root}/issues/${command.prNumber}/comments`, {
+                  body: formatQueueCommandRejectionComment(command.command, settlement.reasonCode),
+                });
+              } catch (error) {
+                if (!signal.aborted) notifyErrors.push(error);
               }
-              const repositoryName = `${config.owner}/${config.name}`;
-              const subject = `pull_request#${command.prNumber}`;
-              logger.info("queue.command_rejected", {
+            }
+            if (notifyErrors.length > 0 && !signal.aborted) {
+              const firstError = notifyErrors[0];
+              logger.warn("queue.command_rejection_notify_failed", {
                 repository: repositoryName,
                 subject,
                 deliveryId: command.deliveryId,
-                reasonCode: settlement.reasonCode,
+                reasonCode: "command_rejection_notify_failed",
+                ...(firstError instanceof GitHubRestError
+                  ? { status: String(firstError.status) }
+                  : {}),
+                error: firstError,
               });
-              if (!policy.enabled || policy.mode === "shadow" || signal.aborted) continue;
-              const notifyErrors: unknown[] = [];
-              if (command.commentId !== undefined) {
+              const rejectionNote = formatQueueCommandRejectionComment(
+                command.command,
+                settlement.reasonCode,
+              );
+              let headSha: string | undefined =
+                command.source === "check_run"
+                  ? command.checkRunHeadSha
+                  : (repository.listPrHeadObservations(repositoryId, command.prNumber).at(-1)
+                      ?.headSha ??
+                    command.headBeforeCommand ??
+                    undefined);
+              if (headSha === undefined) {
                 try {
-                  await issueWriteApi.request(
-                    "POST",
-                    `${root}/issues/comments/${encodeURIComponent(command.commentId)}/reactions`,
-                    { content: "confused" },
+                  const prResponse = await api.get(`${root}/pulls/${command.prNumber}`, (body) =>
+                    string(object(object(body).head).sha),
                   );
-                } catch (error) {
-                  if (!signal.aborted) notifyErrors.push(error);
+                  if (
+                    prResponse.status === 200 ||
+                    (prResponse.status === 304 && prResponse.body !== null)
+                  ) {
+                    headSha = string(object(object(prResponse.body).head).sha);
+                  }
+                } catch {
+                  headSha = undefined;
                 }
               }
-              if (!signal.aborted) {
-                try {
-                  await issueWriteApi.request(
-                    "POST",
-                    `${root}/issues/${command.prNumber}/comments`,
-                    {
-                      body: formatQueueCommandRejectionComment(
-                        command.command,
-                        settlement.reasonCode,
-                      ),
-                    },
-                  );
-                } catch (error) {
-                  if (!signal.aborted) notifyErrors.push(error);
-                }
-              }
-              if (notifyErrors.length > 0 && !signal.aborted) {
-                const firstError = notifyErrors[0];
-                logger.warn("queue.command_rejection_notify_failed", {
+              if (headSha === undefined) {
+                logger.warn("queue.command_rejection_fallback_skipped", {
                   repository: repositoryName,
                   subject,
                   deliveryId: command.deliveryId,
-                  reasonCode: "command_rejection_notify_failed",
-                  ...(firstError instanceof GitHubRestError
-                    ? { status: String(firstError.status) }
-                    : {}),
-                  error: firstError,
+                  reasonCode: "check_run_head_unavailable",
                 });
-                const rejectionNote = formatQueueCommandRejectionComment(
-                  command.command,
-                  settlement.reasonCode,
-                );
-                let headSha: string | undefined =
-                  command.source === "check_run"
-                    ? command.checkRunHeadSha
-                    : (repository.listPrHeadObservations(repositoryId, command.prNumber).at(-1)
-                        ?.headSha ??
-                      command.headBeforeCommand ??
-                      undefined);
-                if (headSha === undefined) {
-                  try {
-                    const prResponse = await api.get(`${root}/pulls/${command.prNumber}`, (body) =>
-                      string(object(object(body).head).sha),
-                    );
-                    if (
-                      prResponse.status === 200 ||
-                      (prResponse.status === 304 && prResponse.body !== null)
-                    ) {
-                      headSha = string(object(object(prResponse.body).head).sha);
-                    }
-                  } catch {
-                    headSha = undefined;
-                  }
+              } else {
+                if (policy.checkRun.enabled) {
+                  checkRuns.recordRejectionNote(command.prNumber, headSha, rejectionNote);
                 }
-                if (headSha === undefined) {
-                  logger.warn("queue.command_rejection_fallback_skipped", {
-                    repository: repositoryName,
-                    subject,
-                    deliveryId: command.deliveryId,
-                    reasonCode: "check_run_head_unavailable",
+                try {
+                  const fallbackResult = await publishQueueCheckRunRejectionNote(checkRunApi, {
+                    config: { queue: policy },
+                    repository: { owner: config.owner, name: config.name },
+                    repositoryId,
+                    prNumber: command.prNumber,
+                    headSha,
+                    appId: Number(config.appId),
+                    rejectionNote,
                   });
-                } else {
-                  if (policy.checkRun.enabled) {
-                    checkRuns.recordRejectionNote(command.prNumber, headSha, rejectionNote);
-                  }
-                  try {
-                    const fallbackResult = await publishQueueCheckRunRejectionNote(checkRunApi, {
-                      config: { queue: policy },
-                      repository: { owner: config.owner, name: config.name },
-                      repositoryId,
-                      prNumber: command.prNumber,
-                      headSha,
-                      appId: Number(config.appId),
-                      rejectionNote,
+                  if (fallbackResult.status === "skipped") {
+                    logger.warn("queue.command_rejection_fallback_skipped", {
+                      repository: repositoryName,
+                      subject,
+                      deliveryId: command.deliveryId,
+                      reasonCode: fallbackResult.reason,
                     });
-                    if (fallbackResult.status === "skipped") {
-                      logger.warn("queue.command_rejection_fallback_skipped", {
-                        repository: repositoryName,
-                        subject,
-                        deliveryId: command.deliveryId,
-                        reasonCode: fallbackResult.reason,
-                      });
-                    } else {
-                      logger.info("queue.command_rejection_fallback_published", {
-                        repository: repositoryName,
-                        subject,
-                        deliveryId: command.deliveryId,
-                        status: fallbackResult.status,
-                      });
-                    }
-                  } catch (error) {
-                    if (!signal.aborted) {
-                      logger.warn("queue.command_rejection_fallback_failed", {
-                        repository: repositoryName,
-                        subject,
-                        deliveryId: command.deliveryId,
-                        reasonCode: "command_rejection_fallback_failed",
-                        ...(error instanceof GitHubRestError
-                          ? { status: String(error.status) }
-                          : {}),
-                        error,
-                      });
-                    }
+                  } else {
+                    logger.info("queue.command_rejection_fallback_published", {
+                      repository: repositoryName,
+                      subject,
+                      deliveryId: command.deliveryId,
+                      status: fallbackResult.status,
+                    });
+                  }
+                } catch (error) {
+                  if (!signal.aborted) {
+                    logger.warn("queue.command_rejection_fallback_failed", {
+                      repository: repositoryName,
+                      subject,
+                      deliveryId: command.deliveryId,
+                      reasonCode: "command_rejection_fallback_failed",
+                      ...(error instanceof GitHubRestError ? { status: String(error.status) } : {}),
+                      error,
+                    });
                   }
                 }
               }
             }
-            paused = applied.paused;
-            return !paused;
-          },
-          { subjectNumbers, hasAmbiguousEvent, fullPoll },
-        );
+          }
+          paused = applied.paused;
+          return !paused;
+        });
         if (paused) {
           for (const item of due) consumer.release(item);
           wakes.readyAt = lastStartMs + api.pollIntervalMs;
@@ -984,7 +962,6 @@ async function startRepositoryQueue(
       if (reconcile) nextReconcile = start + config.reconcileIntervalMs;
       const interval = Math.max(config.pollIntervalMs, api.pollIntervalMs);
       const scheduledMs = start + interval + pollJitterMs(interval);
-      if (fullPoll || reconcile || hasAmbiguousEvent) nextFullPoll = scheduledMs;
       // Space cycle starts even when GitHub gives many identical installations the same interval.
       nextPoll = nextQueuePollMs({
         startMs: start,
@@ -996,7 +973,7 @@ async function startRepositoryQueue(
     // Webhooks bring the next read forward within GitHub's X-Poll-Interval spacing.
     wakes.readyAt = lastStartMs + api.pollIntervalMs;
     delivery.signal.notify();
-    await wakes.signal.wait(Math.min(nextPoll, nextFullPoll) - Date.now(), signal);
+    await wakes.signal.wait(nextPoll - Date.now(), signal);
   }
   await advisor?.close();
 }

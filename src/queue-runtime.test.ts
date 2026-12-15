@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
 import { parseGromConfig } from "./grom-config.js";
 import { createLogger } from "./logger.js";
 import { QueueWakeSignal } from "./queue-delivery-consumer.js";
-import { type QueueFetchInput, QueueGitMirror } from "./queue-git-mirror.js";
+import { QueueGitMirror } from "./queue-git-mirror.js";
 import { QueueGitHubFatal } from "./queue-github-poller.js";
 import { nextQueuePollMs, openHostedQueueRuntime } from "./queue-runtime.js";
 import { recordQueueWebhookDelivery as recordWebhook } from "./queue-webhook.js";
@@ -176,14 +176,14 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
     const configReads: string[] = [];
     const tokenExchanges: { path: string; body: unknown }[] = [];
     const mutations: string[] = [];
-    const requestedMirror = Promise.withResolvers<void>();
+    const cycleDone = Promise.withResolvers<void>();
     const repoPath = "/repos/fixture/sample";
     const stop = Promise.withResolvers<never>();
-    t.mock.method(QueueGitMirror.prototype, "fetch", async (input: QueueFetchInput) => {
-      assert.deepEqual(input.base, { ref: "main", sha: base });
-      requestedMirror.resolve();
-      return { status: "fetched" };
-    });
+    const fetchMirror = t.mock.method(
+      QueueGitMirror.prototype,
+      "fetch",
+      async () => ({ status: "fetched" }) as const,
+    );
     t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
       const target = new URL(input);
       if (target.pathname.endsWith("/access_tokens")) {
@@ -242,13 +242,20 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
       env,
     );
     assert.ok(host);
+    const record = host.repository.recordPollCycle.bind(host.repository);
+    t.mock.method(host.repository, "recordPollCycle", (cycle: Parameters<typeof record>[0]) => {
+      const result = record(cycle);
+      cycleDone.resolve();
+      return result;
+    });
     try {
       host.start((error) => stop.reject(error));
-      await Promise.race([requestedMirror.promise, stop.promise]);
+      await Promise.race([cycleDone.promise, stop.promise]);
     } finally {
       await host.close();
     }
 
+    assert.equal(fetchMirror.mock.callCount(), 0);
     assert.deepEqual(configReads, [base]);
     const tokenPath = "/app/installations/8/access_tokens";
     assert.deepEqual(tokenExchanges, [
@@ -263,7 +270,6 @@ for (const scenario of ["hosted", "hosted_without_node"] as const) {
             pull_requests: "read",
             checks: "read",
             statuses: "read",
-            actions: "read",
           },
         },
       },
@@ -663,7 +669,8 @@ test("registered queues stay dormant until a default-branch push enables them", 
     assert.deepEqual([...reads.keys()], [disabled.repositoryId]);
     const awakenedReads = reads.get(disabled.repositoryId);
     assert.ok(awakenedReads?.includes(`/contents/.grom/grom.yaml?ref=${advanced}`));
-    assert.ok(awakenedReads?.some((path) => path.startsWith("/pulls?state=closed")));
+    assert.ok(awakenedReads?.some((path) => path.startsWith("/pulls?state=open")));
+    assert.ok(!awakenedReads?.some((path) => path.startsWith("/pulls?state=closed")));
     assert.equal(cycles.get(disabled.repositoryId)?.detail?.queuePolicy, "canary");
     assert.equal(cycles.get(disabled.repositoryId)?.detail?.queueModeDegraded, undefined);
     assert.deepEqual(host.repository.listPendingDeliveries(), []);
@@ -1539,7 +1546,7 @@ test("rejected check_run requeue command skips comment reaction and posts explan
   }
 });
 
-test("continuous targeted webhooks still trigger a scheduled full poll on nextFullPoll", {
+test("webhooks and scheduled cycles both discover queue members from the current listing", {
   timeout: 15_000,
 }, async (t) => {
   t.mock.method(Math, "random", () => 0);
@@ -1637,7 +1644,7 @@ test("continuous targeted webhooks still trigger a scheduled full poll on nextFu
 
   let cycleCount = 0;
   const firstDone = Promise.withResolvers<void>();
-  const targetedDone = Promise.withResolvers<void>();
+  const webhookDone = Promise.withResolvers<void>();
   const fullPollDone = Promise.withResolvers<void>();
   const recordCycle = host.repository.recordPollCycle.bind(host.repository);
   t.mock.method(host.repository, "recordPollCycle", (cycle: Parameters<typeof recordCycle>[0]) => {
@@ -1646,7 +1653,7 @@ test("continuous targeted webhooks still trigger a scheduled full poll on nextFu
     cycleRequests.push(currentRequests);
     currentRequests = [];
     if (cycleCount === 1) firstDone.resolve();
-    else if (cycleCount === 2) targetedDone.resolve();
+    else if (cycleCount === 2) webhookDone.resolve();
     else if (cycleRequests.at(-1)?.some((req) => req.includes("/pulls?state=open"))) {
       if (cycleCount > 2) fullPollDone.resolve();
     }
@@ -1662,8 +1669,6 @@ test("continuous targeted webhooks still trigger a scheduled full poll on nextFu
       "initial cycle must perform a full open-PR crawl",
     );
 
-    // Deliver a targeted webhook before nextFullPoll; it must not list open PRs,
-    // and it must not starve the scheduled full poll at +2s.
     recordQueueWebhookDelivery({
       repository: host.repository,
       deliveryId: "targeted-1",
@@ -1681,11 +1686,11 @@ test("continuous targeted webhooks still trigger a scheduled full poll on nextFu
       nextId: () => "targeted-1",
     });
     host.notify(sample.repositoryId);
-    await Promise.race([targetedDone.promise, stopped.promise]);
+    await Promise.race([webhookDone.promise, stopped.promise]);
     assert.equal(
       cycleRequests[1]?.some((req) => req.includes("/pulls?state=open")),
-      false,
-      "targeted webhook cycle must skip /pulls?state=open",
+      true,
+      "webhook cycle must refresh membership",
     );
     assert.ok(
       cycleRequests[1]?.some((req) => req === "/pulls/1"),
@@ -1695,7 +1700,7 @@ test("continuous targeted webhooks still trigger a scheduled full poll on nextFu
     await Promise.race([fullPollDone.promise, stopped.promise]);
     assert.ok(
       cycleRequests.slice(2).some((reqs) => reqs.some((req) => req.includes("/pulls?state=open"))),
-      "scheduled full poll must still fire on nextFullPoll despite earlier targeted webhook",
+      "scheduled discovery must resume after the webhook",
     );
   } finally {
     await host.close();

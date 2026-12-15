@@ -6,6 +6,7 @@
 
 - A PR observation creates or updates a queue item. Later head, base, or readiness changes can supersede an item generation or withdraw it from the queue. A member of a native GitHub stack is recorded against the stack's trunk, so its item looks like any other item for that target. Every member of a stack's landing prefix is recorded with the prefix's shared readiness, which is the readiness of its lowest blocking member.
 - Eligible items move among `queued` and `batched` until a terminal outcome. A failed or superseded batch releases members that remain eligible. A confirmed merge or batch landing records `landed`. `batch_assembly_started` optionally records `bypassedItemIds` so `bypassCount` persists across reloads and deterministic replay.
+- A confirmed singleton failure holds the exact head even when it appears as an unlabeled dependency in a stack. A later authorized enqueue can lift the hold. If it arrives before the next poll, the previous eligible observation can still match byte for byte. The runner checks the latest item generation before discarding duplicates so that this enqueue creates a fresh queued generation.
 - A batch starts in `assembling`. ORT yields `built`, `conflicted`, or `technical_error`. Published speculative batches move to `testing`. Pass, failure, missing checks, or cancellation determine the next transition. A failed multi-member batch records a split reason and schedules a narrower probe.
 - Active landing moves a green speculative batch through `landing`. An unknown mutation receipt moves it to `receipt_pending` until the live target determines the outcome. In both `canary` and `active` modes, a 2-deep dependent batch (`AB` after `A`) can test concurrently; when `A` records `batch_landed` in `active` mode, `AB` is promoted to `A`'s commit SHA and clears its predecessor link for fresh landing verification instead of being invalidated.
 
@@ -17,12 +18,16 @@
 | --- | --- |
 | Replay inputs and decisions | `queue_events`, `queue_transitions` |
 | Current item and batch projections | `queue_items`, `queue_batches`, `queue_batch_members` |
-| Observations and coverage | `pr_snapshots`, `ci_observations`, `poll_cycles` |
+| Observations and coverage | `pr_snapshots`, `poll_cycles` |
 | Webhook delivery receipts and command bindings | `queue_deliveries` |
+| Open-list head evidence for command authorization | `queue_listed_heads` |
+| PRs whose owned Check Runs may need withdrawal | `queue_tracked_checks` |
 | Landing intent and receipt | `queue_outbox` |
 | Ephemeral ref cleanup obligations | `queue_pending_refs` |
 
 `queue_deliveries` hashes the raw HTTP body for deduplication and conflict detection, retains only the reduced typed payload needed for command recovery (both `issue_comment` and `check_run` `requested_action` `requeue`) and `push` ref checks, and persists `head_sha` when a queue command is authorized so exact-head bindings survive coordinator restarts.
+
+Migration `0009` adds two projections outside replay. Each unambiguous entry in the open listing, even if a later page fails, supplies the first and last sightings of the current head and the last sighting of the previous different head. This lets the command ledger detect a push away and back without fetching every PR individually. Check Run tracking starts before publication and survives restarts. On upgrade the latest PR observations seed tracking for outstanding participants. Closing an unmerged PR or retargeting it pauses withdrawal until it reappears on this target. For an open PR still on the target, a failed withdrawal stays tracked until the owned Check Run is updated or confirmed absent.
 
 Before publishing an ephemeral ref, the testing transition records the cleanup obligation. Before landing, the coordinator records the expected old SHA, candidate SHA, and request identity in the outbox. Recovery compares an unresolved landing intent to the live target. Ref cleanup clears an obligation after deletion is verified.
 
