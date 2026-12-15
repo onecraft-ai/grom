@@ -311,12 +311,21 @@ export type QueueJobLogFetcher = (
 
 export type QueueSuiteRetryCheckResult =
   | { readonly active: true; readonly runAttempt: number }
-  | { readonly active: false };
+  | { readonly active: false; readonly incomplete?: true };
 
 export type QueueSuiteRetryChecker = (
   headSha: string,
   checkSuiteId: number,
 ) => Promise<QueueSuiteRetryCheckResult>;
+
+function nextPaginationUrl(linkHeader: string | null): string | null {
+  if (linkHeader === null) return null;
+  for (const part of linkHeader.split(",")) {
+    const match = /<([^>]+)>\s*;\s*rel="next"/u.exec(part);
+    if (match?.[1] !== undefined) return match[1];
+  }
+  return null;
+}
 
 export function createQueueSuiteRetryChecker(
   options: QueueJobLogFetcherOptions,
@@ -346,44 +355,51 @@ export function createQueueSuiteRetryChecker(
     const { combined } = combineSignals(budgetMs, [options.signal, deadlineSignal]);
     try {
       const token = (await provider.getToken()).token;
-      const url = `${apiOrigin}/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.name)}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`;
-      const response = await baseFetch(url, {
-        method: "GET",
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${token}`,
-          "User-Agent": `grom/${GROM_VERSION}`,
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        redirect: "error",
-        signal: combined,
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        return { active: false };
-      }
-      const body: unknown = await response.json();
-      const runs =
-        typeof body === "object" && body !== null ? Reflect.get(body, "workflow_runs") : null;
-      if (!Array.isArray(runs)) return { active: false };
-      for (const entry of runs) {
-        if (typeof entry !== "object" || entry === null) continue;
-        const suiteId = Reflect.get(entry, "check_suite_id");
-        const status = Reflect.get(entry, "status");
-        const runAttempt = Reflect.get(entry, "run_attempt");
-        if (
-          suiteId === checkSuiteId &&
-          status !== "completed" &&
-          typeof runAttempt === "number" &&
-          runAttempt > 1
-        ) {
-          return { active: true, runAttempt };
+      let url: string | null =
+        `${apiOrigin}/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.name)}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`;
+      for (let page = 0; page < 5 && url !== null; page += 1) {
+        const response = await baseFetch(url, {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${token}`,
+            "User-Agent": `grom/${GROM_VERSION}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+          redirect: "error",
+          signal: combined,
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          return { active: false, incomplete: true };
         }
+        const link = response.headers.get("link");
+        const body: unknown = await response.json();
+        const runs =
+          typeof body === "object" && body !== null ? Reflect.get(body, "workflow_runs") : null;
+        if (!Array.isArray(runs)) return { active: false, incomplete: true };
+        for (const entry of runs) {
+          if (typeof entry !== "object" || entry === null) continue;
+          const suiteId = Reflect.get(entry, "check_suite_id");
+          const status = Reflect.get(entry, "status");
+          const runAttempt = Reflect.get(entry, "run_attempt");
+          if (
+            suiteId === checkSuiteId &&
+            typeof status === "string" &&
+            status.length > 0 &&
+            status !== "completed" &&
+            typeof runAttempt === "number" &&
+            runAttempt > 1
+          ) {
+            return { active: true, runAttempt };
+          }
+        }
+        url = nextPaginationUrl(link);
       }
-      return { active: false };
+      return url === null ? { active: false } : { active: false, incomplete: true };
     } catch {
       if (options.signal?.aborted) throw options.signal.reason;
-      return { active: false };
+      return { active: false, incomplete: true };
     } finally {
       if (activeDeadlineSignal === deadlineSignal) activeDeadlineSignal = undefined;
     }

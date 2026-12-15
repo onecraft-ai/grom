@@ -663,6 +663,7 @@ async function startRepositoryQueue(
         name: config.name,
         tokens: workflowTokens,
       }),
+      recoverAmbiguousCreate: true,
       openDeleteTransport: openWorkflowTransport,
     });
     speculation = new QueueSpeculation({

@@ -581,6 +581,10 @@ export class QueueCheckRunSync {
       view.reasonCode === "singleton_failure_confirmed" &&
       input.policy.optIn.commands;
     const batchTag = view.state === "testing" ? (input.batchId ?? "") : "";
+    const landingPath =
+      input.testing && input.confirming && input.workflowIsolated
+        ? queueWorkflowIsolatedPath
+        : undefined;
     const rejectionNote = this.#rejectionNotes.get(key);
     const conflictDigest =
       input.conflictContext === undefined
@@ -621,7 +625,8 @@ export class QueueCheckRunSync {
       ...(input.conflictContext === undefined ? {} : { conflictContext: input.conflictContext }),
       ...(input.advisorDiagnosis === undefined ? {} : { advisorDiagnosis: input.advisorDiagnosis }),
       ...(input.stack === undefined ? {} : { stack: input.stack }),
-      createIfMissing: optedIn,
+      ...(landingPath === undefined ? {} : { landingPath }),
+      createIfMissing: optedIn || view.reasonCode === "stale_head_sha",
     });
     if (result.status !== "skipped" || result.reason === "check_run_absent") {
       this.#published.set(key, fingerprint);

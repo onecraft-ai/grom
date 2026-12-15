@@ -1940,7 +1940,6 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
       assert.deepEqual(result.detail.activeSuiteRetry, {
         batchId: result.batches[0]?.id,
         checkSuiteId: 10,
-        checkRunId: 7005,
         runAttempt: 2,
       });
     },

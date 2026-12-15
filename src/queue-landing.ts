@@ -600,6 +600,7 @@ export class QueueEphemeralRefPublisher implements QueueRefPublisher {
     private readonly transport: QueueRefTransport,
     private readonly options: {
       readonly push?: QueueRefPush;
+      readonly recoverAmbiguousCreate?: boolean;
       readonly openDeleteTransport?: () => Promise<Pick<QueueRefTransport, "updateRef">>;
     } = {},
   ) {}
@@ -614,7 +615,18 @@ export class QueueEphemeralRefPublisher implements QueueRefPublisher {
       force: false,
     };
     const { push } = this.options;
-    const result = await (push === undefined ? this.transport.updateRef(update) : push(update));
+    let result: QueueRefUpdateResult;
+    try {
+      result = await (push === undefined ? this.transport.updateRef(update) : push(update));
+    } catch (error) {
+      if (
+        this.options.recoverAmbiguousCreate &&
+        (await this.transport.readRef(ref).catch(() => null)) === candidateSha
+      ) {
+        return;
+      }
+      throw error;
+    }
     if (result.status === "updated") return;
     if ((await this.transport.readRef(ref)) === candidateSha) return;
     throw new Error("GitHub refused to create the queue ephemeral ref");

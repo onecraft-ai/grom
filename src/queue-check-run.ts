@@ -364,7 +364,9 @@ export function buildQueueCheckRun(input: QueueCheckRunContent): QueueCheckRunPa
     ...(input.landingPath === undefined
       ? []
       : [
-          `Landing path: \`${input.landingPath}\`. The stack changes \`.github/workflows/\` and landed through GitHub's atomic stack merge with the workflow landing token, outside speculative batches.`,
+          input.stack !== undefined
+            ? `Landing path: \`${input.landingPath}\`. The stack changes \`.github/workflows/\` and landed through GitHub's atomic stack merge with the workflow landing token, outside speculative batches.`
+            : `Isolated path: \`${input.landingPath}\`. This pull request changes \`.github/workflows/\` and is handled alone outside multi-PR batches.`,
         ]),
     ...(input.rejectionNote === undefined || input.rejectionNote.length === 0
       ? []
