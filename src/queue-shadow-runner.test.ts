@@ -529,13 +529,19 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
         cycles
           .prepare(
             `SELECT partial, json_extract(detail_json, '$.closedPrsComplete') AS closed_complete,
-                  json_extract(detail_json, '$.coverageGaps') AS gaps
+                  json_extract(detail_json, '$.coverageGaps') AS gaps,
+                  json_extract(detail_json, '$.closedPrs') AS closed_prs
            FROM poll_cycles WHERE started_at_ms IN (?, ?) ORDER BY started_at_ms`,
           )
           .all(watermark, now),
         [
-          { partial: 1, closed_complete: 1, gaps: '["open_prs"]' },
-          { partial: 1, closed_complete: 0, gaps: '["open_prs","closed_prs"]' },
+          { partial: 1, closed_complete: 1, gaps: '["open_prs"]', closed_prs: null },
+          {
+            partial: 1,
+            closed_complete: 0,
+            gaps: '["open_prs","closed_prs"]',
+            closed_prs: '{"listingComplete":false,"listed":0,"pending":[]}',
+          },
         ],
       );
     } finally {
@@ -547,6 +553,33 @@ test("shadow cycles capture exact CI and API squash landings and assemble real B
     now += 60_000;
     await restarted.cycle(true, counts);
     assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), lastWatermark);
+    const detailsGap = new Database(database, { readonly: true });
+    try {
+      assert.deepEqual(
+        detailsGap
+          .prepare(
+            "SELECT json_extract(detail_json, '$.closedPrs') AS closed_prs FROM poll_cycles WHERE started_at_ms = ?",
+          )
+          .get(now),
+        { closed_prs: '{"listingComplete":true,"listed":1,"pending":[104]}' },
+      );
+    } finally {
+      detailsGap.close();
+    }
+    // The unreadable pull request no longer holds the window: the next reconcile reads it again
+    // although the listing no longer names it, and completes once it is observed.
+    closedDetailsFailed = false;
+    closedUpdatedAt = null;
+    now += 60_000;
+    before = requests.length;
+    await restarted.cycle(true, counts);
+    assert.ok(requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
+    now += 60_000;
+    before = requests.length;
+    await restarted.cycle(true, counts);
+    assert.ok(!requests.slice(before).includes(`GET ${repoPath}/pulls/104`));
+    assert.equal(repository.lastCompleteReconcile(String(repositoryId), "main"), now);
     assert.deepEqual(repository.verifyReplay(String(repositoryId)).mismatches, []);
     assert.ok(repository.listEvents(String(repositoryId)).every(({ event }) => event.simulated));
     assert.deepEqual(violations, []);
