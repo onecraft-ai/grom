@@ -214,9 +214,9 @@ export const defaultGromConfig: GromConfig = Object.freeze({
         credential: "api_key",
         runtime: "agent_sdk",
         models: Object.freeze({
-          triage: "claude-opus-5-5",
-          specification: "claude-opus-5-5",
-          review: "claude-opus-5-5",
+          triage: "claude-opus-5-6",
+          specification: "claude-opus-5-6",
+          review: "claude-opus-5-6",
         }),
         effort: Object.freeze({
           triage: "high",

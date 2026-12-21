@@ -80,7 +80,7 @@ engine:
     weights: { codex: 0, claude: 50 },
     sticky: { enabled: true, rebindWhenUnavailable: true },
   });
-  assert.equal(resolved.providers.claude.models.review, "claude-opus-5-5");
+  assert.equal(resolved.providers.claude.models.review, "claude-opus-5-6");
   assert.equal(resolved.providers.codex.models.review, "gpt-6.2-sol");
   assert.equal(resolved.providers.claude.effort.review, "high");
 });

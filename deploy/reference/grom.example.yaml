@@ -30,9 +30,9 @@ engine:
       # messages_api: published grom-claude-messages image (api_key | gateway only).
       runtime: agent_sdk # agent_sdk | messages_api
       models:
-        triage: claude-opus-5-5
-        specification: claude-opus-5-5
-        review: claude-opus-5-5
+        triage: claude-opus-5-6
+        specification: claude-opus-5-6
+        review: claude-opus-5-6
       effort:
         triage: high
         specification: high
