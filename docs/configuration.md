@@ -30,7 +30,7 @@ Repository config **can only narrow** operator limits—it can never expand comp
 | `engine.routing.sticky.*` | `enabled: true`, `rebindWhenUnavailable: true` | Repository can disable (`false`), never re-enable |
 | `engine.fallback.enabled` | `false` | Repository can disable (`false`), never enable |
 | `engine.providers.*.enabled` | `codex: true`, `claude: false` | Repository can disable (`false`), never enable |
-| `engine.providers.*.models/effort` | `gpt-6.2-sol` / `claude-opus-5-5`, `high` | Instance-only (cannot be overridden by repository) |
+| `engine.providers.*.models/effort` | `gpt-6.2-sol` / `claude-opus-5-6`, `high` | Instance-only (cannot be overridden by repository) |
 | `engine.providers.codex.credential` | `api_key` when omitted (see [`compliance.md`](compliance.md)) | Instance-only (`api_key` or `subscription`); a different repository value is rejected |
 | `engine.providers.claude.credential` | `api_key` when omitted (see [`compliance.md`](compliance.md)) | Instance-only (`api_key`, `subscription`, or `gateway`); a different repository value is rejected |
 | `engine.providers.claude.runtime` | `agent_sdk` | Instance-only (`agent_sdk` or `messages_api`); a different repository value is rejected |

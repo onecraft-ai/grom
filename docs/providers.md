@@ -22,10 +22,10 @@ To add another provider, see [`contributing-providers.md`](contributing-provider
 
 ### 2. Claude (`docker/claude.Dockerfile` or `docker/claude-messages.Dockerfile`)
 - **Runtimes (`engine.providers.claude.runtime`):** Claude runs in one of two runtimes, each with its own provider image. `runtime` is instance-owned like `credential`: a repository `.grom/grom.yaml` that names a different value is rejected.
-  - **`agent_sdk` (default):** `@anthropic-ai/claude-agent-sdk` (`0.3.337`) inside `grom-claude`. No prebuilt image is distributed, because the image installs the proprietary Agent SDK (see [`NOTICE`](../NOTICE)). Build it locally with `docker compose -f compose.claude.yaml --profile claude build claude-image` and pin the resulting image ID in `GROM_CLAUDE_IMAGE` (see [`self-hosting.md`](self-hosting.md#claude-provider-image-local-build)).
+  - **`agent_sdk` (default):** `@anthropic-ai/claude-agent-sdk` (`0.3.354`) inside `grom-claude`. No prebuilt image is distributed, because the image installs the proprietary Agent SDK (see [`NOTICE`](../NOTICE)). Build it locally with `docker compose -f compose.claude.yaml --profile claude build claude-image` and pin the resulting image ID in `GROM_CLAUDE_IMAGE` (see [`self-hosting.md`](self-hosting.md#claude-provider-image-local-build)).
   - **`messages_api`:** the Apache-2.0 `@anthropic-ai/sdk` (`1.16.0`) Messages API inside the prebuilt multi-arch image `ghcr.io/onecraft-ai/grom-claude-messages`, built from `docker/claude-messages.Dockerfile`. Pin it by the digest listed in the GitHub Release notes and `docker pull` it explicitly (see [`self-hosting.md`](self-hosting.md#3-pull-the-container-images)).
   - **Image and runtime must match:** `GROM_CLAUDE_IMAGE` must point to the image of the configured runtime. The Messages image carries the label `org.onecraft-ai.grom.claude-runtime="messages_api"`, and a `grom-claude` image carries none. `grom doctor` and `grom review-local` read the label and report a mismatch: `messages_api` requires it, and `agent_sdk` refuses an image that carries it. `grom serve` does not read the label; a mismatched image fails when the provider container starts.
-- **Default models:** `claude-opus-5-5` (`triage`, `specification`, `review`), effort `high` (supported: `low`, `medium`, `high`, `xhigh`)
+- **Default models:** `claude-opus-5-6` (`triage`, `specification`, `review`), effort `high` (supported: `low`, `medium`, `high`, `xhigh`)
 - **Hosted web:**
   - **`agent_sdk`:** Built-in `WebSearch` and `WebFetch` normalized into structured `web_search` / `web_open` observations.
   - **`messages_api`:** Anthropic's server tools `web_search_20250305` and `web_fetch_20250910`, normalized into the same `web_search` / `web_open` observations. Anthropic runs both tools on its side and bills them to the configured API key or gateway account. A result block GROM cannot pair with its request or does not recognize is journaled as `web_unsupported` and never becomes evidence.
@@ -87,9 +87,9 @@ engine:
       enabled: true
       credential: api_key
       models:
-        triage: claude-opus-5-5
-        specification: claude-opus-5-5
-        review: claude-opus-5-5
+        triage: claude-opus-5-6
+        specification: claude-opus-5-6
+        review: claude-opus-5-6
 ```
 
 In `.env`, leave the Codex variables unset and set `GROM_CLAUDE_IMAGE` plus `ANTHROPIC_API_KEY` (or `ANTHROPIC_BASE_URL` plus a gateway-issued `ANTHROPIC_AUTH_TOKEN`, optionally with `ANTHROPIC_CUSTOM_HEADERS`, for `credential: gateway`, or `GROM_CLAUDE_HOME` for `credential: subscription`). This example keeps the default `agent_sdk` runtime, so `GROM_CLAUDE_IMAGE` is the locally built `grom-claude` image. To use the published Messages image instead, add `runtime: messages_api` next to `credential` and set `GROM_CLAUDE_IMAGE` to the pinned `ghcr.io/onecraft-ai/grom-claude-messages@sha256:<digest>` reference.

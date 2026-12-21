@@ -929,7 +929,7 @@ test("the Messages runtime names its own adapter while agent_sdk keeps the defau
     const implicit = new ClaudeSubscriptionEngine({ ...base, credential });
     const explicit = new ClaudeSubscriptionEngine({ ...base, credential, runtime: "agent_sdk" });
     assert.equal(implicit.descriptor.adapterId, "claude-subscription");
-    assert.equal(implicit.descriptor.adapterVersion, "0.3.337");
+    assert.equal(implicit.descriptor.adapterVersion, "0.3.354");
     assert.deepEqual(explicit.descriptor, implicit.descriptor);
   }
 });

@@ -29,9 +29,9 @@ engine:
       # messages_api: published ghcr.io/onecraft-ai/grom-claude-messages image; api_key | gateway
       runtime: agent_sdk
       # models:
-      #   triage: claude-opus-5-5
-      #   specification: claude-opus-5-5
-      #   review: claude-opus-5-5
+      #   triage: claude-opus-5-6
+      #   specification: claude-opus-5-6
+      #   review: claude-opus-5-6
       # effort: { triage: high, specification: high, review: high }
 
 output:
