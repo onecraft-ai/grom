@@ -77,7 +77,7 @@ test("specification stand builds the production-shaped exact-base context withou
         items: [],
       },
       expected_context_manifest_digest:
-        "sha256:a4b95ec5d3ad244ba6c3485b7d2dae4967ed9b17e6e019df109b745672c51161",
+        "sha256:bc9fd7d2566b39343ca5312d1c749b27426aa08f0b8c0333add5cbd6dd0f2e62",
       specification_revision: 3,
       issue,
       issue_analysis: {
