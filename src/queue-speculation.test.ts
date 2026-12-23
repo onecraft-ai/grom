@@ -1458,7 +1458,7 @@ interface ShutdownScenarioCheckRun {
   readonly id: number;
   readonly name: string;
   readonly suite: number;
-  readonly conclusion: "success" | "failure" | "cancelled" | "skipped" | null;
+  readonly conclusion: "success" | "failure" | "cancelled" | "skipped" | "action_required" | null;
   readonly status?: "completed" | "in_progress";
   /** Lane jobs run 10:00–10:05 unless set; `null` omits the timestamp. */
   readonly startedAt?: string | null;
@@ -1506,6 +1506,7 @@ async function runShutdownScenario(
         readonly rerunning: boolean | "unreadable";
         readonly checkRuns?: readonly ShutdownScenarioCheckRun[];
         readonly unreadableLogs?: boolean;
+        readonly statuses?: readonly { readonly context: string; readonly state: string }[];
       }[];
     };
     readonly policy?: { readonly siblingTransitionGraceMs?: number; readonly maxWaitMs?: number };
@@ -1555,6 +1556,7 @@ async function runShutdownScenario(
   let rerunning: boolean | "unreadable" = false;
   let checkRuns = input.checkRuns;
   let unreadableLogs = false;
+  let statuses: readonly { readonly context: string; readonly state: string }[] = [];
   const resources = { repositoryId: 100, repository, flight, now: () => (now += 100) };
   const recorder = new QueueEventRecorder(resources, false);
   recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: baseSha } });
@@ -1618,7 +1620,8 @@ async function runShutdownScenario(
           },
         };
       }
-      if (path.includes("/statuses")) return { status: 200, headers: new Headers(), body: [] };
+      if (path.includes("/statuses"))
+        return { status: 200, headers: new Headers(), body: statuses };
       throw new Error(`Unexpected GET ${path}`);
     },
     async pages(path: string, parse: (b: unknown) => unknown[]) {
@@ -1672,7 +1675,8 @@ async function runShutdownScenario(
       detectRunnerShutdown: true,
     },
   };
-  const detail: Record<string, unknown> = {};
+  let detail: Record<string, unknown> = {};
+  const details: Record<string, unknown>[] = [];
   const wakes: number[] = [];
   const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
     ...item,
@@ -1705,9 +1709,12 @@ async function runShutdownScenario(
       rerunning = settlement.rerunning;
       checkRuns = settlement.checkRuns ?? input.checkRuns;
       unreadableLogs = settlement.unreadableLogs ?? false;
+      statuses = settlement.statuses ?? [];
     }
+    detail = {};
+    details.push(detail);
     await speculation.settle(
-      cycle as never,
+      { ...cycle, detail } as never,
       {
         mode: "active",
         passed: async ({ batch }: { batch: { id: string } }) => {
@@ -1720,6 +1727,7 @@ async function runShutdownScenario(
   }
   return {
     detail,
+    details,
     fetched,
     wakes,
     batchCounts,
@@ -2059,7 +2067,7 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
       assert.deepEqual(result.batchCounts, [1, 1, 1]);
       assert.equal(result.batches[0]?.state, "testing");
       assert.deepEqual(result.wakes, [failedAtMs + 2 * 60_000]);
-      assert.deepEqual(result.detail.suiteRerunWait, {
+      assert.deepEqual(result.details[0]?.suiteRerunWait, {
         batchId: result.batches[0]?.id,
         untilMs: failedAtMs + 2 * 60_000,
       });
@@ -2263,6 +2271,40 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
       assert.equal(result.batches[0]?.state, "testing");
     },
   );
+
+  await t.test("a check that newly fails during the wait is settled on its own", async (t) => {
+    const lint = (conclusion: "success" | "action_required"): ShutdownScenarioCheckRun => ({
+      id: 7003,
+      name: "lint",
+      suite: 20,
+      conclusion,
+    });
+    for (const { change, skip } of [
+      {
+        change: { checkRuns: [...preempted, { ...lint("action_required"), id: 7103 }] },
+        skip: "missing_check_run_fact",
+      },
+      {
+        change: { statuses: [{ context: "lint", state: "failure" }] },
+        skip: "status_check_conflict",
+      },
+    ]) {
+      const result = await runShutdownScenario(t, {
+        required: ["ci", "lint"],
+        checkRuns: [...preempted, lint("success")],
+        logs: preemptedLogs,
+        clock: {
+          publishedAtMs,
+          settlements: [
+            { atMs: failedAtMs + 7_000, rerunning: false },
+            { atMs: failedAtMs + 30_000, rerunning: false, ...change },
+          ],
+        },
+      });
+      assertNoRunnerShutdownRetry(result, skip);
+      assert.notEqual(result.batches[0]?.state, "testing");
+    }
+  });
 
   await t.test("a rerun that fails genuinely is settled as a failure", async (t) => {
     const rerunDone = { startedAt: "2026-12-08T10:16:00Z", completedAt: "2026-12-08T10:16:10Z" };

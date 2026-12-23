@@ -94,18 +94,32 @@ function excludeConflictingMember<T extends { readonly id: string }>(
   return culprit === undefined ? [...remaining] : remaining.filter(({ id }) => id !== culprit.id);
 }
 
-/** When the last of the failed required checks completed, or null if none reports it. */
-function requiredFailureCompletedAtMs(
+/** Identities of the failed required checks and when the last of them completed, if reported. */
+function requiredFailures(
   observed: Awaited<ReturnType<typeof observeQueueCommitChecks>>,
   requiredChecks: readonly { readonly name: string; readonly appId: number }[],
-): number | null {
-  let failedAtMs: number | null = null;
-  for (const { name, appId, conclusion, completedAtMs } of observed.latestCheckRunFacts) {
-    if (conclusion !== "failure" || completedAtMs === null) continue;
-    if (!requiredChecks.some((check) => check.name === name && check.appId === appId)) continue;
-    failedAtMs = Math.max(failedAtMs ?? completedAtMs, completedAtMs);
+): { readonly ids: ReadonlySet<string>; readonly completedAtMs: number | null } {
+  const ids = new Set<string>();
+  let completedAtMs: number | null = null;
+  for (const fact of observed.latestCheckRunFacts) {
+    if (
+      fact.status !== "completed" ||
+      ["success", "neutral", "skipped"].includes(fact.conclusion ?? "") ||
+      !requiredChecks.some(({ name, appId }) => name === fact.name && appId === fact.appId)
+    ) {
+      continue;
+    }
+    ids.add(`run:${fact.checkRunId}`);
+    if (fact.completedAtMs !== null) {
+      completedAtMs = Math.max(completedAtMs ?? fact.completedAtMs, fact.completedAtMs);
+    }
   }
-  return failedAtMs;
+  for (const { name, conclusion } of observed.statusChecks) {
+    if (conclusion === "failure" && requiredChecks.some((check) => check.name === name)) {
+      ids.add(`status:${name}`);
+    }
+  }
+  return { ids, completedAtMs };
 }
 
 export class QueueSpeculation {
@@ -115,7 +129,7 @@ export class QueueSpeculation {
   #awaitedRerun:
     | {
         readonly batchId: string;
-        readonly failedAtMs: number;
+        readonly failures: ReadonlySet<string>;
         readonly waitFromMs: number;
         readonly runnerShutdown: boolean;
       }
@@ -630,23 +644,21 @@ export class QueueSpeculation {
       this.#awaitedRerun = { ...awaited, waitFromMs: this.#now() };
     }
     if (gate.status === "failed" && requiredChecks !== null) {
-      const failedAtMs = requiredFailureCompletedAtMs(observed, requiredChecks);
-      // A new failure completes later than the known one. An earlier time only means that a rerun
-      // has already turned some of the failed checks green.
+      const failures = requiredFailures(observed, requiredChecks);
+      // A rerun may already have turned some of the failed checks green. Anything newly failed
+      // needs its own verdict.
       const known =
-        awaited !== undefined && failedAtMs !== null && failedAtMs <= awaited.failedAtMs
+        awaited !== undefined && [...failures.ids].every((id) => awaited.failures.has(id))
           ? awaited
           : undefined;
       const waitLimitMs = batch.createdAtMs + (maxWaitMs ?? defaultMissingCheckWaitMs);
       if (await this.#hasActiveSuiteRetry(batch, batchSha, observed, requiredChecks, detail)) {
-        if (failedAtMs !== null) {
-          this.#awaitedRerun = {
-            batchId: batch.id,
-            failedAtMs: known?.failedAtMs ?? failedAtMs,
-            waitFromMs: this.#now(),
-            runnerShutdown: known?.runnerShutdown ?? false,
-          };
-        }
+        this.#awaitedRerun = {
+          batchId: batch.id,
+          failures: known?.failures ?? failures.ids,
+          waitFromMs: this.#now(),
+          runnerShutdown: known?.runnerShutdown ?? false,
+        };
         return this.#now() >= waitLimitMs
           ? { status: "infra_failure", reason: "timed_out" }
           : { status: "pending", reason: "required_check_pending" };
@@ -675,18 +687,18 @@ export class QueueSpeculation {
         // is reported. Without a checker the rerun could not be seen, so nothing is waited for.
         if (
           classified.status !== "infra_failure" ||
-          failedAtMs === null ||
+          failures.completedAtMs === null ||
           this.options.suiteRetryChecker === undefined
         ) {
           return classified;
         }
         this.#awaitedRerun = {
           batchId: batch.id,
-          failedAtMs,
-          waitFromMs: failedAtMs,
+          failures: failures.ids,
+          waitFromMs: failures.completedAtMs,
           runnerShutdown: true,
         };
-        return waitsForRerun(failedAtMs) ? pending : classified;
+        return waitsForRerun(failures.completedAtMs) ? pending : classified;
       }
     }
     return gate;
