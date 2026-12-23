@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Reruns after a runner shutdown:** With `queue.speculation.detectRunnerShutdown`, a batch that failed only because its runner was shut down now waits up to `queue.speculation.siblingTransitionGraceMs` for CI's own rerun before it is retried on a fresh commit. Such a rerun starts seconds after the failure, so a check made right after it missed the rerun, published a second batch and discarded the rerun's green result. Genuine failures are settled at once, as before.
+
 ## [0.30.0] - 2026-12-15
 
 ### Added

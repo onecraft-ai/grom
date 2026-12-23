@@ -483,7 +483,7 @@
               "minimum": 0
             },
             "siblingTransitionGraceMs": {
-              "description": "Grace period in milliseconds after a sibling check completes before a pending check is considered missing.",
+              "description": "Grace period in milliseconds after a sibling check completes before a pending check is considered missing, and the wait for CI to rerun a batch whose runner was shut down.",
               "type": "integer",
               "minimum": 0
             },

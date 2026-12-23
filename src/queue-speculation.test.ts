@@ -1458,7 +1458,7 @@ interface ShutdownScenarioCheckRun {
   readonly id: number;
   readonly name: string;
   readonly suite: number;
-  readonly conclusion: "success" | "failure" | "cancelled" | "skipped" | null;
+  readonly conclusion: "success" | "failure" | "cancelled" | "skipped" | "action_required" | null;
   readonly status?: "completed" | "in_progress";
   /** Lane jobs run 10:00–10:05 unless set; `null` omits the timestamp. */
   readonly startedAt?: string | null;
@@ -1497,6 +1497,19 @@ async function runShutdownScenario(
     readonly suiteRetry?:
       | { readonly active: true; readonly runAttempt: number }
       | { readonly active: false };
+    // Publishes the batch at one time and settles it at each of the others, a rerun of the suite
+    // being active or not at each.
+    readonly clock?: {
+      readonly publishedAtMs: number;
+      readonly settlements: readonly {
+        readonly atMs: number;
+        readonly rerunning: boolean | "unreadable";
+        readonly checkRuns?: readonly ShutdownScenarioCheckRun[];
+        readonly unreadableLogs?: boolean;
+        readonly statuses?: readonly { readonly context: string; readonly state: string }[];
+      }[];
+    };
+    readonly policy?: { readonly siblingTransitionGraceMs?: number; readonly maxWaitMs?: number };
   },
 ) {
   const required = input.required ?? ["ci"];
@@ -1539,7 +1552,11 @@ async function runShutdownScenario(
     pulls: [{ prNumber: 1, sha: head1 }],
   });
   const flight = { record() {}, async close() {} } as unknown as QueueFlightRecorder;
-  let now = 1_700_000_000_000;
+  let now = input.clock?.publishedAtMs ?? 1_700_000_000_000;
+  let rerunning: boolean | "unreadable" = false;
+  let checkRuns = input.checkRuns;
+  let unreadableLogs = false;
+  let statuses: readonly { readonly context: string; readonly state: string }[] = [];
   const resources = { repositoryId: 100, repository, flight, now: () => (now += 100) };
   const recorder = new QueueEventRecorder(resources, false);
   recorder.record({ kind: "base_advanced", payload: { targetRef: "main", sha: baseSha } });
@@ -1587,8 +1604,8 @@ async function runShutdownScenario(
           status: 200,
           headers: new Headers(),
           body: {
-            total_count: input.checkRuns.length,
-            check_runs: input.checkRuns.map((run) => ({
+            total_count: checkRuns.length,
+            check_runs: checkRuns.map((run) => ({
               id: run.id,
               name: run.name,
               app: { id: 15368 },
@@ -1603,7 +1620,8 @@ async function runShutdownScenario(
           },
         };
       }
-      if (path.includes("/statuses")) return { status: 200, headers: new Headers(), body: [] };
+      if (path.includes("/statuses"))
+        return { status: 200, headers: new Headers(), body: statuses };
       throw new Error(`Unexpected GET ${path}`);
     },
     async pages(path: string, parse: (b: unknown) => unknown[]) {
@@ -1622,13 +1640,20 @@ async function runShutdownScenario(
     mirror,
     refPublisher: { async create() {}, async delete() {} },
     ...(input.budgetMs === undefined ? {} : { runnerShutdownTimeoutMs: input.budgetMs }),
-    ...(input.suiteRetry === undefined
+    ...(input.suiteRetry === undefined && input.clock === undefined
       ? {}
       : {
-          suiteRetryChecker: async () => input.suiteRetry ?? { active: false },
+          suiteRetryChecker: async () =>
+            input.suiteRetry ??
+            (rerunning === "unreadable"
+              ? { active: false as const, incomplete: true as const }
+              : rerunning
+                ? { active: true as const, runAttempt: 2 }
+                : { active: false as const }),
         }),
     jobLogFetcher: async (jobId) => {
       fetched.push(jobId);
+      if (unreadableLogs) return { status: "timeout" };
       const log = input.logs[jobId];
       if (log === undefined) throw new Error(`Unexpected job log ${jobId}`);
       if (log === "timeout" || log === "forbidden") return { status: log };
@@ -1644,9 +1669,15 @@ async function runShutdownScenario(
     ...defaultGromConfig.queue,
     enabled: true,
     mode: "active" as const,
-    speculation: { ...defaultGromConfig.queue.speculation, detectRunnerShutdown: true },
+    speculation: {
+      ...defaultGromConfig.queue.speculation,
+      ...input.policy,
+      detectRunnerShutdown: true,
+    },
   };
-  const detail: Record<string, unknown> = {};
+  let detail: Record<string, unknown> = {};
+  const details: Record<string, unknown>[] = [];
+  const wakes: number[] = [];
   const items = [...repository.loadSnapshot("100").items.values()].map((item) => ({
     ...item,
     changedPaths: ["a.txt"],
@@ -1664,14 +1695,45 @@ async function runShutdownScenario(
     observedMembers: new Set([1]),
     detail,
     attemptRead: async (_gap: string, op: () => Promise<unknown>) => op(),
-    requestWake() {},
+    requestWake: (atMs: number) => wakes.push(atMs),
     verifySpeculation: async () => true,
     holdWorkflowBarrier: () => {},
     ledgerWorkflowBarrier: () => [],
   };
   await speculation.advance(cycle as never, "active");
-  await speculation.settle(cycle as never, { mode: "active", passed: async () => "continue" });
-  return { detail, fetched, batches: [...repository.loadSnapshot("100").batches.values()] };
+  const batchCounts: number[] = [];
+  const passed: string[] = [];
+  for (const settlement of input.clock?.settlements ?? [undefined]) {
+    if (settlement !== undefined) {
+      now = settlement.atMs;
+      rerunning = settlement.rerunning;
+      checkRuns = settlement.checkRuns ?? input.checkRuns;
+      unreadableLogs = settlement.unreadableLogs ?? false;
+      statuses = settlement.statuses ?? [];
+    }
+    detail = {};
+    details.push(detail);
+    await speculation.settle(
+      { ...cycle, detail } as never,
+      {
+        mode: "active",
+        passed: async ({ batch }: { batch: { id: string } }) => {
+          passed.push(batch.id);
+          return "continue";
+        },
+      } as never,
+    );
+    batchCounts.push(repository.loadSnapshot("100").batches.size);
+  }
+  return {
+    detail,
+    details,
+    fetched,
+    wakes,
+    batchCounts,
+    passed,
+    batches: [...repository.loadSnapshot("100").batches.values()],
+  };
 }
 
 type ShutdownScenarioResult = Awaited<ReturnType<typeof runShutdownScenario>>;
@@ -1978,6 +2040,340 @@ test("detectRunnerShutdown explains an aggregator required check through failed 
       assert.equal(result.detail.activeSuiteRetry, undefined);
     },
   );
+
+  const failedAtMs = Date.parse(afterLanes.completedAt);
+  const preempted: readonly ShutdownScenarioCheckRun[] = [
+    { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
+    { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+  ];
+  const preemptedLogs = { 7001: aggregatorLog, 7002: shutdownLog };
+  const publishedAtMs = failedAtMs - 10 * 60_000;
+
+  await t.test(
+    "a rerun that starts seconds after a runner shutdown is waited for instead of a second batch",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        checkRuns: preempted,
+        logs: preemptedLogs,
+        clock: {
+          publishedAtMs,
+          settlements: [
+            { atMs: failedAtMs + 7_000, rerunning: false },
+            { atMs: failedAtMs + 12_000, rerunning: true },
+            { atMs: failedAtMs + 6 * 60_000, rerunning: true },
+          ],
+        },
+      });
+      assert.deepEqual(result.batchCounts, [1, 1, 1]);
+      assert.equal(result.batches[0]?.state, "testing");
+      assert.deepEqual(result.wakes, [failedAtMs + 2 * 60_000]);
+      assert.deepEqual(result.details[0]?.suiteRerunWait, {
+        batchId: result.batches[0]?.id,
+        untilMs: failedAtMs + 2 * 60_000,
+      });
+      assert.equal((result.detail.speculation as { status: string }).status, "pending");
+    },
+  );
+
+  const lanesRerun: readonly ShutdownScenarioCheckRun[] = [
+    { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
+    {
+      id: 7102,
+      name: "lane-a",
+      suite: 10,
+      status: "in_progress",
+      conclusion: null,
+      startedAt: "2026-12-08T10:06:30Z",
+      completedAt: null,
+    },
+  ];
+
+  await t.test("the green result of an awaited rerun settles the original batch", async (t) => {
+    const rerunDone = { startedAt: "2026-12-08T10:16:00Z", completedAt: "2026-12-08T10:16:10Z" };
+    const result = await runShutdownScenario(t, {
+      checkRuns: preempted,
+      logs: preemptedLogs,
+      clock: {
+        publishedAtMs,
+        settlements: [
+          { atMs: failedAtMs + 7_000, rerunning: false },
+          { atMs: failedAtMs + 60_000, rerunning: true, checkRuns: lanesRerun },
+          {
+            atMs: failedAtMs + 11 * 60_000,
+            rerunning: false,
+            checkRuns: [
+              { id: 7101, name: "ci", suite: 10, conclusion: "success", ...rerunDone },
+              { id: 7102, name: "lane-a", suite: 10, conclusion: "success" },
+            ],
+          },
+        ],
+      },
+    });
+    assert.deepEqual(result.batchCounts, [1, 1, 1]);
+    assert.deepEqual(result.passed, [result.batches[0]?.id]);
+  });
+
+  await t.test(
+    "unreadable logs or runs during the wait do not turn a recognized shutdown into a failure",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        checkRuns: preempted,
+        logs: preemptedLogs,
+        clock: {
+          publishedAtMs,
+          settlements: [
+            { atMs: failedAtMs + 7_000, rerunning: false },
+            { atMs: failedAtMs + 20_000, rerunning: false, unreadableLogs: true },
+            { atMs: failedAtMs + 5 * 60_000, rerunning: true, checkRuns: lanesRerun },
+            {
+              atMs: failedAtMs + 6 * 60_000,
+              rerunning: "unreadable",
+              checkRuns: lanesRerun,
+              unreadableLogs: true,
+            },
+          ],
+        },
+      });
+      assert.deepEqual(result.batchCounts, [1, 1, 1, 1]);
+      assert.deepEqual(result.fetched, [7001, 7002]);
+      assert.equal(result.batches[0]?.state, "testing");
+    },
+  );
+
+  await t.test(
+    "a rerun that turned one of several failed required checks green is still waited for",
+    async (t) => {
+      const failedAt = (completedAt: string) => ({
+        startedAt: "2026-12-08T10:06:00Z",
+        completedAt,
+      });
+      const ciA: ShutdownScenarioCheckRun = {
+        id: 7001,
+        name: "ci-a",
+        suite: 10,
+        conclusion: "failure",
+        ...failedAt("2026-12-08T10:06:10Z"),
+      };
+      const both: readonly ShutdownScenarioCheckRun[] = [
+        ciA,
+        { id: 7002, name: "lane-a", suite: 10, conclusion: "failure" },
+        {
+          id: 7003,
+          name: "ci-b",
+          suite: 20,
+          conclusion: "failure",
+          ...failedAt("2026-12-08T10:06:30Z"),
+        },
+        { id: 7004, name: "lane-b", suite: 20, conclusion: "failure" },
+      ];
+      const result = await runShutdownScenario(t, {
+        required: ["ci-a", "ci-b"],
+        checkRuns: both,
+        logs: { 7001: aggregatorLog, 7002: shutdownLog, 7003: aggregatorLog, 7004: shutdownLog },
+        clock: {
+          publishedAtMs,
+          settlements: [
+            { atMs: failedAtMs + 27_000, rerunning: false },
+            { atMs: failedAtMs + 5 * 60_000, rerunning: true },
+            {
+              atMs: failedAtMs + 6 * 60_000,
+              rerunning: "unreadable",
+              checkRuns: [
+                ciA,
+                { ...lanesRerun[1], id: 7102 } as ShutdownScenarioCheckRun,
+                {
+                  id: 7103,
+                  name: "ci-b",
+                  suite: 20,
+                  conclusion: "success",
+                  startedAt: "2026-12-08T10:11:00Z",
+                  completedAt: "2026-12-08T10:11:10Z",
+                },
+              ],
+            },
+          ],
+        },
+      });
+      assert.deepEqual(result.batchCounts, [1, 1, 1]);
+      assert.equal(result.batches[0]?.state, "testing");
+    },
+  );
+
+  await t.test("the wait is renewed while a required check itself is being rerun", async (t) => {
+    const laneGreen: readonly ShutdownScenarioCheckRun[] = [
+      { id: 7001, name: "ci", suite: 10, conclusion: "failure", ...afterLanes },
+      {
+        id: 7102,
+        name: "lane-a",
+        suite: 10,
+        conclusion: "success",
+        startedAt: "2026-12-08T10:06:30Z",
+        completedAt: "2026-12-08T10:12:00Z",
+      },
+    ];
+    const result = await runShutdownScenario(t, {
+      required: ["ci", "lane-a"],
+      checkRuns: preempted,
+      logs: preemptedLogs,
+      clock: {
+        publishedAtMs,
+        settlements: [
+          { atMs: failedAtMs + 7_000, rerunning: false },
+          { atMs: failedAtMs + 5 * 60_000, rerunning: true, checkRuns: lanesRerun },
+          { atMs: failedAtMs + 6 * 60_000, rerunning: "unreadable", checkRuns: laneGreen },
+        ],
+      },
+    });
+    assert.deepEqual(result.batchCounts, [1, 1, 1]);
+    assert.equal(result.batches[0]?.state, "testing");
+  });
+
+  await t.test(
+    "a recognized shutdown is never blamed on a member once the wait ends",
+    async (t) => {
+      for (const settlements of [
+        [
+          { atMs: failedAtMs + 7_000, rerunning: false },
+          { atMs: failedAtMs + 2 * 60_000, rerunning: false, unreadableLogs: true },
+        ],
+        [
+          { atMs: failedAtMs + 7_000, rerunning: false },
+          { atMs: failedAtMs + 20_000, rerunning: true },
+          { atMs: failedAtMs + 200_000, rerunning: false, unreadableLogs: true },
+        ],
+      ]) {
+        const result = await runShutdownScenario(t, {
+          checkRuns: preempted,
+          logs: preemptedLogs,
+          clock: { publishedAtMs, settlements },
+        });
+        assert.equal(result.batchCounts.at(-1), 2);
+        assertRunnerShutdownRetry(result);
+      }
+    },
+  );
+
+  await t.test(
+    "a rerun already active at the first look outlives one unreadable answer",
+    async (t) => {
+      const result = await runShutdownScenario(t, {
+        checkRuns: lanesRerun,
+        logs: {},
+        clock: {
+          publishedAtMs,
+          settlements: [
+            { atMs: failedAtMs + 20_000, rerunning: true },
+            { atMs: failedAtMs + 80_000, rerunning: "unreadable", unreadableLogs: true },
+          ],
+        },
+      });
+      assert.deepEqual(result.batchCounts, [1, 1]);
+      assert.equal(result.batches[0]?.state, "testing");
+    },
+  );
+
+  await t.test("a check that newly fails during the wait is settled on its own", async (t) => {
+    const lint = (conclusion: "success" | "action_required"): ShutdownScenarioCheckRun => ({
+      id: 7003,
+      name: "lint",
+      suite: 20,
+      conclusion,
+    });
+    for (const { change, skip } of [
+      {
+        change: { checkRuns: [...preempted, { ...lint("action_required"), id: 7103 }] },
+        skip: "missing_check_run_fact",
+      },
+      {
+        change: { statuses: [{ context: "lint", state: "failure" }] },
+        skip: "status_check_conflict",
+      },
+    ]) {
+      const result = await runShutdownScenario(t, {
+        required: ["ci", "lint"],
+        checkRuns: [...preempted, lint("success")],
+        logs: preemptedLogs,
+        clock: {
+          publishedAtMs,
+          settlements: [
+            { atMs: failedAtMs + 7_000, rerunning: false },
+            { atMs: failedAtMs + 30_000, rerunning: false, ...change },
+          ],
+        },
+      });
+      assertNoRunnerShutdownRetry(result, skip);
+      assert.notEqual(result.batches[0]?.state, "testing");
+    }
+  });
+
+  await t.test("a rerun that fails genuinely is settled as a failure", async (t) => {
+    const rerunDone = { startedAt: "2026-12-08T10:16:00Z", completedAt: "2026-12-08T10:16:10Z" };
+    const result = await runShutdownScenario(t, {
+      checkRuns: preempted,
+      logs: { ...preemptedLogs, 7101: aggregatorLog, 7102: testFailureLog },
+      clock: {
+        publishedAtMs,
+        settlements: [
+          { atMs: failedAtMs + 7_000, rerunning: false },
+          {
+            atMs: failedAtMs + 10 * 60_000 + 5_000,
+            rerunning: false,
+            checkRuns: [
+              { id: 7101, name: "ci", suite: 10, conclusion: "failure", ...rerunDone },
+              { id: 7102, name: "lane-a", suite: 10, conclusion: "failure" },
+            ],
+          },
+        ],
+      },
+    });
+    assert.notEqual(result.batches[0]?.state, "testing");
+    assert.equal((result.detail.speculation as { status: string }).status, "failed");
+    assert.equal(result.detail.runnerShutdownSkip, "not_matched");
+  });
+
+  await t.test("a runner shutdown that no rerun follows is retried after the grace", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: preempted,
+      logs: preemptedLogs,
+      clock: {
+        publishedAtMs,
+        settlements: [
+          { atMs: failedAtMs + 60_000, rerunning: false },
+          { atMs: failedAtMs + 2 * 60_000, rerunning: false },
+        ],
+      },
+    });
+    assert.deepEqual(result.batchCounts, [1, 2]);
+    assertRunnerShutdownRetry(result);
+  });
+
+  await t.test("the wait for a rerun never outlasts maxWaitMs", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: preempted,
+      logs: preemptedLogs,
+      policy: { maxWaitMs: 10 * 60_000 + 30_000 },
+      clock: {
+        publishedAtMs,
+        settlements: [
+          { atMs: failedAtMs + 7_000, rerunning: false },
+          { atMs: failedAtMs + 31_000, rerunning: false },
+        ],
+      },
+    });
+    assert.deepEqual(result.batchCounts, [1, 2]);
+    assertRunnerShutdownRetry(result);
+  });
+
+  await t.test("a genuine failure is settled at once, without waiting for a rerun", async (t) => {
+    const result = await runShutdownScenario(t, {
+      checkRuns: preempted,
+      logs: { 7001: aggregatorLog, 7002: testFailureLog },
+      clock: { publishedAtMs, settlements: [{ atMs: failedAtMs + 7_000, rerunning: false }] },
+    });
+    assertNoRunnerShutdownRetry(result, "not_matched");
+    assert.deepEqual(result.wakes, []);
+    assert.notEqual(result.batches[0]?.state, "testing");
+  });
 
   await t.test("records structured skip diagnostics when job log download fails", async (t) => {
     const result = await runShutdownScenario(t, {
