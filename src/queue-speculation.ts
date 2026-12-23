@@ -94,7 +94,32 @@ function excludeConflictingMember<T extends { readonly id: string }>(
   return culprit === undefined ? [...remaining] : remaining.filter(({ id }) => id !== culprit.id);
 }
 
+/** When the last of the failed required checks completed, or null if none reports it. */
+function requiredFailureCompletedAtMs(
+  observed: Awaited<ReturnType<typeof observeQueueCommitChecks>>,
+  requiredChecks: readonly { readonly name: string; readonly appId: number }[],
+): number | null {
+  let failedAtMs: number | null = null;
+  for (const { name, appId, conclusion, completedAtMs } of observed.latestCheckRunFacts) {
+    if (conclusion !== "failure" || completedAtMs === null) continue;
+    if (!requiredChecks.some((check) => check.name === name && check.appId === appId)) continue;
+    failedAtMs = Math.max(failedAtMs ?? completedAtMs, completedAtMs);
+  }
+  return failedAtMs;
+}
+
 export class QueueSpeculation {
+  // The failure a rerun is waited for. A later cycle of the same failure keeps the verdict, so an
+  // unreadable log or run list cannot turn a recognized shutdown into a genuine failure. A restart
+  // forgets it and reads the logs again.
+  #awaitedRerun:
+    | {
+        readonly batchId: string;
+        readonly failedAtMs: number;
+        readonly waitFromMs: number;
+        readonly runnerShutdown: boolean;
+      }
+    | undefined;
   readonly #repositoryId: string;
   readonly #root: string;
   readonly #now: () => number;
@@ -472,7 +497,13 @@ export class QueueSpeculation {
       return "continue";
     }
 
-    const gate = await this.#observeGate(batch, batchSha, cycle.policy.speculation, detail);
+    const gate = await this.#observeGate(
+      batch,
+      batchSha,
+      cycle.policy.speculation,
+      detail,
+      cycle.requestWake,
+    );
     report(gate.status, "reason" in gate ? gate.reason : undefined);
     if (gate.status === "pending") return "pending";
 
@@ -569,6 +600,7 @@ export class QueueSpeculation {
     batchSha: string,
     speculationPolicy?: QueueModeCycle["policy"]["speculation"],
     detail?: Record<string, unknown>,
+    requestWake?: QueueModeCycle["requestWake"],
   ): Promise<QueueCiGateResult> {
     const { api, targetRef } = this.options;
     const required = await observeBranchPolicy(api, this.#root, targetRef);
@@ -592,17 +624,69 @@ export class QueueSpeculation {
       startedAtMs: batch.createdAtMs,
       ...(maxWaitMs === undefined ? {} : { maxWaitMs }),
     });
+    const awaited = this.#awaitedRerun?.batchId === batch.id ? this.#awaitedRerun : undefined;
+    if (gate.status === "pending" && awaited !== undefined) {
+      // A required check runs again. The others keep their old failure until their own rerun starts.
+      this.#awaitedRerun = { ...awaited, waitFromMs: this.#now() };
+    }
     if (gate.status === "failed" && requiredChecks !== null) {
+      const failedAtMs = requiredFailureCompletedAtMs(observed, requiredChecks);
+      // A new failure completes later than the known one. An earlier time only means that a rerun
+      // has already turned some of the failed checks green.
+      const known =
+        awaited !== undefined && failedAtMs !== null && failedAtMs <= awaited.failedAtMs
+          ? awaited
+          : undefined;
+      const waitLimitMs = batch.createdAtMs + (maxWaitMs ?? defaultMissingCheckWaitMs);
       if (await this.#hasActiveSuiteRetry(batch, batchSha, observed, requiredChecks, detail)) {
-        return this.#now() - batch.createdAtMs >= (maxWaitMs ?? defaultMissingCheckWaitMs)
+        if (failedAtMs !== null) {
+          this.#awaitedRerun = {
+            batchId: batch.id,
+            failedAtMs: known?.failedAtMs ?? failedAtMs,
+            waitFromMs: this.#now(),
+            runnerShutdown: known?.runnerShutdown ?? false,
+          };
+        }
+        return this.#now() >= waitLimitMs
           ? { status: "infra_failure", reason: "timed_out" }
           : { status: "pending", reason: "required_check_pending" };
       }
+      const waitsForRerun = (waitFromMs: number): boolean => {
+        const untilMs = Math.min(waitFromMs + siblingGraceMs, waitLimitMs);
+        if (this.#now() >= untilMs) return false;
+        if (detail !== undefined) detail.suiteRerunWait = { batchId: batch.id, untilMs };
+        requestWake?.(untilMs);
+        return true;
+      };
+      const pending = { status: "pending", reason: "required_check_pending" } as const;
+      if (known !== undefined && waitsForRerun(known.waitFromMs)) return pending;
+      if (known?.runnerShutdown === true) return this.#runnerShutdownFailure(detail);
       if (
         speculationPolicy?.detectRunnerShutdown === true &&
         this.options.jobLogFetcher !== undefined
       ) {
-        return this.#classifyRunnerShutdown(gate, observed, requiredChecks, detail);
+        const classified = await this.#classifyRunnerShutdown(
+          gate,
+          observed,
+          requiredChecks,
+          detail,
+        );
+        // CI that reruns a preempted job by itself starts the rerun only seconds after the failure
+        // is reported. Without a checker the rerun could not be seen, so nothing is waited for.
+        if (
+          classified.status !== "infra_failure" ||
+          failedAtMs === null ||
+          this.options.suiteRetryChecker === undefined
+        ) {
+          return classified;
+        }
+        this.#awaitedRerun = {
+          batchId: batch.id,
+          failedAtMs,
+          waitFromMs: failedAtMs,
+          runnerShutdown: true,
+        };
+        return waitsForRerun(failedAtMs) ? pending : classified;
       }
     }
     return gate;
@@ -814,6 +898,10 @@ export class QueueSpeculation {
     }
     if (this.#now() > deadlineMs) return skip("timeout");
 
+    return this.#runnerShutdownFailure(detail);
+  }
+
+  #runnerShutdownFailure(detail?: Record<string, unknown>): QueueCiGateResult {
     // Record `cancelled` in the ledger for v0.24.1 rollback compatibility while preserving the
     // specific `runner_shutdown` diagnosis in operational diagnostics.
     if (detail !== undefined) detail.infraFailureDetail = "runner_shutdown";
